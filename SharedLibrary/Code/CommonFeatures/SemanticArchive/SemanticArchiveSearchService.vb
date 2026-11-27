@@ -1,7 +1,6 @@
 ' Part of "Red Ink" (SharedLibrary)
-' Bounded, generation-pinned archive search. Models select metadata; the host resolves IDs.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveSearchService.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Separates metadata candidate ranking from exact evidence reads and exposes
 '   inspected/remaining coverage explicitly.
 ' =============================================================================
+
+' Bounded, generation-pinned archive search. Models select metadata; the host resolves IDs.
 
 Option Strict On
 Option Explicit On

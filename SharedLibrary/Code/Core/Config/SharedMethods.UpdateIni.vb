@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File:    SharedMethods.UpdateIni.vb
+' File: SharedMethods.UpdateIni.vb
 ' Purpose: Automated INI configuration update subsystem with optional Ed25519
 '          signature validation, interactive approval UI, silent (policy-driven)
 '          application modes, persistent ignore rules, placeholder preservation,
@@ -93,9 +93,9 @@
 ' - `GetDialogOwner` / `CenterFormOnOwnerScreen` - ensures dialogs appear on correct monitor
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, IniParameterChange (VB implementation).
-'   • Entry points/helpers: ToString, IsProtectedKey, InvokeIniUpdateUi.
+' Architecture:
+'   - Surface: SharedMethods, IniParameterChange (VB implementation).
+'   - Entry points/helpers: ToString, IsProtectedKey, InvokeIniUpdateUi.
 ' =============================================================================
 
 Option Strict On

@@ -7,7 +7,7 @@
 '   Resolves Knowledge Store queries across active stores and builds source-
 '   backed context blocks for downstream prompt and LLM use.
 '
-' Responsibilities:
+' Architecture:
 '   - Parse Knowledge Store queries including optional `tag:` and `store:`
 '     filters.
 '   - Enumerate active stores and respect store-level schema constraints.

@@ -15,9 +15,9 @@
 '  - memory_delete: Remove an entry by key.
 '  - All use SessionMemory for persistence across restarts.
 '
-' KEY ARCHITECTURE
-'   • Surface: MemoryTools (VB implementation).
-'   • Entry points/helpers: BuildAll, IsMemoryTool, Execute.
+' Architecture:
+'   - Surface: MemoryTools (VB implementation).
+'   - Entry points/helpers: BuildAll, IsMemoryTool, Execute.
 ' =============================================================================
 
 Option Strict On

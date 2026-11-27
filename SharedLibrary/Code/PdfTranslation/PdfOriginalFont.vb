@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfOriginalFont.vb
+' Purpose:
+'   Attempts to reuse embedded source fonts for translated PDF text.
+'
+' Architecture:
+'   Decodes supported text operands, derives glyph mappings and emits original-font commands
+'   when the mapping is valid.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

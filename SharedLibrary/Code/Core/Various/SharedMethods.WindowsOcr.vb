@@ -1,4 +1,17 @@
-﻿Option Strict On
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: SharedMethods.WindowsOcr.vb
+' Purpose:
+'   Selects and runs Windows OCR for supported images and PDF pages.
+'
+' Architecture:
+'   Resolves model and local OCR routes from preferences, language availability and request
+'   settings.
+' =============================================================================
+
+Option Strict On
 Option Explicit On
 
 Namespace SharedLibrary

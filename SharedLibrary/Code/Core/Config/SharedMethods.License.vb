@@ -13,9 +13,9 @@
 '       The grace-period and expiry-warning helpers below are still used by the
 '       current Private license flow (SharedMethods.License.Private.vb).
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods (VB implementation).
-'   • Entry points/helpers: ParseVersionDateFromRDV, ShowLicenseEntryForm,
+' Architecture:
+'   - Surface: SharedMethods (VB implementation).
+'   - Entry points/helpers: ParseVersionDateFromRDV, ShowLicenseEntryForm,
 '     CheckGracePeriodWarning.
 ' =============================================================================
 

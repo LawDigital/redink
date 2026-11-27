@@ -1,5 +1,16 @@
-﻿' Part of "Red Ink for Word / Excel".
+﻿' Part of "Red Ink for Word / Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.FileConversion.vb
+' Purpose:
+'   Provides the file conversion and text export commands linked into Word and Excel.
+'
+' Architecture:
+'   Coordinates input selection, OCR and translation options, progress and publication with the
+'   shared conversion services.
+' =============================================================================
+
 ' Shared host adapter source: both VSTO projects compile this linked partial class.
 ' Retains the complete file conversion, PDF rasterization, preparation and indexing workflow.
 Option Explicit On

@@ -15,9 +15,9 @@
 '  - RejectDeliverableFallbackRequired: request requires deliverable, untried fallbacks exist.
 '  - Hosts call EvaluateFinalTurn(...) from existing loops; minimal integration.
 '
-' KEY ARCHITECTURE
-'   • Surface: FinalTurnEvaluation, FallbackReviewState (VB implementation).
-'   • Entry points/helpers: TakeUnreviewed, EvaluateFinalTurn,
+' Architecture:
+'   - Surface: FinalTurnEvaluation, FallbackReviewState (VB implementation).
+'   - Entry points/helpers: TakeUnreviewed, EvaluateFinalTurn,
 '     BuildMissingDeliverableGuardPrompt.
 ' =============================================================================
 

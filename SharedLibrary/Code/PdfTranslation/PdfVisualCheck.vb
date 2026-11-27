@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfVisualCheck.vb
+' Purpose:
+'   Compares the graphics retained in source and translated PDF pages.
+'
+' Architecture:
+'   Renders graphics-only comparison copies and records material pixel differences in the
+'   validation review.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

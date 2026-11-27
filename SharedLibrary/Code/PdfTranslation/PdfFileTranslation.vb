@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfFileTranslation.vb
+' Purpose:
+'   Coordinates translated PDF generation and output validation.
+'
+' Architecture:
+'   Builds translated passages and notes, writes the PDF, and verifies the output before
+'   publication.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

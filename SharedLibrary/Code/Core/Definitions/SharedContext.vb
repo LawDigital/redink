@@ -7,7 +7,7 @@
 '          `ISharedContext` and is used to pass configuration values and prompt strings
 '          through the SharedLibrary and host add-ins.
 '
-' Architecture / How it works:
+' Architecture:
 '  - `ISharedContext` defines the complete contract (properties) for shared settings and
 '    runtime values that are initialized by each host project (e.g., in `ThisAddIn.Properties.vb`)
 '    and then read/updated by SharedLibrary code.

@@ -7,9 +7,9 @@
 '          documented BidiGenerateContent WebSocket API. Uses only .NET/BCL
 '          networking and the existing Red Ink audio capture contract.
 '
-' KEY ARCHITECTURE
-'   • Surface: GeminiTranscribeLiveEngine (VB implementation).
-'   • Entry points/helpers: StartLiveAsync, PushAudioAsync, StopLiveAsync.
+' Architecture:
+'   - Surface: GeminiTranscribeLiveEngine (VB implementation).
+'   - Entry points/helpers: StartLiveAsync, PushAudioAsync, StopLiveAsync.
 ' =============================================================================
 
 Option Explicit On

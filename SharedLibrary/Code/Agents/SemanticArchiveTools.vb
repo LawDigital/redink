@@ -1,7 +1,6 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Shared SA tools. Model arguments never create scope, identities, or path authority.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveTools.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Model arguments select within existing authority; they cannot create requester
 '   identities, grants or filesystem access.
 ' =============================================================================
+
+' Shared SA tools. Model arguments never create scope, identities, or path authority.
 
 Option Strict On
 Option Explicit On

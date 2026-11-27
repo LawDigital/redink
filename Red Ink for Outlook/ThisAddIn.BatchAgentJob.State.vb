@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.BatchAgentJob.State.vb
+' Purpose:
+'   Defines job state, manifests and checkpoints for Outlook batch agent runs.
+'
+' Architecture:
+'   Records item and attempt status, resource references, output files and the Local Chat
+'   execution environment.
+' =============================================================================
+
 ' Durable batch inputs, committed checkpoints and publication. No model/provider logic.
 Option Explicit On
 Option Strict On

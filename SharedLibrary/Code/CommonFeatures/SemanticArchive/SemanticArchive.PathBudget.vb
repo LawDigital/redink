@@ -1,7 +1,6 @@
-﻿' Preflight private control paths before extraction or model work begins.
-
-' Part of "Red Ink" (SharedLibrary)
+﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchive.PathBudget.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Checks required suffix/temporary space before writes rather than discovering length
 '   failures after publication starts.
 ' =============================================================================
+
+' Preflight private control paths before extraction or model work begins.
 
 Option Strict On
 Option Explicit On

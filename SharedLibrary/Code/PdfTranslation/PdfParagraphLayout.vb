@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfParagraphLayout.vb
+' Purpose:
+'   Groups PDF glyphs into passages and fits translated text in the source layout.
+'
+' Architecture:
+'   Reconstructs physical lines, detects nearby layout obstacles and checks fit and token
+'   coverage before drawing.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

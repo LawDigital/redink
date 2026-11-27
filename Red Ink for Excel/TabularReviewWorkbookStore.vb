@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink for Excel"
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewWorkbookStore.vb
+' Purpose:
+'   Persists Tabular Review projects in Excel workbooks.
+'
+' Architecture:
+'   Maps review state to worksheets, validates edits and imports, and maintains recoverable
+'   snapshots.
+' =============================================================================
+
 ' Excel owns both the visible projection and the complete, versioned review state.
 ' All Office calls stay on the thread which created this adapter. No method saves
 ' the workbook to disk; the owning UI supplies that explicit operation.

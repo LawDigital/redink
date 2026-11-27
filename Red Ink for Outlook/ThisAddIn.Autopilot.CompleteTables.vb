@@ -1,9 +1,8 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.CompleteTables.vb
+' File: ThisAddIn.Autopilot.CompleteTables.vb
 ' Purpose:
 '   Headless AutoPilot / Local Chat port of the Word add-in's table-completion
 '   engine. Completes empty or incomplete Word tables, body placeholders, and
@@ -19,9 +18,9 @@
 '    in a temporary file before processing.
 '  - Produces `<name>_completed.docx` and, by default, a compare document.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, AutoPilotTableCompletionEngine (host partial/UI).
-'   • Entry points/helpers: ExecuteCompleteWordTablesTool, ProcessDocumentAsync,
+' Architecture:
+'   - Surface: ThisAddIn, AutoPilotTableCompletionEngine (host partial/UI).
+'   - Entry points/helpers: ExecuteCompleteWordTablesTool, ProcessDocumentAsync,
 '     ConvertLegacyDocToDocxAsync.
 ' =============================================================================
 

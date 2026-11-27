@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.AutoPilot.PromptCoaching.vb
-' PURPOSE
+' Purpose:
 '   Coordinates resumable, host-authorized Inky request coaching and guarded input retention.
 '
-' KEY ARCHITECTURE
-'   • Lifecycle: Job-scoped persistent state supports idle-time analysis and resumption.
-'   • Privacy: Bounded original inputs and reviewed advice are handled separately from raw logs.
+' Architecture:
+'   - Lifecycle: Job-scoped persistent state supports idle-time analysis and resumption.
+'   - Privacy: Bounded original inputs and reviewed advice are handled separately from raw logs.
 ' =============================================================================
 
 '

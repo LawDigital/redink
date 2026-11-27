@@ -33,9 +33,9 @@
 '              blocking window; clicks only ding) and can deadlock. The dialog instead
 '              stays reachable via TopMost and cursor-screen positioning.
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, AskUserMarkdownRun (VB implementation).
-'   • Entry points/helpers: ShowAskUserDialog, ShowAskUserDialogCore,
+' Architecture:
+'   - Surface: SharedMethods, AskUserMarkdownRun (VB implementation).
+'   - Entry points/helpers: ShowAskUserDialog, ShowAskUserDialogCore,
 '     ProtectAskUserQuestionWindowsPathsForMarkdown.
 ' =============================================================================
 

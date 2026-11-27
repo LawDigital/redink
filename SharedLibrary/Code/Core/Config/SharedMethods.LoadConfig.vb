@@ -29,6 +29,9 @@
 '  - Missing Mandatory Values:
 '     - `INIValuesMissing` checks required settings and can use `MissingSettingsWindow` to allow
 '       interactive completion and saving via `UpdateAppConfig(context)`.
+'  - Configuration Errors:
+'     - Unwraps .NET configuration failures for Office users and records safe
+'       technical metadata for IT support. Headless callers receive the exception.
 ' =============================================================================
 
 
@@ -715,9 +718,78 @@ Namespace SharedLibrary
 
             Catch ex As System.Exception
                 If IsHeadlessExecution Then Throw
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox($"Error in InitializeConfig: {ex.Message}", "Error")
+                If Not TryShowConfigurationSettingsError(ex, context.RDV) Then
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox($"Error in InitializeConfig: {ex.Message}", "Error")
+                End If
             End Try
         End Sub
+
+        Private Shared Function TryShowConfigurationSettingsError(failure As System.Exception, host As System.String) As System.Boolean
+            Dim isConfigurationError As System.Boolean = False
+            Dim fileName As System.String = ""
+            Dim lineNumber As System.Int32 = 0
+            Dim reason As System.String = "unknown"
+            Dim errorChain As New System.Collections.Generic.List(Of System.String)()
+
+            Dim current As System.Exception = failure
+            While current IsNot Nothing
+                errorChain.Add($"{current.GetType().FullName} (0x{current.HResult:X8})")
+                Dim configError As System.Configuration.ConfigurationErrorsException =
+                    TryCast(current, System.Configuration.ConfigurationErrorsException)
+                If configError IsNot Nothing Then
+                    isConfigurationError = True
+                    ' Keep only a file name from the framework metadata. Exception messages
+                    ' can include configuration values and paths can contain private data.
+                    Dim match As System.Text.RegularExpressions.Match =
+                        System.Text.RegularExpressions.Regex.Match(If(configError.Filename, ""), "(?:^|[\\/])([\p{L}\p{N}_.() -]{1,120})\z")
+                    If match.Success Then
+                        fileName = match.Groups(1).Value
+                        lineNumber = configError.Line
+                    End If
+                ElseIf isConfigurationError Then
+                    If TypeOf current Is System.Xml.XmlException Then
+                        reason = "invalid_xml"
+                    ElseIf TypeOf current Is System.UnauthorizedAccessException OrElse TypeOf current Is System.Security.SecurityException Then
+                        reason = "access_denied"
+                    ElseIf TypeOf current Is System.IO.FileNotFoundException OrElse TypeOf current Is System.IO.DirectoryNotFoundException Then
+                        reason = "file_missing"
+                    End If
+                End If
+                current = current.InnerException
+            End While
+
+            If Not isConfigurationError Then Return False
+
+            Dim explanation As System.String = "The settings system could not be initialized."
+            Select Case reason
+                Case "invalid_xml"
+                    explanation = "A settings file contains invalid XML."
+                Case "access_denied"
+                    explanation = "Access to settings was denied."
+                Case "file_missing"
+                    explanation = "A file needed to load the settings is missing."
+            End Select
+
+            Dim fileDetails As System.String = ""
+            If fileName.Length > 0 Then
+                fileDetails = System.Environment.NewLine & "Affected file: " & fileName
+                If lineNumber > 0 Then fileDetails &= $" (line {lineNumber})"
+            End If
+
+            WritePathResolutionDiagnostic("config_settings_load_failed",
+                                          $"host={host};reason={reason};file={fileName};line={lineNumber};exceptionChain={System.String.Join(" -> ", errorChain)}",
+                                          failure)
+
+            Dim newLine As System.String = System.Environment.NewLine
+            ShowCustomMessageBox($"{AN} could not load its settings." & newLine & newLine &
+                                 "Save your work, close the affected Office application completely, then reopen it." & newLine &
+                                 "If the message returns, send it to your IT support." & newLine & newLine &
+                                 "For IT support" & newLine & explanation & fileDetails & newLine &
+                                 "Diagnostic log, if available" & newLine &
+                                 "%LOCALAPPDATA%\RedInk\RI_ConfigurationPath.log",
+                                 AN & " settings could not be loaded")
+            Return True
+        End Function
 
         ''' <summary>
         ''' Parses a boolean INI value from <paramref name="configDict"/>.

@@ -8,9 +8,9 @@
 '          or OpenAI TTS. Supports multi-speaker podcast dialogues (via LLM
 '          script generation) and single/alternating-voice audiobook narration.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: AB_NormalizeLanguageForStandardAudio,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: AB_NormalizeLanguageForStandardAudio,
 '     AB_BuildStandardLanguageInstruction, AB_NormalizeSpeakerGender.
 ' =============================================================================
 

@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewForm.vb
+' Purpose:
+'   Hosts the Tabular Review interface and coordinates the review workflow.
+'
+' Architecture:
+'   Validates WebView2 requests, manages review revisions and delegates source handling and
+'   persistence to services and host callbacks.
+' =============================================================================
+
 ' Offline WebView2 review controller. The browser sends intentions and opaque IDs;
 ' this host validates every mutation, owns file access and commits through the adapter.
 Option Explicit On

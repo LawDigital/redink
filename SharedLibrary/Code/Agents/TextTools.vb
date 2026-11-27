@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: TextTools.vb
-' Purpose: Built-in tools for plain-text file operations:
+' Purpose:Built-in tools for plain-text file operations:
 '            text_read — read a UTF-8 text file (capped by PathPolicy size limit).
 '            text_write — write/replace/append a UTF-8 text file.
 '            text_search — search for substring or regex; returns hits with indices.

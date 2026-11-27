@@ -6,7 +6,8 @@
 ' Purpose: Exposes the shared Playwright browser tools as Red Ink `ModelConfig`
 '          instances and routes execution to the host-agnostic browser runtime.
 '
-' Tool verbs:
+' Architecture:
+'   Tool verbs:
 '  - browser_open:     Starts/reuses the shared browser session and navigates to
 '                      an absolute HTTP/HTTPS URL.
 '  - browser_snapshot: Captures Playwright's AI-optimized ARIA snapshot. The

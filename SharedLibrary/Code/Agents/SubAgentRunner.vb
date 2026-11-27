@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: SubAgentRunner.vb
-' Purpose: Orchestrates invocation of a sub-agent (Claude-style AGENT.md):
+' Purpose:Orchestrates invocation of a sub-agent (Claude-style AGENT.md):
 '           1. Locks AgentGate as OWNER for the whole run (nested LLM/MCP calls
 '              are re-entrant against the same logical owner).
 '           2. Composes clean system prompt from AGENT.md body (no Inky.md,
@@ -17,9 +17,9 @@
 '
 ' Concurrency: Owner-scope on AgentGate ensures only one sub-agent runs globally.
 '
-' KEY ARCHITECTURE
-'   • Surface: SubAgentRunner (VB implementation).
-'   • Entry points/helpers: InvokeAsync, InvokeResolvedAsync,
+' Architecture:
+'   - Surface: SubAgentRunner (VB implementation).
+'   - Entry points/helpers: InvokeAsync, InvokeResolvedAsync,
 '     TryGetDeclaredCanonicalSourceTools.
 ' =============================================================================
 

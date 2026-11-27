@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewModels.vb
+' Purpose:
+'   Defines the persisted data model for Tabular Review projects.
+'
+' Architecture:
+'   Represents criteria, documents, source versions, evidence, findings and the current review
+'   state.
+' =============================================================================
+
 ' The persisted review contract contains data only. Office, browser and model adapters
 ' validate this contract; no provider, organization or document template owns it.
 Option Explicit On

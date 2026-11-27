@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: SubAgentToolScopeInitializer.vb
-' Purpose: Initializes tool scope for a sub-agent by:
+' Purpose:Initializes tool scope for a sub-agent by:
 '           1. Building an authoritative tool registry (via ToolRegistry).
 '           2. Materializing requested tools (by name) from the registry.
 '           3. Resolving missing/requested tools and reporting gaps.

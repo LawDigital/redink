@@ -23,9 +23,9 @@
 '  - ReplaceSegmentsWithFormatting: replaces segments with a chosen JSON formatting style.
 '  - TryFindBalancedJson: scans for balanced JSON object/array boundaries while honoring strings/escapes.
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, JsonSegment (VB implementation).
-'   • Entry points/helpers: ShowTextFileEditor, ExtractEmbeddedJsonSegments,
+' Architecture:
+'   - Surface: SharedMethods, JsonSegment (VB implementation).
+'   - Entry points/helpers: ShowTextFileEditor, ExtractEmbeddedJsonSegments,
 '     ReplaceSegmentsWithFormatting.
 ' =============================================================================
 

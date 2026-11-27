@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ArtifactDelivery.vb
@@ -31,7 +30,8 @@
 '          - PersistOnly
 '          - DeliverAndPersist
 '
-' Design rules:
+' Architecture:
+'   Design rules:
 '   - Storage location does NOT determine whether a file is a deliverable.
 '   - Files may be created temporarily in both staging and a connected workspace.
 '   - Multiple files may legitimately belong to one logical deliverable.

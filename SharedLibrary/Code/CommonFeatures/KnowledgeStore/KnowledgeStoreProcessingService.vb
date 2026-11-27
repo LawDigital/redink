@@ -7,7 +7,7 @@
 '   Provides the shared document-processing pipeline used by both foreground and
 '   background Knowledge Store indexing.
 '
-' Responsibilities:
+' Architecture:
 '   - Validate store, source file, and write-permission preconditions.
 '   - Invoke `KnowledgeIndexer.IndexDocumentAsync` to build a
 '     `KnowledgeStoreManager.KnowledgeEntry`.

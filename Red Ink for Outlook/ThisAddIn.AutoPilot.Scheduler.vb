@@ -66,9 +66,9 @@
 '      * Pause/resume and delete operations refresh display immediately
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, ScheduledTask (host partial/UI).
-'   • Entry points/helpers: GetScheduleFilePath, GetScheduleAttachmentBaseDir,
+' Architecture:
+'   - Surface: ThisAddIn, ScheduledTask (host partial/UI).
+'   - Entry points/helpers: GetScheduleFilePath, GetScheduleAttachmentBaseDir,
 '     GetTaskWorkspaceDir.
 ' =============================================================================
 

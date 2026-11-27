@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfOperationSource.vb
+' Purpose:
+'   Tracks the source bytes for operators in PDF page content streams.
+'
+' Architecture:
+'   Records exact operand ranges for reuse and falls back to parsed operators when raw coverage
+'   is incomplete.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

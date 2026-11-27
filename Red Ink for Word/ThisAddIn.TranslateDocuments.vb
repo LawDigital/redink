@@ -6,7 +6,7 @@
 ' Purpose: Translates or corrects Word documents while preserving 100% of formatting by
 '          editing only OpenXML text nodes (<w:t>) inside DOCX parts.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - OpenXML Processing: Operates directly on DOCX XML and modifies only <w:t>
 '    nodes, preserving styles, runs, fields, layout, and document structure.
 '  - Paragraph Grouping: Collects all visible text runs from a paragraph,

@@ -1,5 +1,4 @@
-﻿
-' Part of "Red Ink" (SharedLibrary)
+﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
@@ -7,7 +6,7 @@
 ' Purpose: Defines shared constants, shared state, and simple definitions used by
 '          `SharedMethods` across the SharedLibrary.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Product/application identity constants (`AN`, `AN2`, `AN3`, etc.) and URLs used in
 '    multiple components.
 '  - Registry path constants used for configuration storage under `HKEY_CURRENT_USER`.

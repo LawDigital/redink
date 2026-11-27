@@ -6,7 +6,7 @@
 ' Purpose: Registry-based backup/restore of AutoPilot configuration to survive
 '          My.Settings deletions caused by VSTO/M365 updates or profile resets.
 '
-' Architecture / How it works:
+' Architecture:
 '  - After AutoPilot config is saved to My.Settings, the same values are written
 '    as an encoded JSON blob to the registry under:
 '       HKEY_CURRENT_USER\Software\Red Ink\AutoPilot

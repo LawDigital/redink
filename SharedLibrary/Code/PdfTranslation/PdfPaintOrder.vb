@@ -1,3 +1,16 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: PdfPaintOrder.vb
+' Purpose:
+'   Preserves PDF graphics and text paint order when inserting translated text.
+'
+' Architecture:
+'   Tracks source text objects and paint groups, then inserts replacement commands at the
+'   corresponding content-stream depth.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

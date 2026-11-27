@@ -5,7 +5,8 @@
 ' File: SharedMethods.PdfMarkdownExtractor.vb
 ' Purpose: Non-OCR, non-Interop PDF-to-Markdown extraction using PdfPig.
 '
-' Design goals:
+' Architecture:
+'   Design goals:
 '  - No Microsoft Office/Word/PDF COM interop.
 '  - No OCR and no LLM dependency.
 '  - Reuse the already-shipped PdfPig dependency.
