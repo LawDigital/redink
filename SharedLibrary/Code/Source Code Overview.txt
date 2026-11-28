@@ -394,7 +394,7 @@
 '   SharedMethods.WebImporter.vb                - URL import, website rendering, and page-text extraction helpers.
 '   SharedMethods.TranslationFit.vb             - Checks translated Office files for overflowing text in native layouts.
 '   SharedMethods.TranslationOptions.vb         - Collects translation preferences and maps them to configured prompt guidance.
-'   SharedMethods.WindowsOcr.vb                 - Selects and runs Windows OCR for supported images and PDF pages.
+'   SharedMethods.WindowsOcr.vb                 - Selects Windows OCR routes and returns recognized scan lines with coordinates and a shared lossless copy of the OCR bitmap.
 '
 ' [HostAdapters]
 '   ThisAddIn.FileConversion.vb                 - Provides the file conversion and text export commands linked into Word and Excel.
@@ -405,13 +405,14 @@
 '   WindowsWrapper.vb                           - Higher-level Windows API helper functions.
 '
 ' [PdfTranslation]
-'   PdfFileTranslation.vb                       - Coordinates translated PDF generation and output validation.
+'   PdfScanTypography.vb                        - Estimates shared scan type size and weight from the original raster, reunites isolated words across confirmed paragraph gaps, rechecks clipped or split OCR word bounds around isolated strokes, measures scan ink in inter-word gaps, checks justified-line margins and short trailing fragments against local word spacing and a fresh OCR crop and recovers missing interior OCR words from anchored image crops and checks raised grouping marks against visible ink, and verifies disputed OCR digits and spelling against local image crops with optional blind model transcription.
+'   PdfFileTranslation.vb                       - Reports completed PDF pages and translates native text and OCR text on their original pages, optionally groups scan rows with the selected image-capable model, ignores isolated formatting controls in OCR wording checks, recovers missing fragment wording with a checked adjacent passage, isolates scan words while retaining horizontal rules, separates connected glyphs from adjacent marks and associates separate list markers by baseline and gutter geometry independently of OCR enumeration order, recognizes shared title centres and list body indents in the visible raster, keeps repeated field labels on separate entries, reserves the full set of line slots for verified passages, uses shared body type sizes and right margins for aligned scan rows, clips scan padding at page edges and retries fragmented rows across verified clear intervals on their original baselines, plans disjoint lettering areas and wraps overflowing scan text within paragraphs or contiguous clear space before drawing translated text, then verifies page count and readback.
 '   PdfOperationSource.vb                       - Tracks the source bytes for operators in PDF page content streams.
-'   PdfOriginalFont.vb                          - Attempts to reuse embedded source fonts for translated PDF text.
-'   PdfPaintOrder.vb                            - Preserves PDF graphics and text paint order when inserting translated text.
-'   PdfParagraphLayout.vb                       - Groups PDF glyphs into passages and fits translated text in the source layout.
-'   PdfVisualCheck.vb                           - Compares the graphics retained in source and translated PDF pages.
-'   WindowsPdfFontResolver.vb                   - Resolves Windows fonts for PDF generation.
+'   PdfOriginalFont.vb                          - Reuses mapped PDF glyphs and positions words in original fonts lacking a space code.
+'   PdfPaintOrder.vb                            - Replaces page streams through the PDFsharp content API and preserves graphics and text paint order when inserting translated text.
+'   PdfParagraphLayout.vb                       - Groups painted PDF text, preserves list markers, hanging indents and centered rows, and fits translations inside their source passages.
+'   PdfVisualCheck.vb                           - Probes occluded scan text and compares retained graphics using decoded raster dimensions and matched scan baselines during page verification.
+'   WindowsPdfFontResolver.vb                   - Matches installed embeddable TrueType faces and resolves PDF fallback and host font requests.
 '
 ' [My Project]
 '   AssemblyInfo.vb                             - Declares the shared library's assembly identity and product metadata.

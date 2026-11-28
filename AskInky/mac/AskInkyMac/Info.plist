@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- P18 W424 Ask Inky for macOS 2.2.0. Menu-bar app (no Dock icon). The Services entries replace the selected text
+     with the returned text (NSReturnTypes); "Ask Inky: Fragen" only opens the question window. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Ask Inky</string>
+  <key>CFBundleDisplayName</key><string>Ask Inky</string>
+  <key>CFBundleIdentifier</key><string>ai.redink.askinky</string>
+  <key>CFBundleVersion</key><string>2.2.1</string>
+  <key>CFBundleShortVersionString</key><string>2.2.1</string>
+  <key>CFBundleExecutable</key><string>AskInky</string>
+  <key>CFBundleIconFile</key><string>AskInky</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleDevelopmentRegion</key><string>de</string>
+  <key>CFBundleLocalizations</key><array><string>de</string><string>en</string><string>fr</string><string>it</string></array>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Copyright (c) LawDigital AG, Switzerland</string>
+  <key>NSAppleEventsUsageDescription</key><string>Ask Inky zeigt Dialoge zum Anmelden und zum Freigeben von Ordnern.</string>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Ask Inky: Verbessern</string></dict>
+      <key>NSMessage</key><string>improveText</string>
+      <key>NSPortName</key><string>Ask Inky</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSTimeout</key><string>180000</string>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Ask Inky: Korrigieren</string></dict>
+      <key>NSMessage</key><string>correctText</string>
+      <key>NSPortName</key><string>Ask Inky</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSTimeout</key><string>180000</string>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Ask Inky: Übersetzen</string></dict>
+      <key>NSMessage</key><string>translateText</string>
+      <key>NSPortName</key><string>Ask Inky</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSTimeout</key><string>180000</string>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Ask Inky: Ins Deutsche übersetzen</string></dict>
+      <key>NSMessage</key><string>translateToGermanText</string>
+      <key>NSPortName</key><string>Ask Inky</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+      <key>NSTimeout</key><string>180000</string>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Ask Inky: Fragen …</string></dict>
+      <key>NSMessage</key><string>askInky</string>
+      <key>NSPortName</key><string>Ask Inky</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string><string>public.utf8-plain-text</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>

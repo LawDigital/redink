@@ -8,7 +8,7 @@
 '
 ' Architecture:
 '   Decodes supported text operands, derives glyph mappings and emits original-font commands
-'   when the mapping is valid.
+'   when the mapping is valid. Word positioning also supports fonts without a mapped space.
 ' =============================================================================
 
 Option Explicit On
@@ -25,6 +25,15 @@ Namespace Agents
             Public Codes As New System.Collections.Generic.Dictionary(Of System.Char, System.String)()
             Public Advances As New System.Collections.Generic.Dictionary(Of System.Char, System.Double)()
             Public Ambiguous As New System.Collections.Generic.HashSet(Of System.Char)()
+
+            Public Function Advance(ch As System.Char) As System.Double
+                Dim width As System.Double
+                If Advances.TryGetValue(ch, width) AndAlso (ch <> " "c OrElse (Not Ambiguous.Contains(ch) AndAlso width > 0)) Then Return width
+                ' PDFs can position words with TJ offsets without encoding a space glyph.
+                ' Use the same word gap for fitting and painting in that case.
+                If ch = " "c Then Return 0.25
+                Throw New System.IO.InvalidDataException("Missing PDF glyph width.")
+            End Function
         End Class
 
         ' Decode only the literal and hexadecimal string operands of Tj/TJ. Unknown
@@ -170,9 +179,22 @@ Namespace Agents
         Private Shared Function OriginalTextCommands(enc As SourceEncoding, text As System.String, x As System.Double,
                 y As System.Double, size As System.Double, horizontalScale As System.Double, color As (System.Double, System.Double, System.Double)) As System.String
             Dim numbers = {color.Item1, color.Item2, color.Item3, size, x, y}.Select(Function(v) v.ToString("0.########", Invariant)).ToArray()
-            Dim hex = System.String.Concat(text.Select(Function(ch) enc.Codes(ch)))
-            Return "q " & System.String.Join(" ", numbers.Take(3)) & " rg BT " & enc.Resource & " " & numbers(3) & " Tf " & horizontalScale.ToString("0.##", Invariant) & " 0 0 1 " &
-                numbers(4) & " " & numbers(5) & " Tm <" & hex & "> Tj ET Q" & vbLf
+            Dim commands As New System.Text.StringBuilder()
+            commands.Append("q ").Append(System.String.Join(" ", numbers.Take(3))).Append(" rg BT ").Append(enc.Resource).
+                Append(" ").Append(numbers(3)).Append(" Tf ")
+            Dim hasSpace = enc.Codes.ContainsKey(" "c) AndAlso Not enc.Ambiguous.Contains(" "c)
+            Dim runs = If(hasSpace, New System.String() {text}, text.Split(" "c))
+            Dim cursor = x
+            For Each run In runs
+                If run.Length > 0 Then
+                    Dim hex = System.String.Concat(run.Select(Function(ch) enc.Codes(ch)))
+                    commands.Append(horizontalScale.ToString("0.##", Invariant)).Append(" 0 0 1 ").
+                        Append(cursor.ToString("0.########", Invariant)).Append(" ").Append(numbers(5)).
+                        Append(" Tm <").Append(hex).Append("> Tj ")
+                End If
+                If Not hasSpace Then cursor += (run.Sum(Function(ch) enc.Advance(ch)) + enc.Advance(" "c)) * size * horizontalScale
+            Next
+            Return commands.Append("ET Q").AppendLine().ToString()
         End Function
     End Class
 End Namespace

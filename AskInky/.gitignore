@@ -2,3 +2,10 @@
 dist/
 .tools/
 .wix/
+
+# P18 W472: build outputs of the sub projects and the Mac build
+bin/
+obj/
+mac/out/
+mac/.dotnet/
+mac/.dotnet-install.sh

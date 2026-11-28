@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- P18 W424: Ask Inky for macOS 2.2.0 - shared core "askinky-core".
+       Everything that talks to the Red Ink Helper lives here (sign-in, questions, text transforms, files, OCR,
+       Lesedienst folders and sharing). The native Swift shell (AskInkyMac/AskInky.swift) only draws the menu-bar
+       item, the Services entries and the question window and calls this program with JSON on stdin/stdout.
+       Built on the Mac by AskInkyMac/build-mac.sh (self-contained, single file). No third-party packages. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>askinky-core</AssemblyName>
+    <RootNamespace>RedInk.AskInky.Mac</RootNamespace>
+    <Version>2.2.1</Version>
+    <Company>LawDigital AG</Company>
+    <Product>Ask Inky</Product>
+    <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Lesedienst.Core\Lesedienst.Core.csproj" />
+    <InternalsVisibleTo Include="AskInky.Mac.Tests" />
+    <EmbeddedResource Include="Assets\Red_Ink_Logo_Large.png" LogicalName="AskInky.Logo.png" />
+  </ItemGroup>
+</Project>

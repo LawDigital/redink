@@ -233,6 +233,11 @@ Namespace SharedLibrary
             Return IsApiCallObjectMimeCapable(variants, MimePrefixForExtension(extension))
         End Function
 
+        Friend Shared Function CanInspectTranslationScan(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext, secondApi As System.Boolean) As System.Boolean
+            If context Is Nothing OrElse PreferWindowsOcr() Then Return False
+            Return MediaObjectAcceptsExtension(If(secondApi, context.INI_APICall_Object_2, context.INI_APICall_Object), ".png")
+        End Function
+
         Private Shared Function IsModelMediaSupported(context As ISharedContext, extension As System.String,
                                                       taskFlag As System.String) As System.Boolean
             If context Is Nothing Then Return False

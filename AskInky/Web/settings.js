@@ -164,6 +164,56 @@
         ui.status(action === 'test' ? ui.t('desktop.testing') : action === 'register' ? ui.t('settings.registrationInProgress') : '');
         ui.post(action, { values: candidate, ...(action === 'register' ? { link: $('settings-registration-link').value.trim() } : {}) });
     }
+
+    // P18 W415: Lesedienst (released folders). Changes apply at once; the host shows the native folder dialog.
+    function renderLesedienst(view) {
+        const section = document.getElementById('lesedienst-section');
+        if (!section || !view) return;
+        document.getElementById('lesedienst-enabled').checked = view.enabled !== false;
+        document.getElementById('lesedienst-state').textContent = view.stateText || '';
+        document.getElementById('lesedienst-state').title = view.detail || '';
+        renderLesedienstShares(view);
+        const list = document.getElementById('lesedienst-folders');
+        list.replaceChildren();
+        if (!view.folders || !view.folders.length) { const li = document.createElement('li'); li.textContent = ui.t('lesedienst.none'); list.append(li); return; }
+        for (const f of view.folders) {
+            const li = document.createElement('li');
+            const name = document.createElement('span'); name.className = 'lesedienst-name'; name.textContent = f.label;
+            const write = document.createElement('label'); const box = document.createElement('input'); box.type = 'checkbox'; box.checked = !!f.writable;
+            box.addEventListener('change', () => ui.post('lesedienstWritable', { id: f.id, value: box.checked }));
+            write.append(box, ' ', ui.t('lesedienst.writable'));
+            const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'action-btn-link'; remove.textContent = ui.t('lesedienst.remove');
+            remove.addEventListener('click', () => ui.post('lesedienstRemove', { id: f.id }));
+            const path = document.createElement('span'); path.className = 'lesedienst-path'; path.textContent = f.path;
+            li.append(name, write, remove, path); list.append(li);
+        }
+    }
+    // P18 W418: who else may use this PC (shares set up in the online chat or by the administration).
+    function renderLesedienstShares(view) {
+        const others = document.getElementById('lesedienst-others');
+        if (!others) return;
+        others.checked = view.allowOthers !== false;
+        const list = document.getElementById('lesedienst-shares');
+        list.replaceChildren();
+        const shares = view.shares || [];
+        if (!shares.length) { const li = document.createElement('li'); li.textContent = ui.t('lesedienst.shareNone'); list.append(li); return; }
+        for (const s of shares) {
+            const li = document.createElement('li');
+            const name = document.createElement('span'); name.className = 'lesedienst-name';
+            name.textContent = (s.kind === 'group' ? ui.t('lesedienst.shareGroup') + ' ' : '') + (s.name || '?');
+            const info = document.createElement('span'); info.className = 'lesedienst-path';
+            info.textContent = ui.t(s.mode === 'READ_WRITE' ? 'lesedienst.shareRW' : 'lesedienst.shareRO') + ' · ' + ui.t(s.state === 'ACTIVE' ? 'lesedienst.shareActive' : 'lesedienst.sharePending') + (s.by === 'admin' ? ' · ' + ui.t('lesedienst.shareByAdmin') : '');
+            li.append(name);
+            if (s.state !== 'ACTIVE') { const ok = document.createElement('button'); ok.type = 'button'; ok.className = 'action-btn-small'; ok.textContent = ui.t('lesedienst.shareApprove'); ok.addEventListener('click', () => ui.post('lesedienstShareApprove', { id: s.id })); li.append(ok); }
+            const no = document.createElement('button'); no.type = 'button'; no.className = 'action-btn-link'; no.textContent = ui.t('lesedienst.shareRemove');
+            no.addEventListener('click', () => ui.post('lesedienstShareRefuse', { id: s.id }));
+            li.append(no, info); list.append(li);
+        }
+    }
+    document.getElementById('lesedienst-others').addEventListener('change', e => ui.post('lesedienstAllowOthers', { value: e.target.checked }));
+    document.getElementById('lesedienst-enabled').addEventListener('change', e => ui.post('lesedienstEnabled', { value: e.target.checked }));
+    document.getElementById('btn-lesedienst-add-write').addEventListener('click', () => ui.post('lesedienstAdd', { value: true }));
+    document.getElementById('btn-lesedienst-add-read').addEventListener('click', () => ui.post('lesedienstAdd', { value: false }));
     ui.on(message => {
         switch (message.type) {
             case 'settings': {
@@ -193,6 +243,7 @@
                 apiChanged = false; recording = false; probe = null;
                 setShortcut(v.hotkeyModifiers, v.hotkeyKey);
                 setOcrShortcut(v.ocrHotkeyModifiers, v.ocrHotkeyKey);
+                renderLesedienst(message.lesedienst);
                 ready = true; preview(); state();
                 // 2.0.4 (DARO UID 577): guided first-run sign-in shows only the sign-in steps.
                 welcome = !!message.welcome; document.body.classList.toggle('welcome', welcome);
@@ -208,6 +259,7 @@
                 ui.status(message.feedback || (message.needsRegistration ? ui.t('settings.initialSetupInstruction') : ''), !!message.failure);
                 break;
             }
+            case 'lesedienst': renderLesedienst(message.lesedienst); break;
             case 'busy': busy = !!message.busy; state(); break;
             case 'error': busy = false; ui.status(message.message, true); $('status').classList.remove('important'); if (offer.discover || (!offer.mailPairing && !offer.microsoft)) { linkFallback = true; signInState(); } state(); break;
             case 'requestOffer': requestSignInOffer(); break;

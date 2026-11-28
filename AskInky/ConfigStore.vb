@@ -1,4 +1,4 @@
-' Part of "Red Ink" (Ask Inky)
+﻿' Part of "Red Ink" (Ask Inky)
 ' Copyright (c) LawDigital AG, Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: ConfigStore.vb
@@ -32,8 +32,16 @@ Public NotInheritable Class ClientConfig
     Public Property EnableReplace As Boolean = False
     ' P18 W367 (DARO UID 569): start with Windows; Nothing = not chosen yet (installer default, else on).
     Public Property StartWithWindows As Boolean? = Nothing
+    ' P18 W415: Lesedienst (released folders for Inky); runs only when at least one folder is released.
+    Public Property LesedienstEnabled As Boolean = True
+    ' P18 W418: other people the helper shared this PC with may use the released folders (owner switch).
+    Public Property LesedienstAllowOthers As Boolean = True
     Public Property LastUpdateCheckUtc As System.DateTime = System.DateTime.MinValue
+    ' Obsolete since 2.1.3 (P18 W430: updates are automatic, nothing can be skipped); kept so older JSON loads.
     Public Property SkippedUpdateVersion As String = ""
+    ' P18 W430: loop guard for the automatic update (version tried and how often).
+    Public Property UpdateAttemptVersion As String = ""
+    Public Property UpdateAttemptCount As Integer = 0
     Public Property SystemPrompt As String = "Antworte direkt, sachlich und knapp auf die Frage. Keine Begrüssung, Selbstvorstellung, Höflichkeitsfloskeln oder einleitende Ankündigung. Nur auf ausdrücklichen Wunsch ausführlich antworten. Verwende Markdown, wenn es der Lesbarkeit dient."
     Public Property ApiKeyProtected As String = ""
     Public Property DeviceTokenProtected As String = ""

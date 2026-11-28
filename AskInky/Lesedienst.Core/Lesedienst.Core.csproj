@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- P18 W415: Lesedienst core (local file service). Cross-platform (Windows + macOS).
+       Used by Ask Inky (Windows) and the Red Ink Lesedienst Mac app. No third-party packages. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>RedInk.Lesedienst</RootNamespace>
+    <AssemblyName>RedInk.Lesedienst.Core</AssemblyName>
+    <Version>1.0.2</Version>
+    <Company>LawDigital AG</Company>
+    <Product>Red Ink Lesedienst</Product>
+    <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Lesedienst.Tests" />
+  </ItemGroup>
+</Project>

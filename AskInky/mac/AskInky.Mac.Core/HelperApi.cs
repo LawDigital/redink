@@ -1,0 +1,656 @@
+// P18 W424 Ask Inky for macOS: the Red Ink Helper contract, ported 1:1 from Ask Inky Windows 2.1.2
+// (HelperClient.vb, HelperModern.vb). Compatibility rule (W367): new request fields are sent only when the Helper
+// announced them (capabilities desktopClientVersion >= 1); older Helpers keep the /llm/chat path.
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace RedInk.AskInky.Mac;
+
+/// <summary>A failure with a user text key (Texts) and the HTTP status, if any.</summary>
+public sealed class HelperFailure : Exception
+{
+    public string Key { get; }
+    public int Status { get; }
+    public HelperFailure(string key, int status = 0) : base(key) { Key = key; Status = status; }
+}
+
+public sealed class ModelCapability
+{
+    public string Key { get; set; } = "";
+    public string Name { get; set; } = "";
+    public List<string> ThinkingLevels { get; } = new();
+    public string ThinkingStart { get; set; } = "";
+    public bool WebGrounding { get; set; }
+}
+
+public sealed class Capabilities
+{
+    public int DesktopVersion { get; set; }
+    public bool WebSearchAvailable { get; set; }
+    public string DefaultModelKey { get; set; } = "";
+    public List<ModelCapability> Models { get; } = new();
+    public ModelCapability? ModelFor(string? key)
+    {
+        var wanted = string.IsNullOrWhiteSpace(key) ? DefaultModelKey : key.Trim();
+        return Models.FirstOrDefault(m => string.Equals(m.Key, wanted, StringComparison.Ordinal));
+    }
+}
+
+public sealed class AskOptions
+{
+    public string ThinkingLevel { get; set; } = "";
+    public bool Web { get; set; }
+    public string ConversationId { get; set; } = "";
+    public string ThreadId { get; set; } = "";
+    public string? SystemPromptOverride { get; set; }
+    public double? TemperatureOverride { get; set; }
+}
+
+public sealed class AskOutcome
+{
+    public string Text { get; set; } = "";
+    public string ThreadId { get; set; } = "";
+    public string Status { get; set; } = "";
+}
+
+public sealed class PairingStart
+{
+    public string Handle { get; set; } = "";
+    public string Code { get; set; } = "";
+    public int PollAfterSeconds { get; set; } = 3;
+    public int ExpiresIn { get; set; } = 900;
+}
+
+public sealed class SignInOffer
+{
+    public bool MailPairing { get; set; }
+    public bool Microsoft { get; set; }
+}
+
+public sealed class HelperApi
+{
+    public const string ClientVersion = "2.2.1";
+    public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
+    static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
+
+    readonly HttpClient http;
+    readonly string session = Guid.NewGuid().ToString("N");
+    public TimeSpan PollFirst { get; set; } = TimeSpan.FromMilliseconds(700);
+    public TimeSpan PollMax { get; set; } = TimeSpan.FromSeconds(2);
+
+    public HelperApi(HttpMessageHandler? handler = null)
+    {
+        http = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(120) };
+    }
+
+    // ------------------------------------------------------------------ addresses
+
+    public static string NormalizeHelperUrl(string? value)
+    {
+        var raw = (value ?? "").Trim();
+        if (raw.Length == 0) throw new HelperFailure("invalidUrl");
+        if (!raw.Contains("://", StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate("http://" + raw, UriKind.Absolute, out var candidate)) throw new HelperFailure("invalidUrl");
+            raw = (candidate.IsLoopback ? "http://" : "https://") + raw;
+        }
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var result)) throw new HelperFailure("invalidUrl");
+        if (result.Scheme != Uri.UriSchemeHttps && !(result.Scheme == Uri.UriSchemeHttp && result.IsLoopback)) throw new HelperFailure("httpsRequired");
+        if (result.Host.Length == 0 || result.UserInfo.Length != 0 || result.Query.Length != 0 || result.Fragment.Length != 0) throw new HelperFailure("invalidUrl");
+        return result.GetLeftPart(UriPartial.Path).TrimEnd('/');
+    }
+
+    public static string Origin(string value) => new Uri(NormalizeHelperUrl(value)).GetLeftPart(UriPartial.Authority);
+
+    HttpRequestMessage Request(AskInkyConfig config, HttpMethod method, string path)
+    {
+        var root = NormalizeHelperUrl(config.HelperUrl);
+        var req = new HttpRequestMessage(method, new Uri(new Uri(root + "/"), path));
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Headers.Add("X-RedInk-Session", session);
+        if (!string.IsNullOrWhiteSpace(config.LicenseUser)) req.Headers.Add("X-License-User", config.LicenseUser.Trim());
+        var hasSecrets = config.ApiKey.Length > 0 || config.DeviceToken.Length > 0;
+        if (hasSecrets && !string.Equals(config.CredentialOrigin, Origin(root), StringComparison.OrdinalIgnoreCase))
+        {
+            req.Dispose();
+            throw new HelperFailure("credentialsDifferentServer");
+        }
+        if (config.UserId.Length > 0 && config.DeviceToken.Length > 0)
+        {
+            req.Headers.Add("X-User-Id", config.UserId);
+            req.Headers.Add("X-Device-Token", config.DeviceToken);
+        }
+        if (config.ApiKey.Trim().Length > 0) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey.Trim());
+        return req;
+    }
+
+    static HelperFailure StatusFailure(HttpStatusCode status) => (int)status switch
+    {
+        401 or 403 => new HelperFailure("authRequired", (int)status),
+        402 => new HelperFailure("licenseRequired", 402),
+        413 => new HelperFailure("historyTooLong", 413),
+        429 => new HelperFailure("rateLimited", 429),
+        _ => new HelperFailure("httpError", (int)status),
+    };
+
+    internal static string Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    internal static bool True(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    // ------------------------------------------------------------------ capabilities and models
+
+    /// <summary>null = old or mini Helper (no desktop host kind): use /llm/chat.</summary>
+    public async Task<Capabilities?> GetCapabilitiesAsync(AskInkyConfig config, CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web");
+            using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+            if ((int)res.StatusCode is 401 or 403 or 402) throw StatusFailure(res.StatusCode);
+            if (!res.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+            return ParseCapabilities(doc.RootElement);
+        }
+        catch (HelperFailure) { throw; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (HttpRequestException) { throw; }
+        catch (JsonException) { return null; }
+    }
+
+    public static Capabilities? ParseCapabilities(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        var desktop = 0;
+        if (root.TryGetProperty("desktopClientVersion", out var version) && version.ValueKind == JsonValueKind.Number) version.TryGetInt32(out desktop);
+        if (desktop < 1) return null;
+        var result = new Capabilities { DesktopVersion = desktop, DefaultModelKey = Str(root, "default_model_key"), WebSearchAvailable = True(root, "webSearchAvailable") };
+        if (root.TryGetProperty("available_models", out var models) && models.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in models.EnumerateArray())
+            {
+                var key = Str(item, "key");
+                if (key.Length == 0 || key.Length > 256) continue;
+                var name = Str(item, "display_name");
+                if (name.Length == 0) name = Str(item, "name");
+                var model = new ModelCapability { Key = key, Name = name.Length > 0 ? name : key, WebGrounding = True(item, "webGrounding"), ThinkingStart = Str(item, "thinkingStart") };
+                if (item.TryGetProperty("thinkingLevels", out var levels) && levels.ValueKind == JsonValueKind.Array)
+                    foreach (var level in levels.EnumerateArray())
+                        if (level.ValueKind == JsonValueKind.String && (level.GetString() ?? "").Length is > 0 and <= 24) model.ThinkingLevels.Add(level.GetString()!);
+                result.Models.Add(model);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Models for older Helpers (no capabilities): GET llm/models.</summary>
+    public async Task<List<ModelCapability>> GetModelsAsync(AskInkyConfig config, CancellationToken ct)
+    {
+        using var req = Request(config, HttpMethod.Get, "llm/models");
+        using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (!doc.RootElement.TryGetProperty("models", out var records) || records.ValueKind != JsonValueKind.Array) throw new HelperFailure("invalidResponse");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<ModelCapability>();
+        foreach (var r in records.EnumerateArray())
+        {
+            var id = Str(r, "id").Trim();
+            if (id.Length == 0 || id.Length > 256 || !seen.Add(id)) continue;
+            var name = Str(r, "name").Trim();
+            list.Add(new ModelCapability { Key = id, Name = name.Length > 0 ? name : id });
+        }
+        return list;
+    }
+
+    // ------------------------------------------------------------------ asking
+
+    public static string NewConversationId() => "askinky-mac-" + Guid.NewGuid().ToString("N");
+
+    static void DesktopHeaders(HttpRequestMessage req, string conversationId)
+    {
+        req.Headers.Add("X-RedInk-Office-Host", "desktop");
+        if (!string.IsNullOrEmpty(conversationId)) req.Headers.Add("X-RedInk-Office-Conversation-Document", conversationId);
+    }
+
+    /// <summary>The user content, the same wording as Ask Inky Windows.</summary>
+    public static string UserContent(string prompt, string? text) =>
+        string.IsNullOrWhiteSpace(text) ? prompt : "Ausgewählter Text:\n" + text + "\n\nFrage:\n" + prompt;
+
+    public async Task<AskOutcome> AskAsync(AskInkyConfig config, Capabilities? caps, string prompt, string? text, AskOptions options,
+        Action<int>? progress, CancellationToken ct)
+    {
+        if (caps == null) return new AskOutcome { Text = await AskLegacyAsync(config, prompt, text, options, ct).ConfigureAwait(false), Status = "COMPLETED" };
+        var body = new Dictionary<string, object?>
+        {
+            ["channel"] = "office_web",
+            ["interaction_mode"] = "STANDARD",
+            ["message"] = UserContent(prompt, text),
+            ["current_user_text"] = prompt,
+            ["interface_language"] = Texts.Lang(config.UiLanguage),
+            ["client_request_id"] = Guid.NewGuid().ToString(),
+            ["host_context"] = new Dictionary<string, object?>
+            {
+                ["host_kind"] = "desktop",
+                ["client_version"] = ClientVersionTag,
+                ["conversation_document_id"] = options.ConversationId,
+            },
+        };
+        if (!string.IsNullOrWhiteSpace(config.Model)) body["model_selection"] = config.Model.Trim();
+        if (!string.IsNullOrEmpty(options.ThreadId)) body["thread_id"] = options.ThreadId;
+        var model = caps.ModelFor(config.Model);
+        if (!string.IsNullOrEmpty(options.ThinkingLevel) && options.ThinkingLevel != "default" && model != null && model.ThinkingLevels.Contains(options.ThinkingLevel))
+            body["thinking_level"] = options.ThinkingLevel;
+        if (options.Web && caps.WebSearchAvailable) body["web_grounding"] = true;
+        string runId;
+        var outcome = new AskOutcome();
+        using (var req = Request(config, HttpMethod.Post, "runtime/v1/interactive/runs"))
+        {
+            DesktopHeaders(req, options.ConversationId);
+            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+            var answer = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+            using var doc = JsonDocument.Parse(answer);
+            runId = Str(doc.RootElement, "run_id");
+            outcome.ThreadId = Str(doc.RootElement, "thread_id");
+        }
+        if (!Regex.IsMatch(runId, "^[0-9a-fA-F-]{36}$")) throw new HelperFailure("invalidResponse");
+        var started = DateTime.UtcNow;
+        var delay = PollFirst;
+        try
+        {
+            while ((DateTime.UtcNow - started).TotalMinutes < 30)
+            {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+                delay = TimeSpan.FromMilliseconds(Math.Min(PollMax.TotalMilliseconds, delay.TotalMilliseconds + 200));
+                using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/runs/" + runId);
+                DesktopHeaders(req, options.ConversationId);
+                using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+                if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+                using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                var status = Str(doc.RootElement, "status");
+                if (Terminal.Contains(status))
+                {
+                    outcome.Status = status;
+                    outcome.Text = TerminalText(doc.RootElement, status, config.UiLanguage);
+                    return outcome;
+                }
+                progress?.Invoke((int)(DateTime.UtcNow - started).TotalSeconds);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            CancelQuietly(config, runId, options.ConversationId);
+            throw;
+        }
+        throw new HelperFailure("timeout");
+    }
+
+    void CancelQuietly(AskInkyConfig config, string runId, string conversationId)
+    {
+        try
+        {
+            using var req = Request(config, HttpMethod.Post, "runtime/v1/interactive/runs/" + runId + "/cancel");
+            DesktopHeaders(req, conversationId);
+            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            http.SendAsync(req).Wait(5000);
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>The Helper's terminal projection: 'result' is the answer; failures carry a user 'presentation'.</summary>
+    public static string TerminalText(JsonElement root, string status, string? language)
+    {
+        var answer = Str(root, "result");
+        var presentation = "";
+        if (root.TryGetProperty("presentation", out var value))
+        {
+            if (value.ValueKind == JsonValueKind.String) presentation = value.GetString() ?? "";
+            else if (value.ValueKind == JsonValueKind.Object)
+                foreach (var name in new[] { "text", "markdown", "content", "message" })
+                {
+                    var c = Str(value, name);
+                    if (c.Length > 0) { presentation = c; break; }
+                }
+        }
+        if (status == "COMPLETED" && answer.Trim().Length > 0) return answer;
+        if (answer.Trim().Length > 0 && presentation.Trim().Length > 0 && !presentation.Contains(answer.Trim())) return presentation + "\n\n" + answer;
+        if (presentation.Trim().Length > 0) return presentation;
+        if (answer.Trim().Length > 0) return answer;
+        return status == "CANCELLED" ? Texts.Get("cancelled", language ?? "de") : Texts.Get("noAnswer", language ?? "de", status);
+    }
+
+    async Task<string> AskLegacyAsync(AskInkyConfig config, string prompt, string? text, AskOptions options, CancellationToken ct)
+    {
+        var body = JsonSerializer.Serialize(new
+        {
+            prompt_system = options.SystemPromptOverride ?? config.SystemPrompt,
+            prompt_user = UserContent(prompt, text),
+            temperature = options.TemperatureOverride ?? config.Temperature,
+            model = string.IsNullOrWhiteSpace(config.Model) ? null : config.Model.Trim(),
+        });
+        using var req = Request(config, HttpMethod.Post, "llm/chat");
+        req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+        using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (!True(doc.RootElement, "success") || !doc.RootElement.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String)
+            throw new HelperFailure("invalidResponse");
+        return content.GetString() ?? "";
+    }
+
+    // ------------------------------------------------------------------ files and OCR
+
+    public async Task<string> FileTextAsync(AskInkyConfig config, string fileName, byte[] bytes, string contentType, CancellationToken ct)
+    {
+        if (bytes.Length == 0 || bytes.Length > 25_000_000) throw new HelperFailure("fileTooLarge");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(5));
+        using var req = Request(config, HttpMethod.Post, "files/upload");
+        using var form = new MultipartFormDataContent();
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
+        form.Add(content, "file", Path.GetFileName(fileName));
+        form.Add(new StringContent("true"), "allow_ocr");
+        req.Content = form;
+        using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+        if (doc.RootElement.TryGetProperty("success", out var ok) && ok.ValueKind == JsonValueKind.False) throw new HelperFailure("fileUnreadable");
+        var text = Str(doc.RootElement, "content");
+        if (string.IsNullOrWhiteSpace(text) || text.StartsWith("[LLM vision", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[Image files require", StringComparison.OrdinalIgnoreCase))
+            throw new HelperFailure("fileUnreadable");
+        return text;
+    }
+
+    // ------------------------------------------------------------------ finding the Helper and signing in
+
+    /// <summary>Same zero-configuration discovery as Ask Inky Windows / Office add-in: a candidate counts only when its own
+    /// discovery document says product redink-helper AND lists the e-mail domain.</summary>
+    public async Task<string> DiscoverHelperAsync(string email, CancellationToken ct)
+    {
+        var at = (email ?? "").LastIndexOf('@');
+        if (at < 1) return "";
+        var domain = email![(at + 1)..].Trim().ToLowerInvariant();
+        if (!Regex.IsMatch(domain, @"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")) return "";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+        var candidates = new List<string>();
+        var pointer = await GetJsonAsync("https://" + domain + "/.well-known/redink-helper", timeout.Token).ConfigureAwait(false);
+        if (pointer.HasValue)
+        {
+            var h = Str(pointer.Value, "helper");
+            if (h.Length == 0) h = Str(pointer.Value, "origin");
+            if (h.Length > 0) candidates.Add(h);
+        }
+        candidates.Add("https://redink." + domain);
+        candidates.Add("https://inky." + domain);
+        foreach (var candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string root;
+            try { root = NormalizeHelperUrl(candidate); } catch (HelperFailure) { continue; }
+            if (!root.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
+            var doc = await GetJsonAsync(root + "/.well-known/redink-helper", timeout.Token).ConfigureAwait(false);
+            if (!doc.HasValue || Str(doc.Value, "product") != "redink-helper") continue;
+            if (doc.Value.TryGetProperty("domains", out var domains) && domains.ValueKind == JsonValueKind.Array &&
+                domains.EnumerateArray().Any(d => d.ValueKind == JsonValueKind.String && string.Equals(d.GetString(), domain, StringComparison.OrdinalIgnoreCase)))
+            {
+                var origin = Str(doc.Value, "origin");
+                return origin.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? NormalizeHelperUrl(origin) : root;
+            }
+        }
+        return "";
+    }
+
+    async Task<JsonElement?> GetJsonAsync(string url, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.GetAsync(url, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode) return null;
+            var text = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (text.Length > 65536) return null;
+            using var doc = JsonDocument.Parse(text);
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
+    }
+
+    public async Task<SignInOffer> GetSignInOfferAsync(string helperUrl, CancellationToken ct)
+    {
+        var offer = new SignInOffer();
+        var root = NormalizeHelperUrl(helperUrl);
+        var doc = await GetJsonAsync(root + "/.well-known/redink-helper", ct).ConfigureAwait(false);
+        if (doc.HasValue && doc.Value.TryGetProperty("signIn", out var signIn) && signIn.TryGetProperty("mailPairing", out var pairing))
+            offer.MailPairing = True(pairing, "enabled");
+        var status = await GetJsonAsync(root + "/auth/entra/status", ct).ConfigureAwait(false);
+        if (status.HasValue)
+            offer.Microsoft = True(status.Value, "enabled") && status.Value.TryGetProperty("desktopSso", out var d) && d.ValueKind == JsonValueKind.Number;
+        return offer;
+    }
+
+    async Task<(int Status, string Body)> PostJsonAsync(string url, object payload, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, url);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        return ((int)res.StatusCode, await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+    }
+
+    public async Task<PairingStart> StartPairingAsync(string helperUrl, string email, string language, CancellationToken ct)
+    {
+        var root = NormalizeHelperUrl(helperUrl);
+        var (status, body) = await PostJsonAsync(root + "/auth/office-pairing/start", new { email, hostApp = "askinky", language = Texts.Lang(language) }, ct).ConfigureAwait(false);
+        if (status == 429) throw new HelperFailure("rateLimited", 429);
+        if (status == 404) throw new HelperFailure("pairingUnavailable", 404);
+        if (status != 202) throw new HelperFailure("pairingFailed", status);
+        using var doc = JsonDocument.Parse(body);
+        var r = doc.RootElement;
+        var result = new PairingStart { Handle = Str(r, "handle"), Code = Str(r, "code") };
+        if (r.TryGetProperty("pollAfterSeconds", out var p) && p.ValueKind == JsonValueKind.Number) result.PollAfterSeconds = Math.Clamp(p.GetInt32(), 2, 30);
+        if (r.TryGetProperty("expiresIn", out var e) && e.ValueKind == JsonValueKind.Number) result.ExpiresIn = Math.Clamp(e.GetInt32(), 60, 3600);
+        if (result.Handle.Length == 0 || result.Code.Length == 0) throw new HelperFailure("invalidResponse");
+        return result;
+    }
+
+    public async Task<AskInkyConfig> CompletePairingAsync(string helperUrl, PairingStart pairing, AskInkyConfig current, CancellationToken ct, TimeSpan? pollOverride = null)
+    {
+        var root = NormalizeHelperUrl(helperUrl);
+        var deadline = DateTime.UtcNow.AddSeconds(pairing.ExpiresIn + 30);
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(pollOverride ?? TimeSpan.FromSeconds(pairing.PollAfterSeconds), ct).ConfigureAwait(false);
+            var (status, body) = await PostJsonAsync(root + "/auth/office-pairing/poll", new { handle = pairing.Handle }, ct).ConfigureAwait(false);
+            if (status is 202 or 429) continue;
+            if (status == 402) throw new HelperFailure("licenseRequired", 402);
+            if (status == 410) throw new HelperFailure(body.Contains("DECLINED") ? "pairingDeclined" : "pairingExpired", 410);
+            if (status != 200) throw new HelperFailure("pairingFailed", status);
+            return ApplyIssuedDevice(body, root, current);
+        }
+        throw new HelperFailure("pairingExpired");
+    }
+
+    public static AskInkyConfig ApplyIssuedDevice(string json, string root, AskInkyConfig current)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var p = doc.RootElement;
+        var user = Str(p, "userId").Trim();
+        var token = Str(p, "deviceToken").Trim();
+        if (Str(p, "status") != "ok" || !True(p, "registered") || user.Length == 0 || token.Length == 0) throw new HelperFailure("registrationFailed");
+        var result = current.Clone();
+        var origin = new Uri(root).GetLeftPart(UriPartial.Authority);
+        if (!string.Equals(current.CredentialOrigin, origin, StringComparison.OrdinalIgnoreCase)) result.ApiKey = "";
+        result.HelperUrl = root;
+        result.CredentialOrigin = origin;
+        result.UserId = user;
+        result.DeviceToken = token;
+        var apiKey = Str(p, "apiKey").Trim();
+        if (apiKey.Length > 0) result.ApiKey = apiKey;
+        if (result.LicenseUser.Length == 0) result.LicenseUser = user;
+        return result;
+    }
+
+    static Uri ValidateLink(string link)
+    {
+        if (string.IsNullOrWhiteSpace(link) || link.Length > 32768 || !Uri.TryCreate(link.Trim(), UriKind.Absolute, out var uri) ||
+            uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 ||
+            (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback)))
+            throw new HelperFailure("invalidInvite");
+        return uri;
+    }
+
+    static List<KeyValuePair<string, string>> LinkParameters(Uri uri)
+    {
+        var pairs = new List<KeyValuePair<string, string>>();
+        foreach (var item in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = item.Split('=', 2);
+            pairs.Add(new(WebUtility.UrlDecode(parts[0]), WebUtility.UrlDecode(parts.Length == 2 ? parts[1] : "")));
+        }
+        return pairs;
+    }
+
+    public static bool IsDeviceInvite(string link) =>
+        LinkParameters(ValidateLink(link)).Any(p => string.Equals(p.Key, "auth", StringComparison.OrdinalIgnoreCase) && p.Value.Trim().Length > 0);
+
+    /// <summary>A configuration link (api_key, uid, lang) is applied locally without any request.</summary>
+    public static AskInkyConfig ApplyConnectionLink(string link, AskInkyConfig current)
+    {
+        var uri = ValidateLink(link);
+        var result = current.Clone();
+        var origin = uri.GetLeftPart(UriPartial.Authority);
+        if (!string.Equals(current.CredentialOrigin, origin, StringComparison.OrdinalIgnoreCase))
+        {
+            result.UserId = ""; result.DeviceToken = ""; result.ApiKey = "";
+        }
+        result.HelperUrl = origin;
+        result.CredentialOrigin = origin;
+        foreach (var (key, value) in LinkParameters(uri))
+        {
+            switch (key.ToLowerInvariant())
+            {
+                case "api_key": if (value.Trim().Length > 0) result.ApiKey = value.Trim(); break;
+                case "uid": if (value.Trim().Length > 0) result.LicenseUser = value.Trim(); break;
+                case "lang": var l = value.Trim().ToLowerInvariant(); if (l is "de" or "en" or "fr" or "it") result.UiLanguage = l; break;
+            }
+        }
+        return result;
+    }
+
+    /// <summary>An auth invite link: exactly one GET of the single-use URL, no redirects, no retries.</summary>
+    public async Task<AskInkyConfig> RegisterWithLinkAsync(string link, AskInkyConfig current, CancellationToken ct)
+    {
+        var raw = link.Trim();
+        ValidateLink(raw);
+        if (!IsDeviceInvite(raw)) return ApplyConnectionLink(raw, current);
+        using var req = new HttpRequestMessage(HttpMethod.Get, raw);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw new HelperFailure("registrationFailed", (int)res.StatusCode);
+        if (res.Content.Headers.ContentType?.MediaType is not { } mt || !string.Equals(mt, "application/json", StringComparison.OrdinalIgnoreCase))
+            throw new HelperFailure("registrationFailed");
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var p = doc.RootElement;
+        var user = Str(p, "userId").Trim();
+        var token = Str(p, "deviceToken").Trim();
+        if (!string.Equals(Str(p, "status").Trim(), "ok", StringComparison.OrdinalIgnoreCase) || !True(p, "registered") || user.Length == 0 || token.Length == 0)
+            throw new HelperFailure("registrationFailed");
+        var result = ApplyConnectionLink(raw, current);
+        result.UserId = user;
+        result.DeviceToken = token;
+        if (result.LicenseUser.Length == 0) result.LicenseUser = user;
+        return result;
+    }
+
+    /// <summary>Microsoft sign-in (RFC 8252): system browser, one-time code on a loopback port, PKCE exchange.</summary>
+    public async Task<AskInkyConfig> SignInWithMicrosoftAsync(string helperUrl, AskInkyConfig current, Action<string> openBrowser, CancellationToken ct)
+    {
+        var root = NormalizeHelperUrl(helperUrl);
+        var verifier = B64(RandomNumberGenerator.GetBytes(48));
+        var challenge = B64(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        var state = B64(RandomNumberGenerator.GetBytes(24));
+        var lang = Texts.Lang(current.UiLanguage);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var redirect = "http://127.0.0.1:" + port + "/askinky/callback";
+            openBrowser(root + "/auth/entra/start?purpose=desktop&lang=" + Uri.EscapeDataString(lang) +
+                "&desktop_redirect=" + Uri.EscapeDataString(redirect) + "&desktop_challenge=" + challenge + "&desktop_state=" + state);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(5));
+            while (true)
+            {
+                using var client = await listener.AcceptTcpClientAsync(timeout.Token).ConfigureAwait(false);
+                var stream = client.GetStream();
+                var buffer = new byte[16384];
+                var read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+                var line = Encoding.ASCII.GetString(buffer, 0, read).Split("\r\n")[0];
+                var parts = line.Split(' ');
+                if (parts.Length < 2 || parts[0] != "GET" || !parts[1].StartsWith("/askinky/callback?", StringComparison.Ordinal))
+                {
+                    await WriteHtmlAsync(stream, 404, "<!doctype html><title>404</title>").ConfigureAwait(false);
+                    continue;
+                }
+                var query = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var pair in parts[1][(parts[1].IndexOf('?') + 1)..].Split('&'))
+                {
+                    var kv = pair.Split('=', 2);
+                    if (kv.Length == 2) query[Uri.UnescapeDataString(kv[0])] = Uri.UnescapeDataString(kv[1].Replace("+", " "));
+                }
+                if (!query.TryGetValue("state", out var received) ||
+                    !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(received), Encoding.ASCII.GetBytes(state)) || !query.ContainsKey("code"))
+                {
+                    await WriteHtmlAsync(stream, 400, RedInkPage.SignInResult(lang, false)).ConfigureAwait(false);
+                    throw new HelperFailure("microsoftFailed");
+                }
+                await WriteHtmlAsync(stream, 200, RedInkPage.SignInResult(lang, true)).ConfigureAwait(false);
+                var (status, body) = await PostJsonAsync(root + "/auth/entra/desktop-exchange", new { code = query["code"], code_verifier = verifier }, ct).ConfigureAwait(false);
+                if (status == 402) throw new HelperFailure("licenseRequired", 402);
+                if (status == 403) throw new HelperFailure("microsoftNotLinked", 403);
+                if (status != 200) throw new HelperFailure("microsoftFailed", status);
+                return ApplyIssuedDevice(body, root, current);
+            }
+        }
+        finally { listener.Stop(); }
+    }
+
+    static string B64(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    static async Task WriteHtmlAsync(NetworkStream stream, int status, string html)
+    {
+        var body = Encoding.UTF8.GetBytes(html);
+        var head = "HTTP/1.1 " + status + (status == 200 ? " OK" : " Error") + "\r\n" +
+                   "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" +
+                   "Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" +
+                   "X-Content-Type-Options: nosniff\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head)).ConfigureAwait(false);
+        await stream.WriteAsync(body).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Signs out on the Helper (revokes this device) when possible. Local data is deleted by the caller.</summary>
+    public async Task LogoutAsync(AskInkyConfig config, CancellationToken ct)
+    {
+        try
+        {
+            using var req = Request(config, HttpMethod.Post, "auth/logout");
+            req.Headers.Add("X-RedInk-Logout", "1");
+            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        }
+        catch (Exception) { /* offline: the local sign-in is removed anyway */ }
+    }
+}

@@ -1,4 +1,4 @@
-' Part of "Red Ink" (Ask Inky)
+﻿' Part of "Red Ink" (Ask Inky)
 ' Copyright (c) LawDigital AG, Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: SettingsForm.vb
@@ -20,7 +20,9 @@ Friend NotInheritable Class SettingsForm
     ' 2.0.4 (DARO UID 577): guided first-run sign-in (only the sign-in steps, then straight to the question window).
     Private ReadOnly welcomeMode As Boolean
     Private Shared ReadOnly UsedInvites As New System.Collections.Generic.HashSet(Of String)(System.StringComparer.Ordinal)
+    <System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)>
     Public Property IsRecordingHotkey As Boolean
+    <System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)>
     Public Property RecordingOcrHotkey As Boolean
 
     Public Sub New(parent As AssistantContext, config As ClientConfig, Optional needsRegistration As Boolean = False, Optional startupFeedback As String = "", Optional mustSaveCredentials As Boolean = False, Optional welcome As Boolean = False)
@@ -36,6 +38,18 @@ Friend NotInheritable Class SettingsForm
         pendingCredentialSave = mustSaveCredentials
         welcomeMode = welcome
         MinimizeBox = False
+        AddHandler LesedienstHost.StateChanged, AddressOf LesedienstChanged
+    End Sub
+
+    ' P18 W415: Lesedienst state on the settings page (folders + connection), updated live.
+    Private Sub LesedienstChanged()
+        If IsDisposed OrElse Not IsHandleCreated Then Return
+        BeginInvoke(Sub() PublishLesedienst())
+    End Sub
+
+    Private Sub PublishLesedienst()
+        If IsDisposed Then Return
+        SendView(New With {.[type] = "lesedienst", .lesedienst = LesedienstHost.View(context.Settings(), previewLanguage)})
     End Sub
 
     Protected Overrides ReadOnly Property Language As String
@@ -74,7 +88,8 @@ Friend NotInheritable Class SettingsForm
                                .ocrHotkeyModifiers = draft.OcrHotkeyModifiers, .ocrHotkeyKey = draft.OcrHotkeyKey,
                                .registered = Not String.IsNullOrEmpty(draft.UserId) AndAlso Not String.IsNullOrEmpty(draft.DeviceTokenProtected), .userId = draft.UserId},
                            .debugSent = HelperClient.LastRequest, .debugReceived = HelperClient.LastResponse, .feedback = feedback, .failure = failure,
-                           .needsRegistration = showRegistrationHelp AndAlso Not welcomeMode, .welcome = welcomeMode})
+                           .needsRegistration = showRegistrationHelp AndAlso Not welcomeMode, .welcome = welcomeMode,
+                           .lesedienst = LesedienstHost.View(context.Settings(), previewLanguage)})
     End Sub
 
     Private Function ReadCandidate(message As System.Text.Json.JsonElement) As ClientConfig
@@ -161,6 +176,44 @@ Friend NotInheritable Class SettingsForm
             Using licenses As New LicenseForm(previewLanguage)
                 licenses.ShowDialog(Me)
             End Using
+            Return
+        End If
+        ' P18 W415: Lesedienst actions apply at once (no "Speichern" needed).
+        If action = "lesedienstAdd" OrElse action = "lesedienstRemove" OrElse action = "lesedienstWritable" OrElse action = "lesedienstEnabled" OrElse action = "lesedienstAllowOthers" OrElse action = "lesedienstShareApprove" OrElse action = "lesedienstShareRefuse" Then
+            Try
+                Dim id As String = HelperClient.TextValue(message, "id")
+                Dim flag As Boolean = HelperClient.IsTrue(message, "value")
+                Select Case action
+                    Case "lesedienstAdd"
+                        LesedienstHost.AddFolder(Me, flag, previewLanguage)
+                    Case "lesedienstRemove"
+                        LesedienstHost.RemoveFolder(id)
+                    Case "lesedienstWritable"
+                        LesedienstHost.SetWritable(id, flag)
+                    Case "lesedienstEnabled"
+                        Dim current As ClientConfig = ConfigStore.Clone(context.Settings())
+                        current.LesedienstEnabled = flag
+                        If context.TryCommit(current) Then draft.LesedienstEnabled = flag
+                    Case "lesedienstAllowOthers"
+                        ' P18 W418: switch access by other people on or off (shares stay on the helper).
+                        Dim current As ClientConfig = ConfigStore.Clone(context.Settings())
+                        current.LesedienstAllowOthers = flag
+                        If context.TryCommit(current) Then draft.LesedienstAllowOthers = flag
+                    Case "lesedienstShareApprove"
+                        LesedienstHost.ApproveShare(id)
+                    Case "lesedienstShareRefuse"
+                        LesedienstHost.RefuseShare(id)
+                End Select
+                LesedienstHost.Apply(context.Settings())
+            Catch ex As RedInk.Lesedienst.JailException
+                Dim text As String = UiStrings.GetText("lesedienst.error." & ex.Code, previewLanguage)
+                If text.StartsWith("lesedienst.error.", System.StringComparison.Ordinal) Then text = UiStrings.GetText("lesedienst.error.generic", previewLanguage)
+                SendView(New With {.[type] = "error", .message = text})
+            Catch ex As System.Exception
+                ClientLog.Write("settings.lesedienst.failed", ex)
+                SendView(New With {.[type] = "error", .message = HelperClient.Describe(ex, previewLanguage)})
+            End Try
+            PublishLesedienst()
             Return
         End If
         If action = "openWebsite" Then
@@ -408,6 +461,7 @@ Friend NotInheritable Class SettingsForm
             If pendingCredentialSave Then SendView(New With {.[type] = "error", .message = UiStrings.GetText("desktop.registrationPendingSave", previewLanguage)})
         End If
         IsRecordingHotkey = False
+        If Not e.Cancel Then RemoveHandler LesedienstHost.StateChanged, AddressOf LesedienstChanged
         MyBase.OnFormClosing(e)
     End Sub
 

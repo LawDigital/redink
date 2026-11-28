@@ -65,7 +65,25 @@ Public NotInheritable Class ClientUpdateInfo
 End Class
 
 Public NotInheritable Class HelperModern
-    Public Const ClientVersion As String = "2.0.4"
+    ' P18 W430 (BUG-4880): the running version comes from the assembly (vbproj <Version>), never from a constant
+    ' that has to be raised by hand (it stayed at 2.0.4 in 2.1.0-2.1.2, so a 2.1.2 would have updated to itself).
+    Public Shared ReadOnly ClientVersion As String = ReadClientVersion()
+
+    Private Shared Function ReadClientVersion() As String
+        Try
+            Dim asm As System.Reflection.Assembly = GetType(HelperModern).Assembly
+            Dim info As System.Reflection.AssemblyInformationalVersionAttribute = CType(System.Attribute.GetCustomAttribute(asm, GetType(System.Reflection.AssemblyInformationalVersionAttribute)), System.Reflection.AssemblyInformationalVersionAttribute)
+            Dim text As String = If(info IsNot Nothing, info.InformationalVersion, "")
+            Dim plus As Integer = text.IndexOf("+"c)
+            If plus >= 0 Then text = text.Substring(0, plus)
+            If System.Text.RegularExpressions.Regex.IsMatch(text, "^\d{1,4}\.\d{1,4}\.\d{1,6}$") Then Return text
+            Dim v As System.Version = asm.GetName().Version
+            If v IsNot Nothing Then Return String.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}.{1}.{2}", v.Major, v.Minor, v.Build)
+        Catch ex As System.Exception
+            ClientLog.Write("version.read.failed", ex)
+        End Try
+        Return "0.0.0"
+    End Function
     Private Shared ReadOnly TerminalStates As New System.Collections.Generic.HashSet(Of String)({"COMPLETED", "FAILED", "BLOCKED", "CANCELLED"}, System.StringComparer.Ordinal)
     ' Organisations whose Authenticode signature Ask Inky accepts for a self-update.
     Private Shared ReadOnly AllowedSigners As String() = {"VISCHER AG", "LawDigital AG"}
@@ -522,22 +540,38 @@ Public NotInheritable Class HelperModern
     ' ---------------------------------------------------------------- self-update
 
     ' Only when the admin switched it on (404 otherwise, also on every older Helper).
+    ' P18 W430 (BUG-4883): Answered = the Helper gave a real answer (200 or 404 'nothing offered'); only then the
+    ' 20-hour pause starts. Network errors and other statuses retry within the hour.
     Public Shared Async Function CheckUpdateAsync(config As ClientConfig, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ClientUpdateInfo)
+        Dim result As UpdateCheckResult = Await CheckUpdateDetailedAsync(config, cancellation)
+        Return result.Info
+    End Function
+
+    Public NotInheritable Class UpdateCheckResult
+        Public Property Answered As Boolean
+        Public Property Info As ClientUpdateInfo
+    End Class
+
+    Public Shared Async Function CheckUpdateDetailedAsync(config As ClientConfig, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of UpdateCheckResult)
+        Dim outcome As New UpdateCheckResult()
         Try
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(20))
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "askinky/update.json")
                     Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
-                        If Not res.IsSuccessStatusCode Then Return Nothing
+                        If CInt(res.StatusCode) = 404 Then outcome.Answered = True
+                        If Not res.IsSuccessStatusCode Then Return outcome
+                        outcome.Answered = True
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
-                            Return ParseUpdate(doc.RootElement)
+                            outcome.Info = ParseUpdate(doc.RootElement)
+                            Return outcome
                         End Using
                     End Using
                 End Using
             End Using
         Catch ex As System.Exception
             ClientLog.Write("update.check.failed", ex)
-            Return Nothing
+            Return outcome
         End Try
     End Function
 
@@ -608,10 +642,38 @@ Public NotInheritable Class HelperModern
         Return target
     End Function
 
+    ' P18 W430: removes downloaded installers of versions that are not newer than the running one (they are no longer
+    ' needed once the update is installed). Never throws.
+    Public Shared Sub CleanupUpdates()
+        Try
+            Dim folder As String = System.IO.Path.Combine(StoragePaths.Root, "updates")
+            If Not System.IO.Directory.Exists(folder) Then Return
+            For Each file As String In System.IO.Directory.GetFiles(folder)
+                Dim name As String = System.IO.Path.GetFileName(file)
+                Dim m As System.Text.RegularExpressions.Match = System.Text.RegularExpressions.Regex.Match(name, "^AskInky-(\d{1,4}\.\d{1,4}\.\d{1,6})-x64\.msi$")
+                Dim age As System.TimeSpan = System.DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(file)
+                Dim stale As Boolean = (name.EndsWith(".part", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
+                    (m.Success AndAlso Not IsNewer(m.Groups(1).Value, ClientVersion) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
+                    (name.EndsWith(".install.log", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromDays(30))
+                If stale Then
+                    Try
+                        System.IO.File.Delete(file)
+                    Catch ex As System.Exception
+                        ClientLog.Write("update.cleanup.file.failed", ex)
+                    End Try
+                End If
+            Next
+        Catch ex As System.Exception
+            ClientLog.Write("update.cleanup.failed", ex)
+        End Try
+    End Sub
+
     Public Shared Sub StartInstaller(msiPath As String)
         ' MajorUpgrade in the MSI replaces the running version; Ask Inky exits right after.
+        ' P18 W430: no question (/passive = progress only), Ask Inky restarts itself after the install, and the
+        ' installer writes a log next to the package for support (no secrets in it).
         Dim info As New System.Diagnostics.ProcessStartInfo("msiexec.exe") With {.UseShellExecute = False}
-        For Each argument As String In {"/i", msiPath, "/passive", "AUTOSTARTAFTERINSTALL=1"}
+        For Each argument As String In {"/i", msiPath, "/passive", "/norestart", "/l*", msiPath & ".install.log", "AUTOSTARTAFTERINSTALL=1"}
             info.ArgumentList.Add(argument)
         Next
         System.Diagnostics.Process.Start(info)

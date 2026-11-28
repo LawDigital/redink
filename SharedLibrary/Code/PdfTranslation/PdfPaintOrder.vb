@@ -30,21 +30,38 @@ Namespace Agents
             Return name = "Tj" OrElse name = "TJ" OrElse name = "'" OrElse name = """"
         End Function
 
-        Private Shared Sub SetContents(doc As PdfSharp.Pdf.PdfDocument, page As PdfSharp.Pdf.PdfPage, data As System.Byte())
-            Dim content As New PdfSharp.Pdf.PdfDictionary(doc)
-            content.CreateStream(data)
-            doc.Internals.AddObject(content)
-            Dim entries = page.Contents.Elements
-            entries.Clear()
-            entries.Add(content.Reference)
+        Private Shared Sub SetContents(page As PdfSharp.Pdf.PdfPage, data As System.Byte())
+            Dim contents = page.Contents
+            contents.Elements.Clear()
+            If data.Length = 0 Then Return
+
+            ' AppendContent registers the typed indirect object used by XGraphics.
+            ' Isolate the replacement's graphics state from subsequent drawing sessions.
+            Dim content As PdfSharp.Pdf.Advanced.PdfContent = contents.AppendContent()
+            Using isolated As New System.IO.MemoryStream()
+                Ascii(isolated, "q")
+                isolated.Write(data, 0, data.Length)
+                isolated.WriteByte(10)
+                Ascii(isolated, "Q")
+                Dim bytes = isolated.ToArray()
+                If content.Stream Is Nothing Then
+                    content.CreateStream(bytes)
+                Else
+                    content.Stream.Value = bytes
+                End If
+            End Using
         End Sub
 
         ' Color-code the text objects in a private copy. PdfPig then supplies the original
         ' operator location for every glyph, including custom encodings and TJ arrays.
-        Private Shared Function MarkTextObjects(path As System.String, original As UglyToad.PdfPig.PdfDocument, cancel As System.Action, sources As System.Collections.Generic.List(Of OperationSource), trace As System.Action(Of System.String)) As System.Byte()
+        Private Shared Function MarkTextObjects(path As System.String, original As UglyToad.PdfPig.PdfDocument, cancel As System.Action, sources As System.Collections.Generic.List(Of OperationSource), trace As System.Action(Of System.String), scanPages As System.Collections.Generic.List(Of System.Int32)) As System.Byte()
             Using marked = PdfSharp.Pdf.IO.PdfReader.Open(path, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Modify)
                 For n As System.Int32 = 1 To original.NumberOfPages
                     cancel()
+                    If scanPages.Contains(n) Then
+                        sources.Add(Nothing)
+                        Continue For
+                    End If
                     Dim page = original.GetPage(n)
                     Dim source As New OperationSource(marked.Pages(n - 1), page)
                     sources.Add(source)
@@ -62,7 +79,7 @@ Namespace Agents
                             End If
                             source.Write(k, content)
                         Next
-                        SetContents(marked, marked.Pages(n - 1), content.ToArray())
+                        SetContents(marked.Pages(n - 1), content.ToArray())
                     End Using
                 Next
                 Using bytes As New System.IO.MemoryStream()
@@ -108,8 +125,32 @@ Namespace Agents
         Private Shared Function PaintGroups(page As UglyToad.PdfPig.Content.Page) As System.Collections.Generic.List(Of System.Int32)
             Dim groups As New System.Collections.Generic.List(Of System.Int32) From {0}
             Dim epoch As System.Int32 = 0
-            For Each op In page.Operations
-                Select Case op.[Operator]
+            ' q/Q enclosing only ordinary text carries no clip, transform or painted
+            ' obstacle between adjoining fill-text runs. Other scopes keep their boundary.
+            Dim plain As New System.Collections.Generic.HashSet(Of System.Int32)()
+            Dim opens As New System.Collections.Generic.Stack(Of System.Int32)()
+            Dim lastBarrier As System.Int32 = -1
+            For index As System.Int32 = 0 To page.Operations.Count - 1
+                Select Case page.Operations(index).[Operator]
+                    Case "q"
+                        opens.Push(index)
+                    Case "Q"
+                        If opens.Count > 0 Then
+                            Dim opening = opens.Pop()
+                            If opening > lastBarrier Then
+                                plain.Add(opening)
+                                plain.Add(index)
+                            End If
+                        End If
+                    Case "BT", "ET", "Tf", "Tm", "Td", "TD", "T*", "Tj", "TJ", "Tc", "Tw", "Tz", "TL", "Ts", "'", """", "rg", "g", "k"
+                        ' Fill colour and text layout are reconstructed per passage.
+                    Case Else
+                        lastBarrier = index
+                End Select
+            Next
+            For index As System.Int32 = 0 To page.Operations.Count - 1
+                If plain.Contains(index) Then Continue For
+                Select Case page.Operations(index).[Operator]
                     Case "BT"
                         groups.Add(epoch)
                     Case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh", "Do", "BI", "EI", "W", "W*", "gs", "q", "Q", "cm", "BDC", "BMC", "EMC"
@@ -119,9 +160,9 @@ Namespace Agents
             Return groups
         End Function
 
-        Private Shared Sub InsertAtOriginalDepth(document As PdfSharp.Pdf.PdfDocument, target As PdfSharp.Pdf.PdfPage,
+        Private Shared Sub InsertAtOriginalDepth(target As PdfSharp.Pdf.PdfPage,
                 source As UglyToad.PdfPig.Content.Page, raw As OperationSource, chunks As System.Collections.Generic.List(Of TranslationChunk))
-            Dim keep As New System.Collections.Generic.HashSet(Of System.Int32)(chunks.Where(Function(c) c.RetainOriginal).Select(Function(c) c.Anchor))
+            Dim keep As New System.Collections.Generic.HashSet(Of System.Int32)(chunks.Where(Function(c) c.RetainOriginal).SelectMany(Function(c) c.OriginalObjects))
             Dim byObject = chunks.Where(Function(c) Not c.RetainOriginal).GroupBy(Function(c) c.Anchor).ToDictionary(Function(g) g.Key)
             Dim stack As New System.Collections.Generic.Stack(Of System.Drawing.Drawing2D.Matrix)()
             Dim transform As New System.Drawing.Drawing2D.Matrix()
@@ -176,7 +217,7 @@ Namespace Agents
                         End Using
                     Next
                     If stack.Count <> 0 Then Throw New System.IO.InvalidDataException("Unbalanced PDF graphics state.")
-                    SetContents(document, target, stream.ToArray())
+                    SetContents(target, stream.ToArray())
                 End Using
             Finally
                 transform.Dispose()
