@@ -18,9 +18,9 @@ Namespace SharedLibrary
     Partial Public Class SharedMethods
         ' GetHicon allocates an HICON. Icon.FromHandle only borrows it. Never use the
         ' borrowed wrapper as a Form.Icon or destroy a shared/caller-supplied HICON.
-        Friend Shared Function CreateOwnedDialogIcon() As System.Drawing.Icon
+        Friend Shared Function CreateOwnedDialogIcon(Optional embeddedOnly As System.Boolean = False) As System.Drawing.Icon
             Dim ownsSource As System.Boolean = False
-            Dim source As System.Drawing.Bitmap = ResolveLogoBitmap(LogoType.Standard, False, ownsSource)
+            Dim source As System.Drawing.Bitmap = ResolveLogoBitmap(LogoType.Standard, embeddedOnly, ownsSource)
             Try
                 Using working As New System.Drawing.Bitmap(source)
                     Dim handle As System.IntPtr = working.GetHicon()
@@ -45,12 +45,16 @@ Namespace SharedLibrary
         Private Shared ReadOnly _dialogIcons As New System.Runtime.CompilerServices.ConditionalWeakTable(Of System.Windows.Forms.Form, FormIconLease)()
 
         Public Shared Sub ApplyStandardDialogIcon(form As System.Windows.Forms.Form)
+            ApplyStandardDialogIcon(form, False)
+        End Sub
+
+        Public Shared Sub ApplyStandardDialogIcon(form As System.Windows.Forms.Form, embeddedOnly As System.Boolean)
             If form Is Nothing Then Throw New System.ArgumentNullException(NameOf(form))
             If form.Disposing OrElse form.IsDisposed Then Return
             If form.IsHandleCreated AndAlso form.InvokeRequired Then Throw New System.InvalidOperationException("Set the dialog icon on the form's owning thread.")
             Dim replacement As System.Drawing.Icon = Nothing
             Try
-                replacement = CreateOwnedDialogIcon()
+                replacement = CreateOwnedDialogIcon(embeddedOnly)
                 Dim lease As FormIconLease = _dialogIcons.GetValue(form, Function(owner) New FormIconLease(owner))
                 form.Icon = replacement
                 lease.Adopt(replacement)

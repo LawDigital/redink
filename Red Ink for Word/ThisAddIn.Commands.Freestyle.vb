@@ -1339,10 +1339,10 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Public Async Sub FreeStyleAM()
         If INILoadFail() OrElse Not IsDocumentEditable() Then Return
-        Dim commentEvidence As WordCommentSelectionTracker.Evidence = Nothing
+        Dim commentTarget As CommentCommandTarget
         Try
-            commentEvidence = Await CaptureCommentSelectionEvidenceAsync()
             Await EnsureUIThread()
+            commentTarget = CaptureCommentCommandTarget()
         Catch ex As System.Exception
             ReportWordCommandFailure("Freestyle.CommentSelection", ex)
             Return
@@ -1360,7 +1360,7 @@ Partial Public Class ThisAddIn
 
         LastFreestyleModelConfig = GetCurrentConfig(_context)
 
-        Await ExecuteFreeStyleAsync(True, initialCommentEvidence:=commentEvidence)
+        Await ExecuteFreeStyleAsync(True, initialCommentTarget:=commentTarget)
         Await EnsureUIThread()
 
         My.Settings.LastFreestyleModelConfig = LastFreestyleModelConfig
@@ -1436,7 +1436,7 @@ Partial Public Class ThisAddIn
 
     Private Async Function ExecuteFreeStyleAsync(UseSecondAPI As System.Boolean,
                                                   Optional LastPrompt As System.String = "",
-                                                  Optional initialCommentEvidence As WordCommentSelectionTracker.Evidence = Nothing) As System.Threading.Tasks.Task
+                                                  Optional initialCommentTarget As CommentCommandTarget = Nothing) As System.Threading.Tasks.Task
         Await EnsureUIThread()
         If INILoadFail() OrElse Not IsDocumentEditable() Then Return
         Try
@@ -1522,56 +1522,37 @@ Partial Public Class ThisAddIn
             ' or an unrelated text selection. Capture it before opening the prompt UI.
             If selection.Type = WdSelectionType.wdSelectionIP Then NoText = True
 
-            Dim activePushbackComment As Microsoft.Office.Interop.Word.Comment = Nothing
-            Dim cursorOnComment As System.Boolean = False
-            Dim commentSelectionDetected As System.Boolean = False
+            Dim commentTarget As CommentCommandTarget = If(initialCommentTarget, CaptureCommentCommandTarget())
+            ValidateCommentCommandWindow(commentTarget)
+            Dim activePushbackComment As Microsoft.Office.Interop.Word.Comment = commentTarget.SelectedComment
+            Dim cursorOnComment As System.Boolean = activePushbackComment IsNot Nothing
             Dim replyNeedsCommentChoice As System.Boolean = False
             Dim replyUsesBodySelection As System.Boolean = False
-            ' Without focus evidence, keep a confirmed choice available for an unresolved card.
-            Dim confirmReplyTarget As System.Boolean = _commentSelectionTracker Is Nothing
             Dim replyChoicesAtCaret As System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment) = Nothing
-            Dim replyDocument As Microsoft.Office.Interop.Word.Document = selection.Document
-            Dim replyOrigin As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate
-            Dim commentEvidence As WordCommentSelectionTracker.Evidence = initialCommentEvidence
-            If commentEvidence Is Nothing Then commentEvidence = Await CaptureCommentSelectionEvidenceAsync()
-            Await EnsureUIThread()
-            If initialCommentEvidence IsNot Nothing AndAlso _commentSelectionTracker IsNot Nothing AndAlso
-               initialCommentEvidence.DocumentGeneration >= 0 AndAlso Not _commentSelectionTracker.IsCurrent(initialCommentEvidence) Then
-                Throw New WordCommandNoticeException("The active document changed. Please select the comment again and retry.")
-            End If
+            Dim replyDocument As Microsoft.Office.Interop.Word.Document = commentTarget.Document
+            Dim replyOrigin As Microsoft.Office.Interop.Word.Range = commentTarget.Origin
             Try
-                ' A modern comment card/comment editor has priority over Word's
-                ' possibly stale body selection. Its exact identity is resolved
-                ' only after Reply is actually chosen.
-                commentSelectionDetected = (commentEvidence IsNot Nothing AndAlso commentEvidence.IsComment) OrElse
-                    replyOrigin.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory OrElse
-                    CBool(selection.Information(Microsoft.Office.Interop.Word.WdInformation.wdInCommentPane))
-                If commentSelectionDetected OrElse confirmReplyTarget Then replyNeedsCommentChoice = replyDocument.Comments.Count > 0
-                If Not commentSelectionDetected Then
-                    ' A main-text selection can include ONE or MANY comments. Never
-                    ' ask for one comment when the user selected several anchors.
-                    Dim anchored As System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment) =
-                        FindCommandCommentsInBodyRange(replyDocument, replyOrigin)
-                    If anchored.Count = 1 AndAlso replyOrigin.Start = replyOrigin.End Then
-                        activePushbackComment = anchored(0)
-                        cursorOnComment = True
-                        NoText = True
-                    ElseIf anchored.Count > 0 Then
-                        replyUsesBodySelection = True
-                    End If
-                    If _commentSelectionTrackingDisabled AndAlso anchored.Count > 0 Then
-                        ' An explicit opt-out makes the document selection authoritative here.
-                        ' A point shared by several anchors cannot identify an individual thread.
-                        If anchored.Count = 1 Then activePushbackComment = anchored(0)
-                        replyNeedsCommentChoice = replyOrigin.Start = replyOrigin.End AndAlso anchored.Count > 1
-                        If replyNeedsCommentChoice Then replyChoicesAtCaret = anchored
+                If Not cursorOnComment AndAlso replyDocument.Comments.Count > 0 Then
+                    replyNeedsCommentChoice = True
+                    If Not commentTarget.InComment Then
+                        Dim anchored As System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment) =
+                            FindCommandCommentsInBodyRange(replyDocument, replyOrigin)
+                        If anchored.Count > 0 Then
+                            Dim atCaret As System.Boolean = replyOrigin.Start = replyOrigin.End
+                            If anchored.Count = 1 Then activePushbackComment = anchored(0)
+                            cursorOnComment = atCaret AndAlso anchored.Count = 1
+                            replyUsesBodySelection = Not cursorOnComment
+                            replyNeedsCommentChoice = atCaret AndAlso anchored.Count > 1
+                            If replyNeedsCommentChoice Then replyChoicesAtCaret = anchored
+                        End If
                     End If
                 End If
             Catch ex As System.Exception
                 LogWordCommandDiagnostic("Freestyle.CommentSelection", ex.ToString())
-                ' Failure is not evidence that a different comment was selected.
-                replyNeedsCommentChoice = confirmReplyTarget OrElse (commentSelectionDetected AndAlso replyDocument.Comments.Count > 0)
+                replyNeedsCommentChoice = True
                 replyUsesBodySelection = False
+                cursorOnComment = False
+                activePushbackComment = Nothing
             End Try
             Dim replyTargetCommentIndex As System.Int32 = 0
 
@@ -1701,7 +1682,7 @@ SkipPromptInput:
                     .Heading = "What would you like Red Ink to do?",
                     .ModeCaption = "Output",
                     .ModelText = If(UseSecondAPI, INI_Model_2, INI_Model),
-                    .ContextStatusText = If(cursorOnComment, "Reply will use the comment at the cursor", If(replyUsesBodySelection, "Reply will include the comments in the selected text", If(commentSelectionDetected, "Reply will use the selected comment", If(NoText, "No text selected", "The current selection will be used as context")))),
+                    .ContextStatusText = If(cursorOnComment, "Reply will use the comment at the cursor", If(replyUsesBodySelection, "Reply will include the comments in the selected text", If(NoText, "No text selected", "The current selection will be used as context"))),
                     .LastPrompt = My.Settings.LastPrompt,
                     .PromptLibraryEnabled = INI_PromptLib,
                     .ShowShortCommandsHint = True,
@@ -1710,7 +1691,7 @@ SkipPromptInput:
                     .PersistedState = freestylePromptUiState,
                     .RestorePersistedState = False
                 }
-                If confirmReplyTarget AndAlso replyNeedsCommentChoice Then
+                If replyNeedsCommentChoice Then
                     promptOptions.ContextStatusText = "Reply uses a selected Word comment or asks you to choose the target"
                 End If
 
@@ -3923,22 +3904,12 @@ SkipPromptInput:
                     cursorOnComment = True
                     replyUsesBodySelection = False
                 End If
-                If Not IsSameCommentDocument(replyDocument, application.ActiveDocument) Then
-                    Throw New WordCommandNoticeException("The active document changed. Please select the comment again and retry.")
-                End If
-                If replyNeedsCommentChoice OrElse (commentSelectionDetected AndAlso Not cursorOnComment) Then
-                    Dim selectedCommentRange As Microsoft.Office.Interop.Word.Range = Nothing
-                    Dim explicitlySelected As System.Boolean = False
-                    cursorOnComment = TryResolveSelectedComment(selection, replyOrigin, activePushbackComment,
-                        selectedCommentRange, explicitlySelected, commentEvidence)
-                    If Not cursorOnComment Then
-                        ' Evidence of a card supersedes a previously captured document caret.
-                        If explicitlySelected Then replyChoicesAtCaret = Nothing
-                        activePushbackComment = ChooseCommentForCommand(replyDocument, "Reply to comments",
-                            allowedComments:=replyChoicesAtCaret,
-                            allowDocumentSelection:=Not explicitlySelected AndAlso confirmReplyTarget AndAlso replyUsesBodySelection)
-                        cursorOnComment = activePushbackComment IsNot Nothing
-                    End If
+                ValidateCommentCommandWindow(commentTarget)
+                If replyNeedsCommentChoice Then
+                    activePushbackComment = ChooseCommentForCommand(replyDocument, "Reply to comments",
+                        allowedComments:=replyChoicesAtCaret, allowDocumentSelection:=replyUsesBodySelection)
+                    ValidateCommentCommandWindow(commentTarget)
+                    cursorOnComment = activePushbackComment IsNot Nothing
                     If cursorOnComment Then replyUsesBodySelection = False
                 End If
                 If Not cursorOnComment AndAlso Not replyUsesBodySelection Then
@@ -4465,10 +4436,7 @@ SkipPromptInput:
             ' selection. Revalidate the captured comment and restore ONLY a Reply target
             ' immediately before processing; other Freestyle modes retain their selection.
             If DoPushback Then
-                If Not IsSameCommentDocument(replyDocument, application.ActiveDocument) Then
-                    ShowCustomMessageBox("The active document changed. Please select your comments again.", "Inky")
-                    Return
-                End If
+                ValidateCommentCommandWindow(commentTarget)
                 If cursorOnComment Then
                     If Not TrySelectPushbackCommentAnchor(activePushbackComment, replyTargetCommentIndex) Then
                         ShowCustomMessageBox("This comment or its linked text has changed. No reply was added. Please select the comment again.", "Inky")

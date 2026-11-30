@@ -748,13 +748,6 @@
                     "description": "Enable this if Word should automatically show a markup for predefined text-changing functions such as corrections or abbreviations. Example: True. [DoMarkupWord]"
                 },
                 {
-                    "key": "WordCommentSelectionTracking",
-                    "label": "Background Word selection tracking",
-                    "type": "boolean",
-                    "default": "True",
-                    "description": "Track the selected comment card while Word is open and enable the DocCheck selection guard. When off, both Word selection handlers and the comment UI Automation/input observer remain unregistered. Explicit comment commands use the selection Word reports. A single matching comment in the document text is used automatically. Apply Comment To Para also checks the paragraph if the cursor or selected text misses the comment. Restart Word after changing this setting. APIDebug reports the loaded value, effective startup mode and handler registration states in RI_Word_Performance.log. [WordCommentSelectionTracking]"
-                },
-                {
                     "key": "MarkupMethodHelper",
                     "label": "Helper Method (1-3)",
                     "type": "integer",

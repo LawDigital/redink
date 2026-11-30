@@ -32,30 +32,7 @@ Partial Public Class ThisAddIn
     Private ReadOnly _wordEventSubscriptionErrors As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
     Private ReadOnly _wordEventChangesInProgress As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
     Private ReadOnly _deferredWordEventRemovals As New System.Collections.Generic.Dictionary(Of System.String, System.Action)(System.StringComparer.Ordinal)
-    Private _wordSelectionModeInitialized As System.Boolean
-    Private _wordSelectionShutdown As System.Boolean
-    Private _wordSelectionShutdownInProgress As System.Boolean
-    Private _commentSelectionApplication As Microsoft.Office.Interop.Word.Application
-    Private _commentSelectionTracker As WordCommentSelectionTracker
-    Private _retiredCommentSelectionTracker As WordCommentSelectionTracker
-    ' Keep this as the explicit startup opt-out: tracker failure must retain the conservative fallback.
-    Private _commentSelectionTrackingDisabled As System.Boolean
-    Private _commentProbeTimer As System.Windows.Forms.Timer
-    Private _commentProbePending As System.Boolean
-    Private _commentProbeRunning As System.Boolean
-    Private _commentContextDocument As Microsoft.Office.Interop.Word.Document
-    Private _commentContextWindow As System.Int32
-    Private _commentContextRevision As System.Int32
-    Private _lastCommentBodyWindow As System.Int32
-    Private _lastCommentBodyStart As System.Int32 = -1
-    Private _lastCommentBodyEnd As System.Int32 = -1
-    Private _lastCommentBodyStory As System.Int32 = -1
-
-    Private ReadOnly Property WordSelectionTrackingEnabled As System.Boolean
-        Get
-            Return _wordSelectionModeInitialized AndAlso Not _commentSelectionTrackingDisabled AndAlso Not _wordSelectionShutdown
-        End Get
-    End Property
+    Private _wordHostShuttingDown As System.Boolean
 
     Private Function GetWordEventSubscriptionStatus(eventName As System.String) As WordEventSubscriptionStatus
         Dim status As WordEventSubscriptionStatus
@@ -101,126 +78,17 @@ Partial Public Class ThisAddIn
         Return GetWordEventSubscriptionStatus(eventName) = desired
     End Function
 
-    ' Called only after the startup configuration has returned. The documented
-    ' restart-required mode governs both selection handlers and is never re-latched.
-    Private Sub StartWordSelectionTracking()
-        If _wordSelectionShutdown Then
-            LogWordSelectionTrackingStatus("StartIgnoredAfterShutdown")
-            Return
-        End If
-        If Not _wordSelectionModeInitialized Then
-            _commentSelectionTrackingDisabled = _context Is Nothing OrElse Not _context.INI_WordCommentSelectionTracking
-            _wordSelectionModeInitialized = True
-        End If
-        If Not WordSelectionTrackingEnabled Then
-            LogWordCommandDiagnostic("CommentSelection.Startup", "tracking_off")
-            LogWordSelectionTrackingStatus("StartupDisabled")
-            Return
-        End If
-
-        ' Preserve the original order and independence: DocCheck was bound before
-        ' the comment tracker, and remains available if only tracker startup fails.
-        StartDocCheckSelectionTracking()
-        StartCommentSelectionTracking()
-        LogWordSelectionTrackingStatus("Startup")
-    End Sub
-
-    Private Sub StartCommentSelectionTracking()
-        If Not WordSelectionTrackingEnabled OrElse _commentSelectionTracker IsNot Nothing OrElse _retiredCommentSelectionTracker IsNot Nothing Then Return
-        If GetWordEventSubscriptionStatus("Comment.DocumentChange") <> WordEventSubscriptionStatus.Inactive OrElse
-           GetWordEventSubscriptionStatus("Comment.WindowSelectionChange") <> WordEventSubscriptionStatus.Inactive Then Return
-        Try
-            _commentProbeTimer = New System.Windows.Forms.Timer() With {.Interval = 75}
-            AddHandler _commentProbeTimer.Tick, AddressOf ProcessPendingCommentProbe
-            _commentSelectionTracker = New WordCommentSelectionTracker()
-            _commentSelectionApplication = Application
-            If Not WordSelectionTrackingEnabled Then
-                StopCommentSelectionTracking()
-                Return
-            End If
-            If _commentSelectionApplication Is Nothing Then Throw New System.InvalidOperationException("The Word event source is unavailable.")
-            If Not SetWordEventSubscription("Comment.DocumentChange", True,
-                Sub()
-                    AddHandler _commentSelectionApplication.DocumentChange, AddressOf CommentSelectionDocumentChanged
-                End Sub) Then
-                StopCommentSelectionTracking()
-                Return
-            End If
-            If Not SetWordEventSubscription("Comment.WindowSelectionChange", True,
-                Sub()
-                    AddHandler _commentSelectionApplication.WindowSelectionChange, AddressOf CommentSelectionBodyChanged
-                End Sub) Then
-                StopCommentSelectionTracking()
-                Return
-            End If
-            WatchActiveCommentWindow()
-        Catch ex As System.Exception
-            StopCommentSelectionTracking()
-            LogWordCommandDiagnostic("CommentSelection.Startup", ex.ToString())
-        End Try
-    End Sub
-
-    Private Sub StopCommentSelectionTracking()
-        If _commentProbeTimer IsNot Nothing Then
-            _commentProbeTimer.Stop()
-            RemoveHandler _commentProbeTimer.Tick, AddressOf ProcessPendingCommentProbe
-            _commentProbeTimer.Dispose()
-            _commentProbeTimer = Nothing
-        End If
-        _commentProbePending = False
-        _commentContextDocument = Nothing
-        _commentContextWindow = 0
-        If _commentSelectionTracker IsNot Nothing Then
-            _retiredCommentSelectionTracker = _commentSelectionTracker
-            _commentSelectionTracker = Nothing
-        End If
-        If _commentSelectionApplication IsNot Nothing Then
-            SetWordEventSubscription("Comment.WindowSelectionChange", False,
-                Sub()
-                    RemoveHandler _commentSelectionApplication.WindowSelectionChange, AddressOf CommentSelectionBodyChanged
-                End Sub)
-            SetWordEventSubscription("Comment.DocumentChange", False,
-                Sub()
-                    RemoveHandler _commentSelectionApplication.DocumentChange, AddressOf CommentSelectionDocumentChanged
-                End Sub)
-            If GetWordEventSubscriptionStatus("Comment.WindowSelectionChange") = WordEventSubscriptionStatus.Inactive AndAlso
-               GetWordEventSubscriptionStatus("Comment.DocumentChange") = WordEventSubscriptionStatus.Inactive Then
-                _commentSelectionApplication = Nothing
-            End If
-        End If
-        If _retiredCommentSelectionTracker IsNot Nothing Then
-            Try
-                _retiredCommentSelectionTracker.Dispose()
-                _retiredCommentSelectionTracker = Nothing
-            Catch ex As System.Exception
-                LogWordCommandDiagnostic("CommentSelection.Dispose", ex.ToString())
-            End Try
-        End If
-    End Sub
-
     Private Sub LogWordSelectionTrackingStatus(reason As System.String)
         If _context Is Nothing OrElse Not _context.INI_APIDebug Then Return
         Try
-            Dim configured As System.Boolean = _context.INI_WordCommentSelectionTracking
-            Dim effective As System.Boolean = _wordSelectionModeInitialized AndAlso Not _commentSelectionTrackingDisabled
             Dim details As New System.Text.StringBuilder()
             details.Append("reason=").Append(reason)
             Using process As System.Diagnostics.Process = System.Diagnostics.Process.GetCurrentProcess()
                 details.Append("; processId=").Append(process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture))
             End Using
             details.Append("; version=").Append(Version)
-            details.Append("; WordCommentSelectionTracking=").Append(configured.ToString())
-            details.Append("; modeInitialized=").Append(_wordSelectionModeInitialized.ToString())
-            details.Append("; effectiveStartupEnabled=").Append(effective.ToString())
-            details.Append("; restartRequired=").Append((_wordSelectionModeInitialized AndAlso configured <> effective).ToString())
-            details.Append("; shutdown=").Append(_wordSelectionShutdown.ToString())
-            details.Append("; commentCallbackMode=DeferredSTA")
-            details.Append("; commentProbePending=").Append(_commentProbePending.ToString())
-            details.Append("; commentProbeRunning=").Append(_commentProbeRunning.ToString())
-            details.Append("; trackerCreated=").Append((_commentSelectionTracker IsNot Nothing).ToString())
-            details.Append("; trackerCleanupPending=").Append((_retiredCommentSelectionTracker IsNot Nothing).ToString())
+            details.Append("; mode=CommandOnly; backgroundTracking=False")
             For Each eventName As System.String In New System.String() {
-                "Comment.WindowSelectionChange", "Comment.DocumentChange", "DocCheck.WindowSelectionChange",
                 "Startup.WindowActivate", "Startup.DocumentOpen", "Startup.NewDocument",
                 "Startup.ProtectedViewWindowOpen", "Startup.ProtectedViewWindowBeforeEdit",
                 "Startup.ProtectedViewWindowActivate", "Startup.DocumentChange"}
@@ -255,105 +123,11 @@ Partial Public Class ThisAddIn
         End Try
     End Function
 
-    Private Sub WatchActiveCommentWindow()
-        Dim tracker As WordCommentSelectionTracker = _commentSelectionTracker
-        If tracker Is Nothing Then Return
-        Try
-            Dim window As Microsoft.Office.Interop.Word.Window = GetActiveWordDocumentWindow(Application)
-            tracker.WatchWindow(If(window Is Nothing, System.IntPtr.Zero, New System.IntPtr(window.Hwnd)))
-        Catch closed As System.Runtime.InteropServices.COMException When closed.ErrorCode = &H800A1098I
-            tracker.WatchWindow(System.IntPtr.Zero)
-        Catch ex As System.Exception
-            tracker.WatchWindow(System.IntPtr.Zero)
-            LogWordCommandDiagnostic("CommentSelection.ActiveWindow", ex.ToString())
-        End Try
-    End Sub
-
-    Private Sub CommentSelectionShutdown() Handles Me.Shutdown, Application.Quit
-        _wordSelectionShutdown = True
-        If _wordSelectionShutdownInProgress Then Return
-        _wordSelectionShutdownInProgress = True
-        Try
-            StopCommentSelectionTracking()
-            StopDocCheckSelectionTracking()
-            RemoveStartupHandlers()
-            LogWordSelectionTrackingStatus("Shutdown")
-        Finally
-            _wordSelectionShutdownInProgress = False
-        End Try
-    End Sub
-
-    ' Event callbacks only schedule work. Never query Word COM from selection events.
-    Private Sub CommentSelectionDocumentChanged()
-        If Not WordSelectionTrackingEnabled Then Return
-        _commentContextRevision += 1
-        QueueCommentProbe()
-    End Sub
-
-    Private Sub CommentSelectionBodyChanged(selection As Microsoft.Office.Interop.Word.Selection)
-        If Not WordSelectionTrackingEnabled Then Return
-        QueueCommentProbe()
-    End Sub
-
-    Private Sub QueueCommentProbe()
-        If _commentSelectionTracker Is Nothing OrElse _commentProbeTimer Is Nothing Then Return
-        _commentProbePending = True
-        _commentProbeTimer.Start()
-    End Sub
-
-    Private Sub ProcessPendingCommentProbe(sender As System.Object, args As System.EventArgs)
-        If _commentProbeRunning OrElse Not WordSelectionTrackingEnabled Then Return
-        If _commentProbeTimer IsNot Nothing Then _commentProbeTimer.Stop()
-        If Not _commentProbePending OrElse _commentSelectionTracker Is Nothing Then Return
-        _commentProbePending = False
-        _commentProbeRunning = True
-        Dim revision As System.Int32 = _commentContextRevision
-        Try
-            Dim window As Microsoft.Office.Interop.Word.Window = GetActiveWordDocumentWindow(Application)
-            If window Is Nothing Then
-                _commentSelectionTracker.Invalidate()
-                _commentSelectionTracker.WatchWindow(System.IntPtr.Zero)
-                _commentContextDocument = Nothing
-                _commentContextWindow = 0
-                Return
-            End If
-            Dim doc As Microsoft.Office.Interop.Word.Document = window.Document
-            Dim hwnd As System.Int32 = window.Hwnd
-            If revision <> _commentContextRevision Then Return
-            If hwnd <> _commentContextWindow OrElse Not IsSameCommentDocument(doc, _commentContextDocument) Then
-                ' Switching windows must preserve evidence already observed in the NEW
-                ' window. Only a reused HWND with a different document needs a full reset.
-                If hwnd = _commentContextWindow Then _commentSelectionTracker.Invalidate()
-                LogCommentCommandResolution("context_switch; oldWindow=" & _commentContextWindow.ToString() &
-                    "; activeWindow=" & hwnd.ToString() & "; document=" & CommentDocumentIdentity(doc))
-                _commentContextDocument = doc
-                _commentContextWindow = hwnd
-                _lastCommentBodyWindow = 0
-                _lastCommentBodyStart = -1
-                _lastCommentBodyEnd = -1
-                _lastCommentBodyStory = -1
-            End If
-            _commentSelectionTracker.WatchWindow(New System.IntPtr(hwnd))
-            Dim selection As Microsoft.Office.Interop.Word.Selection = window.Selection
-            If selection Is Nothing OrElse selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory OrElse
-               CBool(selection.Information(Microsoft.Office.Interop.Word.WdInformation.wdInCommentPane)) Then Return
-            Dim currentRange As Microsoft.Office.Interop.Word.Range = selection.Range
-            If revision <> _commentContextRevision OrElse currentRange Is Nothing OrElse
-               Not IsSameCommentDocument(doc, currentRange.Document) Then Return
-            If hwnd <> _lastCommentBodyWindow OrElse currentRange.Start <> _lastCommentBodyStart OrElse
-               currentRange.End <> _lastCommentBodyEnd OrElse CInt(currentRange.StoryType) <> _lastCommentBodyStory Then
-                _lastCommentBodyWindow = hwnd
-                _lastCommentBodyStart = currentRange.Start
-                _lastCommentBodyEnd = currentRange.End
-                _lastCommentBodyStory = CInt(currentRange.StoryType)
-                _commentSelectionTracker.ObserveBodySelectionChange(New System.IntPtr(hwnd))
-            End If
-        Catch ex As System.Exception
-            LogWordCommandDiagnostic("CommentSelection.DeferredProbe", ex.ToString())
-        Finally
-            _commentProbeRunning = False
-            If _commentProbePending AndAlso _commentProbeTimer IsNot Nothing Then _commentProbeTimer.Start()
-        End Try
+    Private Sub WordStartupEventsShutdown() Handles Me.Shutdown, Application.Quit
+        If _wordHostShuttingDown Then Return
+        _wordHostShuttingDown = True
+        RemoveStartupHandlers()
+        LogWordSelectionTrackingStatus("Shutdown")
     End Sub
 
     Private Shared Function CommentDocumentIdentity(doc As Microsoft.Office.Interop.Word.Document) As System.String
@@ -374,71 +148,6 @@ Partial Public Class ThisAddIn
         Return System.String.Equals(CommentDocumentIdentity(first), CommentDocumentIdentity(second), System.StringComparison.Ordinal)
     End Function
 
-    Private Async Function CaptureCommentSelectionEvidenceAsync() As System.Threading.Tasks.Task(Of WordCommentSelectionTracker.Evidence)
-        Await EnsureUIThread()
-        QueueCommentProbe()
-        ProcessPendingCommentProbe(Nothing, System.EventArgs.Empty)
-        Dim before As Microsoft.Office.Interop.Word.Window = GetActiveWordDocumentWindow(Globals.ThisAddIn.Application)
-        If before Is Nothing Then Throw New WordCommandNoticeException("Open a document and select its comment first.")
-        Dim doc As Microsoft.Office.Interop.Word.Document = before.Document
-        Dim hwnd As New System.IntPtr(before.Hwnd)
-        Dim tracker As WordCommentSelectionTracker = _commentSelectionTracker
-        If tracker Is Nothing Then
-            LogCommentCommandResolution("no_background_tracker; using_word_selection")
-            Return WordCommentSelectionTracker.Evidence.Unknown("tracker_unavailable")
-        End If
-        Dim evidence As WordCommentSelectionTracker.Evidence = Await tracker.CaptureAsync(hwnd)
-        Await EnsureUIThread()
-        Dim after As Microsoft.Office.Interop.Word.Window = GetActiveWordDocumentWindow(Globals.ThisAddIn.Application)
-        If after Is Nothing OrElse after.Hwnd <> hwnd.ToInt32() OrElse Not IsSameCommentDocument(doc, after.Document) Then
-            Throw New WordCommandNoticeException("The active document changed. Please select the comment again and retry.")
-        End If
-        LogCommentCommandResolution("uia; activeWindow=" & hwnd.ToString() & "; evidenceWindow=" & evidence.WindowHandle.ToString() &
-            "; document=" & CommentDocumentIdentity(doc) & "; " & evidence.Diagnostic)
-        Return evidence
-    End Function
-
-    Private Function TryResolveCommentEvidence(doc As Microsoft.Office.Interop.Word.Document,
-                                              evidence As WordCommentSelectionTracker.Evidence,
-                                              ByRef selected As Microsoft.Office.Interop.Word.Comment) As System.Boolean
-        selected = Nothing
-        If evidence Is Nothing OrElse Not evidence.KnownFocus OrElse Not evidence.IsComment Then Return False
-        Try
-            Dim matches As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment)()
-            For Each entry As CommentChoice In ReadCommandCommentCatalog(doc)
-                AddMatchingCommentEvidence(doc, evidence, entry.Comment, matches)
-            Next
-            If matches.Count <> 1 Then
-                LogCommentCommandResolution("uia_match_count=" & matches.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                Return False
-            End If
-            selected = matches(0)
-            LogCommentCommandResolution("uia_unique_exact_match")
-            Return True
-        Catch ex As System.Exception
-            ' An unreadable competitor prevents proving uniqueness. Do not ignore it
-            ' and silently choose a possibly different comment.
-            LogWordCommandDiagnostic("CommentSelection.Match", ex.ToString())
-            selected = Nothing
-            Return False
-        End Try
-    End Function
-
-    Private Shared Sub AddMatchingCommentEvidence(doc As Microsoft.Office.Interop.Word.Document,
-                                                  evidence As WordCommentSelectionTracker.Evidence,
-                                                  candidate As Microsoft.Office.Interop.Word.Comment,
-                                                  matches As System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment))
-        Dim range As Microsoft.Office.Interop.Word.Range = candidate.Range
-        If Not IsSameCommentDocument(doc, range.Document) Then Return
-        If Not WordCommentSelectionTracker.Matches(evidence, range.Text, candidate.Author) Then Return
-        ' Some Word builds include a reply in both enumerations. Count its identity
-        ' once, but never merge different comments merely because their text matches.
-        For Each existing As Microsoft.Office.Interop.Word.Comment In matches
-            If SameCommandComment(existing, candidate) Then Return
-        Next
-        matches.Add(candidate)
-    End Sub
-
     Private NotInheritable Class CommentChoice
         Public Comment As Microsoft.Office.Interop.Word.Comment
         Public Text As System.String
@@ -450,7 +159,7 @@ Partial Public Class ThisAddIn
     ' Use Count/Item, NEVER the COM enumerator of Comment.Replies. A collection's
     ' enumerator is not proof that an item is a child (the reported regression
     ' produced all document comments even for empty reply collections).
-    ' All command paths share this catalog: picker, UIA identity and classic story.
+    ' Both the picker and the native comment-story lookup use this catalog.
     Private Function ReadCommandCommentCatalog(doc As Microsoft.Office.Interop.Word.Document,
                                                Optional allowedRoots As System.Collections.Generic.IReadOnlyList(Of Microsoft.Office.Interop.Word.Comment) = Nothing) As System.Collections.Generic.List(Of CommentChoice)
         Dim entries As New System.Collections.Generic.List(Of CommentChoice)()
@@ -668,7 +377,7 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Shared Function CommentChoicePreview(value As System.String, maximum As System.Int32) As System.String
-        Dim preview As System.String = WordCommentSelectionTracker.NormalizeText(value)
+        Dim preview As System.String = NormalizeCommentPreview(value)
         If preview.Length > maximum Then Return preview.Substring(0, maximum) & "..."
         Return preview
     End Function

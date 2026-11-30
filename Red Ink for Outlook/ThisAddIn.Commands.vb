@@ -862,6 +862,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="RI_Command">Internal command string selecting operation.</param>
     Public Sub MainMenu(RI_Command As String)
+        If Not StartupCommandsAvailable Then Return
 
         ' Acquire single-entry guard; if already in MainMenu, bail out
         If System.Threading.Interlocked.CompareExchange(inMainMenu, 1, 0) <> 0 Then Return

@@ -13,7 +13,7 @@
 '   agent, UI, transcription, and command behavior to the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 29.11.2026
+' 30.11.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -75,7 +75,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.291126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.301126" & SharedMethods.VersionQualifier
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
     Public Const AN5 As String = "RI" ' for bubble comments 
@@ -553,7 +553,21 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Try
+            InitializeOfficeHost()
+        Catch ex As System.Exception
+            System.Threading.Volatile.Write(startupAvailable, False)
+            startupServicesEntered = True
+            startupReason = "Red Ink could not initialize its Office integration. " & ex.Message & " Restart Office after correcting the problem."
+            UpdateStartupStatus()
+        End Try
+    End Sub
+
+    Private Sub InitializeOfficeHost()
+        System.Threading.Volatile.Write(startupAvailable, False)
         _hostModelessWindows = New Global.SharedLibrary.SharedLibrary.HostModelessFormRegistry()
+        _context.INIloaded = False
+        _context.GPTSetupError = True
 
 
         ' Crash diagnostics: enabled only when the user's My.Settings.CrashLog is True.
@@ -662,11 +676,11 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub RegisterWordStartupHandler(eventName As System.String, subscribe As System.Action)
-        If StartupInitialized OrElse _wordSelectionShutdown Then Return
+        If StartupInitialized OrElse _wordHostShuttingDown Then Return
         SetWordEventSubscription(eventName, True, subscribe)
         ' A startup callback can finish initialization during the COM AddHandler.
         ' Complete cleanup now and skip the remaining one-shot registrations.
-        If StartupInitialized OrElse _wordSelectionShutdown Then RemoveStartupHandlers()
+        If StartupInitialized OrElse _wordHostShuttingDown Then RemoveStartupHandlers()
     End Sub
 
     Private Sub RemoveStartupHandlers()
@@ -762,6 +776,10 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub DelayedStartupTasks()
+        StartOfficeConfiguration("Word", AddressOf CompleteOfficeStartup)
+    End Sub
+
+    Private Sub CompleteOfficeStartup()
         Dim startupTimings As New System.Collections.Generic.List(Of String)()
         Dim totalStartupStopwatch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Try
@@ -809,6 +827,7 @@ Partial Public Class ThisAddIn
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
                 startupTimings.Add("DelayedStartupTasks.ERROR=" & ex.GetType().FullName & ": " & ex.Message)
             End If
+            Throw
         Finally
             totalStartupStopwatch.Stop()
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
@@ -888,9 +907,12 @@ Partial Public Class ThisAddIn
         Global.SharedLibrary.SharedLibrary.MarkdownEditorForm.HostClosing("Word")
     End Sub
 
+    Private Const startupCounterHostId As System.String = "WD"
     Private licenseCounterReporter As System.IDisposable
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
+        startupStopping = True
+        System.Threading.Volatile.Write(startupAvailable, False)
         If licenseCounterReporter IsNot Nothing Then
             licenseCounterReporter.Dispose()
             licenseCounterReporter = Nothing
@@ -914,8 +936,9 @@ Partial Public Class ThisAddIn
     End Sub
 
     Public Sub InitializeAddInFeatures(Optional startupTimings As System.Collections.Generic.List(Of String) = Nothing)
-        MeasureWordStartupStep("InitializeConfig", Sub() InitializeConfig(True, True), startupTimings)
-        MeasureWordStartupStep("WordSelectionTracking.start", AddressOf StartWordSelectionTracking, startupTimings)
+        If Not StartupCommandsAvailable Then Return
+
+        LogWordSelectionTrackingStatus("Startup")
         MeasureWordStartupStep("ModelAndAgentWarmup.schedule", Sub() QueueModelAndAgentResourceWarmup(), startupTimings)
 
         ' Reconcile the persisted CrashLog switch with the INI parameter. Any change
@@ -973,7 +996,7 @@ Partial Public Class ThisAddIn
 
         MeasureWordStartupStep(
             "UpdateCheck.schedule",
-            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context),
+            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context, CreateStartupUpdateReview()),
             startupTimings)
 
         ' Initialize model menu buttons on the ribbon.
@@ -1021,13 +1044,15 @@ Partial Public Class ThisAddIn
 
     ' Bridge to SharedLibrary
     Public Sub InitializeConfig(FirstTime As Boolean, Reload As Boolean)
+        If Not StartupCommandsAvailable Then Return
         _context.InitialConfigFailed = False
         _context.RDV = "Word (" & Version & ")"
         SharedMethods.InitializeConfig(_context, FirstTime, Reload)
         SharedMethods.RegisterDictationHost(_context)
-        If _wordSelectionModeInitialized Then LogWordSelectionTrackingStatus("ConfigurationReload")
+        LogWordSelectionTrackingStatus("ConfigurationReload")
     End Sub
     Private Function INIValuesMissing() As Boolean
+        If Not StartupCommandsAvailable Then Return True
         Return SharedMethods.INIValuesMissing(_context)
     End Function
     Public Shared Async Function PostCorrection(inputText As String, Optional ByVal UseSecondAPI As Boolean = False) As Task(Of String)
@@ -1069,7 +1094,7 @@ Partial Public Class ThisAddIn
         Try
             If _context Is Nothing Then Return
             If Not _context.INIloaded Then
-                ShowCustomMessageBox("Cannot generate RI DLL load diagnostics because the configuration could not be loaded.")
+                RecordOptionalStartupNotice("Cannot generate RI DLL load diagnostics because the configuration could not be loaded.")
                 Return
             End If
             If Not _context.INI_APIDebug Then Return
@@ -1085,14 +1110,14 @@ Partial Public Class ThisAddIn
             End If
 
             If String.IsNullOrWhiteSpace(diagnosticsDirectory) Then
-                ShowCustomMessageBox("Cannot generate RI DLL load diagnostics because the diagnostics path is invalid.")
+                RecordOptionalStartupNotice("Cannot generate RI DLL load diagnostics because the diagnostics path is invalid.")
                 Return
             End If
 
             Try
                 System.IO.Directory.CreateDirectory(diagnosticsDirectory)
             Catch ex As Exception
-                ShowCustomMessageBox("Cannot generate RI DLL load diagnostics because the diagnostics directory could not be created.")
+                RecordOptionalStartupNotice("Cannot generate RI DLL load diagnostics because the diagnostics directory could not be created.")
                 Return
             End Try
 
@@ -1222,7 +1247,7 @@ Partial Public Class ThisAddIn
 
             System.IO.File.WriteAllText(outputPath, report.ToString(), New System.Text.UTF8Encoding(False))
         Catch
-            ShowCustomMessageBox("Cannot generate RI DLL load diagnostics due to an error.")
+            RecordOptionalStartupNotice("Cannot generate RI DLL load diagnostics due to an error.")
             ' Intentionally silent: diagnostics must never break startup.
         End Try
     End Sub

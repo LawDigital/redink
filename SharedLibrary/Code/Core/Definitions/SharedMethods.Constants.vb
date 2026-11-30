@@ -594,6 +594,9 @@ Namespace SharedLibrary
         Public Const DEFAULT_CHUNK_OCR_PAGES As Integer = 0
         Public Const DEFAULT_WEBIMPORT_MAX_DOWNLOAD_BYTES As Long = 50L * 1024L * 1024L
 
+        ' Compatibility with earlier SharedLibrary clients. Word ignores the old tracking setting.
+        Public Const DEFAULT_BOOL_WORDCOMMENTSELECTIONTRACKING As System.Boolean = False
+
         ' Boolean default constants (True)
 
         Public Const DEFAULT_BOOL_REPLACETEXT1 As Boolean = True
@@ -601,7 +604,6 @@ Namespace SharedLibrary
         Public Const DEFAULT_BOOL_REPLACETEXT2 As Boolean = True
         Public Const DEFAULT_BOOL_DOMARKUPOUTLOOK As Boolean = True
         Public Const DEFAULT_BOOL_DOMARKUPWORD As Boolean = True
-        Public Const DEFAULT_BOOL_WORDCOMMENTSELECTIONTRACKING As System.Boolean = True
         Public Const DEFAULT_BOOL_CONTEXTMENU As Boolean = True
 
         Public Const DEFAULT_BOOL_ISEARCH_ENABLED As Boolean = True

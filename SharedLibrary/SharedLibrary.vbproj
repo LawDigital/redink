@@ -728,6 +728,7 @@
     <Compile Include="Code\Core\Config\SharedMethods.UpdateIni.vb" />
     <Compile Include="Code\Core\Config\SharedMethods.License.vb" />
     <Compile Include="Code\Core\Config\SharedMethods.LoadConfig.vb" />
+    <Compile Include="Code\Core\Config\SharedMethods.OfficeStartup.vb" />
     <Compile Include="Code\Core\Config\SemanticArchiveConfiguration.vb" />
     <Compile Include="Code\Core\Config\SharedMethods.Settings.vb" />
     <Compile Include="Code\Core\Security\LocalHttpBrowserSecurity.vb" />

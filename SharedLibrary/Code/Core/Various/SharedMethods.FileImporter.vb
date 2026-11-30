@@ -58,6 +58,7 @@ Namespace SharedLibrary
         ''' Result from reading a file, including content and metadata about potential incompleteness.
         ''' </summary>
         Public Class FileReadResult
+            Public Property PdfPageCoverage As System.String = System.String.Empty
             Public Property ReadError As System.String
             ' Populated only after an explicitly requested OCR cleanup. Never used by default.
             Public Property OcrCleanupRawContent As System.String = System.String.Empty
@@ -101,6 +102,7 @@ Namespace SharedLibrary
 
             ' Additive observations. No success/completeness claim is inferred from text length.
             Public Property PageCount As System.Nullable(Of System.Int32) = Nothing
+            Public Property UnverifiedOcrPages As System.String = System.String.Empty
             Public Property OcrCandidatePageCount As System.Int32
             Public Property OcrAttempted As System.Boolean = False
             Public Property OcrUsed As System.Boolean = False
@@ -768,6 +770,7 @@ Namespace SharedLibrary
                     End If
                 End If
 
+                result.UnverifiedOcrPages = FormatPageRanges(ocrCandidatePages)
                 result.OcrCandidatePageCount = ocrCandidatePages.Count
                 shouldSuggestOcr = (ocrCandidatePages.Count > 0)
                 If shouldSuggestOcr Then
@@ -865,6 +868,7 @@ Namespace SharedLibrary
                     If selectiveOcr IsNot Nothing Then
                         result.UsedWindowsOcr = selectiveOcr.UsedWindowsOcr
                         result.OcrProcessedRanges.AddRange(selectiveOcr.ProcessedRanges)
+                        result.UnverifiedOcrPages = FormatPageRanges(ocrCandidatePages.Except(selectiveOcr.ProcessedRanges.Select(Function(item) item.StartPage)))
                         MergePdfOcrWarnings(result, selectiveOcr.Warnings)
                         If SetPdfOcrLanguageError(result, selectiveOcr.LanguageError, ReturnErrorInsteadOfEmpty) Then Return result
                     End If
@@ -880,7 +884,9 @@ Namespace SharedLibrary
                             result.ExtractionComplete = True
                             result.ExtractionCoverageBasis = "text_layer_plus_selective_ocr_all_pages_covered"
                         End If
-                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "Selective OCR completed for page(s): " & FormatPageRanges(ocrCandidatePages) & "; native text was retained for the remaining pages.")
+                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings,
+                            If(ocrCandidatePages.Count = pageCount, $"OCR completed for all {pageCount} pages.",
+                               "Selective OCR completed for page(s): " & FormatPageRanges(ocrCandidatePages) & "; native text was retained for the remaining pages."))
                         Return result
                     Else
                         ' OCR was attempted but did not cover every selected page. Preserve
@@ -1029,6 +1035,7 @@ Namespace SharedLibrary
                 result.Content = If(returnErrorInsteadOfEmpty, "Error reading PDF: " & result.ErrorMessage, System.String.Empty)
                 Return result
             End If
+            result.UnverifiedOcrPages = If(pageCount = 1, "1", "1-" & pageCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
             result.OcrCandidatePageCount = pageCount
             If doOcr AndAlso agentPolicy IsNot Nothing Then
                 selectedRoute = agentPolicy.Resolve(context, pageCount)
@@ -1080,6 +1087,7 @@ Namespace SharedLibrary
                     covered.Add(pageNumber)
                 Next
             Next
+            result.UnverifiedOcrPages = FormatPageRanges(pages.Except(covered))
             If fallback IsNot Nothing AndAlso fallback.Success AndAlso validRanges AndAlso covered.Count = pageCount Then
                 result.OcrUsed = True
                 result.Content = fallback.MergedText
@@ -1305,6 +1313,64 @@ Namespace SharedLibrary
             output.ExtractionComplete = selected.Success
             output.ExtractionWarnings = selected.Warnings
             Return output
+        End Function
+
+        ' The converter supplies the source renderer's physical count. Reject a changed or truncated image PDF
+        ' before sending it to either engine. A native-text probe cannot grant coverage on this path.
+        Public Shared Async Function ReadFlattenedPdfForConversionAsync(path As System.String, sourcePageCount As System.Int32,
+                context As ISharedContext, route As OcrRoute, language As System.String, instruction As System.String,
+                showProgress As System.Boolean, batchPages As System.Int32, cleanupMode As OcrMarkdownCleanupMode,
+                preparation As PdfMarkdownPreparationOptions, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of FileReadResult)
+            token.ThrowIfCancellationRequested()
+            Using imagePdf = PdfSharp.Pdf.IO.PdfReader.Open(path, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+                If sourcePageCount <= 0 OrElse imagePdf.PageCount <> sourcePageCount Then
+                    Throw New System.IO.InvalidDataException($"Flattening page-count mismatch. Source {sourcePageCount}, image PDF {imagePdf.PageCount}.")
+                End If
+            End Using
+            If route = OcrRoute.Unavailable Then Throw New System.InvalidOperationException("The selected PDF OCR engine is unavailable.")
+            Dim pages = System.Linq.Enumerable.Range(1, sourcePageCount).ToList()
+            Dim emptyText = System.Linq.Enumerable.Repeat(System.String.Empty, sourcePageCount).ToList()
+            If batchPages = -1 Then batchPages = System.Math.Max(0, context.INI_ChunkOCR)
+            Dim recognized = Await PerformSelectivePdfOcr(path, emptyText, pages, context, False, instruction, showProgress,
+                batchPages, token, False, route, language).ConfigureAwait(False)
+            token.ThrowIfCancellationRequested()
+
+            Dim verified As New System.Collections.Generic.HashSet(Of System.Int32)()
+            Dim blanks As New System.Collections.Generic.List(Of System.Int32)()
+            Dim validMap = recognized.PageTexts.Count = sourcePageCount
+            For Each reading In recognized.ProcessedRanges
+                If reading Is Nothing OrElse reading.StartPage <> reading.EndPage OrElse reading.StartPage < 1 OrElse
+                        reading.StartPage > sourcePageCount OrElse reading.StartPage > recognized.PageTexts.Count Then
+                    validMap = False
+                    Continue For
+                End If
+                Dim number = reading.StartPage
+                Dim blank = reading.Association = "ocr_page_result_blank"
+                If (Not blank AndAlso reading.Association <> "ocr_page_result") OrElse
+                        blank <> System.String.IsNullOrWhiteSpace(recognized.PageTexts(number - 1)) OrElse Not verified.Add(number) Then
+                    validMap = False
+                ElseIf blank Then
+                    blanks.Add(number)
+                End If
+            Next
+            Dim complete = recognized.Success AndAlso validMap AndAlso verified.Count = sourcePageCount
+            Dim coverage = $"Flattened {sourcePageCount}/{sourcePageCount} pages. " &
+                If(validMap, $"OCR verified {verified.Count}/{sourcePageCount} pages.", "Could not validate the OCR page map.")
+            If verified.Count < sourcePageCount Then coverage &= " Unverified pages: " & FormatPageRanges(pages.Except(verified)) & "."
+            If blanks.Count > 0 Then coverage &= " OCR reported blank pages: " & FormatPageRanges(blanks) & "."
+            Dim result As New FileReadResult With {.PdfMayBeIncomplete = Not complete, .PdfPageCoverage = coverage,
+                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText}
+            If Not System.String.IsNullOrEmpty(recognized.LanguageError) Then result.ReadError = recognized.LanguageError
+            If complete AndAlso Not System.String.IsNullOrWhiteSpace(result.Content) Then
+                Dim pdf As New PdfReadResult With {.Content = result.Content, .PageCount = sourcePageCount, .OcrUsed = True,
+                    .PageTexts = recognized.PageTexts, .ExtractionWarnings = result.ExtractionWarnings}
+                Await ApplyOptionalPdfOcrCleanupAsync(pdf, recognized, cleanupMode, preparation, context, token).ConfigureAwait(False)
+                result.Content = pdf.Content
+                result.OcrCleanupRawContent = pdf.OcrCleanupRawContent
+                result.OcrCleanupReport = pdf.OcrCleanupReport
+                result.MarkdownPreparationSkipped = pdf.MarkdownPreparationSkipped
+            End If
+            Return result
         End Function
 
         Private Shared Async Function PerformSelectivePdfOcr(ByVal pdfPath As System.String,

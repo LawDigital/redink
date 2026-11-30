@@ -1,5 +1,50 @@
 # Tasks
 
+## 2026-11-30 — Resolve Word comments at command time
+
+- Based on the WordChatThinking cumulative release. The user observed that a marked-up document stopped crashing with comment tracking disabled. The Windows reports identify the Office fault location but do not establish the triggering call.
+- Remove the comment input hook, UI Automation worker and event subscriptions, deferred timer and both ongoing Word selection handlers. Preserve the independent one-shot startup lifecycle. Old INI values have no effect.
+- Capture Word's document, window, range and any identifiable native comment at command entry. Apply and Justify use exact anchors, paragraph fallback and the existing picker. Reply keeps explicit comments, overlapping anchors, selected groups, cancellation and document checks. A modern card whose selection Word does not expose can require a choice or a click in its text anchor.
+- Pin DocCheck comment output to the range used for analysis before model selection. Search it with the existing range finder for both single- and multiple-clause checks. Preserve summary, notice, Markdown and plain-text comment paths.
+- Focused source and workflow checks, cumulative overlay verification and native test cases accompany this change. Windows/VSTO compilation and a repeat run with the affected document require desktop Word.
+
+## 2026-11-30 — Word Chat send feedback
+
+- Input checkpoint: Office startup Status cumulative. The Word send handler gathered context, saved settings and resolved the alternate tool model before it showed progress, including on an ordinary question. The duration of each operation on the reporting PC remains unknown.
+- Paint a temporary WinForms status above the input before Word access. Enter and Send share one request lifetime. Keep progress outside both saved histories and retain the document pin, selection validation, tool fallback and live progress.
+- Skip unused tool-model lookups, redundant collapsed-selection reads and comment extraction on a verified zero-comment document. Preserve comment enumeration if the count fails.
+- Verify request ordering, cleanup and routing against the preceding snapshot and check the delivered overlay. Windows/VSTO compilation and visible latency in Word remain open.
+
+## 2026-11-30 — Office startup status and missing-setting repair
+
+- Use the embedded Red Ink logo and title-bar icon in the shared modeless status and startup notices. Explicit Set up owns its editor. Retry repeats silent configuration and license validation.
+- In Office startup, save only the missing INI fields after validation and use a fresh configuration for activation. Preserve the positive license receipt across that check. Report registry or local-edit restrictions in status, and keep failed edits open for correction.
+- Verify the status actions and links for all three hosts against the preceding BuildFix cumulative release. Windows/VSTO compilation and attended Office testing remain open.
+
+## 2026-11-30 — Excel startup and Word/Excel conversion build fixes
+
+- Excel now exposes the same modeless shutdown property used by Word and Outlook. All six startup guards read the existing registry state.
+- The per-PDF Windows OCR language selector uses a distinct lambda parameter. The empty-valued menu option still selects the Windows default, and the outer report entry still records the file outcome.
+- Focused source checks cover each affected project link and reproduce both binding failures on the Inbox Board cumulative baseline. A Windows/VSTO build is pending.
+
+## 2026-11-30 — Responsive Outlook Inbox Board scans
+
+- Opening, reloading and changing scan settings use the same cancellable scan. Outlook reads lightweight metadata in pages and yields its UI thread between batches. Providers without a usable table use time-sliced item enumeration. Sort across folders before opening selected messages and read bodies only for displayed cards that need a summary.
+- Keep the previous cards and tracked folder label on cancellation or failure. Cancel outstanding scan and summary work when the board or Outlook closes. Preserve the existing load-choice, pinned-column, flag, conversation and summary rules.
+- QA exercises large synthetic mailboxes, snapshots, fallback and cancellation and rechecks the preceding quiet-startup and OCR packages. An attended Windows/Outlook run remains pending.
+
+## 2026-11-30 — Quiet Office startup and visible activation
+
+- Outlook, Word and Excel validate a candidate configuration off the Office thread. Missing or inaccessible configuration, license denials and required decisions are available from Red Ink status. Explicit setup retains the existing interactive flow. Configured activation confirmations appear after validation in a modeless window, including when model setup still needs attention. Existing silent activation and registry restoration settings remain effective. Custom ribbon images from remote locations load in the background.
+- Scheduled program and configuration updates expose their notices in status and await an explicit review before opening interactive UI. An optional Outlook AutoPilot countdown remains cancellable in a modeless window. Lifetime cancellation closes the host-owned windows and releases pending reviews.
+- QA includes source contracts, state and shutdown fixtures and a replay over the preceding OCR cumulative package. Native Windows/VSTO compilation and attended Office acceptance remain open.
+
+## 2026-11-30 — Auditable PDF conversion runs
+
+- Word and Excel share the same report and OCR path. Full reruns render every selected PDF, reconcile physical page results, and keep reusable outputs, partials, empty results and failures distinct. Every final outcome includes its source path. Reports include the initial inventory and append progress before organizing the final results in the same file.
+- Retain the earlier missing-only mode explicitly. Read legacy incomplete markers and retire them only after committing the corresponding replacement. Group new markers in the extract folder’s technical state directory. Exclude converter control files from input discovery.
+- QA covers page-result and batch accounting fixtures, source integration and archive overlay integrity. A native Windows/VSTO build and an attended OCR run remain open.
+
 ## 2026-11-29 — Background conversion and reuse of existing extracts
 
 - Input checkpoint: RI_291126_ConvertOCR_Cumulative. The converter enabled a topmost OCR window for each PDF, wrote outputs directly to their final names and enumerated previous TXT/MD products as new inputs.
