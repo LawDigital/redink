@@ -100,7 +100,8 @@ Partial Public Class ThisAddIn
                                             Optional MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing,
                                          Optional AllowOcrEngineChoice As System.Boolean = False,
                                          Optional selectedPdfOcrRoute As System.Nullable(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrRoute) = Nothing,
-                                         Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of FileReadResult)
+                                         Optional windowsOcrLanguageTag As System.String = Nothing,
+                                         Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of FileReadResult)
         Dim result As New FileReadResult()
         Dim filePath As String = ""
 
@@ -158,7 +159,7 @@ Partial Public Class ThisAddIn
                     Case ".pdf"
                         Dim pdfResult = Await ReadPdfAsTextEx(filePath, True, DoOCR, AskUser, _context,
                             OcrAdditionalInstruction, ShowOCRProgress, ReturnMarkdown,
-                            OcrBatchPages:=OcrBatchPages, OcrCleanupMode:=OcrCleanupMode,
+                            OcrBatchPages:=OcrBatchPages, CancellationToken:=cancellationToken, OcrCleanupMode:=OcrCleanupMode,
                             MarkdownPreparation:=MarkdownPreparation, AllowOcrEngineChoice:=AllowOcrEngineChoice, selectedRoute:=selectedPdfOcrRoute, windowsOcrLanguageTag:=windowsOcrLanguageTag)
                         result.OcrCleanupRawContent = pdfResult.OcrCleanupRawContent
                         result.OcrCleanupReport = pdfResult.OcrCleanupReport

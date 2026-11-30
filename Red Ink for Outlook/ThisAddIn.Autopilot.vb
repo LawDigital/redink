@@ -2543,7 +2543,8 @@ Partial Public Class ThisAddIn
                             ' inherit the same bounded retry contract without host/model special cases.
                             Using transportRetryScope As System.IDisposable =
                                 Global.SharedLibrary.SharedLibrary.LlmTransportRetryPolicyScope.Push(
-                                    Global.SharedLibrary.SharedLibrary.LlmTransportRetryProfile.Unattended)
+                                    Global.SharedLibrary.SharedLibrary.LlmTransportRetryProfile.Unattended),
+                                  backgroundScope As System.IDisposable = If(_apConfig.IsUnattended, Global.SharedLibrary.SharedLibrary.SharedMethods.BeginHeadlessExecution(), Nothing)
 
                                 Await ProcessIncomingMailAsync(entryId, jobCt)
                                 timingRunReturned = True
@@ -3849,7 +3850,9 @@ Partial Public Class ThisAddIn
                     Dim hasPartialOutput = (resultAttachmentsAbort IsNot Nothing AndAlso resultAttachmentsAbort.Count > 0)
                     If hasPartialOutput Then preparedDeliverablesPresent = True
 
-                    Dim abortChoice = Await SwitchToUi(Function() As Integer
+                    Dim abortChoice As System.Int32 = 2
+                    If Not _apConfig.IsUnattended Then
+                        abortChoice = Await SwitchToUi(Function() As Integer
                                                            Dim msg = "The current job has been aborted."
                                                            If hasPartialOutput Then
                                                                msg &= $" There are {resultAttachmentsAbort.Count} output file(s) generated so far." & vbCrLf & vbCrLf &
@@ -3862,6 +3865,7 @@ Partial Public Class ThisAddIn
                                                                "Discard",
                                                                header:=$"{AN6} AutoPilot — Job Aborted")
                                                        End Function)
+                    End If
 
                     If abortChoice = 1 Then
                         Dim abortMessage As String =

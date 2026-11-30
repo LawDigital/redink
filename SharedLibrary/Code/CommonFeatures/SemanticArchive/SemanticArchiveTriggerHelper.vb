@@ -248,7 +248,8 @@ Namespace SharedLibrary
                     authoritativeUserText As System.String,
                     Optional runScope As SemanticArchiveRunScope = Nothing,
                     Optional cancellationToken As System.Threading.CancellationToken = Nothing,
-                    Optional maximumContextCharacters As System.Int32 = SharedMethods.DEFAULT_SEMANTICARCHIVE_INLINE_CONTEXT_CHARACTERS) As System.Threading.Tasks.Task(Of SemanticArchiveInlineResult)
+                    Optional maximumContextCharacters As System.Int32 = SharedMethods.DEFAULT_SEMANTICARCHIVE_INLINE_CONTEXT_CHARACTERS,
+                    Optional conversation As System.String = Nothing) As System.Threading.Tasks.Task(Of SemanticArchiveInlineResult)
             Dim requests As System.Collections.Generic.List(Of SemanticArchiveRequest) = Parse(authoritativeUserText)
             Dim result As New SemanticArchiveInlineResult() With {
                 .HasTrigger = requests.Count > 0,
@@ -359,7 +360,29 @@ Namespace SharedLibrary
                 Dim service As New SemanticArchiveSearchService(store, selectedScope, context)
                 Dim search As SemanticArchiveSearchResult
                 Try
-                    search = Await service.SearchAsync(query, limit:=4, cancellationToken:=cancellationToken).ConfigureAwait(False)
+                    If Not System.String.IsNullOrWhiteSpace(conversation) Then
+                        operationCalls += 1
+                        Dim prepared = Await SharedMethods.BuildSemanticSearchQueryPreparationAsync(context, "SemanticSearch", query,
+                            conversation, SharedMethods.SemanticSearchDefaultMaximumConversationCharacters, 1, cancellationToken, True).ConfigureAwait(False)
+                        If prepared.UsedLiteralFallback Then result.Diagnostics.Add("query_preparation_failed: Searched with the original question.")
+                        If prepared.UsesPreviousContext Then query = prepared.StandaloneQuestion
+                    End If
+                    If operationCalls >= 64 OrElse inlineTimer.Elapsed >= System.TimeSpan.FromMinutes(3) Then
+                        result.Diagnostics.Add("inline_budget: Archive search deferred after query preparation exhausted the aggregate budget.")
+                        Exit For
+                    End If
+                    search = Await service.SearchAsync(query, limit:=4, cancellationToken:=cancellationToken,
+                        remainingCalls:=System.Math.Max(0, 64 - operationCalls), remainingSeconds:=System.Math.Max(1, 180 - CInt(inlineTimer.Elapsed.TotalSeconds))).ConfigureAwait(False)
+                    Dim remainingCalls = 64 - operationCalls - search.Coverage.ModelCalls
+                    Dim remainingSeconds = 180 - CInt(System.Math.Ceiling(inlineTimer.Elapsed.TotalSeconds))
+                    If search.Hits.Count = 0 AndAlso Not System.String.IsNullOrWhiteSpace(search.ContinuationReference) AndAlso remainingCalls > 0 AndAlso remainingSeconds > 0 Then
+                        result.SearchResults.Add(search)
+                        operationCalls += search.Coverage.ModelCalls
+                        result.Diagnostics.AddRange(search.Coverage.Diagnostics)
+                        result.Diagnostics.Add("continued_empty_page: Inspected the next authorized archive page.")
+                        search = Await service.SearchAsync(search.Query, limit:=4, continuationReference:=search.ContinuationReference,
+                            cancellationToken:=cancellationToken, searchMode:="continue", remainingCalls:=remainingCalls, remainingSeconds:=remainingSeconds).ConfigureAwait(False)
+                    End If
                 Catch ex As System.OperationCanceledException
                     Throw
                 Catch ex As SemanticArchiveLibraryAccessException

@@ -16,8 +16,12 @@
 '    otherwise creates an invisible instance; opens the document read-only and
 '    returns `doc.Content.Text`.
 '  - PDF: Uses UglyToad.PdfPig to iterate pages and extract text with multiple
-'    fallback strategies; optionally runs OCR via an LLM call when heuristics
-'    indicate that the PDF likely contains scanned images / poor text layer.
+'    fallback strategies. Selective OCR accepts a Windows recognizer and language
+'    or the configured model route for pages with unavailable or poor native text.
+'    An explicit mixed route preserves local readings and retries only unresolved pages.
+'  - The shared progress window keeps its measured status text, progress bar
+'    and right-aligned Cancel button in separate rows. Phase estimates use timed
+'    windows of completed work and exclude verified checkpoint reuse.
 '  - Binary/media files (images, audio, video, etc.): Sent as binary objects
 '    directly to the LLM when the configured model supports the file's MIME type.
 '
@@ -30,6 +34,12 @@
 '    `LLM`, `GetSpecialTaskModel`, `RestoreDefaults`, and related configuration
 '    fields (`originalConfigLoaded`, `originalConfig`).
 ' =============================================================================
+
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -1134,7 +1144,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="page">The PDF page to extract text from.</param>
         ''' <returns>Extracted page text (may be empty).</returns>
-        Private Shared Function ExtractPageTextFromPdf(page As UglyToad.PdfPig.Content.Page) As String
+        Public Shared Function ExtractPageTextFromPdf(page As UglyToad.PdfPig.Content.Page) As String
             ' 1) Try PdfPig's content-order extractor (good spacing/reading order on many PDFs)
             Try
                 Dim t As String = UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor.ContentOrderTextExtractor.GetText(page)
@@ -1231,7 +1241,12 @@ Namespace SharedLibrary
             Public Property MergedText As System.String = System.String.Empty
             Public Property PageTexts As New System.Collections.Generic.List(Of System.String)()
             Public Property Warnings As New System.Collections.Generic.List(Of System.String)()
-            Public Property RetainedOcrPageCount As System.Int32
+            Public ReadOnly RetainedOcrPages As New System.Collections.Generic.HashSet(Of System.Int32)()
+            Public ReadOnly Property RetainedOcrPageCount As System.Int32
+                Get
+                    Return RetainedOcrPages.Count
+                End Get
+            End Property
             Public Property ProcessedRanges As New System.Collections.Generic.List(Of Agents.TextExtractionProcessedRange)()
         End Class
 
@@ -1243,7 +1258,7 @@ Namespace SharedLibrary
             result.ExtractionWarnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(ordered)
         End Sub
 
-        Private Shared Function FormatPageRanges(pages As System.Collections.Generic.IEnumerable(Of System.Int32)) As System.String
+        Public Shared Function FormatPageRanges(pages As System.Collections.Generic.IEnumerable(Of System.Int32)) As System.String
             If pages Is Nothing Then Return System.String.Empty
             Dim ordered As System.Collections.Generic.List(Of System.Int32) = pages.Distinct().OrderBy(Function(value As System.Int32) value).ToList()
             If ordered.Count = 0 Then Return System.String.Empty
@@ -1268,11 +1283,21 @@ Namespace SharedLibrary
                 nativePages As System.Collections.Generic.IReadOnlyList(Of System.String),
                 candidates As System.Collections.Generic.IReadOnlyList(Of System.Int32), context As ISharedContext,
                 cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of PdfReadResult)
+            Return Await ReadSelectedPdfPagesWithRouteAsync(path, nativePages, candidates, context, cancellationToken,
+                Nothing, Nothing).ConfigureAwait(False)
+        End Function
+
+        ' An explicit route is used by callers with their own consent, progress, and fallback policy.
+        Public Shared Async Function ReadSelectedPdfPagesWithRouteAsync(path As System.String,
+                nativePages As System.Collections.Generic.IReadOnlyList(Of System.String),
+                candidates As System.Collections.Generic.IReadOnlyList(Of System.Int32), context As ISharedContext,
+                cancellationToken As System.Threading.CancellationToken, route As System.Nullable(Of OcrRoute),
+                languageTag As System.String) As System.Threading.Tasks.Task(Of PdfReadResult)
             Dim output As New PdfReadResult()
-            Dim interactive As System.Boolean = Not IsHeadlessExecution
+            Dim interactive As System.Boolean = Not route.HasValue AndAlso Not IsHeadlessExecution
             Dim selected = Await PerformSelectivePdfOcr(path, nativePages, candidates, context, False,
                 showProgressWindow:=interactive, ocrBatchPages:=1, cancellationToken:=cancellationToken,
-                allowOcrEngineChoice:=interactive).ConfigureAwait(False)
+                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag).ConfigureAwait(False)
             output.PageTexts = selected.PageTexts
             output.OcrUsed = selected.RetainedOcrPageCount > 0
             output.UsedWindowsOcr = selected.UsedWindowsOcr
@@ -1308,6 +1333,9 @@ Namespace SharedLibrary
 #If PDF_LAYOUT_WINRT Then
             If route = OcrRoute.Windows Then
                 Return Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, candidates, askUser OrElse showProgressWindow, additionalInstruction, cancellationToken, windowsOcrLanguageTag).ConfigureAwait(False)
+            ElseIf route = OcrRoute.WindowsThenModel Then
+                Return Await ReadWindowsThenModelAsync(pdfPath, nativePageTexts, candidates, context, additionalInstruction,
+                    askUser OrElse showProgressWindow, ocrBatchPages, cancellationToken, windowsOcrLanguageTag).ConfigureAwait(False)
             End If
 #End If
             If route <> OcrRoute.Model Then Return result
@@ -1421,6 +1449,58 @@ Namespace SharedLibrary
             End Try
         End Function
 
+#If PDF_LAYOUT_WINRT Then
+        Private Shared Async Function ReadWindowsThenModelAsync(pdfPath As System.String, nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
+                candidates As System.Collections.Generic.List(Of System.Int32), context As ISharedContext, additionalInstruction As System.String,
+                showProgressWindow As System.Boolean, ocrBatchPages As System.Int32, cancellationToken As System.Threading.CancellationToken,
+                windowsOcrLanguageTag As System.String) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+            Dim local = Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, candidates, showProgressWindow, additionalInstruction,
+                cancellationToken, windowsOcrLanguageTag, reviewForModel:=True).ConfigureAwait(False)
+            If local.Success Then Return local
+            cancellationToken.ThrowIfCancellationRequested()
+            ' Each accepted Windows reading covers exactly one physical page. Model requests
+            ' are built only from the complement, including failed renders and weak readings.
+            Dim accepted As New System.Collections.Generic.HashSet(Of System.Int32)(local.ProcessedRanges.Select(Function(item) item.StartPage))
+            Dim retryPages = candidates.Where(Function(number) Not accepted.Contains(number)).ToList()
+            Dim baseline As System.Collections.Generic.IReadOnlyList(Of System.String) = nativePageTexts
+            If local.PageTexts.Count = nativePageTexts.Count Then baseline = local.PageTexts
+            Dim retryNote = "windows_ocr_model_retry_pages: " & FormatPageRanges(retryPages)
+            Dim recovered As SelectivePdfOcrResult
+            Try
+                recovered = Await PerformSelectivePdfOcr(pdfPath, baseline, retryPages, context, False, additionalInstruction,
+                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model).ConfigureAwait(False)
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As Global.SharedLibrary.SharedLibrary.SharedMethods.HeadlessInteractionRequiredException
+                Throw
+            Catch ex As System.Exception When Not (TypeOf ex Is System.OutOfMemoryException)
+                local.Warnings.Insert(0, retryNote)
+                Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddExceptionDetails(local.Warnings, "ocr_recovery_failed", ex, "model_fallback")
+                Return local
+            End Try
+            cancellationToken.ThrowIfCancellationRequested()
+            ' The model merger retains its input for every unverified page and replaces
+            ' only the corresponding recovered pages. Keep that physical-page order.
+            If recovered.PageTexts.Count <> nativePageTexts.Count Then
+                local.Warnings.Insert(0, retryNote)
+                local.Warnings.Insert(1, "ocr_recovery_failed: model result did not preserve the PDF page sequence.")
+                local.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(local.Warnings.Concat(recovered.Warnings))
+                Return local
+            End If
+            If Not recovered.Success Then
+                Dim missing = retryPages.Except(recovered.ProcessedRanges.Select(Function(item) item.StartPage))
+                recovered.Warnings.Insert(0, "ocr_recovery_unverified_pages: " & FormatPageRanges(missing))
+            End If
+            recovered.UsedWindowsOcr = True
+            recovered.RetainedOcrPages.UnionWith(local.RetainedOcrPages)
+            recovered.ProcessedRanges.AddRange(local.ProcessedRanges)
+            recovered.ProcessedRanges.Sort(Function(left, right) left.StartPage.CompareTo(right.StartPage))
+            recovered.Warnings.Insert(0, retryNote)
+            recovered.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(recovered.Warnings.Concat(local.Warnings))
+            Return recovered
+        End Function
+#End If
+
         Private Shared Sub PreserveSelectivePdfOcrProgress(result As SelectivePdfOcrResult,
                                                             nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
                                                             chunks As System.Collections.Generic.List(Of SelectivePdfOcrRangeResult))
@@ -1431,7 +1511,8 @@ Namespace SharedLibrary
                                                                                                   Return chunk.IsComplete AndAlso range.StartPage >= chunk.StartPage AndAlso range.EndPage <= chunk.EndPage AndAlso range.EndPage >= range.StartPage
                                                                                               End Function)
                                              End Function)
-            result.RetainedOcrPageCount = chunks.Count
+            result.RetainedOcrPages.Clear()
+            result.RetainedOcrPages.UnionWith(chunks.Select(Function(chunk) chunk.StartPage))
             Dim byStart As System.Collections.Generic.Dictionary(Of System.Int32, SelectivePdfOcrRangeResult) = chunks.ToDictionary(Function(item As SelectivePdfOcrRangeResult) item.StartPage)
             Dim merged As New System.Text.StringBuilder()
             result.PageTexts.Clear()
@@ -1857,7 +1938,7 @@ Namespace SharedLibrary
             End Function
         End Class
 
-        Private NotInheritable Class OcrChunkStatusDialog
+        Public NotInheritable Class OcrChunkStatusDialog
             Implements System.IDisposable
 
             Private ReadOnly _syncRoot As New Object()
@@ -1871,6 +1952,9 @@ Namespace SharedLibrary
             Private _uiThread As System.Threading.Thread = Nothing
             Private ReadOnly _operationName As System.String
             Private ReadOnly _sourceName As System.String
+            Private ReadOnly _allowMinimize As System.Boolean
+            Private _lastProgressSeconds As System.Double
+            Private _phaseEstimate As New PhaseTimeEstimate()
             Private _progressMaximum As System.Int32 = 0
             Private _progressValue As System.Int32 = 0
             Private _statusText As String = "Starting OCR..."
@@ -1882,9 +1966,14 @@ Namespace SharedLibrary
             Private _form As System.Windows.Forms.Form = Nothing
 
             Public Sub New(Optional operationName As System.String = "OCR", Optional sourceName As System.String = "")
+                Me.New(operationName, sourceName, False)
+            End Sub
+
+            Public Sub New(operationName As System.String, sourceName As System.String, allowMinimize As System.Boolean)
                 _cancellationToken = _cancellation.Token
                 _operationName = operationName
                 _sourceName = sourceName
+                _allowMinimize = allowMinimize
                 _statusText = "Starting " & operationName & "..."
                 _phase = _statusText
             End Sub
@@ -1943,10 +2032,70 @@ Namespace SharedLibrary
                 End SyncLock
             End Sub
 
+            Private NotInheritable Class PhaseTimeEstimate
+                Private Const WindowSeconds As System.Double = 60
+                Private Const HistorySeconds As System.Double = 1200
+                Private _windowUnits As System.Int32
+                Private _windowSeconds As System.Double
+                Private ReadOnly _calibrationRates As New System.Collections.Generic.List(Of System.Double)(3)
+                Private _historyWeightSeconds As System.Double
+                Private _measuredRate As System.Double
+                Private _displayRate As System.Double
+
+                Public Sub RecordWork(units As System.Int32, seconds As System.Double)
+                    _windowUnits += units
+                    _windowSeconds += seconds
+                    Dim calibrating = _displayRate = 0
+                    If _windowSeconds < If(calibrating, WindowSeconds / 3, WindowSeconds) Then Return
+
+                    If calibrating Then
+                        ' Three separate observations keep a single startup cost out of the initial forecast.
+                        _calibrationRates.Add(_windowUnits / _windowSeconds)
+                        If _calibrationRates.Count = 3 Then
+                            _calibrationRates.Sort()
+                            _displayRate = _calibrationRates(1)
+                            _measuredRate = _displayRate
+                            _historyWeightSeconds = WindowSeconds
+                        End If
+                    Else
+                        ' Pool work and active time so a 120-page batch counts in full.
+                        ' Bound the old evidence so sustained changes can displace it.
+                        Dim totalSeconds = _historyWeightSeconds + _windowSeconds
+                        _measuredRate = (_measuredRate * _historyWeightSeconds + _windowUnits) / totalSeconds
+                        _historyWeightSeconds = System.Math.Min(HistorySeconds, totalSeconds)
+                        ' Limit each visible correction while retaining the full measured rate.
+                        Dim weight = _windowSeconds / (300.0R + _windowSeconds)
+                        Dim targetRate = _displayRate + weight * (_measuredRate - _displayRate)
+                        Dim factor = 1.0R + System.Math.Min(0.08R, 0.04R * _windowSeconds / WindowSeconds)
+                        _displayRate = System.Math.Max(_displayRate / factor, System.Math.Min(_displayRate * factor, targetRate))
+                    End If
+                    _windowUnits = 0
+                    _windowSeconds = 0
+                End Sub
+
+                Public Function RemainingSeconds(units As System.Int32) As System.Double
+                    If _displayRate <= 0 Then Return 0
+                    Return units / _displayRate
+                End Function
+            End Class
+
             Public Sub SetProgress(value As System.Int32, maximum As System.Int32)
+                SetProgress(value, maximum, False)
+            End Sub
+
+            Public Sub SetProgress(value As System.Int32, maximum As System.Int32, reused As System.Boolean)
                 SyncLock _syncRoot
+                    Dim nowSeconds = _totalClock.Elapsed.TotalSeconds
+                    Dim completed = System.Math.Max(0, System.Math.Min(value, maximum))
+                    If maximum <> _progressMaximum OrElse completed < _progressValue OrElse completed = 0 Then
+                        _phaseEstimate = New PhaseTimeEstimate()
+                        _lastProgressSeconds = nowSeconds
+                    ElseIf completed > _progressValue Then
+                        If Not reused Then _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                        _lastProgressSeconds = nowSeconds
+                    End If
                     _progressMaximum = System.Math.Max(0, maximum)
-                    _progressValue = System.Math.Max(0, System.Math.Min(value, _progressMaximum))
+                    _progressValue = completed
                 End SyncLock
             End Sub
 
@@ -1977,11 +2126,30 @@ Namespace SharedLibrary
                     elapsed.Seconds.ToString("00", System.Globalization.CultureInfo.InvariantCulture)
             End Function
 
+            Private Shared Function FormatRemaining(seconds As System.Double) As System.String
+                If seconds < 60 Then Return "less than 1 min"
+                Dim stepMinutes As System.Int32 = If(seconds >= 3600, 5, 1)
+                Dim minutes As System.Int64 = CLng(System.Math.Round(seconds / (60 * stepMinutes), System.MidpointRounding.AwayFromZero)) * stepMinutes
+                Dim hours As System.Int64 = minutes \ 60
+                If hours = 0 Then Return "about " & minutes.ToString(System.Globalization.CultureInfo.InvariantCulture) & " min"
+                Dim text = "about " & hours.ToString(System.Globalization.CultureInfo.InvariantCulture) & " h"
+                If minutes Mod 60 > 0 Then text &= " " & (minutes Mod 60).ToString(System.Globalization.CultureInfo.InvariantCulture) & " min"
+                Return text
+            End Function
+
             Private Function GetDisplayText() As System.String
                 SyncLock _syncRoot
                     Dim sourceHeading As System.String = If(System.String.IsNullOrWhiteSpace(_sourceName), System.String.Empty, _sourceName & System.Environment.NewLine & System.Environment.NewLine)
                     Dim text As System.String = sourceHeading & _statusText & System.Environment.NewLine & System.Environment.NewLine & _phase &
                         System.Environment.NewLine & "Total elapsed: " & FormatElapsed(_totalClock.Elapsed)
+                    If Not _cancelled AndAlso _progressMaximum > _progressValue Then
+                        Dim remaining = _phaseEstimate.RemainingSeconds(_progressMaximum - _progressValue)
+                        If remaining > 0 Then
+                            text &= System.Environment.NewLine & "Estimated time left in this phase: " & FormatRemaining(System.Math.Min(remaining, 3153600000.0R))
+                        Else
+                            text &= System.Environment.NewLine & "Estimating time left in this phase..."
+                        End If
+                    End If
                     If _requestClock.IsRunning Then
                         text &= System.Environment.NewLine & "Waiting this request: " & FormatElapsed(_requestClock.Elapsed) &
                             System.Environment.NewLine & "Progress updates after the response has been validated."
@@ -2057,9 +2225,9 @@ Namespace SharedLibrary
                         .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog,
                         .StartPosition = System.Windows.Forms.FormStartPosition.Manual,
                         .MaximizeBox = False,
-                        .MinimizeBox = False,
-                        .ShowInTaskbar = False,
-                        .TopMost = True,
+                        .MinimizeBox = _allowMinimize,
+                        .ShowInTaskbar = _allowMinimize,
+                        .TopMost = Not _allowMinimize,
                         .KeyPreview = True,
                         .AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font,
                         .AutoSize = False
@@ -2070,30 +2238,25 @@ Namespace SharedLibrary
                     localForm.Font = standardFont
 
                     Dim wa As System.Drawing.Rectangle = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea
-                    Dim paddingAll As Integer = 20
-                    Dim gapAboveButtons As Integer = 10
-                    Dim spacerExtra As Integer = 20
-                    Dim minContentWidth As Integer = 320
-                    Dim maxWindowWidth As Integer = System.Math.Min(wa.Width, System.Math.Max(420, CInt(System.Math.Floor(wa.Width * 0.4))))
-                    Dim maxWindowHeight As Integer = CInt(System.Math.Floor(wa.Height * 0.6))
+                    Dim lineHeight As System.Int32 = standardFont.Height
+                    Dim paddingAll As System.Int32 = System.Math.Max(16, lineHeight)
+                    Dim gapAboveBar As System.Int32 = System.Math.Max(10, CInt(lineHeight * 0.75R))
+                    Dim gapAboveButtons As System.Int32 = System.Math.Max(10, CInt(lineHeight * 0.75R))
+                    Dim barHeight As System.Int32 = System.Math.Max(14, lineHeight)
+                    Dim titleWidth = System.Windows.Forms.TextRenderer.MeasureText(localForm.Text, System.Drawing.SystemFonts.CaptionFont).Width +
+                        2 * System.Windows.Forms.SystemInformation.CaptionButtonSize.Width
+                    Dim minContentWidth As System.Int32 = System.Math.Max(32 * lineHeight, titleWidth)
+                    Dim maxWindowWidth As System.Int32 = System.Math.Min(wa.Width, System.Math.Max(minContentWidth + 2 * paddingAll, CInt(wa.Width * 0.4R)))
+                    Dim maxWindowHeight As System.Int32 = CInt(System.Math.Floor(wa.Height * 0.6R))
 
                     Dim cancelButton As New System.Windows.Forms.Button() With {
-                        .Text = "Cancel",
-                        .AutoSize = True,
-                        .Font = standardFont,
+                        .Text = "Cancel", .Font = standardFont, .AutoSize = True,
+                        .MinimumSize = New System.Drawing.Size(5 * lineHeight, CInt(1.8R * lineHeight)),
+                        .Anchor = System.Windows.Forms.AnchorStyles.Right,
                         .Margin = New System.Windows.Forms.Padding(0)
                     }
-
-                    Dim bottomFlow As New System.Windows.Forms.FlowLayoutPanel() With {
-                        .FlowDirection = System.Windows.Forms.FlowDirection.LeftToRight,
-                        .AutoSize = True,
-                        .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
-                    bottomFlow.Controls.Add(cancelButton)
-                    bottomFlow.PerformLayout()
-
-                    Dim reservedBottomHeight As Integer = bottomFlow.PreferredSize.Height + gapAboveButtons
+                    Dim buttonHeight As System.Int32 = System.Math.Max(cancelButton.MinimumSize.Height, cancelButton.PreferredSize.Height)
+                    Dim footerHeight As System.Int32 = gapAboveBar + barHeight + gapAboveButtons + buttonHeight
 
                     Dim statusLabel As New System.Windows.Forms.Label() With {
                         .Text = GetDisplayText(),
@@ -2108,12 +2271,12 @@ Namespace SharedLibrary
                             Return statusLabel.GetPreferredSize(New System.Drawing.Size(System.Math.Max(1, w), 0))
                         End Function
 
-                    Dim maxContentWidth As Integer = System.Math.Max(minContentWidth, maxWindowWidth - 2 * paddingAll)
+                    Dim maxContentWidth As Integer = System.Math.Max(1, maxWindowWidth - 2 * paddingAll)
                     Dim pref As System.Drawing.Size = getLabelPreferred(maxContentWidth)
-                    Dim contentWidth As Integer = System.Math.Max(minContentWidth, System.Math.Min(maxContentWidth, pref.Width))
+                    Dim contentWidth As Integer = System.Math.Min(maxContentWidth, System.Math.Max(minContentWidth, pref.Width))
                     pref = getLabelPreferred(contentWidth)
 
-                    Dim maxBodyHeightNoScroll As Integer = System.Math.Max(100, maxWindowHeight - reservedBottomHeight - spacerExtra - 2 * paddingAll)
+                    Dim maxBodyHeightNoScroll As Integer = System.Math.Max(lineHeight, maxWindowHeight - footerHeight - 2 * paddingAll)
 
                     While (pref.Height > maxBodyHeightNoScroll) AndAlso ((contentWidth + 2 * paddingAll) < maxWindowWidth)
                         Dim stepW As Integer = System.Math.Max(20, (maxWindowWidth - 2 * paddingAll - contentWidth) \ 3)
@@ -2121,7 +2284,7 @@ Namespace SharedLibrary
                         pref = getLabelPreferred(contentWidth)
                     End While
 
-                    Dim bodyPanelHeight As Integer = System.Math.Max(90, System.Math.Min(pref.Height, maxBodyHeightNoScroll))
+                    Dim bodyPanelHeight As Integer = System.Math.Min(maxBodyHeightNoScroll, System.Math.Max(7 * lineHeight, pref.Height))
 
                     Dim bodyPanel As New System.Windows.Forms.Panel() With {
                         .AutoSize = False,
@@ -2139,46 +2302,34 @@ Namespace SharedLibrary
                     Dim table As New System.Windows.Forms.TableLayoutPanel() With {
                         .Dock = System.Windows.Forms.DockStyle.Fill,
                         .ColumnCount = 1,
-                        .RowCount = 3,
+                        .RowCount = 5,
                         .Padding = New System.Windows.Forms.Padding(paddingAll),
                         .AutoSize = False,
                         .Margin = New System.Windows.Forms.Padding(0)
                     }
                     table.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, bodyPanelHeight))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, spacerExtra))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
-
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, gapAboveBar))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, barHeight))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, gapAboveButtons))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, buttonHeight))
                     table.Controls.Add(bodyPanel, 0, 0)
 
-                    Dim spacer As New System.Windows.Forms.Panel() With {
-                        .Height = spacerExtra,
-                        .Dock = System.Windows.Forms.DockStyle.Fill,
-                        .Width = 1,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
                     Dim preparationProgress As New System.Windows.Forms.ProgressBar() With {
                         .Dock = System.Windows.Forms.DockStyle.Fill,
                         .Visible = System.String.Equals(_operationName, "Markdown", System.StringComparison.Ordinal),
                         .Style = System.Windows.Forms.ProgressBarStyle.Marquee,
+                        .Margin = New System.Windows.Forms.Padding(0),
                         .MarqueeAnimationSpeed = 30
                     }
-                    spacer.Controls.Add(preparationProgress)
-                    table.Controls.Add(spacer, 0, 1)
-
-                    Dim bottomHost As New System.Windows.Forms.Panel() With {
-                        .AutoSize = True,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
-                    bottomHost.Padding = New System.Windows.Forms.Padding(0, gapAboveButtons, 0, 0)
-                    bottomHost.Controls.Add(bottomFlow)
-                    table.Controls.Add(bottomHost, 0, 2)
+                    table.Controls.Add(preparationProgress, 0, 2)
+                    table.Controls.Add(cancelButton, 0, 4)
 
                     localForm.Controls.Clear()
                     localForm.Controls.Add(table)
 
                     Dim clientW As Integer = contentWidth + 2 * paddingAll
-                    Dim clientH As Integer = bodyPanelHeight + spacerExtra + reservedBottomHeight + 2 * paddingAll
+                    Dim clientH As Integer = bodyPanelHeight + footerHeight + 2 * paddingAll
                     clientW = System.Math.Min(clientW, maxWindowWidth)
                     clientH = System.Math.Min(clientH, maxWindowHeight)
                     localForm.ClientSize = New System.Drawing.Size(clientW, clientH)
@@ -2212,7 +2363,7 @@ Namespace SharedLibrary
 
                     AddHandler localForm.Shown,
                         Sub(sender As Object, e As System.EventArgs)
-                            SharedMethods.ForceDialogToForeground(localForm)
+                            If Not _allowMinimize Then SharedMethods.ForceDialogToForeground(localForm)
                             _ready.TrySetResult(True)
                         End Sub
 
@@ -2233,6 +2384,8 @@ Namespace SharedLibrary
                                 progressMaximum = _progressMaximum
                                 progressValue = _progressValue
                             End SyncLock
+                            If _allowMinimize AndAlso Not closeRequested AndAlso localForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then Return
+                            If progressMaximum > 0 Then preparationProgress.Visible = True
                             If preparationProgress.Visible Then
                                 If progressMaximum > 0 Then
                                     preparationProgress.Style = System.Windows.Forms.ProgressBarStyle.Blocks
@@ -2250,9 +2403,13 @@ Namespace SharedLibrary
                             If statusLabel.Text <> latestText Then
                                 statusLabel.Text = latestText
                                 Dim availableWidth As System.Int32 = System.Math.Max(1, bodyPanel.ClientSize.Width - System.Windows.Forms.SystemInformation.VerticalScrollBarWidth)
-                                Dim updatedHeight As System.Int32 = System.Math.Max(90, System.Math.Min(getLabelPreferred(availableWidth).Height, maxBodyHeightNoScroll))
-                                table.RowStyles(0).Height = updatedHeight
-                                localForm.ClientSize = New System.Drawing.Size(clientW, updatedHeight + spacerExtra + reservedBottomHeight + 2 * paddingAll)
+                                Dim updatedHeight As System.Int32 = System.Math.Min(maxBodyHeightNoScroll, System.Math.Max(7 * lineHeight, getLabelPreferred(availableWidth).Height + lineHeight))
+                                Dim newClientHeight As System.Int32 = updatedHeight + footerHeight + 2 * paddingAll
+                                If localForm.ClientSize.Height <> newClientHeight Then
+                                    localForm.ClientSize = New System.Drawing.Size(clientW, newClientHeight)
+                                    Dim available = System.Windows.Forms.Screen.FromControl(localForm).WorkingArea
+                                    If localForm.Bottom > available.Bottom Then localForm.Top = System.Math.Max(available.Top, available.Bottom - localForm.Height)
+                                End If
                                 table.PerformLayout()
                             End If
 
@@ -2272,6 +2429,11 @@ Namespace SharedLibrary
                     refreshTimer.Start()
                     localForm.Opacity = 1
 
+                    If _allowMinimize Then
+                        ' An independent modeless window can stay minimized across the entire batch.
+                        System.Windows.Forms.Application.Run(localForm)
+                        Return
+                    End If
                     Dim owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
                     Dim ownerScope As System.IDisposable = Nothing
 
@@ -2460,7 +2622,7 @@ Namespace SharedLibrary
             End Try
         End Function
 
-        Private Shared Function IsLlmPdfOcrAvailable(context As ISharedContext) As System.Boolean
+        Public Shared Function IsLlmPdfOcrAvailable(context As ISharedContext) As System.Boolean
             If context Is Nothing Then Return False
 
             If Not String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) Then

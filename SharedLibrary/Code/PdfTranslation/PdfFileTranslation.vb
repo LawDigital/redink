@@ -1948,6 +1948,9 @@ Namespace Agents
                                         Dim ocrLayouts = Await Global.SharedLibrary.SharedLibrary.SharedMethods.ReadRenderedTranslationPagesAsync(
                                             source, original.NumberOfPages, New System.Collections.Generic.List(Of System.Int32) From {number}, token, trace)
                                         cancel()
+                                        If ocrLayouts(number).Any(Function(line) line.ReadingRotation <> 0) Then
+                                            Throw New System.IO.InvalidDataException($"Page {number}: Windows OCR read rotated content. Rotate the source page into reading orientation before running in-place PDF translation so replacement text uses verified page coordinates.")
+                                        End If
                                         Using bitmap = OpenScanRaster(number, ocrLayouts(number), trace)
                                             ReconcileScanNumbers(page, bitmap, ocrLayouts(number), cancel, trace)
                                             Await JoinScanFragmentsAsync(ocrLayouts(number), bitmap, token, cancel, trace)

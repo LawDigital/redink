@@ -1,5 +1,85 @@
 # Tasks
 
+## 2026-11-29 — Background conversion and reuse of existing extracts
+
+- Input checkpoint: RI_291126_ConvertOCR_Cumulative. The converter enabled a topmost OCR window for each PDF, wrote outputs directly to their final names and enumerated previous TXT/MD products as new inputs.
+- Word and Excel use a single modeless, minimizable conversion window by default. Its linked cancellation token reaches PDF rendering, the native probe and OCR. The separate per-file OCR and Markdown windows remain available through the conversion options. Existing callers of the progress dialog keep the original constructor and presentation.
+- Missing-only conversion checks the chosen sibling or mirrored output paths before rendering, native probing or OCR. It accepts current nonempty TXT or MD for PDF/DOCX. Freshness uses the source modification time. New partial extracts have an incomplete marker and are retried. Legacy outputs have no completion metadata. Individual outputs are staged, committed under a per-source publication lock and rechecked for another writer's completed extract. Reused and new outputs both participate in combine/index in original order.
+- Updated CONTRIBUTING with direct ZIP-link delivery and updated the source overview. Word, Excel and Outlook retain release date 29.11.2026.
+- QA: filesystem fixtures, control-flow and window ownership checks, previous OCR/ETA/splitter suites and byte-for-byte overlay replay. The prior broad source-parity check was narrowed to exclude the revised progress window. Native VSTO compilation and Windows minimize/restore remain open.
+
+## 2026-11-29 — Per-conversion PDF OCR in Word and Excel
+
+- Input checkpoint: RI_291126_PdfSplit_Cumulative. The standard file/folder converter previously chose one engine per PDF using the saved preference. Its flatten/language dialog offered no way to select a run-wide policy or retry weak Windows readings.
+- The linked file-conversion adapter now offers configured behaviour plus four explicit choices when the engines are available. The size rule uses the total physical pages of each PDF, with a configurable switch to Windows at 10 pages by default. The adapter explains flattening and the per-file switch to TXT when Windows OCR participates, including mixed-engine recovery. Markdown remains available for native/model-only extraction. Explicit engine choices belong to the conversion and leave saved preferences intact.
+- SharedMethods.WindowsOcr and SharedMethods.FileImporter reuse the rotation-aware local reader, classify weak local output only in hybrid mode and pass only unverified physical pages to the model. Verified Windows pages and usable partial text survive fallback errors. Page coverage and unresolved physical page numbers are retained separately from available text.
+- Removed the requested comment block from the Constants header. Verified runtime LicenseText, distribution licenses and all three host headers and display versions. CONTRIBUTING records the three-host date rule and the location of Constants dependency notices. Updated Source Code Overview.
+- QA: source-derived coordinator executed on 10,000 simulated mixed-document cases and a physical PDF page-subset fixture. Verified outcome/format matrix, 30 PDF threshold cases, 14 classifier cases, both host paths, cancellation and fault recovery. Rechecked the prior ETA and splitter workflow. The QA notes distinguish simulations from native execution. Next acceptance: Visual Studio 2022 build and attended Windows OCR/LLM conversion in Word and Excel.
+
+## 2026-11-29 — Stable PDF split estimates and option guidance
+
+- Input checkpoint: RI_291126_Updater_Cumulative. The shared progress dialog gave each completion 25% weight, so a single block preparation could dominate the remaining time for thousands of exhibits.
+- SharedMethods.FileImporter now calibrates on three timed windows, pools fresh work over a bounded time history and limits changes to the displayed rate. Show approximate minutes, retaining elapsed time in seconds. Cached work advances the progress count without training the forecast. Starting a new phase clears its timing history.
+- The Word and Excel splitter entry point, large-file chooser, indexed rules, resume and review dialogs explain the applicable options. Field hints cover the data sent to the model, file naming, stamp regions, preview and checkpoint reuse. The Source Code Overview records both changes.
+- QA: source-derived timing simulations cover 38,290 pages, 15,000 exhibits, expensive startup and isolated or recurring slow work, lasting speed changes, mixed cached/fresh work and phase resets. In the recurring block scenario the estimated seconds per exhibit ranged from 0.745 to 0.751 during the measured middle section (previously 0.500 to 8.500). Independent source and project checks cover both hosts, form defaults, operational parity and 600 randomized split plans. A pre-existing whole-entry comparison includes prompt literals; the QA comparison accounts for the intentional copy change and checks the remaining body exactly.
+- Next acceptance: build both VSTO add-ins in Visual Studio, inspect the dialogs at Windows display scaling and observe an actual split. Native compilation and Office UI checks remain open.
+
+## 2026-11-29 — Local update routing
+
+- Skip scheduled program checks without MSI, ClickOnce or a configured update root. Keep the independent INI refresh. Resolve versioned Office display labels to the same manifest path for manual and automatic checks.
+
+## 2026-11-29 — Excel PdfPig compiler references
+
+- Excel had runtime redirects but lacked the System.Memory compiler reference required by PdfPig. Match Word and SharedLibrary package versions and copy-local dependencies. Checked restore declarations, assembly identities, redirects, and shared splitter project wiring. Native VSTO build remains unverified.
+
+## 2026-11-29 — Excel exhibit splitting and saved proposal recovery
+
+- Word and Excel compile the same standard and large splitter. Both deployments use the existing Word worker assets. Reopen an inventory proposal from either host after verifying its source hash and complete physical-page sequence. Copy small adjacent exhibits from bounded page blocks, keep per-file checks and restart receipts, and wake workers on exit. QA records the synthetic export benchmark and native Office test limits.
+
+## 2026-11-29 — AutoPilot unattended interaction boundary
+
+- Apply the shared headless scope to unattended mail jobs and unattended LLM requests, including inherited and standalone calls. Propagate silent token/network failures to the caller. Unattended operator aborts use the existing discard path. Keep explicit attended approval and interactive startup dialogs. Source-level QA only; Outlook/VSTO validation remains open.
+
+## 2026-11-29 — Recover approved exhibit exports and retry Windows OCR orientation
+
+- Baseline RI_Gen2_261129_0816. Retain indexed inventory identity, physical page ordering, qpdf checks, unique publication and existing dialog ownership. Save the reviewed boundaries before exporting. Keep verified content digests across interruption. Reopen the same PDF in Large file mode to resume. Earlier versions retain inventory batches but do not record export receipts.
+- Read upright native and OCR stamps first. Try rotations for weak content and missing regional matches. Preserve geometric safeguards on in-place PDF replacement. Update estimated time by phase and allow room for status changes.
+- See the separate QA package for generated PDF, restart-protocol, orientation-fixture and coordinate tests, source checks and limitations. Windows OCR, Office/VSTO and high-DPI UI require native validation.
+
+## 2026-11-28 — Recover missed indexed text
+
+- Search the original content in the flat index for requested phrases and identifiers. Rank source segments by current and alternative terms without reserving slots for prior hits. Reassess authorized archive metadata on an empty selection within the model-call limit. Inline archive requests can advance an empty page with remaining time and calls. See the QA archive for the tested limits and coverage.
+
+## 2026-11-28 — Discuss Inky attached index follow-up retrieval
+
+- Apply question-led retrieval across attached-index hosts, HelpMeInky, AutoPilot and agent tools. Inline archive requests resolve chat references after validating source scope. An agent can start a different query without consuming a pending search.
+- Preserve the last successful standalone query, intents and segment IDs independently for each attached index. Clear continuity with the discussion and retain it across technical failures. Independent questions search from their own wording and terms without priority for earlier segment IDs. Supplemental scan failures retain validated current matches with an incomplete-coverage notice. Report unreadable indexes and search errors separately from successful empty searches.
+
+## 2026-11-28 — Reuse saved exhibit rules in AI revisions
+
+- Added an explicit revision option to the assisted splitter. Only that choice supplies the accepted profile to the rule builder. Direct reuse and fresh descriptions keep their existing behavior. Proposals still require review before replacing the accepted settings.
+
+## 2026-11-28 — Assisted exhibit rules and shared progress dialog
+
+- Baseline: the indexed cumulative delivery. The indexed setup initially exposed technical expressions to everyone. The shared progress form placed its bar inside the spacer and its button in a left-aligned flow panel.
+- Word now offers a plain-language rule builder, worked examples, a real-page preview, saved or built-in rules, and a detailed editor. Drafts remain separate until confirmation. The page model and model OCR retain their own options. Separator and heading rules can also run without printed stamps.
+- The shared dialog measures its footer from the current font, reserves space on both sides of the progress bar and right-aligns Cancel. Longer messages scroll above the footer. The dialog keeps its existing owner, cancellation and lifetime handling.
+- Updated Source Code Overview.txt. This change introduces no package or license change. QA covers scripted design, retry, edit, cancellation and cache reuse, earlier content and bookmark workflows, a 40,000-page PDF and a separate 2,215,852,841-byte PDF. The isolated splitter and shared dialog compiled against .NET Framework 4.8 references. Native Word/VSTO visual checks, Windows OCR and live provider evaluation remain open. The QA archive includes the diff, checks and Windows dialog probe.
+
+## 2026-11-28 — Indexed case-file inventory and exhibit planning
+
+- Added a selectable two-pass workflow with bounded PDF slices, per-source checkpoints, configurable stamp and divider rules, document-kind refinement, an OCR region preview and a page-level proposed plan. Preserved standard, bookmark and existing content modes. See the delivery QA archive for the executed fixtures and platform limits.
+
+## 2026-11-28 - Numbered separator sheets and dependency notices
+
+- Added editable numbered divider prefixes to large-file content analysis. Verified HD labels, multi-number captions, body citations and starts across a batch boundary. Updated host and shared license notices and the displayed LicenseText.
+
+## 2026-11-28 — Bundle the Word large-PDF engine
+
+- Replaced the optional qpdf directory and machine-wide lookup with required Word build and ClickOnce files for x64 and x86. Both workers include their codecs and C++ runtime.
+- Added the standard file headers to both large-PDF VB files, reconciled the source inventory and recorded the ongoing header and overview requirements in CONTRIBUTING.md.
+- Keep the standard split, the large-file review and export, all earlier source changes and the full .inky tree. The accompanying QA archive records the executed checks and the Windows host checks that remain open.
+
 ## 2026-11-08 — Report saving, named review changes and single filename extensions (checkpoint TR-EXPORT-6)
 
 - Input checkpoint: delivered TR-EXPORT-5 cumulative source (SHA-256 adb034d1866d0d6fba1aaf269f5e3b04bdc03fe43252bf53ccfe6fa5307cfc00); qa7/baseline.zip matches that released 724-file basis. Reconcile Tasks.md and CONTRIBUTING.md and preserve all preceding fixes and all 150 .inky files. No report/workbook redesign is authorized.

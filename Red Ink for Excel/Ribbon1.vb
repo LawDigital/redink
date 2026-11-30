@@ -552,6 +552,11 @@ Public Class Ribbon1
         Globals.ThisAddIn.ShowChatForm()
     End Sub
 
+    Private Sub RI_SplitPdf_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_SplitPdf.Click
+        SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "SplitPdfByExhibits_Excel invoked")
+        Globals.ThisAddIn.SplitPdfByExhibits()
+    End Sub
+
     Private Sub RI_CSVAnalyze_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_CSVAnalyze.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "CSVAnalyze_Excel invoked")
         Globals.ThisAddIn.AnalyzeCsvWithLLM()

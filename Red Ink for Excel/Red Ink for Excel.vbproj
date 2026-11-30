@@ -70,6 +70,27 @@
     <Reference Include="PdfiumViewer, Version=2.13.0.0, Culture=neutral, PublicKeyToken=91e4789cfb0609e0, processorArchitecture=MSIL">
       <HintPath>..\packages\PdfiumViewer.2.13.0.0\lib\net20\PdfiumViewer.dll</HintPath>
     </Reference>
+    <Reference Include="UglyToad.PdfPig, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.Core, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Core.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.DocumentLayoutAnalysis, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.DocumentLayoutAnalysis.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.Fonts, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Fonts.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.Package, Version=0.1.16.0, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Package.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.Tokenization, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Tokenization.dll</HintPath>
+    </Reference>
+    <Reference Include="UglyToad.PdfPig.Tokens, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
+      <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Tokens.dll</HintPath>
+    </Reference>
     <Reference Include="PdfSharp, Version=6.2.4.0, Culture=neutral, PublicKeyToken=f94615aa0424f9eb, processorArchitecture=MSIL">
       <HintPath>..\packages\PDFsharp.6.2.4\lib\netstandard2.0\PdfSharp.dll</HintPath>
     </Reference>
@@ -206,6 +227,18 @@
       <Private>True</Private>
     </Reference>
     <Reference Include="System.Net.Http.Formatting, Version=5.2.7.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35, processorArchitecture=MSIL" />
+    <Reference Include="System.Buffers, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Buffers.4.6.1\lib\net462\System.Buffers.dll</HintPath>
+      <Private>True</Private>
+    </Reference>
+    <Reference Include="System.Memory, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Memory.4.6.3\lib\net462\System.Memory.dll</HintPath>
+      <Private>True</Private>
+    </Reference>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=6.0.3.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Runtime.CompilerServices.Unsafe.6.1.2\lib\net462\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
+      <Private>True</Private>
+    </Reference>
     <Reference Include="System.Numerics.Vectors, Version=4.1.6.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Numerics.Vectors.4.6.1\lib\net462\System.Numerics.Vectors.dll</HintPath>
       <SpecificVersion>True</SpecificVersion>
@@ -351,6 +384,18 @@
       <SubType>Component</SubType>
     </Compile>
     <Compile Include="ThisAddIn.Commands.vb" />
+    <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.PdfSplit.vb">
+      <Link>ThisAddIn.PdfSplit.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\ThisAddIn.WordHelpers.LargePdf.vb">
+      <Link>ThisAddIn.WordHelpers.LargePdf.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\ThisAddIn.WordHelpers.IndexedPdf.vb">
+      <Link>ThisAddIn.WordHelpers.IndexedPdf.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\LargePdfQpdf.vb">
+      <Link>LargePdfQpdf.vb</Link>
+    </Compile>
     <Compile Include="ThisAddIn.CSVAnalyzer.vb" />
     <Compile Include="ThisAddIn.DirectoryAnalyzer.vb" />
     <Compile Include="ThisAddIn.ExcelHelpers.vb" />
@@ -413,6 +458,42 @@
     </Compile>
   </ItemGroup>
   <ItemGroup>
+    <Content Include="..\Red Ink for Word\Resources\PdfTools\x64\qpdf.exe">
+      <Link>Resources\PdfTools\x64\qpdf.exe</Link>
+      <TargetPath>Resources\PdfTools\x64\qpdf.exe</TargetPath>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\x64\qpdf.exe">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\x64\qpdf.exe</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
+    <Content Include="..\Red Ink for Word\Resources\PdfTools\x86\qpdf.exe">
+      <Link>Resources\PdfTools\x86\qpdf.exe</Link>
+      <TargetPath>Resources\PdfTools\x86\qpdf.exe</TargetPath>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\x86\qpdf.exe">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\x86\qpdf.exe</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
+    <Content Include="..\Red Ink for Word\Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
+      <Link>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</Link>
+      <TargetPath>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</TargetPath>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
     <Content Include="License.txt">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
