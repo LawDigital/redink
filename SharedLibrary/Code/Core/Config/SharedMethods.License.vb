@@ -82,6 +82,10 @@ Namespace SharedLibrary
                            "Please contact your administrator to update the license configuration.",
                            "Would you like to update your license information now?"))
 
+                    If CaptureOfficeStartupNotice($"Your license is in its grace period until {gracePeriodEnd:d}.") Then
+                        RecordGracePeriodWarningShown()
+                        Return
+                    End If
                     If LicenseFromConfig Then
                         ShowCustomMessageBox(msg, $"{AN} License Grace Period")
                     Else
@@ -150,6 +154,10 @@ Namespace SharedLibrary
                                "Your license is configured centrally. Contact your administrator to renew.",
                                $"Please update your license at {AN4} or contact your administrator. Updating the license information is possible via 'Settings', then 'About {AN}'." & vbCrLf & vbCrLf & "Would you like to update your license information now?"))
 
+                        If CaptureOfficeStartupNotice($"Your license expires on {expiryDate:d}.") Then
+                            RecordLicenseWarningShown()
+                            Return
+                        End If
                         If LicenseFromConfig Then
                             ShowCustomMessageBox(msg, $"{AN} License Warning")
                         Else

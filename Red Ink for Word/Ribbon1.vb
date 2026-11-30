@@ -21,6 +21,14 @@ Imports SharedLibrary.SharedLibrary
 
 Public Class Ribbon1
 
+    Private startupRibbonBinding As OfficeStartupRibbon
+
+    Private Async Function RefreshAfterStartup() As System.Threading.Tasks.Task
+        Await InitializeAppAsync()
+        ApplyThemeAwareMenuIcon()
+        ApplyRibbonVisibilityConfiguration()
+    End Function
+
     Private Enum OfficeTheme
         Unknown
         Light
@@ -28,17 +36,18 @@ Public Class Ribbon1
     End Enum
 
     Private Sub ApplyThemeAwareMenuIcon()
+        If startupRibbonBinding Is Nothing OrElse Not ThisAddIn.StartupCommandsAvailable Then Return
         Try
             Dim theme = DetectOfficeTheme()
             Select Case theme
                 Case OfficeTheme.Light
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
                 Case Else
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             End Select
             Menu1.ShowImage = True
         Catch
-            Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+            startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             Menu1.ShowImage = True
         End Try
     End Sub
@@ -574,6 +583,7 @@ Public Class Ribbon1
     End Sub
 
     Public Sub ApplyRibbonVisibilityConfiguration()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         SetRibbonControlVisibleByAvailability(RI_SemanticArchives, SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.IsConfigured(ThisAddIn._context))
         ApplySimpleModeToRibbonControls(
             ThisAddIn.INI_SimpleMenuHide,
@@ -693,6 +703,10 @@ Public Class Ribbon1
     End Sub
 
     Private Sub ExecuteLoggedCommand(logMessage As String, command As System.Action)
+        If Not ThisAddIn.StartupCommandsAvailable Then
+            Globals.ThisAddIn.ShowOfficeStartupStatus()
+            Return
+        End If
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, logMessage)
         command.Invoke()
     End Sub

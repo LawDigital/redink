@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 29.11.2026
+' 30.11.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -77,7 +77,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.291126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.301126" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
@@ -192,6 +192,12 @@ Partial Public Class ThisAddIn
         _hostModelessWindows.Show(form)
     End Sub
 
+    Friend ReadOnly Property IsHostModelessClosing As System.Boolean
+        Get
+            Return _hostModelessWindows IsNot Nothing AndAlso _hostModelessWindows.IsClosing
+        End Get
+    End Property
+
     Private Sub CloseHostModelessWindows()
         Try
             Global.SharedLibrary.SharedLibrary.LogWindow.Shutdown()
@@ -210,7 +216,21 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Try
+            InitializeOfficeHost()
+        Catch ex As System.Exception
+            System.Threading.Volatile.Write(startupAvailable, False)
+            startupServicesEntered = True
+            startupReason = "Red Ink could not initialize its Office integration. " & ex.Message & " Restart Office after correcting the problem."
+            UpdateStartupStatus()
+        End Try
+    End Sub
+
+    Private Sub InitializeOfficeHost()
+        System.Threading.Volatile.Write(startupAvailable, False)
         _hostModelessWindows = New Global.SharedLibrary.SharedLibrary.HostModelessFormRegistry()
+        _context.INIloaded = False
+        _context.GPTSetupError = True
 
 
         ' Crash diagnostics: enabled only when the user's My.Settings.CrashLog is True.
@@ -284,6 +304,10 @@ Partial Public Class ThisAddIn
             ' URL import will report "sandbox_uninitialized" if this failed.
         End Try
 
+        StartOfficeConfiguration("Excel", AddressOf CompleteOfficeStartup)
+    End Sub
+
+    Private Sub CompleteOfficeStartup()
         Dim startupTimings As New System.Collections.Generic.List(Of String)()
         Dim totalStartupStopwatch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Try
@@ -301,9 +325,12 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private Const startupCounterHostId As System.String = "EX"
     Private licenseCounterReporter As System.IDisposable
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
+        startupStopping = True
+        System.Threading.Volatile.Write(startupAvailable, False)
         If licenseCounterReporter IsNot Nothing Then
             licenseCounterReporter.Dispose()
             licenseCounterReporter = Nothing
@@ -317,7 +344,8 @@ Partial Public Class ThisAddIn
     End Sub
 
     Public Sub InitializeAddInFeatures(Optional startupTimings As System.Collections.Generic.List(Of String) = Nothing)
-        MeasureExcelStartupStep("InitializeConfig", Sub() InitializeConfig(True, True), startupTimings)
+        If Not StartupCommandsAvailable Then Return
+
 
         ' Reconcile the persisted CrashLog switch with the INI parameter. Any change
         ' takes effect on the next host launch (the INI is read after ThisAddIn_Startup).
@@ -369,7 +397,7 @@ Partial Public Class ThisAddIn
 
         MeasureExcelStartupStep(
             "UpdateCheck.schedule",
-            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context),
+            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context, CreateStartupUpdateReview()),
             startupTimings)
 
         ' Initialize model menu buttons on the ribbon
@@ -456,12 +484,14 @@ Partial Public Class ThisAddIn
     ' Bridge to SharedLibrary
 
     Public Sub InitializeConfig(FirstTime As Boolean, Reload As Boolean)
+        If Not StartupCommandsAvailable Then Return
         _context.InitialConfigFailed = False
         _context.RDV = "Excel (" & Version & ")"
         SharedMethods.InitializeConfig(_context, FirstTime, Reload)
         SharedMethods.RegisterDictationHost(_context)
     End Sub
     Private Function INIValuesMissing() As Boolean
+        If Not StartupCommandsAvailable Then Return True
         Return SharedMethods.INIValuesMissing(_context)
     End Function
     Public Shared Async Function PostCorrection(inputText As String, Optional ByVal UseSecondAPI As Boolean = False) As Task(Of String)

@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 29.11.2026
+' 30.11.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -83,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.291126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.301126" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20
@@ -242,6 +242,7 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Shared interval reporter for monthly licence usage in long-running Outlook sessions.
     ''' </summary>
+    Private Const startupCounterHostId As System.String = "OL"
     Private licenseCounterReporter As System.IDisposable
 
     ''' <summary>
@@ -306,7 +307,21 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Try
+            InitializeOfficeHost()
+        Catch ex As System.Exception
+            System.Threading.Volatile.Write(startupAvailable, False)
+            startupServicesEntered = True
+            startupReason = "Red Ink could not initialize its Office integration. " & ex.Message & " Restart Office after correcting the problem."
+            UpdateStartupStatus()
+        End Try
+    End Sub
+
+    Private Sub InitializeOfficeHost()
+        System.Threading.Volatile.Write(startupAvailable, False)
         _hostModelessWindows = New Global.SharedLibrary.SharedLibrary.HostModelessFormRegistry()
+        _context.INIloaded = False
+        _context.GPTSetupError = True
 
 
         ' Crash diagnostics: enabled only when the user's My.Settings.CrashLog is True.
@@ -529,12 +544,16 @@ Partial Public Class ThisAddIn
     Private Sub DelayedStartupTasks()
         ' Run once even if scheduled twice (e.g., event + BeginInvoke)
         If System.Threading.Interlocked.CompareExchange(delayedStartupOnce, 1, 0) <> 0 Then Return
+        StartOfficeConfiguration("Outlook", AddressOf CompleteOfficeStartup)
+    End Sub
+
+    Private Sub CompleteOfficeStartup()
 
         Dim startupTimings As New System.Collections.Generic.List(Of String)()
         Dim totalStartupStopwatch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
 
         Try
-            MeasureOutlookStartupStep("InitializeConfig", Sub() InitializeConfig(True, True), startupTimings)
+
             MeasureOutlookStartupStep("ModelAndAgentWarmup.schedule", Sub() QueueModelAndAgentResourceWarmup(), startupTimings)
 
             ' Reconcile the persisted CrashLog switch with the INI parameter. Any change
@@ -554,7 +573,7 @@ Partial Public Class ThisAddIn
 
             MeasureOutlookStartupStep(
                 "UpdateCheck.schedule",
-                Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, "Outlook", INI_UpdatePath, _context),
+                Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, "Outlook", INI_UpdatePath, _context, CreateStartupUpdateReview()),
                 startupTimings)
 
             ' Valid licence evidence is independent of model setup readiness.
@@ -655,6 +674,7 @@ Partial Public Class ThisAddIn
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
                 startupTimings.Add("DelayedStartupTasks.ERROR=" & ex.GetType().FullName & ": " & ex.Message)
             End If
+            Throw
         Finally
             totalStartupStopwatch.Stop()
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
@@ -760,6 +780,8 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
+        startupStopping = True
+        System.Threading.Volatile.Write(startupAvailable, False)
         PrepareAutoPilotForHostExit()
         CancelActiveToolingForHostExit()
         CloseHostModelessWindows()
@@ -1077,6 +1099,7 @@ Partial Public Class ThisAddIn
     ''' Initializes shared configuration state via SharedMethods and sets descriptive version identifier.
     ''' </summary>
     Public Sub InitializeConfig(FirstTime As Boolean, Reload As Boolean)
+        If Not StartupCommandsAvailable Then Return
         _context.InitialConfigFailed = False
         _context.RDV = "Outlook (" & Version & ")"
         SharedMethods.InitializeConfig(_context, FirstTime, Reload)
@@ -1087,6 +1110,7 @@ Partial Public Class ThisAddIn
     ''' Returns True if required INI values are missing according to SharedMethods.
     ''' </summary>
     Private Function INIValuesMissing() As Boolean
+        If Not StartupCommandsAvailable Then Return True
         Return SharedMethods.INIValuesMissing(_context)
     End Function
 

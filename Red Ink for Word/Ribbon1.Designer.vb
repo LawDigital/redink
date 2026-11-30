@@ -38,6 +38,7 @@ Partial Class Ribbon1
 
         'This call is required by the Component Designer.
         InitializeComponent()
+        startupRibbonBinding = New OfficeStartupRibbon(Me.Factory, Group1, Group2, AddressOf RefreshAfterStartup)
 
     End Sub
 
@@ -45,6 +46,7 @@ Partial Class Ribbon1
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
             End If
@@ -214,6 +216,7 @@ Partial Class Ribbon1
         Me.Menu1.KeyTip = "RI"
         Me.Menu1.Label = "Task"
         Me.Menu1.Name = "Menu1"
+        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large, RedInkLogo:=True)
         Me.Menu1.ShowImage = True
         Me.Menu1.SuperTip = "Access other functions of Red Ink"
         '
@@ -1173,6 +1176,7 @@ Partial Class Ribbon1
 
 
     Public Async Function InitializeAppAsync() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
 
         ' UI-Updates nach der Initialisierung
         Me.RI_Primlang.Label = ThisAddIn.INI_Language1
