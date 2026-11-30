@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ExplicitSubAgentTaskRegistry.vb
@@ -33,9 +32,9 @@
 '   Parent retries do consume the bounded per-task attempt budget.
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ExplicitSubAgentTaskRecord, ExplicitSubAgentTaskRegistry (VB implementation).
-'   • Entry points/helpers: ExportRecords, ImportRecords, IsTerminal.
+' Architecture:
+'   - Surface: ExplicitSubAgentTaskRecord, ExplicitSubAgentTaskRegistry (VB implementation).
+'   - Entry points/helpers: ExportRecords, ImportRecords, IsTerminal.
 ' =============================================================================
 
 Option Strict On

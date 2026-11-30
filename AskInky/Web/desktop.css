@@ -231,3 +231,9 @@ body.welcome #save-settings { display: none; }
 .signin-link-row .action-btn-link { padding-left: 0; }
 
 body.welcome #registration-state, body.welcome #btn-unregister-device { display: none; }
+
+/* P18 W415 Lesedienst folder list */
+.lesedienst-folders{list-style:none;margin:6px 0;padding:0}
+.lesedienst-folders li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-bottom:1px solid var(--border-color,#d0d0d0)}
+.lesedienst-folders .lesedienst-name{font-weight:600;flex:1 1 160px;min-width:0}
+.lesedienst-folders .lesedienst-path{flex:1 1 100%;font-size:.85em;opacity:.75;overflow-wrap:anywhere}

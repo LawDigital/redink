@@ -1,7 +1,6 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Host-owned archive selections and opaque, run-local retrieval references.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveRunScope.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Retains explicit selection/authorization context and records used source references
 '   without broadening scope.
 ' =============================================================================
+
+' Host-owned archive selections and opaque, run-local retrieval references.
 
 Option Strict On
 Option Explicit On

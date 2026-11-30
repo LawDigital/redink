@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: WordCommentSelectionTracker.vb
-' PURPOSE
+' Purpose:
 '   Captures read-only evidence of the active modern Word comment using UI Automation.
 '
-' KEY ARCHITECTURE
-'   • Observation: Tracks the focused modern comment card through UI Automation.
-'   • Boundary: Produces read-only evidence without sending Word COM/UIA objects outside the
+' Architecture:
+'   - Observation: Tracks the focused modern comment card through UI Automation.
+'   - Boundary: Produces read-only evidence without sending Word COM/UIA objects outside the
 '     host.
 ' =============================================================================
 

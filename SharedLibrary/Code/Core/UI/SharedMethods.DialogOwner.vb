@@ -44,9 +44,9 @@
 '     Ownership (Cross-Host Deadlock Prevention)" section in CONTRIBUTING.md.
 ' =============================================================================
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, DialogOwnerEntry (VB implementation).
-'   • Entry points/helpers: InitializeHostWindow, IsWindowInCurrentProcess,
+' Architecture:
+'   - Surface: SharedMethods, DialogOwnerEntry (VB implementation).
+'   - Entry points/helpers: InitializeHostWindow, IsWindowInCurrentProcess,
 '     IsWindowOnCurrentThread.
 ' =============================================================================
 

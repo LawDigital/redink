@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.AutoPilot.PromptCoaching.Delivery.vb
-' PURPOSE
+' Purpose:
 '   Maintains durable sender-specific advice delivery receipts and a safe Outlook recommendation outbox.
 '
-' KEY ARCHITECTURE
-'   • Durability: Per-sender receipts and claims survive retries and interrupted processing.
-'   • Send safety: Uncertain Outlook submissions are not automatically repeated.
+' Architecture:
+'   - Durability: Per-sender receipts and claims survive retries and interrupted processing.
+'   - Send safety: Uncertain Outlook submissions are not automatically repeated.
 ' =============================================================================
 
 '

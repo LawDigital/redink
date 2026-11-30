@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 26.11.2026
+' 29.11.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -47,6 +47,9 @@
 ' Includes libgcc_s_seh-1.dll (GCC runtime support) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1 (where applicable); https://www.gnu.org/licenses/gcc-exception-3.1.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libstdc++-6.dll (GNU C++ runtime) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1; https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 '
 ' Licenses of Red Ink and of third-party components and further legal terms/notices are available in the installation folder and via https://redink.ai.
 '
@@ -80,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.261126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.291126" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20

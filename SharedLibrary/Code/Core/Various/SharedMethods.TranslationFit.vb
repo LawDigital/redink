@@ -1,3 +1,15 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: SharedMethods.TranslationFit.vb
+' Purpose:
+'   Checks translated Office files for overflowing text in native layouts.
+'
+' Architecture:
+'   Measures text boxes through Office and applies a bounded retry to eligible translated runs.
+' =============================================================================
+
 Option Explicit On
 Option Strict Off
 Option Infer On

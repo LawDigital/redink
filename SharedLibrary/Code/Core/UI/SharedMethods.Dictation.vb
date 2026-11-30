@@ -1,4 +1,17 @@
-﻿Option Strict On
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: SharedMethods.Dictation.vb
+' Purpose:
+'   Provides shared microphone dictation controls and transcription for text inputs.
+'
+' Architecture:
+'   Resolves the configured dictation model, captures audio and applies a result only while its
+'   target draft still matches.
+' =============================================================================
+
+Option Strict On
 Option Explicit On
 
 Imports SharedLibrary.SharedLibrary.SharedContext

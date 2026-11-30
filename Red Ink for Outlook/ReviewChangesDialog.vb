@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
 ' File: ReviewChangesDialog.vb
@@ -11,9 +10,9 @@
 '          accept/reject it. The lower pane shows a live Markdown-rendered
 '          preview of the resulting text.
 '
-' KEY ARCHITECTURE
-'   • Surface: ReviewChangesDialog, Segment (VB implementation).
-'   • Entry points/helpers: InitializeUI, BuildDiffPanel, BuildPreviewPanel.
+' Architecture:
+'   - Surface: ReviewChangesDialog, Segment (VB implementation).
+'   - Entry points/helpers: InitializeUI, BuildDiffPanel, BuildPreviewPanel.
 ' =============================================================================
 
 Option Explicit On

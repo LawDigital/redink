@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.CommentCommands.vb
-' PURPOSE
+' Purpose:
 '   Implements Word modern-comment resolution commands and guarded user-facing failure handling.
 '
-' KEY ARCHITECTURE
-'   • Host: Word comment commands resolve selected comment evidence before execution.
-'   • Threading: Word COM and custom dialogs remain on the Office STA.
+' Architecture:
+'   - Host: Word comment commands resolve selected comment evidence before execution.
+'   - Threading: Word COM and custom dialogs remain on the Office STA.
 ' =============================================================================
 
 '

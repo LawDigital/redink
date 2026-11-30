@@ -7,7 +7,7 @@
 '   WinForms administration dialog for configuring and maintaining Knowledge
 '   Stores.
 '
-' Responsibilities:
+' Architecture:
 '   - List all configured stores discovered from `KnowledgeStoreCatalog`.
 '   - Edit local store metadata such as name, path, owner, role, and flags.
 '   - Display per-store statistics including indexed documents, wiki pages,

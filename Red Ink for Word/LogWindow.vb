@@ -3,15 +3,15 @@
 '
 ' =============================================================================
 ' File: LogWindow.vb
-' PURPOSE
+' Purpose:
 '   Modeless tooling log UI used by the tooling pipeline (e.g., ExecuteToolingLoop)
 '   to display real-time progress and allow user cancellation.
 '
-' KEY ARCHITECTURE
-'   • UI: RichTextBox log + button strip (Cancel/Close, Keep Open, Copy, Clear)
-'   • Threading: Safe cross-thread updates via InvokeRequired/BeginInvoke
-'   • Lifecycle: CancelRequested event; MarkComplete switches Cancel → Close
-'   • Auto-close: Optional countdown timer with "Keep Open" override
+' Architecture:
+'   - UI: RichTextBox log + button strip (Cancel/Close, Keep Open, Copy, Clear)
+'   - Threading: Safe cross-thread updates via InvokeRequired/BeginInvoke
+'   - Lifecycle: CancelRequested event; MarkComplete switches Cancel → Close
+'   - Auto-close: Optional countdown timer with "Keep Open" override
 ' =============================================================================
 
 Option Explicit On

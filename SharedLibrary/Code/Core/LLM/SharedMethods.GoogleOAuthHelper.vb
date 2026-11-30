@@ -177,6 +177,7 @@ Namespace SharedLibrary
                                                         requestedScopes As System.String, tokenEndpoint As System.String,
                                                         lifetime As System.Int64, silent As System.Boolean,
                                                         Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
+                silent = silent OrElse IsHeadlessExecution
                 cancellationToken.ThrowIfCancellationRequested()
                 Try
                     ' Validate configuration before attempting request
@@ -244,12 +245,14 @@ Namespace SharedLibrary
                     Throw
 
                 Catch ex As System.Net.Http.HttpRequestException
+                    If silent Then Throw New System.Net.Http.HttpRequestException("OAuth token request failed to connect to the authentication server.", ex)
                     ReportOAuthFailure($"Network error while requesting OAuth token:{vbCrLf}{vbCrLf}" &
                                        $"Unable to connect to the authentication server. Please check your internet connection.{vbCrLf}{vbCrLf}" &
                                        $"Details: {ex.Message}", silent)
                     Return ""
 
                 Catch ex As System.Threading.Tasks.TaskCanceledException
+                    If silent Then Throw New System.TimeoutException("OAuth token request timed out.", ex)
                     ReportOAuthFailure("OAuth request timed out." & vbCrLf & vbCrLf &
                                        "The authentication server did not respond in time. Please try again later.", silent)
                     Return ""

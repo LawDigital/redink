@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewSourceService.vb
+' Purpose:
+'   Discovers and extracts documents for Tabular Review.
+'
+' Architecture:
+'   Checks supported sources, captures file identity, and builds segments for analysis and
+'   evidence verification.
+' =============================================================================
+
 '
 ' Source adapter for Tabular Review. Reuses the Data Collector's shared readers;
 ' the additional layer only pins source bytes, preserves provenance and creates

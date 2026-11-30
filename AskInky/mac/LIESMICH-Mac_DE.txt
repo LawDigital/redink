@@ -1,0 +1,19 @@
+Ask Inky für den Mac 2.2.1 bauen (.NET 10) (ohne Developer-ID)
+
+Ask Inky für den Mac ersetzt die Lesedienst-App «Red Ink Lesedienst» 1.0.0. Es kann alles, was die bisherige App konnte (Ordner für den Lesedienst freigeben), und zusätzlich: markierten Text in jedem Programm verbessern, korrigieren oder übersetzen lassen (Rechtsklick > Dienste), das Fragefenster mit Ctrl+Option+K, Text vom Bildschirm erkennen und den Zugriff anderer Personen auf die freigegebenen Ordner verwalten.
+
+Was Du brauchst: einen Mac mit macOS 12 oder neuer und den ganzen Ordner «AskInky» (darin liegen die Mac-Quellen im Unterordner «mac»). Beim ersten Bauen braucht es Internet (Apple Command Line Tools und, falls nicht vorhanden, das .NET-10-SDK von Microsoft, das nur in diesen Ordner installiert wird).
+
+1. Kopiere den ganzen Ordner «AskInky» auf den Mac, zum Beispiel auf den Schreibtisch.
+2. Öffne das Programm «Terminal» (Programme > Dienstprogramme > Terminal), tippe «cd » (mit Leerzeichen), ziehe den Ordner ins Terminal-Fenster und drücke die Eingabetaste.
+3. Tippe: bash mac/AskInkyMac/build-mac.sh und drücke die Eingabetaste. Fehlen die Apple Command Line Tools, öffnet sich ein Fenster: «Installieren» klicken, warten, dann diesen Schritt wiederholen. Das Bauen dauert einige Minuten und endet mit «Done»; zwei Selbsttests laufen dabei mit, schlägt einer fehl, bricht das Skript ab.
+4. Ask Inky startet von selbst und erscheint oben rechts in der Menüleiste. Ist auf dem Mac schon «Red Ink Lesedienst» angemeldet, übernimmt Ask Inky die Anmeldung und die freigegebenen Ordner; sonst fragt es nach Server oder E-Mail-Adresse und meldet Dich mit Bestätigungsmail, Microsoft oder Anmeldelink an.
+5. Ausprobieren: Text in einem Programm markieren, Rechtsklick > Dienste > «Ask Inky: Verbessern». Für «Ersetzen» im Fragefenster einmal im Ask-Inky-Menü «Ersetzen direkt im Programm erlauben …» wählen und Ask Inky in den Bedienungshilfen einschalten.
+
+Gut zu wissen
+- Die Dienste heissen «Ask Inky: Verbessern», «Korrigieren», «Übersetzen» (Deutsch und Englisch automatisch, andere Zielsprache unter Einstellungen), «Ins Deutsche übersetzen» und «Fragen …». Eigene Tastenkürzel dafür: Systemeinstellungen > Tastatur > Tastaturkurzbefehle > Dienste > Text. Fehlen die Einträge nach dem Bauen, einmal ab- und wieder anmelden.
+- Update: neuen Quellordner auf den Mac kopieren und Schritt 2 und 3 wiederholen. Anmeldung, Einstellungen und Ordner bleiben. Nach jedem Neubau verlangt macOS die Erlaubnis für die Bedienungshilfen neu (die App ist nur «ad hoc» signiert).
+- Andere Macs: die Datei out/Ask-Inky-mac.zip läuft auf Macs mit demselben Prozessortyp. macOS blockiert eine kopierte Kopie zuerst; dann einmal Rechtsklick > Öffnen oder im Terminal: xattr -cr "/Pfad/zu/Ask Inky.app".
+- Bildschirmtext erkennen braucht beim ersten Mal die Erlaubnis «Bildschirmaufnahme». Ordner unter Schreibtisch, Dokumente oder Downloads fragt macOS beim ersten Zugriff einmal ab.
+- Die alte App «Red Ink Lesedienst» wird beim Bauen aus ~/Applications entfernt; ihre Daten bleiben unter ~/Library/Application Support/Red Ink/Lesedienst.
+- Nicht getestet: Wir haben keinen Mac. Gebaut und mit einem Test-Helper sowie gegen den echten Helper geprüft ist der gemeinsame Teil (askinky-core) unter Windows; der Mac-Teil in Swift wurde nicht übersetzt.

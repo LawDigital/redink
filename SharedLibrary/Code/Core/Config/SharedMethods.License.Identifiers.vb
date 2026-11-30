@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SharedMethods.License.Identifiers.vb
-' PURPOSE
+' Purpose:
 '   Resolves canonical offline-license identities, including Windows joined tenant identity.
 '
-' KEY ARCHITECTURE
-'   • Identity: Normalizes typed offline-license and Windows tenant identifiers.
-'   • Trust: Tenant identity comes from the Windows join API, not cache/config text.
+' Architecture:
+'   - Identity: Normalizes typed offline-license and Windows tenant identifiers.
+'   - Trust: Tenant identity comes from the Windows join API, not cache/config text.
 ' =============================================================================
 
 '

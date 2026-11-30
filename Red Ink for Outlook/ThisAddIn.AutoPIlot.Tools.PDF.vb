@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.Tools.PDF.vb
+' File: ThisAddIn.AutoPIlot.Tools.PDF.vb
 ' Purpose:
 '   Defines and executes AutoPilot internal tools for PDF document operations
 '   within Outlook AutoPilot Chat-Agent runs, including text extraction,
@@ -62,9 +62,9 @@
 '         notification as appropriate.
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, ApPdfInlineRun (host partial/UI).
-'   • Entry points/helpers: ExecuteCommentPdfTool, ExecuteCreateCodeFileTool,
+' Architecture:
+'   - Surface: ThisAddIn, ApPdfInlineRun (host partial/UI).
+'   - Entry points/helpers: ExecuteCommentPdfTool, ExecuteCreateCodeFileTool,
 '     NormalizePdfTextArguments.
 ' =============================================================================
 

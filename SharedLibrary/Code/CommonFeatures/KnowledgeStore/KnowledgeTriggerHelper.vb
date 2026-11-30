@@ -8,7 +8,7 @@
 '   resolves matching Knowledge Store content, and assembles prompt-ready
 '   knowledge blocks for injection into downstream AI workflows.
 '
-' Responsibilities:
+' Architecture:
 '   - Detect simple and parameterized Knowledge Store triggers in user prompts.
 '   - Parse trigger syntax into structured Knowledge Store requests.
 '   - Resolve store-, tag-, and keyword-filtered content from active stores.

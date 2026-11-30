@@ -1,7 +1,6 @@
 ' Part of "Red Ink" (SharedLibrary)
-' Bounded, generation-pinned archive search. Models select metadata; the host resolves IDs.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveSearchService.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Separates metadata candidate ranking from exact evidence reads and exposes
 '   inspected/remaining coverage explicitly.
 ' =============================================================================
+
+' Bounded, generation-pinned archive search. Models select metadata; the host resolves IDs.
 
 Option Strict On
 Option Explicit On
@@ -200,7 +201,8 @@ Namespace SharedLibrary
                         Optional continuationReference As System.String = Nothing,
                         Optional cancellationToken As System.Threading.CancellationToken = Nothing,
                         Optional literalText As System.String = Nothing,
-                        Optional searchMode As System.String = "auto") As System.Threading.Tasks.Task(Of SemanticArchiveSearchResult)
+                        Optional searchMode As System.String = "auto",
+                        Optional remainingCalls As System.Int32 = -1, Optional remainingSeconds As System.Int32 = -1) As System.Threading.Tasks.Task(Of SemanticArchiveSearchResult)
             If Not SemanticArchiveHostIntegration.IsConfigured(_context) Then Return New SemanticArchiveSearchResult With {.Status = "not_configured", .Message = "Semantic Archive is disabled: the local catalog path is empty."}
             If Not System.String.IsNullOrWhiteSpace(_scope.AccessContext.DenialCode) Then
                 Return New SemanticArchiveSearchResult() With {.Status = _scope.AccessContext.DenialCode,
@@ -229,7 +231,7 @@ Namespace SharedLibrary
                 Using priority As System.IDisposable = BackgroundMaintenanceCoordinator.EnterInteractiveWork()
                     activeScope.State.EnsureUsable()
                     activeScope.State.BindDirectory(_store.DirectoryPath)
-                    Return Await System.Threading.Tasks.Task.Run(Function() SearchCoreAsync(activeScope, query, limit, continuationReference, cancellationToken, literalText, searchMode), cancellationToken).ConfigureAwait(False)
+                    Return Await System.Threading.Tasks.Task.Run(Function() SearchCoreAsync(activeScope, query, limit, continuationReference, cancellationToken, literalText, searchMode, remainingCalls, remainingSeconds), cancellationToken).ConfigureAwait(False)
                 End Using
             Finally
                 activeScope.State.OperationGate.Release()
@@ -239,7 +241,7 @@ Namespace SharedLibrary
         Private Async Function SearchCoreAsync(scope As SemanticArchiveRunScope, query As System.String, limit As System.Int32,
                         continuationReference As System.String,
                         cancellationToken As System.Threading.CancellationToken,
-                        literalText As System.String, searchMode As System.String) As System.Threading.Tasks.Task(Of SemanticArchiveSearchResult)
+                        literalText As System.String, searchMode As System.String, remainingCalls As System.Int32, remainingSeconds As System.Int32) As System.Threading.Tasks.Task(Of SemanticArchiveSearchResult)
             SemanticArchiveLibrary.ValidateScope(_context, _store, scope.SelectedArchiveIds)
             Dim result As New SemanticArchiveSearchResult() With {.Query = If(query, "")}
             Dim timer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
@@ -383,6 +385,8 @@ Namespace SharedLibrary
                 scope.State.Searches.Add(continuation, state)
             End If
             If budgets Is Nothing Then budgets = ResolveBudgets(scope)
+            If remainingCalls >= 0 Then budgets.MaxModelCalls = System.Math.Min(budgets.MaxModelCalls, remainingCalls)
+            If remainingSeconds > 0 Then budgets.MaxElapsedSeconds = System.Math.Min(budgets.MaxElapsedSeconds, remainingSeconds)
             state.Budgets = budgets
             state.SourceChecksAtCallStart = sourceChecksBefore
             state.PageYieldRequested = False

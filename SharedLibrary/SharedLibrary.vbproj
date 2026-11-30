@@ -466,6 +466,7 @@
     <Reference Include="Whisper.net, Version=1.9.1.0, Culture=neutral, processorArchitecture=MSIL">
       <HintPath>..\packages\Whisper.net.1.9.1\lib\netstandard2.0\Whisper.net.dll</HintPath>
     </Reference>
+    <Reference Include="PresentationCore" />
     <Reference Include="WindowsBase" />
   </ItemGroup>
   <ItemGroup>
@@ -800,6 +801,7 @@
     <Compile Include="Code\PdfTranslation\PdfPaintOrder.vb" />
     <Compile Include="Code\PdfTranslation\PdfOperationSource.vb" />
     <Compile Include="Code\PdfTranslation\PdfParagraphLayout.vb" />
+    <Compile Include="Code\PdfTranslation\PdfScanTypography.vb" />
     <Compile Include="Code\PdfTranslation\PdfVisualCheck.vb" />
     <Compile Include="Code\Core\Various\SharedMethods.TranslationOptions.vb" />
     <Compile Include="Code\Core\Various\SharedMethods.TranslationFit.vb" />

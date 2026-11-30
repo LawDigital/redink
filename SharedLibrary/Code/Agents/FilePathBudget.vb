@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: FilePathBudget.vb
+' Purpose:
+'   Keeps generated file and directory paths within the supported path budget.
+'
+' Architecture:
+'   Accounts for the parent directory and reserved suffixes when generating temporary and
+'   persistent names.
+' =============================================================================
+
 ' Allocate bounded physical copy names; callers retain original names and identities separately.
 Option Explicit On
 Option Strict On

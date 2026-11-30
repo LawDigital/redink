@@ -5,7 +5,7 @@
 ' File: ThisAddIn.Processing.Tooling.PromptBuilding.vb
 ' Purpose: Prompt construction, user request metadata, and continuation guards.
 '
-' Responsibilities:
+' Architecture:
 '  - Build tool selection hint text from user/context sources.
 '  - Extract latest user turn from dialog structures.
 '  - Resolve authoritative user request text (fullPromptOverride precedence).

@@ -6,7 +6,7 @@
 ' Purpose: Translates or corrects PowerPoint documents while preserving 100% of formatting
 '          by editing only DrawingML text nodes (<a:t>) inside PPTX slide parts.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - Called from the unified ProcessWordDocuments pipeline in ThisAddIn.TranslateDocuments.vb
 '    when a .pptx file is encountered.
 '  - Reuses the same batch processing, LLM communication, text redistribution, and

@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ProviderTemplateCatalog.vb
-' PURPOSE
+' Purpose:
 '   Loads a shared embedded provider baseline for configuration and installation wizards.
 '
-' KEY ARCHITECTURE
-'   • Baseline: Loads an immutable snapshot from the embedded provider catalog.
-'   • Update: Optional online refresh is explicitly user-confirmed and does not rewrite INI.
+' Architecture:
+'   - Baseline: Loads an immutable snapshot from the embedded provider catalog.
+'   - Update: Optional online refresh is explicitly user-confirmed and does not rewrite INI.
 ' =============================================================================
 
 '

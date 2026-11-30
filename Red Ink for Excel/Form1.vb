@@ -2,7 +2,8 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
-' File: Form1.vb (frmAIChat)
+' File: Form1.vb
+' Class: frmAIChat
 ' Part of: Red Ink for Excel
 ' Purpose: Provides a Windows Forms chat interface to an LLM for an Excel add-in.
 '          Supports sending user prompts, including worksheet content or a cell

@@ -7,7 +7,7 @@
 '   Defines the core Knowledge Store entry model and manages persisted
 '   document-level index data across configured stores.
 '
-' Responsibilities:
+' Architecture:
 '   - Provide the `KnowledgeEntry` data model used by indexing and retrieval.
 '   - Load Knowledge Store index files from disk.
 '   - Merge central and local index data with de-duplication and provenance.

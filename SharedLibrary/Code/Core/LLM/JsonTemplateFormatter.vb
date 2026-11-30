@@ -3,12 +3,13 @@
 '
 ' =============================================================================
 ' File: JsonTemplateFormatter.vb
-' Purpose: Formats JSON data using a lightweight template syntax that supports:
+' Purpose:Formats JSON data using a lightweight template syntax that supports:
 '          - Plain JSONPath extraction when the template contains no placeholders/loops
 '          - Placeholder expansion using `{path}` with optional flags and mapping/separator rules
 '          - Simple loop blocks: `{% for path %}...{% endfor %}`
 '
-' Template Syntax (as implemented):
+' Architecture:
+'   Template Syntax (as implemented):
 '  - Plain path mode:
 '      If the template contains neither `{...}` placeholders nor `{% for ... %}` loops, the template
 '      is treated as a property name/pattern to be resolved via `FindJsonPropertyCustom` (Mode-dependent).

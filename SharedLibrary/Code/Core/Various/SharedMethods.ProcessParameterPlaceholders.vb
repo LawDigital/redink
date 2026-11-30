@@ -28,9 +28,9 @@
 '  - `SharedMethods.InputParameter` and `ShowCustomVariableInputForm` (UI prompting)
 '  - `AN` (used in the UI caption text)
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods (VB implementation).
-'   • Entry points/helpers: ProcessParameterPlaceholders, SplitOptionsRespectingAngles,
+' Architecture:
+'   - Surface: SharedMethods (VB implementation).
+'   - Entry points/helpers: ProcessParameterPlaceholders, SplitOptionsRespectingAngles,
 '     JsonEscape.
 ' =============================================================================
 

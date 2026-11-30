@@ -1,7 +1,6 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Host boundary for explicit archive requests, source selection and mixed retrieval.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveHostIntegration.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Checks configured availability and run authority before exposing tools or resolving
 '   archive operations.
 ' =============================================================================
+
+' Host boundary for explicit archive requests, source selection and mixed retrieval.
 
 Option Strict On
 Option Explicit On
@@ -122,7 +123,8 @@ Namespace SharedLibrary
                                                   authoritativeRequest As System.String,
                                                   Optional scope As SemanticArchiveRunScope = Nothing,
                                                   Optional allowInteractiveSelection As System.Boolean = False,
-                                                  Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of SemanticArchiveHostRequest)
+                                                  Optional cancellationToken As System.Threading.CancellationToken = Nothing,
+                                                  Optional conversation As System.String = Nothing) As System.Threading.Tasks.Task(Of SemanticArchiveHostRequest)
             Dim result As New SemanticArchiveHostRequest With {
                 .AuthoritativeRequest = If(authoritativeRequest, ""),
                 .CleanPrompt = If(authoritativeRequest, ""),
@@ -141,7 +143,7 @@ Namespace SharedLibrary
             Dim archive As SemanticArchiveInlineResult
             Try
                 archive = Await SemanticArchiveTriggerHelper.ResolveAsync(
-                    context, authoritativeRequest, scope, cancellationToken, maximumContextCharacters:=archiveBudget)
+                    context, authoritativeRequest, scope, cancellationToken, maximumContextCharacters:=archiveBudget, conversation:=conversation)
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As System.Exception
@@ -157,7 +159,7 @@ Namespace SharedLibrary
                 Dim selected As SemanticArchiveRunScope = ShowArchiveScopePicker(context, scope)
                 If selected IsNot Nothing Then
                     Try
-                        archive = Await SemanticArchiveTriggerHelper.ResolveAsync(context, authoritativeRequest, selected, cancellationToken, maximumContextCharacters:=archiveBudget)
+                        archive = Await SemanticArchiveTriggerHelper.ResolveAsync(context, authoritativeRequest, selected, cancellationToken, maximumContextCharacters:=archiveBudget, conversation:=conversation)
                     Catch ex As System.OperationCanceledException
                         Throw
                     Catch ex As System.Exception

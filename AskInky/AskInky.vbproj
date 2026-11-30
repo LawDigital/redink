@@ -1,12 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- P18 W472: everything of Ask Inky lives in this one folder; the shared library, its tests and the
+         Mac sources are sub folders and are not part of this project. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);Lesedienst.Core\**;Lesedienst.Tests\**;mac\**;dist\**;.tools\**;.wix\**</DefaultItemExcludes>
     <UseWindowsForms>true</UseWindowsForms>
     <!-- P18 W367: UI Automation (System.Windows.Automation) for selection capture. -->
     <UseWPF>true</UseWPF>
-    <Version>2.0.4</Version>
-    <FileVersion>2.0.4.0</FileVersion>
+    <Version>2.1.5</Version>
+    <FileVersion>2.1.5.0</FileVersion>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky (Red Ink)</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
@@ -22,15 +25,17 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
-    <!-- W382: build scripts, installer source and build outputs live in this folder; never compiled or published. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);dist\**;.tools\**;.wix\**;build\**;Setup\**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AskInky.SelfTest" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
-    <PackageReference Include="Markdig" Version="0.41.3" />
+    <!-- P18 W415: Lesedienst core (path jail, file service, connection), shared with the Mac app. -->
+    <ProjectReference Include="Lesedienst.Core\Lesedienst.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <PackageReference Include="Markdig" Version="0.45.0" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="LICENSE.txt" LogicalName="AskInky.LICENSE.txt" />

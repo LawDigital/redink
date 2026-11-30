@@ -1,4 +1,17 @@
-﻿' Part of Red Ink. One worker owns engine creation, audio writes and recovery.
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: LiveTranscriptionSession.vb
+' Purpose:
+'   Runs a live transcription session and coordinates stream recovery.
+'
+' Architecture:
+'   A single worker opens and rotates engines, sends buffered audio, and handles stop and
+'   recovery without overlapping engine writes.
+' =============================================================================
+
+' One worker owns engine creation, audio writes and recovery.
 Option Explicit On
 Option Strict On
 

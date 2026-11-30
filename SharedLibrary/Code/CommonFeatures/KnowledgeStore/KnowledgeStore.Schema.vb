@@ -7,7 +7,7 @@
 '   Defines and persists per-store schema settings that steer ingest, wiki
 '   structure, linking, contradiction analysis, and query behavior.
 '
-' Responsibilities:
+' Architecture:
 '   - Define store-level schema metadata such as domain, focus areas, entity
 '     types, page kinds, and required sections.
 '   - Expose feature flags for cross-linking, source-linking, contradiction

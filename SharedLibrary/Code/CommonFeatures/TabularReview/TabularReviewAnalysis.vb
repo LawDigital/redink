@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewAnalysis.vb
+' Purpose:
+'   Generates criterion-level Tabular Review entries from source documents.
+'
+' Architecture:
+'   Plans bounded source passes, invokes the configured model and validates returned evidence
+'   against source segments.
+' =============================================================================
+
 ' Provider-independent full-source analysis. The host, never the model, validates
 ' evidence anchors. Bounded map/reduce visits every source part without truncation.
 Option Explicit On

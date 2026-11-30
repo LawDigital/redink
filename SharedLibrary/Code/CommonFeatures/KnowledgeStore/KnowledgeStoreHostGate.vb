@@ -6,7 +6,7 @@
 ' Purpose:
 '   Coordinates Knowledge Store LLM execution with the current Office host state.
 '
-' Responsibilities:
+' Architecture:
 '   - Serialize gated Knowledge Store AI phases so only one host-aware KS LLM
 '     step runs at a time.
 '   - Defer Knowledge Store AI work until the registered Office host reports

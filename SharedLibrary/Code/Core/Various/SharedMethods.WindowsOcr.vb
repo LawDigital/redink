@@ -1,4 +1,19 @@
-﻿Option Strict On
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: SharedMethods.WindowsOcr.vb
+' Purpose:
+'   Selects and runs Windows OCR for supported images and PDF pages.
+'
+' Architecture:
+'   Resolves model and local OCR routes from preferences, language availability and request
+'   settings. Indexed splitting tests upright regional readings at both contrasts before rotated crops.
+'   PDF translation receives text and word positions from the selected reading orientation.
+'   The optional Windows-first conversion marks weak readings for page-specific model recovery.
+' =============================================================================
+
+Option Strict On
 Option Explicit On
 
 Namespace SharedLibrary
@@ -11,6 +26,7 @@ Namespace SharedLibrary
             Model
             Windows
             Ask
+            WindowsThenModel
         End Enum
 
         Public Const AgentPdfOcrSchema As System.String =
@@ -95,6 +111,187 @@ Namespace SharedLibrary
         Private Shared Sub SaveWindowsOcrPreference(value As System.Boolean)
             Microsoft.Win32.Registry.SetValue(RegPath_Base.TrimEnd("\"c), WindowsOcrPreference, If(value, 1, 0), Microsoft.Win32.RegistryValueKind.DWord)
         End Sub
+
+        Friend NotInheritable Class OcrLineLayout
+            Public Text As System.String
+            Public ReadingRotation As System.Int32
+            Public Left As System.Double
+            Public Top As System.Double
+            Public Height As System.Double
+            Public PagePng As System.Byte()
+            Public PixelWidth As System.Int32
+            Public PixelHeight As System.Int32
+            Public WordBoxes As New System.Collections.Generic.List(Of System.Drawing.Rectangle)()
+            Public FirstWordRight As System.Double
+            Public SecondWordLeft As System.Double
+            Public FirstWord As System.String
+        End Class
+
+        ' OCR the rendered pages only. No text from the PDF search layer is used as input.
+        Friend Shared Async Function ReadRenderedTranslationPagesAsync(path As System.String, pageCount As System.Int32,
+                pages As System.Collections.Generic.List(Of System.Int32), token As System.Threading.CancellationToken,
+                trace As System.Action(Of System.String)) As System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.Int32, System.Collections.Generic.List(Of OcrLineLayout)))
+#If PDF_LAYOUT_WINRT Then
+            Dim layouts As New System.Collections.Generic.Dictionary(Of System.Int32, System.Collections.Generic.List(Of OcrLineLayout))()
+            Dim nativePages = System.Linq.Enumerable.Repeat(System.String.Empty, pageCount).ToArray()
+            Dim result = Await ReadWindowsPdfOcrAsync(path, nativePages, pages, False, System.String.Empty, token, Nothing, layouts).ConfigureAwait(False)
+            token.ThrowIfCancellationRequested()
+            For Each warning In result.Warnings
+                trace(warning)
+            Next
+            If Not result.Success OrElse result.PageTexts.Count <> pageCount OrElse
+                pages.Any(Function(number) System.String.IsNullOrWhiteSpace(result.PageTexts(number - 1))) Then
+                Dim failed = pages.Where(Function(number) number > result.PageTexts.Count OrElse System.String.IsNullOrWhiteSpace(result.PageTexts(number - 1))).ToArray()
+                Throw New System.IO.InvalidDataException("Windows OCR could not read the rendered PDF page(s) " &
+                    System.String.Join(", ", If(failed.Length > 0, failed, pages.ToArray())) &
+                    ". Check that the source language is installed for Windows text recognition, or use a PDF with visible, editable text.")
+            End If
+            For Each number In pages
+                If Not layouts.ContainsKey(number) OrElse System.String.Join(System.Environment.NewLine, layouts(number).Select(Function(line) line.Text)) <> result.PageTexts(number - 1) Then
+                    Throw New System.IO.InvalidDataException($"Page {number}: OCR text and recognized line geometry disagree.")
+                End If
+            Next
+            Return layouts
+#Else
+            Await System.Threading.Tasks.Task.CompletedTask
+            Throw New System.NotSupportedException("This build cannot recognize scanned pages. Use a Windows OCR-enabled build or a PDF with visible, editable text.")
+#End If
+        End Function
+
+        ' Retry recognition on a visible source line in isolation. Coordinates belong
+        ' to the supplied crop; an empty result leaves the first reading in place.
+        Friend Shared Async Function ReadTranslationCropAsync(crop As System.Drawing.Bitmap, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Collections.Generic.List(Of OcrLineLayout))
+#If PDF_LAYOUT_WINRT Then
+            Try
+                Dim engine = CreateWindowsOcrEngine()
+                If engine IsNot Nothing Then
+                    Using input As New System.IO.MemoryStream()
+                        crop.Save(input, System.Drawing.Imaging.ImageFormat.Png)
+                        input.Position = 0
+                        Using stream = System.IO.WindowsRuntimeStreamExtensions.AsRandomAccessStream(input)
+                            Dim decoder = Await System.WindowsRuntimeSystemExtensions.AsTask(Global.Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream), token).ConfigureAwait(False)
+                            Dim frame = Await System.WindowsRuntimeSystemExtensions.AsTask(decoder.GetFrameAsync(0UI), token).ConfigureAwait(False)
+                            Dim lines As New System.Collections.Generic.List(Of OcrLineLayout)()
+                            Await RecognizeWindowsFrameAsync(engine, frame, token, layout:=lines, saveLayoutImage:=False).ConfigureAwait(False)
+                            For Each line In lines
+                                ' Crop consumers compare word boxes against the original crop pixels.
+                                If line.ReadingRotation <> 0 Then RestoreCropCoordinates(line)
+                            Next
+                            Return lines
+                        End Using
+                    End Using
+                End If
+            Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse TypeOf ex Is System.IO.InvalidDataException OrElse TypeOf ex Is System.InvalidOperationException OrElse
+                TypeOf ex Is System.Runtime.InteropServices.ExternalException OrElse TypeOf ex Is System.ArgumentException
+                token.ThrowIfCancellationRequested()
+            End Try
+#Else
+            Await System.Threading.Tasks.Task.CompletedTask
+#End If
+            Return New System.Collections.Generic.List(Of OcrLineLayout)()
+        End Function
+
+        ' Read a user-selected area in displayed-page coordinates. The contrast pass
+        ' darkens pale printed marks before passing the lossless crop to Windows OCR.
+        Public Shared Function ReadPdfIndexRegionsAsync(path As System.String, numbers As System.Int32(),
+                box As System.Double(), languageTag As System.String, token As System.Threading.CancellationToken,
+                reportFailure As System.Action(Of System.Int32, System.String)) As System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.Int32, System.String))
+            Return ReadPdfIndexRegionsAsync(path, numbers, box, languageTag, token, reportFailure, Nothing, Nothing)
+        End Function
+
+        Public Shared Async Function ReadPdfIndexRegionsAsync(path As System.String, numbers As System.Int32(),
+                box As System.Double(), languageTag As System.String, token As System.Threading.CancellationToken,
+                reportFailure As System.Action(Of System.Int32, System.String), stampMatches As System.Func(Of System.Int32, System.String, System.Boolean),
+                saveRotated As System.Action(Of System.Int32, System.String)) As System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.Int32, System.String))
+#If PDF_LAYOUT_WINRT Then
+            Dim result As New System.Collections.Generic.Dictionary(Of System.Int32, System.String)()
+            Dim engine = CreateWindowsOcrEngine(languageTag)
+            If engine Is Nothing Then Throw New System.InvalidOperationException("Selected Windows OCR language is unavailable.")
+            Using input = System.IO.File.OpenRead(path), stream = System.IO.WindowsRuntimeStreamExtensions.AsRandomAccessStream(input)
+                Dim doc = Await System.WindowsRuntimeSystemExtensions.AsTask(Global.Windows.Data.Pdf.PdfDocument.LoadFromStreamAsync(stream), token).ConfigureAwait(False)
+                For Each number In numbers
+                    token.ThrowIfCancellationRequested()
+                    Try
+                        result.Add(number, Await RecognizePdfIndexRegionAsync(doc, number, box, engine, token, stampMatches, saveRotated, reportFailure).ConfigureAwait(False))
+                    Catch ex As System.Exception When Not (TypeOf ex Is System.OperationCanceledException OrElse TypeOf ex Is System.OutOfMemoryException)
+                        token.ThrowIfCancellationRequested()
+                        reportFailure(number, ex.GetType().Name)
+                    End Try
+                Next
+            End Using
+            Return result
+#Else
+            Await System.Threading.Tasks.Task.CompletedTask
+            Throw New System.NotSupportedException("Windows OCR is unavailable in this build.")
+#End If
+        End Function
+
+#If PDF_LAYOUT_WINRT Then
+        Private Shared Async Function RecognizePdfIndexRegionAsync(doc As Global.Windows.Data.Pdf.PdfDocument, number As System.Int32,
+                box As System.Double(), engine As Global.Windows.Media.Ocr.OcrEngine, token As System.Threading.CancellationToken,
+                stampMatches As System.Func(Of System.Int32, System.String, System.Boolean), saveRotated As System.Action(Of System.Int32, System.String),
+                reportFailure As System.Action(Of System.Int32, System.String)) As System.Threading.Tasks.Task(Of System.String)
+            Using page = doc.GetPage(CUInt(number - 1)), output As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
+                Dim rect As New Global.Windows.Foundation.Rect(page.Size.Width * box(0), page.Size.Height * box(1), page.Size.Width * box(2), page.Size.Height * box(3))
+                Dim scale = System.Math.Min(4.0R, 2600.0R / System.Math.Max(rect.Width, rect.Height))
+                Dim opts As New Global.Windows.Data.Pdf.PdfPageRenderOptions With {.SourceRect = rect,
+                    .DestinationWidth = CUInt(System.Math.Max(1, rect.Width * scale)), .DestinationHeight = CUInt(System.Math.Max(1, rect.Height * scale)),
+                    .BitmapEncoderId = Global.Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId}
+                Await System.WindowsRuntimeSystemExtensions.AsTask(page.RenderToStreamAsync(output, opts), token).ConfigureAwait(False)
+                output.Seek(0UI)
+                Using png = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(output), original As New System.Drawing.Bitmap(png),
+                      enhanced As New System.Drawing.Bitmap(original.Width, original.Height), attributes As New System.Drawing.Imaging.ImageAttributes()
+                    Dim matrix As New System.Drawing.Imaging.ColorMatrix()
+                    matrix.Matrix00 = 4 : matrix.Matrix11 = 4 : matrix.Matrix22 = 4
+                    matrix.Matrix40 = -3 : matrix.Matrix41 = -3 : matrix.Matrix42 = -3
+                    attributes.SetColorMatrix(matrix)
+                    Using graphics = System.Drawing.Graphics.FromImage(enhanced)
+                        graphics.DrawImage(original, New System.Drawing.Rectangle(0, 0, enhanced.Width, enhanced.Height), 0, 0, original.Width, original.Height, System.Drawing.GraphicsUnit.Pixel, attributes)
+                    End Using
+                    Dim readings As New System.Collections.Generic.List(Of System.String)()
+                    Dim upright As System.String = Nothing
+                    Dim anyReading As System.Boolean = False
+                    For Each rotation In ReadingRotations
+                        For Each rendering In New System.Drawing.Bitmap() {original, enhanced}
+                            Using mem As New System.IO.MemoryStream()
+                                rendering.Save(mem, System.Drawing.Imaging.ImageFormat.Png)
+                                mem.Position = 0
+                                Using random = System.IO.WindowsRuntimeStreamExtensions.AsRandomAccessStream(mem)
+                                    Dim decoder = Await System.WindowsRuntimeSystemExtensions.AsTask(Global.Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(random), token).ConfigureAwait(False)
+                                    Dim frame = Await System.WindowsRuntimeSystemExtensions.AsTask(decoder.GetFrameAsync(0UI), token).ConfigureAwait(False)
+                                    Dim text As System.String
+                                    If stampMatches Is Nothing Then
+                                        text = Await RecognizeWindowsFrameAsync(engine, frame, token).ConfigureAwait(False)
+                                    Else
+                                        Try
+                                            Dim reading = Await ReadWindowsOrientationAsync(engine, frame, rotation, token, False).ConfigureAwait(False)
+                                            text = reading.Text
+                                        Catch ex As System.IO.InvalidDataException
+                                            token.ThrowIfCancellationRequested()
+                                            reportFailure(number, "orientation_" & rotation.ToString() & "_" & ex.GetType().Name)
+                                            Continue For
+                                        End Try
+                                    End If
+                                    anyReading = True
+                                    If Not readings.Contains(text) Then readings.Add(text)
+                                End Using
+                            End Using
+                        Next
+                        If rotation = Global.Windows.Graphics.Imaging.BitmapRotation.None Then
+                            upright = System.String.Join(Microsoft.VisualBasic.vbLf, readings)
+                            If stampMatches Is Nothing OrElse stampMatches(number, upright) Then Return upright
+                            readings.Clear()
+                        End If
+                    Next
+                    If Not anyReading Then Throw New System.IO.InvalidDataException("Windows OCR could not read the index region in any orientation.")
+                    Dim rotated = System.String.Join(Microsoft.VisualBasic.vbLf, readings)
+                    If saveRotated Is Nothing Then Return upright & Microsoft.VisualBasic.vbLf & rotated
+                    saveRotated(number, rotated)
+                    Return upright
+                End Using
+            End Using
+        End Function
+#End If
 
         Private Shared Function GetOcrRoute(hasModel As System.Boolean, hasWindows As System.Boolean,
                                             preferLocal As System.Boolean, interactive As System.Boolean,
@@ -276,81 +473,164 @@ Namespace SharedLibrary
         ' numeric tables alone do not establish that a page is incorrectly oriented.
         Private NotInheritable Class WindowsOcrReading
             Public Text As System.String
+            Public Lines As System.Collections.Generic.List(Of OcrLineLayout)
+
+            Public Function SelectedText(output As System.Collections.Generic.List(Of OcrLineLayout)) As System.String
+                If output IsNot Nothing Then output.AddRange(Lines)
+                Return Text
+            End Function
+
+            Public Function NeedsModelReview() As System.Boolean
+                If Fragmented OrElse SparseFragments OrElse Noisy Then Return True
+                Dim symbols = Text.Count(Function(ch) System.Char.IsLetterOrDigit(ch))
+                Dim damaged = Text.Count(Function(ch) ch = Microsoft.VisualBasic.ChrW(&HFFFD) OrElse ch = "?"c OrElse
+                    (System.Char.IsControl(ch) AndAlso Not System.Char.IsWhiteSpace(ch)))
+                Return symbols < 10 OrElse damaged * 10L > symbols OrElse
+                    (WordCount = 0 AndAlso symbols <= 32 AndAlso Not Text.Any(Function(ch) System.Char.GetUnicodeCategory(ch) = System.Globalization.UnicodeCategory.OtherLetter))
+            End Function
+
             Public WordLetters As System.Int32
             Public WordCount As System.Int32
             Public Fragmented As System.Boolean
             Public SparseFragments As System.Boolean
+            Public Noisy As System.Boolean
 
             Public Sub New(value As System.String)
                 Text = value
                 Dim lineCount As System.Int32 = 0
                 Dim shortLines As System.Int32 = 0
                 Dim isolatedLetters As System.Int32 = 0
+                Dim brokenTokens As System.Int32 = 0
                 For Each line In value.Split(New System.Char() {Microsoft.VisualBasic.ChrW(10)}, System.StringSplitOptions.RemoveEmptyEntries)
                     Dim trimmed = line.Trim()
                     If trimmed.Length = 0 Then Continue For
                     lineCount += 1
                     If trimmed.Length <= 3 Then shortLines += 1
-                    For Each word As System.Text.RegularExpressions.Match In AlphabeticOcrWords.Matches(trimmed)
+                    Dim prose = System.Text.RegularExpressions.Regex.Replace(trimmed, "(?i)(?<![a-z0-9])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![a-z0-9])", " ")
+                    brokenTokens += BrokenOcrTokens.Matches(prose).Count
+                    For Each word As System.Text.RegularExpressions.Match In AlphabeticOcrWords.Matches(prose)
                         If word.Length = 1 Then isolatedLetters += 1
                         If word.Length >= 3 Then
-                            WordCount += 1
+                            WordCount += If(word.Value.Any(Function(ch) System.Char.GetUnicodeCategory(ch) = System.Globalization.UnicodeCategory.OtherLetter), 2, 1)
                             WordLetters += word.Length
                         End If
                     Next
                 Next
+                Noisy = brokenTokens >= 2 AndAlso brokenTokens * 5 >= WordCount
                 SparseFragments = WordLetters < 10 AndAlso isolatedLetters > 0 AndAlso shortLines * 2 >= lineCount
                 Fragmented = lineCount >= 4 AndAlso shortLines * 4 >= lineCount * 3 AndAlso
                     isolatedLetters >= 2 AndAlso WordCount * 5 < lineCount
             End Sub
         End Class
 
-        Private Shared ReadOnly AlphabeticOcrWords As New System.Text.RegularExpressions.Regex(
-            "[\p{Lu}\p{Ll}\p{Lt}][\p{Lu}\p{Ll}\p{Lt}\p{M}]*",
+        ' Mixed digit/letter runs and erratic internal capitals frequently appear in upside-down OCR.
+        ' Use them to trigger comparison only. The original remains available on an inconclusive retry.
+        Private Shared ReadOnly BrokenOcrTokens As New System.Text.RegularExpressions.Regex(
+            "\S*(?:\p{Ll}\p{Lu}\p{Lu}|\p{L}\d\p{L}|\p{L}[|}]\p{L}|\p{Lu}{2}\p{Ll})\S*",
             System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
+        Private Shared ReadOnly AlphabeticOcrWords As New System.Text.RegularExpressions.Regex(
+            "\p{L}[\p{L}\p{M}]*",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
+        Private Shared Sub RestoreCropCoordinates(line As OcrLineLayout)
+            Dim rotation = CType(line.ReadingRotation, Global.Windows.Graphics.Imaging.BitmapRotation)
+            Dim width = line.PixelWidth
+            Dim height = line.PixelHeight
+            For i As System.Int32 = 0 To line.WordBoxes.Count - 1
+                Dim box = line.WordBoxes(i)
+                Select Case rotation
+                    Case Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise90Degrees
+                        line.WordBoxes(i) = New System.Drawing.Rectangle(box.Top, width - box.Right, box.Height, box.Width)
+                    Case Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise270Degrees
+                        line.WordBoxes(i) = New System.Drawing.Rectangle(height - box.Bottom, box.Left, box.Height, box.Width)
+                    Case Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise180Degrees
+                        line.WordBoxes(i) = New System.Drawing.Rectangle(width - box.Right, height - box.Bottom, box.Width, box.Height)
+                End Select
+            Next
+            If rotation <> Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise180Degrees Then
+                line.PixelWidth = height
+                line.PixelHeight = width
+            End If
+            If line.WordBoxes.Count > 0 Then
+                line.Left = line.WordBoxes(0).Left
+                line.FirstWordRight = line.WordBoxes(0).Right
+                line.SecondWordLeft = If(line.WordBoxes.Count > 1, line.WordBoxes(1).Left, -1)
+                line.Top = line.WordBoxes.Min(Function(box) box.Top)
+                line.Height = line.WordBoxes.Max(Function(box) box.Bottom) - line.Top
+            End If
+        End Sub
+
+        Private Shared ReadOnly ReadingRotations As Global.Windows.Graphics.Imaging.BitmapRotation() = {
+            Global.Windows.Graphics.Imaging.BitmapRotation.None, Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise90Degrees,
+            Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise270Degrees, Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise180Degrees}
 
         Private Shared Async Function RecognizeWindowsFrameAsync(engine As Global.Windows.Media.Ocr.OcrEngine,
                 frame As Global.Windows.Graphics.Imaging.BitmapFrame, token As System.Threading.CancellationToken,
-                Optional report As System.Action(Of System.String) = Nothing) As System.Threading.Tasks.Task(Of System.String)
-            Dim original As New WindowsOcrReading(Await ReadWindowsOrientationAsync(engine, frame, Global.Windows.Graphics.Imaging.BitmapRotation.None, token).ConfigureAwait(False))
-            If Not original.Fragmented AndAlso Not original.SparseFragments AndAlso Not System.String.IsNullOrWhiteSpace(original.Text) Then Return original.Text
+                Optional report As System.Action(Of System.String) = Nothing, Optional layout As System.Collections.Generic.List(Of OcrLineLayout) = Nothing,
+                Optional saveLayoutImage As System.Boolean = True) As System.Threading.Tasks.Task(Of System.String)
+            Dim original As WindowsOcrReading
+            Dim uprightFailure As System.IO.InvalidDataException = Nothing
+            Try
+                original = Await ReadWindowsOrientationAsync(engine, frame, Global.Windows.Graphics.Imaging.BitmapRotation.None, token, layout IsNot Nothing, saveLayoutImage).ConfigureAwait(False)
+            Catch ex As System.IO.InvalidDataException
+                token.ThrowIfCancellationRequested()
+                uprightFailure = ex
+                If report IsNot Nothing Then report("windows_ocr_orientation_failed: upright " & ex.Message)
+                original = New WindowsOcrReading("")
+            End Try
+            If Not original.Fragmented AndAlso Not original.SparseFragments AndAlso Not original.Noisy AndAlso original.WordLetters >= 10 AndAlso original.WordCount >= 2 Then Return original.SelectedText(layout)
+            Dim originalScore = If(original.Noisy, original.WordLetters \ 3, original.WordLetters)
+            Dim originalEmpty = Not original.Text.Any(Function(ch) System.Char.IsLetterOrDigit(ch))
+            Dim bestScore = originalScore
             Dim runnerUp As System.Int32 = 0
             Dim best = original
             Dim bestRotation = Global.Windows.Graphics.Imaging.BitmapRotation.None
-            For Each rotation In {Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise90Degrees,
-                                  Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise270Degrees,
-                                  Global.Windows.Graphics.Imaging.BitmapRotation.Clockwise180Degrees}
+            For Each rotation In ReadingRotations.Skip(1)
                 token.ThrowIfCancellationRequested()
                 Dim candidate As WindowsOcrReading
                 Try
-                    candidate = New WindowsOcrReading(Await ReadWindowsOrientationAsync(engine, frame, rotation, token).ConfigureAwait(False))
+                    candidate = Await ReadWindowsOrientationAsync(engine, frame, rotation, token, False).ConfigureAwait(False)
                 Catch ex As System.OperationCanceledException
                     Throw
                 Catch ex As System.IO.InvalidDataException
                     If report IsNot Nothing Then report("windows_ocr_orientation_failed: " & rotation.ToString() & " " & ex.Message)
                     Continue For
                 End Try
-                If candidate.Fragmented OrElse candidate.WordCount < 2 OrElse
-                    candidate.WordLetters < System.Math.Max(10, original.WordLetters * 2) Then Continue For
-                If candidate.WordLetters > best.WordLetters Then
-                    runnerUp = best.WordLetters
+                If candidate.Fragmented OrElse candidate.Noisy Then Continue For
+                Dim score = candidate.WordLetters
+                Dim minimum = System.Math.Max(10, originalScore * 2)
+                If originalEmpty AndAlso candidate.Text.Trim().Length <= 80 AndAlso
+                    System.Text.RegularExpressions.Regex.IsMatch(candidate.Text.Trim(), "\A[\p{L}\p{Nd}]+(?:[ ./–—-]+[\p{L}\p{Nd}]+)*\z") Then
+                    score = System.Math.Max(score, candidate.Text.Count(Function(ch) System.Char.IsLetterOrDigit(ch)))
+                    minimum = 3
+                End If
+                If score < minimum Then Continue For
+                If candidate.Text.Equals(best.Text, System.StringComparison.Ordinal) Then Continue For
+                If score > bestScore Then
+                    runnerUp = bestScore
+                    bestScore = score
                     best = candidate
                     bestRotation = rotation
                 Else
-                    runnerUp = System.Math.Max(runnerUp, candidate.WordLetters)
+                    runnerUp = System.Math.Max(runnerUp, score)
                 End If
             Next
-            If best IsNot original AndAlso best.WordLetters >= runnerUp * 1.25R Then
+            If best IsNot original AndAlso bestScore >= runnerUp * 1.25R Then
                 If report IsNot Nothing Then report("windows_ocr_orientation: " & bestRotation.ToString())
-                Return best.Text
+                If layout IsNot Nothing Then
+                    best = Await ReadWindowsOrientationAsync(engine, frame, bestRotation, token, True, saveLayoutImage).ConfigureAwait(False)
+                End If
+                Return best.SelectedText(layout)
             End If
+            If uprightFailure IsNot Nothing Then Throw New System.IO.InvalidDataException("Windows OCR failed to recover the upright reading in any rotation.", uprightFailure)
             If original.Fragmented Then Throw New System.IO.InvalidDataException("Windows OCR returned mostly isolated characters. No unambiguous improvement was found in the tested orientations.")
-            Return original.Text
+            Return original.SelectedText(layout)
         End Function
 
         Private Shared Async Function ReadWindowsOrientationAsync(engine As Global.Windows.Media.Ocr.OcrEngine,
                 frame As Global.Windows.Graphics.Imaging.BitmapFrame, rotation As Global.Windows.Graphics.Imaging.BitmapRotation,
-                token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+                token As System.Threading.CancellationToken, captureLayout As System.Boolean, Optional saveLayoutImage As System.Boolean = True) As System.Threading.Tasks.Task(Of WindowsOcrReading)
             Dim scale = WindowsOcrScale(frame.PixelWidth, frame.PixelHeight, 1.0R)
             Dim transform As New Global.Windows.Graphics.Imaging.BitmapTransform With {
                 .Rotation = rotation,
@@ -366,7 +646,45 @@ Namespace SharedLibrary
                         Global.Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage), token).ConfigureAwait(False)
                     stage = "text recognition"
                     Dim recognition = Await System.WindowsRuntimeSystemExtensions.AsTask(engine.RecognizeAsync(bitmap), token).ConfigureAwait(False)
-                    Return System.String.Join(System.Environment.NewLine, System.Linq.Enumerable.Select(recognition.Lines, Function(line) line.Text))
+                    Dim reading As New WindowsOcrReading(System.String.Join(System.Environment.NewLine, recognition.Lines.Select(Function(line) line.Text)))
+                    If captureLayout Then
+                        ' All lines share one lossless snapshot of the bitmap passed to RecognizeAsync.
+                        Dim pagePng As System.Byte() = Nothing
+                        If saveLayoutImage AndAlso recognition.Lines.Count > 0 Then
+                            stage = "saving OCR raster"
+                            Using encoded As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
+                                Dim encoder = Await System.WindowsRuntimeSystemExtensions.AsTask(
+                                    Global.Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Global.Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, encoded), token).ConfigureAwait(False)
+                                encoder.SetSoftwareBitmap(bitmap)
+                                Await System.WindowsRuntimeSystemExtensions.AsTask(encoder.FlushAsync(), token).ConfigureAwait(False)
+                                encoded.Seek(0UI)
+                                Using input = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(encoded), saved As New System.IO.MemoryStream()
+                                    Await input.CopyToAsync(saved, 81920, token).ConfigureAwait(False)
+                                    pagePng = saved.ToArray()
+                                End Using
+                            End Using
+                        End If
+                        reading.Lines = New System.Collections.Generic.List(Of OcrLineLayout)()
+                        For Each line In recognition.Lines
+                            Dim item As New OcrLineLayout With {.Text = line.Text, .ReadingRotation = CInt(rotation), .SecondWordLeft = -1,
+                                .PixelWidth = bitmap.PixelWidth, .PixelHeight = bitmap.PixelHeight, .PagePng = pagePng}
+                            For Each word In line.Words
+                                Dim box = word.BoundingRect
+                                item.WordBoxes.Add(System.Drawing.Rectangle.FromLTRB(CInt(System.Math.Floor(box.X)), CInt(System.Math.Floor(box.Y)),
+                                    CInt(System.Math.Ceiling(box.X + box.Width)), CInt(System.Math.Ceiling(box.Y + box.Height))))
+                            Next
+                            If line.Words.Count > 0 Then
+                                item.FirstWord = line.Words(0).Text
+                                item.Left = line.Words(0).BoundingRect.X
+                                item.FirstWordRight = item.Left + line.Words(0).BoundingRect.Width
+                                item.Top = line.Words.Min(Function(word) word.BoundingRect.Y)
+                                item.Height = line.Words.Max(Function(word) word.BoundingRect.Y + word.BoundingRect.Height) - item.Top
+                                If line.Words.Count > 1 Then item.SecondWordLeft = line.Words(1).BoundingRect.X
+                            End If
+                            reading.Lines.Add(item)
+                        Next
+                    End If
+                    Return reading
                 End Using
             Catch ex As System.OperationCanceledException
                 Throw
@@ -380,7 +698,7 @@ Namespace SharedLibrary
         Private Shared Async Function WindowsPdfPageTextAsync(doc As Global.Windows.Data.Pdf.PdfDocument,
                                                               engine As Global.Windows.Media.Ocr.OcrEngine,
                                                               number As System.Int32, token As System.Threading.CancellationToken,
-                                                              report As System.Action(Of System.String)) As System.Threading.Tasks.Task(Of System.String)
+                                                              report As System.Action(Of System.String), layout As System.Collections.Generic.List(Of OcrLineLayout)) As System.Threading.Tasks.Task(Of System.String)
             Using page = doc.GetPage(CUInt(number - 1)), output As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
                 Dim scale = WindowsOcrScale(page.Size.Width, page.Size.Height, 300.0R / 96.0R)
                 Dim options As New Global.Windows.Data.Pdf.PdfPageRenderOptions With {
@@ -392,14 +710,16 @@ Namespace SharedLibrary
                 output.Seek(0UI)
                 Dim decoder = Await System.WindowsRuntimeSystemExtensions.AsTask(Global.Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(output), token).ConfigureAwait(False)
                 Dim frame = Await System.WindowsRuntimeSystemExtensions.AsTask(decoder.GetFrameAsync(0UI), token).ConfigureAwait(False)
-                Return Await RecognizeWindowsFrameAsync(engine, frame, token, report).ConfigureAwait(False)
+                Return Await RecognizeWindowsFrameAsync(engine, frame, token, report, layout).ConfigureAwait(False)
             End Using
         End Function
 
         Private Shared Async Function ReadWindowsPdfOcrAsync(path As System.String,
                 nativePages As System.Collections.Generic.IReadOnlyList(Of System.String), candidates As System.Collections.Generic.List(Of System.Int32),
                 showProgress As System.Boolean, instruction As System.String,
-                cancellationToken As System.Threading.CancellationToken, languageTag As System.String) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+                cancellationToken As System.Threading.CancellationToken, languageTag As System.String,
+                Optional layouts As System.Collections.Generic.Dictionary(Of System.Int32, System.Collections.Generic.List(Of OcrLineLayout)) = Nothing,
+                Optional reviewForModel As System.Boolean = False) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
             Dim result As New SelectivePdfOcrResult With {.UsedWindowsOcr = True}
             Dim chunks As New System.Collections.Generic.List(Of SelectivePdfOcrRangeResult)()
             Dim dialog As OcrChunkStatusDialog = Nothing
@@ -425,21 +745,30 @@ Namespace SharedLibrary
                     Dim token = linked.Token
                     Dim doc = Await System.WindowsRuntimeSystemExtensions.AsTask(Global.Windows.Data.Pdf.PdfDocument.LoadFromStreamAsync(stream), token).ConfigureAwait(False)
                     If doc.PageCount <> nativePages.Count Then Throw New System.IO.InvalidDataException("The PDF readers disagree on the page count.")
+                    Dim completed As System.Int32 = 0
+                    If dialog IsNot Nothing Then dialog.SetProgress(0, candidates.Count)
                     For Each number In candidates
                         token.ThrowIfCancellationRequested()
                         If dialog IsNot Nothing Then dialog.SetPhase($"Windows OCR: page {number} of {doc.PageCount}")
                         Try
+                            Dim layout = If(layouts Is Nothing, Nothing, New System.Collections.Generic.List(Of OcrLineLayout)())
                             Dim pageText = Await WindowsPdfPageTextAsync(doc, engine, number, token,
-                                Sub(note) Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.Warnings, $"Page {number}: {note}")).ConfigureAwait(False)
+                                Sub(note) Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.Warnings, $"Page {number}: {note}"), layout).ConfigureAwait(False)
+                            If layouts IsNot Nothing Then layouts.Add(number, layout)
                             If System.String.IsNullOrWhiteSpace(pageText) Then Throw New System.IO.InvalidDataException("No text recognized.")
-                            chunks.Add(New SelectivePdfOcrRangeResult With {.StartPage = number, .EndPage = number, .Text = pageText})
-                            result.ProcessedRanges.Add(New Global.SharedLibrary.Agents.TextExtractionProcessedRange With {
-                                .StartPage = number, .EndPage = number, .Association = "ocr_page_result"})
+                            Dim weak = reviewForModel AndAlso (New WindowsOcrReading(pageText)).NeedsModelReview()
+                            chunks.Add(New SelectivePdfOcrRangeResult With {.StartPage = number, .EndPage = number, .Text = pageText, .IsComplete = Not weak})
+                            If Not weak Then
+                                result.ProcessedRanges.Add(New Global.SharedLibrary.Agents.TextExtractionProcessedRange With {
+                                    .StartPage = number, .EndPage = number, .Association = "ocr_page_result"})
+                            End If
                         Catch ex As System.OperationCanceledException
                             Throw
                         Catch ex As System.Exception
                             Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.Warnings, $"windows_ocr_page_incomplete: page {number}: {ex.Message}")
                         End Try
+                        completed += 1
+                        If dialog IsNot Nothing Then dialog.SetProgress(completed, candidates.Count)
                     Next
                     token.ThrowIfCancellationRequested()
                 End Using
@@ -451,7 +780,7 @@ Namespace SharedLibrary
                 If dialog IsNot Nothing Then dialog.Dispose()
             End Try
             PreserveSelectivePdfOcrProgress(result, nativePages, chunks)
-            result.Success = (chunks.Count = candidates.Count)
+            result.Success = (result.ProcessedRanges.Count = candidates.Count)
             Return result
         End Function
 

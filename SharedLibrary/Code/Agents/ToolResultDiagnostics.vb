@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ToolResultDiagnostics.vb
-' PURPOSE
+' Purpose:
 '   Projects bounded tool-result metadata and structured service-error diagnostics.
 '
-' KEY ARCHITECTURE
-'   • Projection: Extracts bounded source metadata and service-error details.
-'   • Boundary: It does not decide result success, retry safety or finalization.
+' Architecture:
+'   - Projection: Extracts bounded source metadata and service-error details.
+'   - Boundary: It does not decide result success, retry safety or finalization.
 ' =============================================================================
 
 '

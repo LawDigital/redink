@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ArtifactPublication.vb
+' Purpose:
+'   Records host-owned artifact publication and optional stable output-name bindings.
+'
+' Architecture:
+'   Associates requested names with the published paths and file hashes used to verify delivery
+'   candidates.
+' =============================================================================
+
 ' Host-owned publication receipts and opt-in stable output-name binding.
 ' This layer never selects deliverables, changes their lifecycle, or infers opaque identities.
 Option Explicit On

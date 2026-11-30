@@ -24,6 +24,15 @@
         <div class="settings-control"><label class="settings-toggle-row" for="settings-start-with-windows"><span class="settings-toggle-label" data-text="settings.startWithWindows"></span><span class="settings-toggle-switch"><input type="checkbox" id="settings-start-with-windows"><span class="settings-toggle-slider" aria-hidden="true"></span></span></label>
         <p class="ms-font-xs status-text" data-text="settings.startWithWindowsHint"></p></div>
     </section>
+    <section class="settings-group" id="lesedienst-section">
+        <span class="ms-font-s section-label" data-text="lesedienst.title"></span>
+        <p class="ms-font-xs status-text" data-text="lesedienst.hint"></p>
+        <div class="settings-control"><label class="settings-toggle-row" for="lesedienst-enabled"><span class="settings-toggle-label" data-text="lesedienst.enabled"></span><span class="settings-toggle-switch"><input type="checkbox" id="lesedienst-enabled"><span class="settings-toggle-slider" aria-hidden="true"></span></span></label></div>
+        <p id="lesedienst-state" class="ms-font-xs status-text" role="status" aria-live="polite"></p>
+        <ul id="lesedienst-folders" class="lesedienst-folders"></ul>
+        <div class="registration-actions"><button id="btn-lesedienst-add-write" class="action-btn-small" type="button" data-text="lesedienst.addWrite"></button><button id="btn-lesedienst-add-read" class="action-btn-link" type="button" data-text="lesedienst.addRead"></button></div>
+        <div id="lesedienst-sharing" class="lesedienst-sharing"><p class="ms-font-s section-label" data-text="lesedienst.shareTitle"></p><p class="ms-font-xs status-text" data-text="lesedienst.shareHint"></p><div class="settings-control"><label class="settings-toggle-row" for="lesedienst-others"><span class="settings-toggle-label" data-text="lesedienst.allowOthers"></span><span class="settings-toggle-switch"><input type="checkbox" id="lesedienst-others"><span class="settings-toggle-slider" aria-hidden="true"></span></span></label></div><ul id="lesedienst-shares" class="lesedienst-folders"></ul></div>
+    </section>
     <section class="settings-group">
         <label for="hotkey-display" class="ms-font-s section-label" data-text="desktop.shortcut"></label>
         <div class="hotkey-display"><input id="hotkey-display" class="text-input" readonly data-title="desktop.recordShortcut" autocomplete="off"><button id="reset-hotkey" class="quick-access-btn" type="button" data-text="desktop.default" data-title="desktop.resetShortcut"></button></div>

@@ -8,9 +8,9 @@
 '          retrievable on demand via context_expand. Shared by Outlook and Word
 '          so both hosts behave identically.
 '
-' KEY ARCHITECTURE
-'   • Surface: ToolResultStore, StoredResult (VB implementation).
-'   • Entry points/helpers: Put, TryGet, TryGetForWorkflow.
+' Architecture:
+'   - Surface: ToolResultStore, StoredResult (VB implementation).
+'   - Entry points/helpers: Put, TryGet, TryGetForWorkflow.
 ' =============================================================================
 
 Option Strict On

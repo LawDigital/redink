@@ -8,7 +8,7 @@
 '          values from the target INI file, evaluates conditional field visibility,
 '          validates input, and writes changes back with a timestamped backup.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Data model: WizardDefinition / WizardGroup / WizardField / WizardBranch
 '     represent the JSON-defined wizard structure.
 '   - Access control: Restricts wizard use via CentralConfigClients (same pattern

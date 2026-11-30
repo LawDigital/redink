@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SelectorGrouping.vb
-' PURPOSE
+' Purpose:
 '   Defines optional group layouts, selection state and central/local presentation stores.
 '
-' KEY ARCHITECTURE
-'   • Data: Validates group definitions and preserves stable item selections.
-'   • Precedence: Personal layouts replace central layouts without changing permissions.
+' Architecture:
+'   - Data: Validates group definitions and preserves stable item selections.
+'   - Precedence: Personal layouts replace central layouts without changing permissions.
 ' =============================================================================
 
 '

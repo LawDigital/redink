@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink for Excel"
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.TabularReview.vb
+' Purpose:
+'   Connects the shared Tabular Review interface to Excel workbooks.
+'
+' Architecture:
+'   Coordinates selection import, workbook save paths and flushing pending changes when a
+'   workbook closes.
+' =============================================================================
+
 ' Office adapter for the shared review engine/UI. Capture one workbook at launch;
 ' never redirect a later asynchronous result to whichever workbook is active.
 Option Explicit On

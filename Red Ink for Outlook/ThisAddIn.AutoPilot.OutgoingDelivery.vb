@@ -21,9 +21,9 @@
 '  - A single attachment that cannot fit safely by itself is never submitted
 '    blindly; its filename is disclosed in the primary delivery notice.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, AutoPilotOutgoingDeliveryPlan (host partial/UI).
-'   • Entry points/helpers: GetAutoPilotRecipientSmtpAddress, SubmitAutoPilotMailOnce,
+' Architecture:
+'   - Surface: ThisAddIn, AutoPilotOutgoingDeliveryPlan (host partial/UI).
+'   - Entry points/helpers: GetAutoPilotRecipientSmtpAddress, SubmitAutoPilotMailOnce,
 '     PrepareAutoPilotOutgoingDelivery.
 ' =============================================================================
 

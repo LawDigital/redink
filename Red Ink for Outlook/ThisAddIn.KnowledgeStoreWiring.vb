@@ -6,7 +6,7 @@
 ' Purpose:
 '   Composes independent Knowledge Store and Semantic Archive maintenance for Outlook.
 '
-' Responsibilities:
+' Architecture:
 '   - Initialize and shut down the shared Knowledge Store idle service.
 '   - Drive periodic background indexing only while Outlook is genuinely idle.
 '   - Register Outlook-specific host-idle logic with `KnowledgeStoreHostGate`

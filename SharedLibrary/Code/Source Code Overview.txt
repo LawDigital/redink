@@ -30,6 +30,9 @@
 ' Includes libgcc_s_seh-1.dll (GCC runtime support) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1 (where applicable); https://www.gnu.org/licenses/gcc-exception-3.1.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libstdc++-6.dll (GNU C++ runtime) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1; https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 '
 
 ' =============================================================================
@@ -38,36 +41,41 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Paths and project memberships were checked on 2026-10-31.
+'   described separately. Paths and project memberships were checked on 2026-11-29.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    458 hand-authored VB source files in this source package plus MarkdownEditor.html;
-'           generated Designer/My Project files are tracked separately below.
-'           The 26 generated designer/My Project VB files are accounted for below,
-'           outside the hand-authored architectural entries.
-' Headers:  File-purpose/architecture comments orient developers; existing proper
-'           headers and license notices are retained. Generated bodies remain untouched;
-'           generator-owned comment headers can be replaced on regeneration.
-'           Historical references absent from this package are explicitly separated.
+' Scope:    502 hand-maintained VB source files and the embedded Markdown editor.
+'           The 22 generated or designer-maintained VB files are listed separately.
+' Headers:  Start each new or revised hand-maintained .vb file with the product,
+'           copyright and license notice, then a delimited block containing the
+'           exact File name, Purpose and Architecture (or Architecture / Function).
+'           Describe the file's actual responsibilities and use ThisAddIn.AgentHost.vb
+'           or FileTools.vb as formatting examples. Retain additional license notices.
+'           Inventory new files and project membership changes in this overview.
 ' =============================================================================
 '
-' Project inventory (source counts are checked against current project files):
-'   SharedLibrary                  - 269 hand-authored + 6 generated = 275 Compile sources.
-'   Red Ink for Word               - 79 hand-authored + 7 generated = 86 Compile sources.
-'   Red Ink for Outlook            - 87 hand-authored + 6 generated = 93 Compile sources.
-'   Red Ink for Excel              - 19 hand-authored + 7 generated = 26 Compile sources.
-'   SemanticArchive.Worker         - 4 hand-authored + 0 generated = 4 Compile sources.
+' Project inventory (explicit Compile entries in the current .vbproj files):
+'   SharedLibrary                  - 296 hand-maintained + 5 generated = 301 Compile entries.
+'   Red Ink for Word               - 85 hand-maintained + 6 generated = 91 Compile entries.
+'   Red Ink for Outlook            - 92 hand-maintained + 5 generated = 97 Compile entries.
+'   Red Ink for Excel              - 28 hand-maintained + 6 generated = 34 Compile entries.
+'   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
+'   Word and Excel each compile the same linked file-conversion adapter from
+'   SharedLibrary/Code/HostAdapters. The SharedLibrary project does not compile these adapters.
+'   Word and Excel also compile the common PDF split entry, inventory, export and worker sources.
+'   Two additional hand-maintained sources ship in the package without a Compile
+'   entry. See BatchAgentJob.vb and BatchAgentJobForm.vb in their sections below.
 '
 ' =============================================================================
 ' SHAREDLIBRARY
 ' =============================================================================
 '
 ' [Agents]
-'   ContextProgressPolicy.vb                     - Per-execution context-management progress; coverage is delivery history, NOT proof of
-'   RunEffortEstimate.vb                         - Source module for RunEffortEstimate.
-'   SubAgentLogScope.vb                          - Implements System.IDisposable
+'   ContextProgressPolicy.vb                    - Tracks delivered context coverage and bounds repeated reads without progress.
+'   RunEffortEstimate.vb                        - Captures an optional workload class on the first progress call as advisory metadata.
+'   SubAgentLogScope.vb                         - Maintains nested sub-agent log identities in the current asynchronous flow.
 '   ActionPromiseValidator.vb                   - Validates promised follow-up actions emitted by agent responses.
 '   AgentGate.vb                                - Runtime gating, serialization, and reentrancy protection for agent execution.
 '   AgentResources.vb                           - Discovers agent/skill resources such as `Inky.md`, `SKILL.md`, and `AGENT.md`.
@@ -101,7 +109,7 @@
 '   RedinkPythonAgentClient.vb                  - Secure Python worker protocol, limits, staging, and result parsing.
 '   RedinkPythonAgentHostService.vb             - Safe host-service dispatch and capability routing for Python worker callbacks.
 '   RedInkPythonAgentWebGet.vb                  - Safe `web.get` helper for `python_execute` URL/document retrieval.
-'   SemanticArchiveTools.vb                     - Shared Semantic Archive tool schemas and execution against authorized run scopes and opaque evidence references.
+'   SemanticArchiveTools.vb                     - Semantic Archive tool schemas, independent queries and explicit page continuation within authorized scopes.
 '   SessionMemory.vb                            - Persistent session-scoped key/value memory store.
 '   SessionMemoryViewerForm.vb                  - UI for inspecting and managing persistent session-memory entries.
 '   ShowMethods.AskUser.vb                      - Shared modal dialog implementation behind the internal `ask_user` tool.
@@ -143,6 +151,9 @@
 '   PromptCoachingAdvice.vb                         - Evidence-bound coaching advice contracts, validation and HTML rendering.
 '   ToolingOriginalRequestLog.vb                    - Immutable host-supplied original-request records for tooling logs.
 '   ToolResultDiagnostics.vb                        - Tool result/source metadata and structured service-error diagnostics.
+'   ArtifactPublication.vb                      - Records host-owned artifact publication and optional stable output-name bindings.
+'   BatchAgentJob.vb                            - Provides a shared file queue and persisted checkpoints for batch agent jobs. Present in the source package without a project Compile entry.
+'   FilePathBudget.vb                           - Keeps generated file and directory paths within the supported path budget.
 ' [CommonFeatures]
 '   AnonymizationModule.vb                      - Top-level anonymization coordinator with reversible mappings and prompt helpers.
 '   FactExtractionService.vb                    - Multi-file structured fact extraction with schema/date/sort handling.
@@ -158,7 +169,7 @@
 '   SharedMethods.TextFileEditor.vb             - Text-file manipulation helpers with encoding and line-transformation support.
 '   TalksToMe.Contracts.vb                      - Shared contracts and models for speech and "Talk to Me" flows.
 '   TalkToMeWidget.vb                           - Shared speech/transcription widget UI used by multiple hosts.
-'   UpdateHandler.vb                            - Update checking for ClickOnce and local-installer deployments.
+'   UpdateHandler.vb                            - Checks ClickOnce and explicit local update roots. Resolves host manifest names independently of display versions and skips unconfigured automatic program checks.
 '   WebAgentInterpreter.vb                      - JSON-driven web automation scripting engine.
 '
 ' [CommonFeatures\Embeddings]
@@ -227,7 +238,7 @@
 '   SemanticArchiveCooperativeStore.vb          - Shared immutable extraction manifests, identity/signature validation and writer claims.
 '   SemanticArchiveForm.vb                      - Shared archive administration/source-selection UI, build progress and diagnostic detail views.
 '   SemanticArchiveHierarchy.vb                 - Active document/container hierarchy maintenance and ancestor-card updates.
-'   SemanticArchiveHostIntegration.vb           - Host-neutral archive enable gates, scoped tool exposure and authorized request preparation.
+'   SemanticArchiveHostIntegration.vb           - Host-neutral archive gates, scoped tools and request preparation with optional discussion context.
 '   SemanticArchiveIndexPolicy.vb               - Document-section indexing thresholds and effective semantic representation signatures.
 '   SemanticArchiveLibrary.Security.vb          - Publisher ownership, descriptor ACLs, stable ancestors and library mutation protection.
 '   SemanticArchiveLibrary.vb                   - Central archive-definition publication, revisions, withdrawals and personal subscription synchronization.
@@ -240,11 +251,23 @@
 '   SemanticArchiveRunScope.vb                  - Selected-archive scopes, authoritative narrowing and retrieval continuation/checkpoint state.
 '   SemanticArchiveSearchService.Literal.vb     - Bounded literal-original-text channel over validated UTF-8 streams.
 '   SemanticArchiveSearchService.Read.vb        - Exact evidence excerpts, resumable document reads and disclosure-time authorization revalidation.
-'   SemanticArchiveSearchService.vb             - Authorized semantic DAG retrieval, small-catalog document-card selection and bounded continuation.
-'   SemanticArchiveTriggerHelper.vb             - User-authored archive trigger parsing, source selection and inline retrieval result assembly.
+'   SemanticArchiveSearchService.vb             - Authorized semantic DAG retrieval, small-catalog card selection and continuation constrained by remaining host budgets.
+'   SemanticArchiveTriggerHelper.vb             - User-authored archive triggers, validated source selection, reference resolution, inline retrieval and budgeted continuation after an empty page.
 '   SemanticArchiveWorkQueue.Discovery.vb       - Resumable directory-discovery cursors and separately scheduled permission retry work.
 '   SemanticArchiveWorkQueue.vb                 - Durable work items, build options/results, scan checkpoints and retry-stage state.
 '   SharedMethods.SemanticArchive.Navigation.vb - Writes validated archive navigation indexes and references to generated/source artifacts.
+'
+' [CommonFeatures\TabularReview]
+'   TabularReviewAnalysis.vb                    - Generates criterion-level Tabular Review entries from source documents.
+'   TabularReviewContradictionService.vb        - Checks documents for contradictions within the selected review criteria.
+'   TabularReviewForm.vb                        - Hosts the Tabular Review interface and coordinates the review workflow.
+'   TabularReviewModels.vb                      - Defines the persisted data model for Tabular Review projects.
+'   TabularReviewModelsCatalog.vb               - Makes configured models available to Tabular Review operations.
+'   TabularReviewPreviewService.vb              - Prepares source previews for Tabular Review evidence.
+'   TabularReviewPromptService.vb               - Runs instruction-based cross-document checks for Tabular Review.
+'   TabularReviewReportService.vb               - Exports Tabular Review data to a report.
+'   TabularReviewSourceService.vb               - Discovers and extracts documents for Tabular Review.
+'   TabularReviewTemplateService.vb             - Loads and saves reusable Tabular Review column templates.
 '
 ' [CommonFeatures\Transcription]
 '   AudioCaptureService.vb                      - Audio capture coordination, device management, and session plumbing.
@@ -260,6 +283,8 @@
 '   TeamsAcsRealtimeEngine.vb                   - Teams/ACS realtime transcription engine integration.
 '   VoskEngine.vb                               - Offline/local Vosk transcription engine.
 '   WhisperEngine.vb                            - Whisper transcription engine integration.
+'   LiveAudioBuffer.vb                          - Buffers session-local PCM for live transcription.
+'   LiveTranscriptionSession.vb                 - Runs a live transcription session and coordinates stream recovery.
 '
 ' [Core\Clipboard]
 '   ClipboardHelper.vb                          - High-level clipboard helpers with safe open/close and format handling.
@@ -286,7 +311,7 @@
 '   SharedMethods.License.RegistryBackup.vb     - Registry backup/restore of license credentials across VSTO updates.
 '   SharedMethods.License.Testing.vb            - DEBUG/test-oriented interactive helpers for the license system.
 '   SharedMethods.License.vb                    - Shared license helpers and runtime dispatch entry point.
-'   SharedMethods.LoadConfig.vb                 - INI loading, parsing, initialization, and missing-settings handling.
+'   SharedMethods.LoadConfig.vb                 - Loads INI and user settings, validates configuration and reports .NET settings failures with IT diagnostics.
 '   SharedMethods.RegistryFix.vb                - Registry repair and migration helpers for configuration/licensing state.
 '   SharedMethods.Settings.vb                   - Strongly-typed settings accessors, defaults, and settings UI.
 '   SharedMethods.UpdateIni.vb                  - INI modification/update helpers with safe rewrites and signatures.
@@ -308,9 +333,9 @@
 '   JsonTemplateFormatter.vb                    - Mustache-like template engine for structured JSON output.
 '   LlmTransportRetryPolicy.vb                  - Provider-neutral bounded retry profiles, isolated failure budgets and scoped transport diagnostics.
 '   MimeHelper.vb                               - MIME detection and content-classification helpers.
-'   SharedMethods.GoogleOAuthHelper.vb          - OAuth2 token and JWT-bearer helpers for Google APIs.
+'   SharedMethods.GoogleOAuthHelper.vb          - OAuth2 token and JWT-bearer helpers for Google APIs with silent unattended failure propagation.
 '   SharedMethods.Http.vb                       - Shared HttpClient/WinHTTP transport abstraction, fallback selection, request bodies, compression/timeouts, and response decoding.
-'   SharedMethods.MainLLM.vb                    - Primary model invocation, response handling, bounded request-scoped retries and effective-timeout diagnostics.
+'   SharedMethods.MainLLM.vb                    - Primary model invocation, response handling, bounded request-scoped retries, unattended dialog suppression and effective-timeout diagnostics.
 '   SharedMethods.MCP.vb                        - MCP transport runtime helpers for handshake, SSE, and tool calls.
 '   SharedMethods.MCPOAuth.vb                   - OAuth helpers for MCP-protected services.
 '   SharedMethods.Signing.vb                    - Cryptographic signing helpers using BouncyCastle.
@@ -336,7 +361,7 @@
 '   SharedMethods.Diff.vb                       - Text diff helpers built atop DiffPlex.
 '   SharedMethods.SemanticSearch.CoreAndGenerator.vb - Core semantic-index generation and shared non-interactive APIs.
 '   SharedMethods.SemanticSearch.Interactive.vb - Optional WinForms profile selection and interactive semantic-index entry points.
-'   SharedMethods.SemanticSearch.Retriever.vb   - Retrieval, continuation, validation, and answer-verification logic for semantic search.
+'   SharedMethods.SemanticSearch.Retriever.vb   - Question-led retrieval with full-content literal and expanded-term recovery, bounded semantic checks and answer verification.
 '   SharedMethods.TextHandling.vb               - General text normalization, segmentation, cleaning, and counting helpers.
 '   SharedMethods.TextHandlingExcel.vb          - Excel-specific range and worksheet text-extraction helpers.
 '
@@ -357,12 +382,13 @@
 '   SplashScreenWorks.vb                        - Alternative splash-screen implementation.
 '
 '   SharedMethods.DialogIcon.vb                     - Safe owned-dialog-icon creation and native HICON lifetime management.
+'   SharedMethods.Dictation.vb                  - Provides shared microphone dictation controls and transcription for text inputs.
 ' [Core\Various]
-'   SharedMethods.OcrMarkdownCleaner.vb          - Source module for SharedMethods OcrMarkdownCleaner.
+'   SharedMethods.OcrMarkdownCleaner.vb         - Performs deterministic OCR-layout cleanup and validates preservation of protected content.
 '   Crashlogger.vb                              - Crash logging and emergency diagnostic capture.
 '   OfficeWindowWatchdog.vb                     - Office window tracking and recovery/watchdog helpers.
 '   SharedLogger.vb                             - Lightweight privacy-preserving async file logger.
-'   SharedMethods.FileImporter.vb               - File-ingestion pipeline for PDF, DOCX, TXT, and related formats.
+'   SharedMethods.FileImporter.vb               - File ingestion, selective PDF OCR with optional model recovery of weak Windows pages and shared progress dialog with optional modeless taskbar access and phase-local time estimates from pooled fresh work, bounded rate corrections and minute-scale display, caption-aware width, measured spacing and a right-aligned Cancel button.
 '   SharedMethods.InkyMemory.vb                 - Legacy/general persisted memory helpers shared across workflows.
 '   SharedMethods.PdfMarkdownExtractor.vb       - Text-based PDF layout-to-Markdown extraction with explicit reader status; no OCR or Office interop.
 '   SharedMethods.ProcessParameterPlaceholders.vb - Placeholder expansion in prompts and request text.
@@ -370,24 +396,44 @@
 '   SharedMethods.SandboxedReaders.vb           - COM-free readers for DOCX/XLSX/PPTX/MSG/EML and related formats.
 '   SharedMethods.VarHelpers.vb                 - Generic variable utilities: expansion, conversion, and validation.
 '   SharedMethods.WebImporter.vb                - URL import, website rendering, and page-text extraction helpers.
+'   SharedMethods.TranslationFit.vb             - Checks translated Office files for overflowing text in native layouts.
+'   SharedMethods.TranslationOptions.vb         - Collects translation preferences and maps them to configured prompt guidance.
+'   SharedMethods.WindowsOcr.vb                 - Flags weak readings for optional page-level model recovery, retries weak content OCR at quarter turns, returns reading orientation and restores crop word coordinates. Reads configured PDF regions at original and enhanced contrast, selects Windows OCR routes and returns recognized scan lines with coordinates and a shared lossless copy of the OCR bitmap.
+'
+' [HostAdapters]
+'   ThisAddIn.PdfSplit.vb                      - Linked by Word and Excel. Explains when to select Standard or Large file and dispatches the chosen workflow.
+'   ThisAddIn.FileConversion.vb                 - Word and Excel file and folder conversion with one minimizable batch window, early extract reuse and atomic publication. Offers configured, Windows-only, model-only, page-count and Windows-first recovery routes per run. PDFs using Windows OCR produce TXT even when Markdown is requested.
 '
 ' [Interop]
 '   NativeMethods.vb                            - Low-level native declarations and constants.
 '   WinAPI.vb                                   - P/Invoke declarations and managed Windows API wrappers.
 '   WindowsWrapper.vb                           - Higher-level Windows API helper functions.
 '
+' [PdfTranslation]
+'   PdfScanTypography.vb                        - Estimates shared scan type size and weight from the original raster, reunites isolated words across confirmed paragraph gaps, rechecks clipped or split OCR word bounds around isolated strokes, measures scan ink in inter-word gaps, checks justified-line margins and short trailing fragments against local word spacing and a fresh OCR crop and recovers missing interior OCR words from anchored image crops and checks raised grouping marks against visible ink, and verifies disputed OCR digits and spelling against local image crops with optional blind model transcription.
+'   PdfFileTranslation.vb                       - Checks reading orientation before writing scan overlays, reports completed PDF pages and translates native text and OCR text on their original pages, optionally groups scan rows with the selected image-capable model, ignores isolated formatting controls in OCR wording checks, recovers missing fragment wording with a checked adjacent passage, isolates scan words while retaining horizontal rules, separates connected glyphs from adjacent marks and associates separate list markers by baseline and gutter geometry independently of OCR enumeration order, recognizes shared title centres and list body indents in the visible raster, keeps repeated field labels on separate entries, reserves the full set of line slots for verified passages, uses shared body type sizes and right margins for aligned scan rows, clips scan padding at page edges and retries fragmented rows across verified clear intervals on their original baselines, plans disjoint lettering areas and wraps overflowing scan text within paragraphs or contiguous clear space before drawing translated text, then verifies page count and readback.
+'   PdfOperationSource.vb                       - Tracks the source bytes for operators in PDF page content streams.
+'   PdfOriginalFont.vb                          - Reuses mapped PDF glyphs and positions words in original fonts lacking a space code.
+'   PdfPaintOrder.vb                            - Replaces page streams through the PDFsharp content API and preserves graphics and text paint order when inserting translated text.
+'   PdfParagraphLayout.vb                       - Groups painted PDF text, preserves list markers, hanging indents and centered rows, and fits translations inside their source passages.
+'   PdfVisualCheck.vb                           - Probes occluded scan text and compares retained graphics using decoded raster dimensions and matched scan baselines during page verification.
+'   WindowsPdfFontResolver.vb                   - Matches installed embeddable TrueType faces and resolves PDF fallback and host font requests.
+'
+' [My Project]
+'   AssemblyInfo.vb                             - Declares the shared library's assembly identity and product metadata.
+'
 ' =============================================================================
 ' HOST PROJECTS
 ' =============================================================================
 '
 ' [Red Ink for Word]
-'   ThisAddIn.OcrMarkdownCleanup.vb              - New SharedLibrary.SharedLibrary.SharedMethods.SelectionItem("Keep extracted Markdown unchanged (default)", 1),
+'   ThisAddIn.OcrMarkdownCleanup.vb             - Offers optional OCR Markdown cleanup and publishes a separate file or Word document.
 '   BridgeSubs.vb                               - COM-visible automation bridge exposing selected Word add-in commands.
 '   ComparisonHtmlViewerForm.vb                 - WebView2 viewer for prepared Word comparison HTML, revision formatting and action-button callbacks.
-'   DiscussInky.vb                              - Multi-persona discussion UI with knowledge loading and tool integration.
+'   DiscussInky.vb                              - Multi-persona discussion UI with per-index follow-up search context, knowledge loading and tool integration.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
-'   Form1.vb                                    - Main Word chat UI (`frmAIChat`) with markdown rendering and tooling support.
+'   Form1.vb                                    - Main Word chat UI with question-led indexed retrieval, chronological context, markdown rendering and tooling.
 '   LogWindow.vb                                - Word-local logging/review window.
 '   Ribbon1.vb                                  - Word ribbon callbacks and command wiring.
 '   ThisAddIn.AgentHost.vb                      - Word ISubAgentHost implementation with explicit task/artifact contracts, narrowed tools, special-model scope and isolated tooling loop.
@@ -453,25 +499,30 @@
 '   ThisAddIn.WordHelpers,ImageGeneration.vb    - Image-generation helpers for Word asset insertion workflows.
 '   ThisAddIn.WordHelpers.DrawioConverter.vb    - `.drawio` and diagram conversion helpers for Word workflows.
 '   ThisAddIn.WordHelpers.Snapshotter.vb        - Snapshot/capture helpers for comparison and review workflows.
+'   LargePdfQpdf.vb                             - Locates the bundled Word or Excel PDF engine, drains its output and copies bounded page ranges.
+'   ThisAddIn.WordHelpers.IndexedPdf.vb         - Builds or revises saved rules from a plain-language description or detailed settings, explains pattern fields and when to reuse saved readings, validates examples and previews a page. Prefers upright stamp evidence, stores rotated alternatives separately and reuses existing inventory batches to plan exhibits from optional stamps, separators and changes of document kind.
+'   ThisAddIn.WordHelpers.LargePdf.vb           - Also compiled by Excel. The method chooser explains when to use content, printed indexes, bookmarks or a saved plan and what the OCR and model options send. Loads existing inventory reports and batches adjacent exports. Analyses batches or bookmarks, detects numbered separator sheets with optional titles, reviews boundaries, checkpoints the approved plan and verifies each staged export against a source-bound receipt on restart.
 '   ThisAddIn.WordHelpers.Stamper.vb            - PDF and document stamping helpers.
-'   ThisAddIn.WordHelpers.vb                    - Document manipulation, comparison, markup analytics, and PDF helpers.
+'   ThisAddIn.WordHelpers.vb                    - Document manipulation, comparison and markup analytics.
 '   ThisAddIn.WordSearchHelper.vb               - Advanced text search with canonicalization and revision handling.
 '   Transcription\TranscriptionOptionsDialog.vb - Dialog for transcription-session and option selection.
 '   WordWorkspaceForm.vb                        - Workspace-folder management and permission configuration UI.
 '
 '   ThisAddIn.CommentCommands.vb                    - Modern Word-comment commands and guarded UI/STA failure handling.
 '   WordCommentSelectionTracker.vb                  - UI Automation evidence capture for the currently focused modern Word comment.
+'   My Project\AssemblyInfo.vb                  - Declares Word add-in assembly identity and metadata.
 ' [Red Ink for Excel]
+'   PDF splitter build dependencies: Excel references the same System.Memory 4.6.3, System.Buffers 4.6.1, System.Runtime.CompilerServices.Unsafe 6.1.2 and System.Numerics.Vectors 4.6.1 packages as Word.
 '   BridgeSubs.vb                               - COM-visible bridge exposing selected Excel add-in functionality.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Excel workflows.
 '   Form1.vb                                    - Main Excel chat UI (`frmAIChat`) with worksheet-aware tooling support.
-'   Ribbon1.vb                                  - Excel ribbon callbacks and command wiring.
+'   Ribbon1.vb                                  - Excel ribbon callbacks, including Analyze Tools > Split PDF by Exhibits.
 '   ThisAddIn.Commands.vb                       - Ribbon/context-menu command handlers for worksheet and file workflows.
 '   ThisAddIn.CSVAnalyzer.vb                    - CSV/TXT analysis with chunking, LLM processing, and worksheet output.
 '   ThisAddIn.DirectoryAnalyzer.vb              - Directory-of-text-files analysis with structured worksheet output.
 '   ThisAddIn.ExcelHelpers.vb                   - Row-height, comment-shape, and range search/replace helpers.
 '   ThisAddIn.FactExtractor.vb                  - Fact-extraction UI wired to `FactExtractionService`.
-'   ThisAddIn.FileHelpers.vb                    - File ingestion and text extraction helpers for Excel-side workflows.
+'   ThisAddIn.FileHelpers.vb                    - File ingestion and text extraction helpers for Excel-side workflows, including cancellation of the active PDF conversion.
 '   ThisAddIn.FileRenamer.vb                    - AI-assisted file renaming with instruction libraries and uniqueness checks.
 '   ThisAddIn.Helpers.vb                        - Worksheet text, protection, interpolation, undo, and VBA helpers.
 '   ThisAddIn.MenuContext.vb                    - Context-menu creation, submenu population, and shortcut/VBA integration.
@@ -482,6 +533,10 @@
 '   ThisAddIn.vb                                - Excel VSTO entry point, startup/shutdown, and COM automation bridge.
 '
 '   ThisAddIn.CollectionAnalyzer.vb                 - Excel Collection Analyzer UI adapter, independent of the existing extraction workflow.
+'   My Project\AssemblyInfo.vb                  - Declares Excel add-in assembly identity and metadata.
+'   TabularReviewWorkbookStore.vb               - Persists Tabular Review projects in Excel workbooks.
+'   ThisAddIn.FileConversion.vb                 - Loads the native PDFium dependency for Excel file conversion.
+'   ThisAddIn.TabularReview.vb                  - Connects the shared Tabular Review interface to Excel workbooks.
 ' [Red Ink for Outlook]
 '   ThisAddIn.AutoPilot.Scan.Admin.Dashboard.vb  - Administration dashboard for Outlook scan operations.
 '   ThisAddIn.AutoPilot.Scan.Admin.Editors.vb    - Editors for scan administrative configuration.
@@ -497,7 +552,7 @@
 '   ThisAddIn.AutoPilot.Scan.Registry.vb         - Registry of scan definitions.
 '   ThisAddIn.AutoPilot.Scan.Retention.vb        - Scan retention management.
 '   ThisAddIn.AutoPilot.Scan.Runtime.vb          - Scan execution runtime.
-'   ThisAddIn.AutoPilot.Timing.vb                - Source module for ThisAddIn AutoPilot Timing.
+'   ThisAddIn.AutoPilot.Timing.vb               - Records bounded job duration samples and estimates timings from advisory workload classes.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector used by Outlook workflows.
 '   LogWindow.vb                                - Outlook-local logging and review window.
 '   ReviewChangesDialog.vb                      - Review UI for accepting or rejecting generated change sets.
@@ -528,7 +583,7 @@
 '   ThisAddIn.AutoPIlot.Tools.vb                - Top-level AutoPilot tool surface and dispatch entry points.
 '   ThisAddIn.AutoPilot.UserStorage.vb          - Per-user AutoPilot storage layout and persistence helpers.
 '   ThisAddIn.AutoPilot.UserStorageDashboard.vb - Admin dashboard for per-user AutoPilot files and memory.
-'   ThisAddIn.Autopilot.vb                      - Inky AutoPilot mail watcher and top-level orchestration.
+'   ThisAddIn.Autopilot.vb                      - Inky AutoPilot mail watcher, unattended job interaction scope and top-level orchestration.
 '   ThisAddIn.ChatAgentScope.vb                 - Scoped token for temporary chat-agent elevation during tooling runs.
 '   ThisAddIn.Commands.CheckPhishing.vb         - Passive single-mail phishing assessment with localized, validated and HTML-encoded risk/confidence reports.
 '   ThisAddIn.Commands.InboxBoard.vb            - WebView2-based Inbox board for categorized email visualization.
@@ -571,6 +626,12 @@
 '   ThisAddIn.AutoPilot.PromptCoaching.Preferences.vb - Durable user preferences, opt-out, identity normalization and eligibility.
 '   ThisAddIn.AutoPilot.PromptCoaching.Tool.vb      - Own-sender coaching controls for AutoPilot tools and exact mail commands.
 '   ThisAddIn.AutoPilot.PromptCoaching.vb           - Resumable idle-time request coaching with bounded inputs and validated output.
+'   BatchAgentJobForm.vb                        - Provides an Outlook dialog for configuring, starting and resuming file-based agent jobs. Present in the source package without a project Compile entry.
+'   My Project\AssemblyInfo.vb                  - Declares Outlook add-in assembly identity and metadata.
+'   ThisAddIn.BatchAgentJob.Dialog.vb           - Provides the Outlook UI for configuring and running batch agent jobs.
+'   ThisAddIn.BatchAgentJob.Outputs.vb          - Defines and validates output contracts for Outlook batch agent jobs.
+'   ThisAddIn.BatchAgentJob.State.vb            - Defines job state, manifests and checkpoints for Outlook batch agent runs.
+'   ThisAddIn.BatchAgentJob.vb                  - Runs file-based batch agent jobs through the Outlook host.
 ' [SemanticArchive.Worker]
 '   AssemblyInfo.vb                             - Assembly identity and product metadata for the optional Semantic Archive console worker.
 '   Program.vb                                  - Headless console entry point for bounded/resumable Semantic Archive operations and JSON lifecycle logging.
@@ -579,48 +640,43 @@
 '
 
 ' =============================================================================
-' GENERATED DESIGNER / MY PROJECT SOURCES (COMPILE ITEMS)
+' GENERATED AND DESIGNER-MAINTAINED VB SOURCES (COMPILE ITEMS)
 ' =============================================================================
 '
-' These are tracked by exact project-relative path (26 files); do not treat
-' them as hand-authored modules. Their generated notices and bodies are retained.
-' Visual Studio regeneration may replace documentary header comments.
+' Exact project-relative paths for 22 designer, resource, settings and VSTO
+' glue files. Visual Studio owns their generated notices and may regenerate them.
 '
 ' [SharedLibrary -- generated]
-'   Code\CommonFeatures\M365\M365SearchProgressForm.Designer.vb - generated/project-maintained VB compile source
-'   Code\Core\Config\ConfigWizardForm.Designer.vb - generated/project-maintained VB compile source
-'   My Project\Application.Designer.vb - generated/project-maintained VB compile source
-'   My Project\AssemblyInfo.vb - generated/project-maintained VB compile source
-'   My Project\Resources.Designer.vb - generated/project-maintained VB compile source
-'   My Project\Settings.Designer.vb - generated/project-maintained VB compile source
+'   Code\CommonFeatures\M365\M365SearchProgressForm.Designer.vb - generated or designer-maintained VB compile source
+'   Code\Core\Config\ConfigWizardForm.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Application.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Resources.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Settings.Designer.vb - generated or designer-maintained VB compile source
 '
 ' [Red Ink for Word -- generated]
-'   DragDropForm.Designer.vb - generated/project-maintained VB compile source
-'   Form1.Designer.vb - generated/project-maintained VB compile source
-'   My Project\AssemblyInfo.vb - generated/project-maintained VB compile source
-'   My Project\Resources.Designer.vb - generated/project-maintained VB compile source
-'   My Project\Settings.Designer.vb - generated/project-maintained VB compile source
-'   Ribbon1.Designer.vb - generated/project-maintained VB compile source
-'   ThisAddIn.Designer.vb - generated/project-maintained VB compile source
+'   DragDropForm.Designer.vb - generated or designer-maintained VB compile source
+'   Form1.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Resources.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Settings.Designer.vb - generated or designer-maintained VB compile source
+'   Ribbon1.Designer.vb - generated or designer-maintained VB compile source
+'   ThisAddIn.Designer.vb - generated or designer-maintained VB compile source
 '
 ' [Red Ink for Outlook -- generated]
-'   DragDropForm.Designer.vb - generated/project-maintained VB compile source
-'   My Project\AssemblyInfo.vb - generated/project-maintained VB compile source
-'   My Project\Resources.Designer.vb - generated/project-maintained VB compile source
-'   My Project\Settings.Designer.vb - generated/project-maintained VB compile source
-'   Ribbon1.Designer.vb - generated/project-maintained VB compile source
-'   ThisAddIn.Designer.vb - generated/project-maintained VB compile source
+'   DragDropForm.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Resources.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Settings.Designer.vb - generated or designer-maintained VB compile source
+'   Ribbon1.Designer.vb - generated or designer-maintained VB compile source
+'   ThisAddIn.Designer.vb - generated or designer-maintained VB compile source
 '
 ' [Red Ink for Excel -- generated]
-'   DragDropForm.Designer.vb - generated/project-maintained VB compile source
-'   Form1.Designer.vb - generated/project-maintained VB compile source
-'   My Project\AssemblyInfo.vb - generated/project-maintained VB compile source
-'   My Project\Resources.Designer.vb - generated/project-maintained VB compile source
-'   My Project\Settings.Designer.vb - generated/project-maintained VB compile source
-'   Ribbon1.Designer.vb - generated/project-maintained VB compile source
-'   ThisAddIn.Designer.vb - generated/project-maintained VB compile source
+'   DragDropForm.Designer.vb - generated or designer-maintained VB compile source
+'   Form1.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Resources.Designer.vb - generated or designer-maintained VB compile source
+'   My Project\Settings.Designer.vb - generated or designer-maintained VB compile source
+'   Ribbon1.Designer.vb - generated or designer-maintained VB compile source
+'   ThisAddIn.Designer.vb - generated or designer-maintained VB compile source
 '
-
+'
 ' =============================================================================
 ' PROJECT, RESOURCE AND DEVELOPER SUPPORT
 ' =============================================================================
@@ -628,11 +684,13 @@
 ' - Red Ink.sln includes SharedLibrary, all three Office hosts and SemanticArchive.Worker.
 '   Each project's .vbproj is authoritative for Compile, EmbeddedResource, None and
 '   Content membership; the inventory above does not imply every resource is code.
+' - The Word and Excel projects build and publish Resources/PdfTools/x64/qpdf.exe, x86/qpdf.exe
+'   (both under Resources/PdfTools) and THIRD-PARTY-NOTICES.txt with the add-in.
+'   The worker uses the OS architecture and reads the case file without a full managed copy.
 ' - Directory.Build.props selects the build environment; project files declare target
 '   framework, references, output type and VSTO/worker build settings.
-' - *.Designer.vb and My Project contain generated forms/ribbons, VSTO glue, resources,
-'   settings and assembly metadata. All 26 are explicitly inventoried below;
-'   they are excluded only from hand-authored architectural entries, not compilation.
+' - Designer files provide form/ribbon layout, VSTO glue, resources and settings.
+'   My Project/AssemblyInfo.vb is maintained as source and appears under its owning project.
 ' - SharedLibrary embeds MarkdownEditor.html as RedInk.MarkdownEditor.html. Shared
 '   resources, project images, .resx and settings files support the compiled UI.
 ' - SemanticArchive.Worker/README.md and WORKER_HELP.txt describe worker invocation,
@@ -665,7 +723,8 @@
 ' NOTES
 ' =============================================================================
 '
-' - Inventory checked against 484 VB files on disk, including 26 generated files.
+' - Inventory verified against 524 VB files on disk and 527 Compile entries.
+'   These entries resolve to 522 distinct files after deduplicating the five shared host sources.
 ' - On case-sensitive hosts, Outlook project reference ThisAddIn.Tooling.vb
 '   differs in case from on-disk ThisAddin.Tooling.vb; Windows lookup is case-insensitive.
 ' - Shared logic stays independent of Office host, organization, template and model;

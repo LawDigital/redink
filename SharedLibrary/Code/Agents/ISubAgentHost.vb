@@ -21,9 +21,9 @@
 '     model afterwards), falling back to "agentdefaultmodel".
 '   - Return the final assistant text (the runner will try to parse it as JSON).
 '
-' KEY ARCHITECTURE
-'   • Surface: SubAgentRunRequest, ISubAgentHost (VB implementation).
-'   • Entry points/helpers: RunIsolatedToolingLoopAsync.
+' Architecture:
+'   - Surface: SubAgentRunRequest, ISubAgentHost (VB implementation).
+'   - Entry points/helpers: RunIsolatedToolingLoopAsync.
 ' =============================================================================
 
 Option Strict On

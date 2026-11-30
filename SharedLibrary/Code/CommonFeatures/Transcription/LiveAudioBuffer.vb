@@ -1,4 +1,17 @@
-﻿' Part of Red Ink. Session-local PCM with no named backing file.
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: LiveAudioBuffer.vb
+' Purpose:
+'   Buffers session-local PCM for live transcription.
+'
+' Architecture:
+'   Appends and reads by byte position and releases data before the acknowledged position
+'   without a named backing file.
+' =============================================================================
+
+' Session-local PCM with no named backing file.
 Option Explicit On
 Option Strict On
 

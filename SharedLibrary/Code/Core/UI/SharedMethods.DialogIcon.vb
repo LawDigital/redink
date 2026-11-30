@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SharedMethods.DialogIcon.vb
-' PURPOSE
+' Purpose:
 '   Creates and applies owned Windows Forms dialog icons with safe native HICON lifetime.
 '
-' KEY ARCHITECTURE
-'   • Ownership: Clone Icon.FromHandle before releasing the native HICON.
-'   • Lifecycle: ApplyStandardDialogIcon leases icons safely to Windows Forms.
+' Architecture:
+'   - Ownership: Clone Icon.FromHandle before releasing the native HICON.
+'   - Lifecycle: ApplyStandardDialogIcon leases icons safely to Windows Forms.
 ' =============================================================================
 
 Option Strict On

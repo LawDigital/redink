@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.OcrMarkdownCleanup.vb
-' PURPOSE
+' Purpose:
 '   Offers optional OCR-to-Markdown cleanup modes without overwriting original documents.
 '
-' KEY ARCHITECTURE
-'   • UI: Selects optional cleanup levels for OCR-derived Markdown preparation.
-'   • Safety: Processing never overwrites the original source document or file.
+' Architecture:
+'   - UI: Selects optional cleanup levels for OCR-derived Markdown preparation.
+'   - Safety: Processing never overwrites the original source document or file.
 ' =============================================================================
 
 ' Explicit OCR cleanup entry points. Source selection/files are never overwritten.

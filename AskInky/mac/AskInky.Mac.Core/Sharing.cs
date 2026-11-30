@@ -1,0 +1,174 @@
+// P18 W424 (BUG-4790): Lesedienst sharing on the Mac (W418 port of LesedienstHost.vb).
+// On the Mac the folder connection runs in a background agent (LaunchAgent) and the dialogs in the app, so the two
+// talk through two small files in the Ask Inky folder:
+//   shares.json            written by the agent: connection state + the helper's share list for this device
+//   sharing-decisions.json written by the app:   share ids the owner approved or removed on this Mac
+// "Anderen Personen Zugriff erlauben" is the config value LesedienstAllowOthers.
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace RedInk.AskInky.Mac;
+
+public sealed record ShareInfo(string Id, string Name, string Kind, string Mode, string State, string By);
+
+public sealed class SharingFiles
+{
+    readonly string dir;
+    public SharingFiles(string directory) { dir = directory; }
+    public string SharesFile => Path.Combine(dir, "shares.json");
+    public string DecisionsFile => Path.Combine(dir, "sharing-decisions.json");
+
+    static void WriteAtomic(string path, string text)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, text);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Move(tmp, path, true);
+    }
+
+    // ---- decisions (app -> agent)
+    public (HashSet<string> Approved, HashSet<string> Refused) ReadDecisions()
+    {
+        var a = new HashSet<string>(StringComparer.Ordinal);
+        var r = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            if (File.Exists(DecisionsFile) && JsonNode.Parse(File.ReadAllText(DecisionsFile)) is JsonObject o)
+            {
+                foreach (var n in o["approved"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) a.Add(s);
+                foreach (var n in o["refused"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) r.Add(s);
+            }
+        }
+        catch (Exception) { }
+        return (a, r);
+    }
+
+    public void WriteDecisions(IEnumerable<string> approved, IEnumerable<string> refused)
+    {
+        var o = new JsonObject
+        {
+            ["version"] = 1,
+            ["approved"] = new JsonArray(approved.Distinct().Select(x => (JsonNode)x).ToArray()),
+            ["refused"] = new JsonArray(refused.Distinct().Select(x => (JsonNode)x).ToArray()),
+        };
+        WriteAtomic(DecisionsFile, o.ToJsonString());
+    }
+
+    /// <summary>Records the owner's decision and drops decisions the helper's list already shows as done.</summary>
+    public void Decide(string id, bool approve)
+    {
+        var (a, r) = ReadDecisions();
+        if (approve) { r.Remove(id); a.Add(id); } else { a.Remove(id); r.Add(id); }
+        var (_, _, shares) = ReadShares();
+        if (shares != null) Prune(a, r, shares);
+        WriteDecisions(a, r);
+    }
+
+    public static void Prune(HashSet<string> approved, HashSet<string> refused, IReadOnlyList<ShareInfo> shares)
+    {
+        refused.RemoveWhere(id => !shares.Any(s => s.Id == id));
+        approved.RemoveWhere(id => !shares.Any(s => s.Id == id) || shares.Any(s => s.Id == id && s.State == "ACTIVE"));
+    }
+
+    // ---- shares (agent -> app)
+    public void WriteShares(string state, string? error, IEnumerable<ShareInfo> shares)
+    {
+        var arr = new JsonArray(shares.Select(s => (JsonNode)new JsonObject
+        {
+            ["id"] = s.Id, ["name"] = s.Name, ["kind"] = s.Kind, ["mode"] = s.Mode, ["state"] = s.State, ["by"] = s.By,
+        }).ToArray());
+        WriteAtomic(SharesFile, new JsonObject { ["updated"] = DateTimeOffset.UtcNow.ToString("O"), ["state"] = state, ["error"] = error, ["shares"] = arr }.ToJsonString());
+    }
+
+    public (string State, string? Error, List<ShareInfo>? Shares) ReadShares()
+    {
+        try
+        {
+            if (!File.Exists(SharesFile)) return ("stopped", null, null);
+            var o = JsonNode.Parse(File.ReadAllText(SharesFile)) as JsonObject;
+            if (o == null) return ("stopped", null, null);
+            var list = new List<ShareInfo>();
+            foreach (var n in o["shares"] as JsonArray ?? new JsonArray())
+                if (n is JsonObject s) list.Add(FromJson(s));
+            return (o["state"]?.GetValue<string>() ?? "stopped", o["error"]?.GetValue<string>(), list);
+        }
+        catch (Exception) { return ("stopped", null, null); }
+    }
+
+    static string S(JsonObject o, string k) { try { return o[k]?.GetValue<string>() ?? ""; } catch { return ""; } }
+    public static ShareInfo FromJson(JsonObject s) => new(S(s, "id"), S(s, "name"), S(s, "kind"), S(s, "mode"), S(s, "state"), S(s, "by"));
+}
+
+/// <summary>The agent side: the sharing state sent with every exchange and the guard for operations of other people.</summary>
+public sealed class SharingHost
+{
+    readonly SharingFiles files;
+    readonly Func<bool> allowOthers;
+    readonly object gate = new();
+    HashSet<string> approved = new(StringComparer.Ordinal);
+    HashSet<string> refused = new(StringComparer.Ordinal);
+    DateTime decisionsStamp = DateTime.MinValue;
+    public List<ShareInfo> Shares { get; private set; } = new();
+
+    public SharingHost(SharingFiles files, Func<bool> allowOthers) { this.files = files; this.allowOthers = allowOthers; }
+
+    void Reload()
+    {
+        var stamp = File.Exists(files.DecisionsFile) ? File.GetLastWriteTimeUtc(files.DecisionsFile) : DateTime.MinValue;
+        if (stamp == decisionsStamp) return;
+        decisionsStamp = stamp;
+        var (a, r) = files.ReadDecisions();
+        approved = a; refused = r;
+    }
+
+    public JsonObject State()
+    {
+        lock (gate)
+        {
+            Reload();
+            return new JsonObject
+            {
+                ["version"] = 1,
+                ["allowOthers"] = allowOthers(),
+                ["approved"] = new JsonArray(approved.Select(x => (JsonNode)x).ToArray()),
+                ["refused"] = new JsonArray(refused.Select(x => (JsonNode)x).ToArray()),
+            };
+        }
+    }
+
+    /// <summary>null = allowed; otherwise the refusal result for an operation that carries "viaShare".</summary>
+    public JsonObject? Guard(JsonObject request)
+    {
+        var id = "";
+        try { id = request["viaShare"]?.GetValue<string>() ?? ""; } catch { }
+        string refuse = "";
+        lock (gate)
+        {
+            Reload();
+            if (!allowOthers()) refuse = "LOCAL_SHARING_OFF";
+            else if (id.Length == 0 || refused.Contains(id)) refuse = "SHARE_REMOVED_ON_DEVICE";
+            else if (!Shares.Any(s => s.Id == id && s.State == "ACTIVE")) refuse = "SHARE_REMOVED_ON_DEVICE";
+        }
+        if (refuse.Length == 0) return null;
+        return new JsonObject { ["ok"] = false, ["code"] = refuse, ["message"] = "The owner of this computer does not allow this access (any more)." };
+    }
+
+    public void OnShares(JsonArray list, string state, string? error)
+    {
+        var shares = list.OfType<JsonObject>().Select(SharingFiles.FromJson).Where(s => s.Id.Length > 0).ToList();
+        lock (gate)
+        {
+            Shares = shares;
+            SharingFiles.Prune(approved, refused, shares);
+        }
+        Publish(state, error);
+    }
+
+    public void Publish(string state, string? error)
+    {
+        List<ShareInfo> view;
+        lock (gate)
+            view = Shares.Where(s => !refused.Contains(s.Id)).Select(s => approved.Contains(s.Id) ? s with { State = "ACTIVE" } : s).ToList();
+        try { files.WriteShares(state, error, view); } catch (Exception) { }
+    }
+}

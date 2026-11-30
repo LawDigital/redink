@@ -756,6 +756,12 @@
     <Compile Include="ThisAddIn.WordHelpers.Snapshotter.vb" />
     <Compile Include="ThisAddIn.WordHelpers.Stamper.vb" />
     <Compile Include="ThisAddIn.WordHelpers.vb" />
+    <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.PdfSplit.vb">
+      <Link>ThisAddIn.PdfSplit.vb</Link>
+    </Compile>
+    <Compile Include="ThisAddIn.WordHelpers.LargePdf.vb" />
+    <Compile Include="ThisAddIn.WordHelpers.IndexedPdf.vb" />
+    <Compile Include="LargePdfQpdf.vb" />
     <Compile Include="ThisAddIn.WordSearchHelper.vb" />
     <Compile Include="Transcription\TranscriptionOptionsDialog.vb">
       <SubType>Form</SubType>
@@ -863,6 +869,37 @@
     </Compile>
   </ItemGroup>
   <ItemGroup>
+    <!-- Required Word deployment files for the large-PDF worker. -->
+    <Content Include="Resources\PdfTools\x64\qpdf.exe">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\x64\qpdf.exe">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\x64\qpdf.exe</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
+    <Content Include="Resources\PdfTools\x86\qpdf.exe">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\x86\qpdf.exe">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\x86\qpdf.exe</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
+    <Content Include="Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <PublishFile Include="Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
+      <Visible>False</Visible>
+      <TargetPath>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</TargetPath>
+      <PublishState>Include</PublishState>
+      <IncludeHash>True</IncludeHash>
+      <FileType>File</FileType>
+    </PublishFile>
     <Content Include="libvosk.dll">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>

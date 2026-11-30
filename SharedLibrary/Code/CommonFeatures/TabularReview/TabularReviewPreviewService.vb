@@ -1,5 +1,15 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewPreviewService.vb
+' Purpose:
+'   Prepares source previews for Tabular Review evidence.
+'
+' Architecture:
+'   Resolves the selected document and evidence to preview content and its source location.
+' =============================================================================
+
 '
 ' Native-layout preview adapter. A private, byte-verified source snapshot is
 ' projected to PDF (where necessary) and highlighted only after an unambiguous

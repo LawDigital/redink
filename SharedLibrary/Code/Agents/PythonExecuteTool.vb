@@ -6,7 +6,7 @@
 ' Purpose: Exposes the shared `python_execute` tool as a Red Ink `ModelConfig`
 '          and bridges host callers to the host-agnostic execution core.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Maintains one configured `PythonExecuteToolCoreOptions` instance for the
 '    process and validates availability before registration or execution.
 '  - Builds the advertised tool metadata (`ToolName`, instructions, schema, and

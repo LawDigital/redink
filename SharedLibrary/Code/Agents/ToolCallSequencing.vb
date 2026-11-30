@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: ToolCallSequencing.vb
-' Purpose: Validates tool call sequences and final turn acceptance:
+' Purpose:Validates tool call sequences and final turn acceptance:
 '           - Blocks dependent batches (ensure tool call ordering).
 '           - Enforces <TASK_STATUS> footer contract (Q13).
 '           - Guards against action promises without invocation (Q10).

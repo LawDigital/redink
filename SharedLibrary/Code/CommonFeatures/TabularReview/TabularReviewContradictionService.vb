@@ -1,5 +1,15 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewContradictionService.vb
+' Purpose:
+'   Checks documents for contradictions within the selected review criteria.
+'
+' Architecture:
+'   Plans source batches, validates model findings and consolidates evidence-backed conflicts.
+' =============================================================================
+
 ' Cross-document review over existing source snapshots. The host owns source
 ' coverage, evidence validation, persistence and cancellation.
 Option Explicit On

@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.Tools.Office.vb
+' File: ThisAddIn.AutoPIlot.Tools.Office.vb
 ' Purpose:
 '   Main AutoPilot Office-tool implementation layer for creating and converting Word,
 '   Excel and PowerPoint artifacts and for resolving configured Office design resources.
