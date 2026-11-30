@@ -742,6 +742,9 @@
     <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.FileConversion.vb">
       <Link>ThisAddIn.SharedFileConversion.vb</Link>
     </Compile>
+    <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.StartupAvailability.vb">
+      <Link>ThisAddIn.StartupAvailability.vb</Link>
+    </Compile>
     <Compile Include="ThisAddIn.vb">
       <SubType>Code</SubType>
     </Compile>

@@ -783,6 +783,10 @@ Partial Public Class ThisAddIn
     ''' <summary>Starts AutoPilot with an explicit configuration instance.</summary>
     Private Sub StartAutoPilotWithConfig(config As AutoPilotConfig)
         If System.Threading.Volatile.Read(_batchAgentRunning) <> 0 Then
+            If config.IsUnattended Then
+                RecordOptionalStartupNotice("AutoPilot could not start while the Batch Agent Job is running.")
+                Return
+            End If
             ShowCustomMessageBox("Finish or cancel the Batch Agent Job before starting AutoPilot.", AN)
             Return
         End If

@@ -860,6 +860,9 @@ Namespace SharedLibrary
                         Optional nonModal As Boolean = False
                     ) As Integer
 
+            If Not IsHeadlessExecution AndAlso CaptureOfficeStartupNotice(bodyText, True) Then
+                Throw New System.InvalidOperationException("Red Ink requires user confirmation.")
+            End If
             RequireInteractiveExecution("confirmation_dialog")
             RequireCustomFormCallbackThread(extraButtonAction IsNot Nothing)
             If Not SharedMethods.IsOnHostUiThread AndAlso Not SharedMethods.IsOnHostNeutralSta Then
@@ -1208,6 +1211,7 @@ Namespace SharedLibrary
     Optional extraButtonAction As System.Action = Nothing,
     Optional CloseAfterExtra As Boolean = False
 )
+            If Not IsHeadlessExecution AndAlso CaptureOfficeStartupNotice(bodyText) Then Return
             RequireInteractiveExecution("message_dialog")
             If autoCloseSeconds.HasValue AndAlso Not SeparateThread Then
                 If SharedMethods.HasHostUiDispatcher Then

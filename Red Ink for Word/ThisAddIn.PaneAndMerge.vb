@@ -130,7 +130,7 @@ Partial Public Class ThisAddIn
 
         Try
             Await EnsureUIThread()
-            Dim context As BalloonMergeContext = Await CaptureBalloonMergeContextAsync(Globals.ThisAddIn.Application.Selection, selectWholeParagraph)
+            Dim context As BalloonMergeContext = Await CaptureBalloonMergeContextAsync(selectWholeParagraph)
             Await EnsureUIThread()
             If context Is Nothing Then
                 ShowCustomMessageBox("Select a comment, or place the cursor in the text that the comment refers to.", "Inky - Apply Comment")
@@ -153,37 +153,20 @@ Partial Public Class ThisAddIn
         Public Property SelectedCommentText As System.String
     End Class
 
-    Private Async Function CaptureBalloonMergeContextAsync(selection As Microsoft.Office.Interop.Word.Selection,
-                                                selectWholeParagraph As System.Boolean) As System.Threading.Tasks.Task(Of BalloonMergeContext)
+    Private Async Function CaptureBalloonMergeContextAsync(selectWholeParagraph As System.Boolean) As System.Threading.Tasks.Task(Of BalloonMergeContext)
         Await EnsureUIThread()
-        If selection Is Nothing Then Return Nothing
-
-        ' Capture the modern UI before reading Comment.Range (which can move Word
-        ' out of its modern comments view). This await never blocks Office's STA.
-        Dim evidence As WordCommentSelectionTracker.Evidence = Await CaptureCommentSelectionEvidenceAsync()
-        Await EnsureUIThread()
-
-        ' Word.Selection is live. Capture origin, coordinates and text BEFORE inspecting comments
-        ' or activating ranges; later UI/COM state must not become the instruction source.
-        Dim origin As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate
+        Dim target As CommentCommandTarget = CaptureCommentCommandTarget()
+        Dim origin As Microsoft.Office.Interop.Word.Range = target.Origin
         Dim originStory As Microsoft.Office.Interop.Word.WdStoryType = origin.StoryType
-        Dim originStart As System.Int32 = origin.Start
-        Dim originEnd As System.Int32 = origin.End
         Dim originText As System.String = SafeRangeText(origin)
-        Dim doc As Microsoft.Office.Interop.Word.Document = origin.Document
-        Dim activeComment As Microsoft.Office.Interop.Word.Comment = Nothing
-
-        ' A selected comment card is an explicit command target even when Word still
-        ' exposes a document caret/selection through Range. Resolve that target before
-        ' looking for overlapping document anchors; never guess from a visible pane.
-        Dim selectedCommentRange As Microsoft.Office.Interop.Word.Range = Nothing
-        Dim commentSelectionDetected As System.Boolean = False
-        If Not TryResolveSelectedComment(selection, origin, activeComment,
-                                         selectedCommentRange, commentSelectionDetected, evidence) Then
+        Dim doc As Microsoft.Office.Interop.Word.Document = target.Document
+        Dim activeComment As Microsoft.Office.Interop.Word.Comment = target.SelectedComment
+        Dim selectedCommentRange As Microsoft.Office.Interop.Word.Range = target.SelectedCommentText
+        If activeComment Is Nothing Then
             Dim anchored As System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Comment) = Nothing
-            ' A known but unresolved card must never inherit a stale body caret. In
-            ' explicit tracking-off mode the selection Word exposes is the command's input.
-            If Not commentSelectionDetected AndAlso (_commentSelectionTracker IsNot Nothing OrElse _commentSelectionTrackingDisabled) Then
+            ' Word can report a comment pane without identifying the card. In that
+            ' case ask for the target rather than interpreting the previous body caret.
+            If Not target.InComment Then
                 anchored = FindCommandCommentsInBodyRange(doc, origin)
                 Dim lookup As System.String = "body_anchor"
                 If anchored.Count = 0 AndAlso selectWholeParagraph AndAlso originStory = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
@@ -191,7 +174,6 @@ Partial Public Class ThisAddIn
                     lookup = "paragraph"
                 End If
                 LogCommentCommandResolution(lookup & "; matches=" & anchored.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                If anchored.Count = 0 AndAlso Not _commentSelectionTrackingDisabled Then Return Nothing
             End If
             If anchored Is Nothing OrElse anchored.Count = 0 Then
                 If doc.Comments.Count = 0 Then Return Nothing
@@ -203,6 +185,10 @@ Partial Public Class ThisAddIn
             End If
         End If
         If activeComment Is Nothing Then Return Nothing
+        ValidateCommentCommandWindow(target)
+        If Not IsSameCommentDocument(doc, activeComment.Range.Document) Then
+            Throw New WordCommandNoticeException("The selected comment changed. Select it again and retry.")
+        End If
 
         Dim fullCommentText As System.String = SafeRangeText(activeComment.Range.Duplicate)
         If System.String.IsNullOrWhiteSpace(fullCommentText) Then
@@ -223,24 +209,11 @@ Partial Public Class ThisAddIn
             ' particular, a residual main-text selection is never an instruction.
             selectedCommentText = If(selectedCommentRange.IsEqual(origin), originText, SafeRangeText(selectedCommentRange))
         End If
-        Dim modernFragment As System.Boolean = False
-        If Not inComment AndAlso evidence IsNot Nothing AndAlso
-           WordCommentSelectionTracker.Matches(evidence, fullCommentText, activeComment.Author) AndAlso
-           Not System.String.IsNullOrWhiteSpace(evidence.SelectedText) Then
-            Dim normalizedFragment As System.String = WordCommentSelectionTracker.NormalizeText(evidence.SelectedText)
-            Dim normalizedComment As System.String = WordCommentSelectionTracker.NormalizeText(fullCommentText)
-            If normalizedFragment.Length > 0 AndAlso normalizedComment.IndexOf(normalizedFragment, System.StringComparison.Ordinal) >= 0 Then
-                selectedCommentText = evidence.SelectedText
-                modernFragment = True
-            End If
-        End If
-        ' A modern UI text selection is not a Word.Range. Never restore the
-        ' unrelated body selection as though it were a comment range (Justify).
         Return New BalloonMergeContext With {
             .Comment = activeComment,
             .TargetRange = targetRange.Duplicate,
-            .OriginalSelection = If(modernFragment, Nothing, If(selectedCommentRange, origin)),
-            .SelectionWasInComment = inComment OrElse modernFragment,
+            .OriginalSelection = If(selectedCommentRange, origin),
+            .SelectionWasInComment = inComment,
             .FullCommentText = fullCommentText,
             .SelectedCommentText = selectedCommentText
         }
@@ -269,37 +242,13 @@ Partial Public Class ThisAddIn
         origin As Microsoft.Office.Interop.Word.Range,
         ByRef activeComment As Microsoft.Office.Interop.Word.Comment,
         ByRef selectedCommentRange As Microsoft.Office.Interop.Word.Range,
-        ByRef commentSelectionDetected As System.Boolean,
-        Optional evidence As WordCommentSelectionTracker.Evidence = Nothing) As System.Boolean
+        ByRef commentSelectionDetected As System.Boolean) As System.Boolean
 
         activeComment = Nothing
         selectedCommentRange = Nothing
         commentSelectionDetected = False
         If selection Is Nothing OrElse origin Is Nothing Then Return False
         Dim doc As Microsoft.Office.Interop.Word.Document = origin.Document
-
-        ' An explicit modern-card focus is stronger than Selection.Comments, which
-        ' may describe the old BODY selection. Never consult that collection to
-        ' disambiguate a card. Resolve exact UI evidence against this document only.
-        If evidence IsNot Nothing AndAlso evidence.DocumentGeneration >= 0 AndAlso
-           _commentSelectionTracker IsNot Nothing AndAlso Not _commentSelectionTracker.IsCurrent(evidence) Then
-            commentSelectionDetected = True
-            LogCommentCommandResolution("focus_generation_changed; explicit_choice_required")
-            Return False
-        End If
-        If evidence IsNot Nothing AndAlso evidence.IsComment Then
-            commentSelectionDetected = True
-            If evidence.WindowHandle <> New System.IntPtr(selection.Application.ActiveWindow.Hwnd) Then Return False
-            If TryResolveCommentEvidence(doc, evidence, activeComment) Then
-                If origin.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory AndAlso
-                   origin.InRange(activeComment.Range) Then selectedCommentRange = origin.Duplicate
-                Return True
-            End If
-            ' UIA can be unavailable for classic balloons. Only a genuine comment-
-            ' story range may recover it; never a residual main-document selection.
-            If evidence.Texts.Count > 0 OrElse
-               origin.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory Then Return False
-        End If
 
         Dim diagnostic As System.String = System.String.Empty
         Dim detected As System.Boolean = False
@@ -378,7 +327,7 @@ Partial Public Class ThisAddIn
             ' A sole Selection.Comments item in the MAIN story is still the
             ' comment on the old text selection; it is NOT evidence of the card.
             If origin.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory Then
-                diagnostic &= "; card_requires_uia_or_explicit_choice"
+                diagnostic &= "; card_requires_explicit_choice"
                 Return False
             End If
             Dim matched As Microsoft.Office.Interop.Word.Comment = Nothing

@@ -98,6 +98,13 @@ Namespace SharedLibrary
             Return ResolveLogoBitmap(logoType, RedInkLogo, ownsResult)
         End Function
 
+        Public Shared Function GetOwnedLogoBitmap(logoType As LogoType) As System.Drawing.Bitmap
+            Dim ownsResult As System.Boolean
+            Dim bitmap = ResolveLogoBitmap(logoType, False, ownsResult)
+            If ownsResult Then Return bitmap
+            Return New System.Drawing.Bitmap(bitmap)
+        End Function
+
         Private Shared Function ResolveLogoBitmap(logoType As LogoType, redInkLogo As System.Boolean, ByRef ownsResult As System.Boolean) As System.Drawing.Bitmap
             ownsResult = False
             If Not redInkLogo Then

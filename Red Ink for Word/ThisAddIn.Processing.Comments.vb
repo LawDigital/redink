@@ -55,29 +55,33 @@ Partial Public Class ThisAddIn
     ''' When Markdown formatting is enabled, balloons are temporarily shown to allow Word to accept formatted insertion.
     ''' </remarks>
     Public Sub SetBubbles(LLMResult As System.String, Selection As Microsoft.Office.Interop.Word.Selection, DoSilent As System.Boolean, Optional Prefix As String = "")
+        AddBubbles(LLMResult, Selection, DoSilent, Prefix, Nothing)
+    End Sub
+
+    Private Sub SetDocCheckBubbles(answer As System.String, scope As Microsoft.Office.Interop.Word.Range, silent As System.Boolean)
+        ValidateDocCheckOutputRange(scope)
+        AddBubbles(answer, Nothing, silent, System.String.Empty, scope)
+    End Sub
+
+    Private Shared Sub ValidateDocCheckOutputRange(scope As Microsoft.Office.Interop.Word.Range)
+        If scope Is Nothing OrElse scope.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse scope.Start >= scope.End Then
+            Throw New WordCommandNoticeException("The original DocCheck text range is no longer available. Select the text again and retry.")
+        End If
+    End Sub
+
+    Private Sub AddBubbles(LLMResult As System.String, Selection As Microsoft.Office.Interop.Word.Selection, DoSilent As System.Boolean,
+                           Prefix As System.String, scope As Microsoft.Office.Interop.Word.Range)
 
         Dim responseItems() As System.String = LLMResult.Split(New System.String() {"§§§"}, System.StringSplitOptions.RemoveEmptyEntries)
         Dim wrongformatresponse As New System.Collections.Generic.List(Of System.String)
         Dim notfoundresponse As New System.Collections.Generic.List(Of System.String)
 
-        ' Stable document reference
-        Dim docRef As Microsoft.Office.Interop.Word.Document = Nothing
-        Try
-            If Selection IsNot Nothing AndAlso Selection.Range IsNot Nothing Then
-                docRef = Selection.Range.Document
-            End If
-            If docRef Is Nothing AndAlso Globals.ThisAddIn IsNot Nothing AndAlso
-           Globals.ThisAddIn.Application IsNot Nothing AndAlso
-           Globals.ThisAddIn.Application.Documents.Count > 0 Then
-                docRef = Globals.ThisAddIn.Application.ActiveDocument
-            End If
-        Catch ex As System.Exception
-        End Try
-        If docRef Is Nothing Then Exit Sub
-
-        Dim originalStart As System.Int32 = Selection.Range.Start
-        Dim originalEnd As System.Int32 = Selection.Range.End
-        Debug.WriteLine($"SetBubbles: captured originalRange=[{originalStart},{originalEnd}] selection=[{Selection.Range.Start},{Selection.Range.End}]")
+        If scope Is Nothing AndAlso Selection Is Nothing Then Return
+        Dim source As Microsoft.Office.Interop.Word.Range = If(scope, Selection.Range)
+        If source Is Nothing Then Return
+        Dim docRef As Microsoft.Office.Interop.Word.Document = source.Document
+        Dim originalStart As System.Int32 = source.Start
+        Dim originalEnd As System.Int32 = source.End
         Dim BubblecutHappened As System.Boolean = False
         Dim BubbleCount As System.Int32 = 0
         Dim MaxBubbles As System.Int32 = responseItems.Count
@@ -94,14 +98,17 @@ Partial Public Class ThisAddIn
         ' ─────────────────────────────────────────────────────────────────────
         ' Prevent user interaction and hide balloons while we run
         Dim app As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
-        Dim win As Microsoft.Office.Interop.Word.Window = app.ActiveWindow
+        Dim win As Microsoft.Office.Interop.Word.Window = Nothing
         Dim hwnd As System.IntPtr = System.IntPtr.Zero
         Dim winWasEnabled As System.Boolean = True
         Dim windowDisabledByUs As System.Boolean = False
         Dim prevShowRevs As System.Boolean = False
+        Dim priorRevisionView As Microsoft.Office.Interop.Word.WdRevisionsView
+        Dim haveViewSettings As System.Boolean = False
         Dim prevScreenUpdating As System.Boolean = True
 
         Try
+            win = If(scope Is Nothing, app.ActiveWindow, docRef.ActiveWindow)
             If win IsNot Nothing Then
                 Try
                     hwnd = CType(win.Hwnd, System.IntPtr)
@@ -109,7 +116,9 @@ Partial Public Class ThisAddIn
                     hwnd = System.IntPtr.Zero
                 End Try
                 Try
+                    priorRevisionView = win.View.RevisionsView
                     prevShowRevs = win.View.ShowRevisionsAndComments
+                    haveViewSettings = True
                     win.View.ShowRevisionsAndComments = False ' hide balloons/comments
                     win.View.RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
                 Catch ex As System.Exception
@@ -153,6 +162,8 @@ Partial Public Class ThisAddIn
                     If (GetAsyncKeyState(VK_ESCAPE) And &H8000) <> 0 Then Exit For
                     If (GetAsyncKeyState(VK_ESCAPE) And 1) <> 0 Then Exit For
 
+                    If scope IsNot Nothing Then ValidateDocCheckOutputRange(scope)
+
                     Dim parts() As System.String = item.Split(New System.String() {"@@"}, System.StringSplitOptions.None)
                     If parts.Length = 2 Then
 
@@ -161,7 +172,7 @@ Partial Public Class ThisAddIn
 
                         Dim viewChanged1 As Boolean = False
                         Dim viewChanged2 As Boolean = False
-                        Dim view = app.ActiveWindow.View
+                        Dim view = win.View
                         Dim origRevView = view.RevisionsView
                         Dim origShowRev = view.ShowRevisionsAndComments
 
@@ -175,85 +186,65 @@ Partial Public Class ThisAddIn
                         End If
 
                         Try
-                            ' DoEvents/balloon refresh after a previous Comments.Add can
-                            ' collapse the live Selection to the document end. Re-assert
-                            ' the search scope on every iteration, not only when the
-                            ' story changed.
-                            Try
-                                If app.Selection IsNot Nothing AndAlso
-                                   app.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
-                                    app.Selection.SetRange(Start:=originalStart, End:=originalEnd)
-                                End If
-                            Catch exSet As System.Exception
-                            End Try
-
-                            Try
-                                Selection.SetRange(Start:=originalStart, End:=originalEnd)
-                                Debug.WriteLine($"SetBubbles: pre-find Selection forced to [{Selection.Range.Start},{Selection.Range.End}]")
-                            Catch exForce As System.Exception
-                                Debug.WriteLine($"SetBubbles: pre-find SetRange failed: {exForce.Message}")
-                            End Try
-
-                            ' === NO DoEvents between the finder and creating the stable range ===
-                            If FindLongTextInChunks(findText, Selection) Then
-                                Dim s As System.Int32 = -1, e As System.Int32 = -1
-                                Try
-                                    s = Selection.Range.Start : e = Selection.Range.End
-                                Catch exGrab As System.Exception
-                                    s = -1 : e = -1
-                                End Try
-
-                                If s >= 0 AndAlso e >= 0 Then
-                                    Dim matchedRange As Microsoft.Office.Interop.Word.Range = Nothing
-                                    Try
-                                        matchedRange = docRef.Range(Start:=s, End:=e)
-                                    Catch exR As System.Exception
-                                        matchedRange = Nothing
-                                    End Try
-
-                                    If matchedRange IsNot Nothing AndAlso
-                                   matchedRange.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
-                                        Using BeginMarkupAuthorScope(app)
-                                            If INI_MarkdownBubbles Then
-                                                Dim cmt As Microsoft.Office.Interop.Word.Comment = Nothing
-                                                Try
-                                                    cmt = Globals.ThisAddIn.Application.ActiveDocument.Comments.Add(Range:=matchedRange, Text:="")
-                                                Catch exAdd As System.Runtime.InteropServices.COMException
-                                                    cmt = Globals.ThisAddIn.Application.ActiveDocument.Comments.Add(Range:=matchedRange, Text:=$"{AN5}{Prefix}: ")
-                                                Catch exAdd2 As System.Exception
-                                                    cmt = Globals.ThisAddIn.Application.ActiveDocument.Comments.Add(Range:=matchedRange, Text:=$"{AN5}{Prefix}: ")
-                                                End Try
-
-                                                Try
-                                                    If commentText.StartsWith("* ") Then
-                                                        commentText = $"{AN5}{Prefix}:" & vbCrLf & commentText
-                                                    Else
-                                                        commentText = $"{AN5}{Prefix}: " & commentText
-                                                    End If
-                                                    Dim cRng As Microsoft.Office.Interop.Word.Range = cmt.Range
-                                                    ' Ensure balloons visible during formatted insertion into the comment story
-                                                    Dim prevShow As System.Boolean = win.View.ShowRevisionsAndComments
-                                                    Try
-                                                        win.View.ShowRevisionsAndComments = True
-                                                        InsertMarkdownToComment(cRng, commentText) ' will not fight a hidden pane
-                                                    Finally
-                                                        win.View.ShowRevisionsAndComments = prevShow
-                                                    End Try
-                                                Catch exMk As System.Exception
-                                                    cmt.Range.Text = $"{AN5}{Prefix}: " & commentText
-                                                End Try
-                                            Else
-                                                Globals.ThisAddIn.Application.ActiveDocument.Comments.Add(matchedRange, $"{AN5}{Prefix}: " & commentText)
-                                            End If
-                                        End Using
-
-                                        BubbleCount += 1
-                                    Else
-                                        notfoundresponse.Add("'" & findText & "' " & vbCrLf & ChrW(8594) & $" {AN5}{Prefix}: " & commentText & vbCrLf & vbCrLf)
-                                    End If
+                            Dim matchedRange As Microsoft.Office.Interop.Word.Range = Nothing
+                            If scope IsNot Nothing Then
+                                If WordSearchHelper.FindLongTextAnchoredFastRange(
+                                    scope, findText, matchedRange, viewOverride:=view) Then
+                                    If matchedRange Is Nothing OrElse Not matchedRange.InRange(scope) Then matchedRange = Nothing
                                 Else
-                                    notfoundresponse.Add("'" & findText & "' " & vbCrLf & ChrW(8594) & $" {AN5}{Prefix}: " & commentText & vbCrLf & vbCrLf)
+                                    matchedRange = Nothing
                                 End If
+                            Else
+                                ' Existing selection-based callers restore the original selection between findings.
+                                Try
+                                    If app.Selection IsNot Nothing AndAlso app.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                                        app.Selection.SetRange(Start:=originalStart, End:=originalEnd)
+                                    End If
+                                Catch exSet As System.Exception
+                                    System.Diagnostics.Debug.WriteLine(exSet.Message)
+                                End Try
+                                Selection.SetRange(Start:=originalStart, End:=originalEnd)
+                                If FindLongTextInChunks(findText, Selection) Then
+                                    matchedRange = docRef.Range(Start:=Selection.Range.Start, End:=Selection.Range.End)
+                                End If
+                            End If
+
+                            If matchedRange IsNot Nothing AndAlso matchedRange.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                                Using BeginMarkupAuthorScope(app)
+                                    If INI_MarkdownBubbles Then
+                                        Dim cmt As Microsoft.Office.Interop.Word.Comment = Nothing
+                                        Try
+                                            cmt = docRef.Comments.Add(Range:=matchedRange, Text:="")
+                                        Catch exAdd As System.Runtime.InteropServices.COMException
+                                            cmt = docRef.Comments.Add(Range:=matchedRange, Text:=$"{AN5}{Prefix}: ")
+                                        Catch exAdd2 As System.Exception
+                                            cmt = docRef.Comments.Add(Range:=matchedRange, Text:=$"{AN5}{Prefix}: ")
+                                        End Try
+
+                                        Try
+                                            If commentText.StartsWith("* ") Then
+                                                commentText = $"{AN5}{Prefix}:" & vbCrLf & commentText
+                                            Else
+                                                commentText = $"{AN5}{Prefix}: " & commentText
+                                            End If
+                                            Dim cRng As Microsoft.Office.Interop.Word.Range = cmt.Range
+                                            ' Ensure balloons visible during formatted insertion into the comment story
+                                            Dim prevShow As System.Boolean = win.View.ShowRevisionsAndComments
+                                            Try
+                                                win.View.ShowRevisionsAndComments = True
+                                                InsertMarkdownToComment(cRng, commentText) ' will not fight a hidden pane
+                                            Finally
+                                                win.View.ShowRevisionsAndComments = prevShow
+                                            End Try
+                                        Catch exMk As System.Exception
+                                            cmt.Range.Text = $"{AN5}{Prefix}: " & commentText
+                                        End Try
+                                    Else
+                                        docRef.Comments.Add(matchedRange, $"{AN5}{Prefix}: " & commentText)
+                                    End If
+                                End Using
+
+                                BubbleCount += 1
                             Else
                                 notfoundresponse.Add("'" & findText & "' " & vbCrLf & ChrW(8594) & $" {AN5}{Prefix}: " & commentText & vbCrLf & vbCrLf)
                             End If
@@ -271,13 +262,13 @@ Partial Public Class ThisAddIn
                         End If
                     End If
 
-                    ' Best-effort restore
-                    Try
-                        Debug.WriteLine($"SetBubbles: restoring Selection to originalRange=[{originalStart},{originalEnd}] (current Selection=[{Selection.Range.Start},{Selection.Range.End}])")
-                        Selection.SetRange(Start:=originalStart, End:=originalEnd)
-                        Debug.WriteLine($"SetBubbles: after restore Selection=[{Selection.Range.Start},{Selection.Range.End}]")
-                    Catch exRestore As System.Exception
-                    End Try
+                    If Selection IsNot Nothing Then
+                        Try
+                            Selection.SetRange(Start:=originalStart, End:=originalEnd)
+                        Catch exRestore As System.Exception
+                            System.Diagnostics.Debug.WriteLine(exRestore.Message)
+                        End Try
+                    End If
                 Next
 
             Finally
@@ -295,7 +286,10 @@ Partial Public Class ThisAddIn
             Catch ex As System.Exception
             End Try
             Try
-                If win IsNot Nothing Then win.View.ShowRevisionsAndComments = prevShowRevs
+                If haveViewSettings Then
+                    win.View.RevisionsView = priorRevisionView
+                    win.View.ShowRevisionsAndComments = prevShowRevs
+                End If
             Catch ex As System.Exception
             End Try
             Try
@@ -339,7 +333,8 @@ Partial Public Class ThisAddIn
             If ErrorList <> "" AndAlso ErrorList.ToLower() <> "esc" Then
                 SLib.PutInClipboard(ErrorList)
 
-                Dim tailRange As Microsoft.Office.Interop.Word.Range = docRef.Range(Start:=originalStart, End:=originalEnd)
+                If scope IsNot Nothing Then ValidateDocCheckOutputRange(scope)
+                Dim tailRange As Microsoft.Office.Interop.Word.Range = If(scope Is Nothing, docRef.Range(Start:=originalStart, End:=originalEnd), scope.Duplicate)
                 tailRange.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
 
                 If INI_MarkdownBubbles Then

@@ -124,6 +124,7 @@ Partial Public Class ThisAddIn
             filePath = System.IO.Path.GetFullPath(filePath)
 
             If Not File.Exists(filePath) Then
+                result.ReadError = "Source file not found."
                 If Not Silent Then ShowCustomMessageBox($"The file '{filePath}' was not found.")
                 Return result
             End If
@@ -165,7 +166,8 @@ Partial Public Class ThisAddIn
                         result.OcrCleanupReport = pdfResult.OcrCleanupReport
                         result.MarkdownPreparationSkipped = pdfResult.MarkdownPreparationSkipped
                         result.ExtractionWarnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(pdfResult.ExtractionWarnings)
-                        If pdfResult.ErrorCode = "ocr_language_unavailable" Then result.ReadError = pdfResult.ErrorMessage
+                        If Not System.String.IsNullOrEmpty(pdfResult.ErrorCode) Then result.ReadError = pdfResult.ErrorCode & ": " & pdfResult.ErrorMessage
+                        If Not System.String.IsNullOrEmpty(pdfResult.UnverifiedOcrPages) Then result.PdfPageCoverage = "Unverified OCR pages: " & pdfResult.UnverifiedOcrPages & "."
                         FromFile = pdfResult.Content
                         result.PdfMayBeIncomplete = pdfResult.OcrWasSkippedDueToHeuristics OrElse
                             (pdfResult.OcrAttempted AndAlso Not pdfResult.ExtractionComplete.GetValueOrDefault())
@@ -187,6 +189,7 @@ Partial Public Class ThisAddIn
                                     Throw
                                 Catch ex As System.Exception
                                     FromFile = ""
+                                    result.ReadError = ex.Message
                                     Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "media_extraction_failed: " & ex.Message)
                                     Debug.WriteLine("Binary media extraction failed for '" & filePath & "': " & ex.Message)
                                 End Try
@@ -209,6 +212,7 @@ Partial Public Class ThisAddIn
         Catch ex As System.OperationCanceledException When AskUser OrElse AllowOcrEngineChoice OrElse ShowOCRProgress OrElse ReturnMarkdown OrElse MarkdownPreparation IsNot Nothing
             Throw
         Catch ex As System.Exception
+            result.ReadError = ex.Message
             If Not Silent Then ShowCustomMessageBox($"An error occurred reading the file '{filePath}': {ex.Message}")
             result.Content = ""
         End Try

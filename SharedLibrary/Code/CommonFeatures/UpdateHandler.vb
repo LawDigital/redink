@@ -117,6 +117,7 @@ Namespace SharedLibrary
         ''' Shows (or updates) the splash window with the specified message, marshaling to the UI thread when needed.
         ''' </summary>
         Private Shared Sub ShowUpdatingSplash(message As String)
+            ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
             Try
                 If MainControl IsNot Nothing AndAlso MainControl.InvokeRequired Then
                     MainControl.Invoke(Sub() ShowUpdatingSplashCore(message))
@@ -266,6 +267,7 @@ Namespace SharedLibrary
         ''' <param name="prompt">Prompt body text.</param>
         ''' <param name="caption">Dialog caption.</param>
         Private Shared Function UIInvokePrompt(prompt As String, caption As String) As Integer
+            ReviewScheduledInteraction(prompt)
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 Dim result As Integer = 0
                 MainControl.Invoke(
@@ -287,6 +289,7 @@ Namespace SharedLibrary
         ''' <param name="msg">Message body.</param>
         ''' <param name="caption">Dialog caption.</param>
         Private Shared Sub UIInvokeMessage(msg As String, caption As String)
+            If ReviewScheduledInteraction(msg, False) Then Return
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 MainControl.Invoke(
                     Sub()
@@ -756,6 +759,7 @@ Namespace SharedLibrary
         ''' <param name="caption">Dialog caption.</param>
         ''' <returns>Dialog result as returned by `SharedMethods.ShowCustomYesNoBox`.</returns>
         Private Shared Function UIInvokeYesNo(bodyText As String, button1Text As String, button2Text As String, caption As String) As Integer
+            ReviewScheduledInteraction(bodyText)
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 Try
                     Return CInt(MainControl.Invoke(New Func(Of Integer)(
@@ -800,18 +804,35 @@ Namespace SharedLibrary
         ''' <param name="LocalPath">Optional local update root path; if empty and network deployed, ClickOnce is used.</param>
         ''' <param name="context">Optional shared context used for INI configuration update checks.</param>
         Public Shared Sub PeriodicCheckForUpdates(
-            checkIntervalInDays As Integer,
-            appname As String,
-            LocalPath As String,
+            checkIntervalInDays As Integer, appname As String, LocalPath As String,
             Optional context As ISharedContext = Nothing)
+            PeriodicCheckForUpdates(checkIntervalInDays, appname, LocalPath, context, Nothing)
+        End Sub
 
+        Private Shared ReadOnly scheduledReview As New System.Threading.AsyncLocal(Of System.Action(Of System.String, System.Boolean))()
+
+        Friend Shared Function ReviewScheduledInteraction(message As System.String, Optional needsDecision As System.Boolean = True) As System.Boolean
+            Dim review = scheduledReview.Value
+            If review Is Nothing Then Return False
+            review.Invoke(message, needsDecision)
+            Return True
+        End Function
+
+        Public Shared Sub PeriodicCheckForUpdates(
+            checkIntervalInDays As System.Int32, appname As System.String, LocalPath As System.String,
+            context As ISharedContext, review As System.Action(Of System.String, System.Boolean))
             If checkIntervalInDays = 0 Then Return
-
-            ' Offload all blocking work (startup delay, network checks, retries, installer) to a
-            ' background thread so the Office UI thread is never blocked. All dialog/splash calls
-            ' already marshal back via MainControl.Invoke.
             System.Threading.Tasks.Task.Run(
-                Sub() PeriodicCheckForUpdatesCore(checkIntervalInDays, appname, LocalPath, context))
+                Sub()
+                    scheduledReview.Value = review
+                    Try
+                        PeriodicCheckForUpdatesCore(checkIntervalInDays, appname, LocalPath, context)
+                    Catch ex As System.OperationCanceledException
+                        WriteUpdateLog("[PeriodicCheck] office session ended.")
+                    Finally
+                        scheduledReview.Value = Nothing
+                    End Try
+                End Sub)
         End Sub
 
         ''' <summary>
@@ -1074,6 +1095,8 @@ Namespace SharedLibrary
                     End Try
                 End If
 
+            Catch ex As System.OperationCanceledException When scheduledReview.Value IsNot Nothing
+                Throw
             Catch dex As DeploymentException
                 WriteUpdateLog("[PeriodicCheck] DeploymentException", dex)
                 Dim failCount = GetUpdateFailureCount() + 1
@@ -1569,6 +1592,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="pathOrUrl">Local path or URL to the `.vsto` deployment manifest.</param>
         Private Shared Sub RunVstoInstaller(pathOrUrl As String)
+            ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
             ' Try to locate VSTOInstaller in both x64 and x86 common locations
             Dim candidates As New List(Of String)
             Try
@@ -1717,6 +1741,7 @@ Namespace SharedLibrary
         ''' Includes the current version and environment (Preview/Develop/GA) in the message.
         ''' </summary>
         Private Shared Sub ShowManualUpdateFallback()
+            ReviewScheduledInteraction("The automatic Red Ink update check repeatedly failed. Choose Review update for the manual download options.")
             Dim downloadUrl = $"{SharedMethods.AppsUrl}{SharedMethods.UpdateSubUrl}"
 
             ' Build version info string including environment qualifier

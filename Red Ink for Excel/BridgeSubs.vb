@@ -43,6 +43,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.InLanguage1.
     ''' </summary>
     Public Async Function DoInLanguage1() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.InLanguage1()
     End Function
 
@@ -50,6 +51,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.InLanguage2.
     ''' </summary>
     Public Async Function DoInLanguage2() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.InLanguage2()
     End Function
 
@@ -57,6 +59,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.InOtherFormulas.
     ''' </summary>
     Public Async Function DoInOtherFormulas() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.InOtherFormulas()
     End Function
 
@@ -64,6 +67,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.Correct.
     ''' </summary>
     Public Async Function DoCorrect() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.Correct()
     End Function
 
@@ -71,6 +75,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.Improve.
     ''' </summary>
     Public Async Function DoImprove() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.Improve()
     End Function
 
@@ -78,6 +83,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.Shorten.
     ''' </summary>
     Public Async Function DoShorten() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.Shorten()
     End Function
 
@@ -85,6 +91,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.Anonymize.
     ''' </summary>
     Public Async Function DoAnonymize() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.Anonymize()
     End Function
 
@@ -92,6 +99,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.SwitchParty.
     ''' </summary>
     Public Async Function DoSwitchParty() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.SwitchParty()
     End Function
 
@@ -99,6 +107,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.FreestyleNM.
     ''' </summary>
     Public Async Function DoFreestyleNM() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.FreestyleNM()
     End Function
 
@@ -106,6 +115,7 @@ Public Class BridgeSubs
     ''' Asynchronously invokes Globals.ThisAddIn.FreestyleAM.
     ''' </summary>
     Public Async Function DoFreestyleAM() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim Result As Boolean = Await Globals.ThisAddIn.FreestyleAM()
     End Function
 
@@ -113,6 +123,7 @@ Public Class BridgeSubs
     ''' Invokes Globals.ThisAddIn.AdjustHeight with optional silent mode.
     ''' </summary>
     Public Sub DoAdjustHeight(Optional Silent As Boolean = False)
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Globals.ThisAddIn.AdjustHeight(Silent)
     End Sub
 
@@ -120,6 +131,7 @@ Public Class BridgeSubs
     ''' Invokes Globals.ThisAddIn.RegexSearchReplace.
     ''' </summary>
     Public Sub DoRegexSearchReplace()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Globals.ThisAddIn.RegexSearchReplace()
     End Sub
 
@@ -127,6 +139,7 @@ Public Class BridgeSubs
     ''' Invokes Globals.ThisAddIn.AdjustLegacyNotes.
     ''' </summary>
     Public Sub DoAdjustLegacyNotes()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Globals.ThisAddIn.AdjustLegacyNotes()
     End Sub
 
@@ -134,6 +147,7 @@ Public Class BridgeSubs
     ''' Invokes Globals.ThisAddIn.AddContextMenu.
     ''' </summary>
     Public Sub DoAddContextMenu()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         Globals.ThisAddIn.AddContextMenu()
     End Sub
 

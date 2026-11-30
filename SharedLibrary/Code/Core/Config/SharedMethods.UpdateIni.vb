@@ -240,8 +240,9 @@ Namespace SharedLibrary
         ''' Executes an INI-update UI action on the Office UI thread when a host control is available.
         ''' Non-UI discovery and network work may therefore remain on a background thread.
         ''' </summary>
-        Private Shared Sub InvokeIniUpdateUi(action As System.Action)
+        Private Shared Sub InvokeIniUpdateUi(action As System.Action, Optional notice As System.String = "A configuration update requires your review.")
             If action Is Nothing Then Return
+            UpdateHandler.ReviewScheduledInteraction(notice)
 
             Dim uiControl As System.Windows.Forms.Control = UpdateHandler.MainControl
             If uiControl IsNot Nothing AndAlso Not uiControl.IsDisposed AndAlso uiControl.InvokeRequired Then
@@ -256,6 +257,7 @@ Namespace SharedLibrary
         ''' </summary>
         Private Shared Function InvokeIniUpdateUi(Of TResult)(callback As System.Func(Of TResult)) As TResult
             If callback Is Nothing Then Return Nothing
+            UpdateHandler.ReviewScheduledInteraction("A Red Ink configuration update requires your decision. Choose Review update to see the details.")
 
             Dim uiControl As System.Windows.Forms.Control = UpdateHandler.MainControl
             If uiControl IsNot Nothing AndAlso Not uiControl.IsDisposed AndAlso uiControl.InvokeRequired Then
@@ -463,7 +465,7 @@ Namespace SharedLibrary
                         String.Join(vbCrLf, signatureErrors), alwaysLog:=True)
 
                     If _iniUpdateContext.INI_UpdateIniSilentMode = SilentUpdateSecurityLevel.Disabled Then
-                        InvokeIniUpdateUi(Sub() ShowSignatureErrorDialog(signatureErrors))
+                        InvokeIniUpdateUi(Sub() ShowSignatureErrorDialog(signatureErrors), "A configuration update failed its signature check. Choose Review update to see the details.")
                     End If
                 End If
 
@@ -3373,7 +3375,7 @@ Namespace SharedLibrary
 
                 Catch ex As System.Exception
                     Debug.WriteLine($"Error applying updates to {filePath}: {ex.Message}")
-                    InvokeIniUpdateUi(Sub() ShowCustomMessageBox($"Failed to update {fileName}: {ex.Message}"))
+                    InvokeIniUpdateUi(Sub() ShowCustomMessageBox($"Failed to update {fileName}: {ex.Message}"), $"Could not update {fileName}: {ex.Message}")
                 End Try
             Next
         End Sub

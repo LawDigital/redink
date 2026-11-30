@@ -37,6 +37,7 @@ Partial Class Ribbon1
 
         'This call is required by the Component Designer.
         InitializeComponent()
+        startupRibbonBinding = New OfficeStartupRibbon(Me.Factory, Group1, Group2, AddressOf RefreshAfterStartup)
 
     End Sub
 
@@ -44,6 +45,7 @@ Partial Class Ribbon1
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
             End If
@@ -115,7 +117,7 @@ Partial Class Ribbon1
         'Menu1
         '
         Me.Menu1.ControlSize = Microsoft.Office.Core.RibbonControlSize.RibbonControlSizeLarge
-        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large, RedInkLogo:=True)
         Me.Menu1.Items.Add(Me.RI_Primlang)
         Me.Menu1.Items.Add(Me.RI_Translate)
         Me.Menu1.Items.Add(Me.RI_QuickTranslate)
@@ -371,6 +373,7 @@ Partial Class Ribbon1
 
 
     Public Async Function UpdateRibbon() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
 
         If String.IsNullOrWhiteSpace(ThisAddIn.INI_APICall_Object) Then
             SetRibbonControlVisibleByAvailability(Me.RI_Clipboard, False)
@@ -466,6 +469,7 @@ Partial Class Ribbon2
 
         'This call is required by the Component Designer.
         InitializeComponent()
+        startupRibbonBinding = New OfficeStartupRibbon(Me.Factory, Group1, Group2, AddressOf RefreshAfterStartup)
 
     End Sub
 
@@ -473,6 +477,7 @@ Partial Class Ribbon2
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
             End If
@@ -557,7 +562,7 @@ Partial Class Ribbon2
         'Menu1
         '
         Me.Menu1.ControlSize = Microsoft.Office.Core.RibbonControlSize.RibbonControlSizeLarge
-        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large, RedInkLogo:=True)
         Me.Menu1.Items.Add(Me.RI_Primlang)
         Me.Menu1.Items.Add(Me.RI_Translate)
         Me.Menu1.Items.Add(Me.RI_QuickTranslate)
@@ -920,6 +925,7 @@ Partial Class Ribbon2
 
 
     Public Async Function UpdateRibbon() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
 
         If String.IsNullOrWhiteSpace(ThisAddIn.INI_APICall_Object) Then
             SetRibbonControlVisibleByAvailability(Me.RI_Clipboard, False)
