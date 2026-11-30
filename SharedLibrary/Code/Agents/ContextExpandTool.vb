@@ -6,9 +6,9 @@
 ' Purpose: Model-driven retrieval of a window from a stored large tool result.
 '          Shared by Outlook and Word so both expose identical behavior.
 '
-' KEY ARCHITECTURE
-'   • Surface: ContextExpandTool (VB implementation).
-'   • Entry points/helpers: IsContextExpandTool, TryBuildCanonicalWindowKey,
+' Architecture:
+'   - Surface: ContextExpandTool (VB implementation).
+'   - Entry points/helpers: IsContextExpandTool, TryBuildCanonicalWindowKey,
 '     TryBuildCanonicalWindowKeyFromResponse.
 ' =============================================================================
 

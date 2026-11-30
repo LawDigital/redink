@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: M365Service.Threads.vb
-' Purpose: Higher-level conveniences building on M365Service:
+' Purpose:Higher-level conveniences building on M365Service:
 '
 '   (a) GetMailThreadAsTextAsync / GetChatThreadAsTextAsync /
 '       GetChannelThreadAsTextAsync — flatten an entire thread into a single
@@ -22,9 +22,9 @@
 '   - Private ParseEventInline / ParseEventBody: shared by the helper and the
 '     mail-message renderer.
 '
-' KEY ARCHITECTURE
-'   • Surface: M365ExpandedAttachment, M365Service (VB implementation).
-'   • Entry points/helpers: GetMailThreadAsTextAsync, GetChatThreadAsTextAsync,
+' Architecture:
+'   - Surface: M365ExpandedAttachment, M365Service (VB implementation).
+'   - Entry points/helpers: GetMailThreadAsTextAsync, GetChatThreadAsTextAsync,
 '     GetChannelThreadAsTextAsync.
 ' =============================================================================
 

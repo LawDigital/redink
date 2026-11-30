@@ -27,9 +27,9 @@
 '   SharedLibrary.SharedMethods (UI + LLM), NetOffice.PowerPointApi
 '   (only for optional thumbnail preview and PNG raster fallback).
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, RetemplateOptions (host partial/UI).
-'   • Entry points/helpers: RetemplatePresentation_UI, RetemplatePresentation, RunOnUiThread.
+' Architecture:
+'   - Surface: ThisAddIn, RetemplateOptions (host partial/UI).
+'   - Entry points/helpers: RetemplatePresentation_UI, RetemplatePresentation, RunOnUiThread.
 ' =============================================================================
 
 Option Explicit On

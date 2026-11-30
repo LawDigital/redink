@@ -6,7 +6,7 @@
 ' Purpose: Defines the secure Python agent client, execution protocol models,
 '          host-call contracts, limits, and safe result/error envelopes.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Declares the shared contract types used between the host broker and the
 '    external Python worker: requests, responses, events, outputs, and errors.
 '  - Centralizes configuration, executable-trust expectations, execution-time

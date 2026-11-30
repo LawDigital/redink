@@ -6,7 +6,7 @@
 ' Purpose: Implements the host-agnostic Playwright browser session used by the
 '          shared browser_open, browser_snapshot and browser_interact tools.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Owns one Playwright browser/context/page per host process and serializes all
 '    access through a SemaphoreSlim.
 '  - Uses Playwright's AI ARIA snapshot mode, introduced in Playwright 1.59. The

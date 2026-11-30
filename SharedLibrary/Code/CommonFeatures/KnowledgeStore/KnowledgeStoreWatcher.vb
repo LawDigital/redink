@@ -7,7 +7,7 @@
 '   Monitors active, writable Knowledge Store directories for file changes and
 '   queues supported documents for incremental background indexing.
 '
-' Responsibilities:
+' Architecture:
 '   - Create and manage `FileSystemWatcher` instances for active stores.
 '   - Detect newly created, changed, or renamed source files.
 '   - Maintain a pending in-memory queue of documents awaiting processing.

@@ -1071,23 +1071,20 @@ Public Class frmAIChat
             ' ──────────────────────────────────────────────────────────────
             ' Only the current input box text can request an archive or select scope.
             ' Source documents and stored conversation text are appended afterwards.
+            Dim conversationSoFar As System.String = BuildConversationString(_chatHistory)
+            If Not System.String.IsNullOrWhiteSpace(OldChat) Then
+                conversationSoFar = OldChat & System.Environment.NewLine & conversationSoFar
+            End If
             Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
             If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
                 archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True)
+                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=conversationSoFar)
                 If ChatLifetimeEnded Then Return
                 SystemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
             End If
             If ChatLifetimeEnded Then Return
+            OldChat = ""
             Dim retrievalUserPrompt As System.String = If(archivePrepared Is Nothing, userPrompt, archivePrepared.CleanPrompt)
-
-            Dim conversationSoFar As String = BuildConversationString(_chatHistory)
-
-            ' Append OldChat if present (preserved from model switch or previous session)
-            If Not String.IsNullOrWhiteSpace(OldChat) Then
-                conversationSoFar += "\n" & OldChat
-                OldChat = ""  ' Clear after use to prevent duplication
-            End If
 
             ' ──────────────────────────────────────────────────────────────
             ' STEP 3: Validate Word Application State

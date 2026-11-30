@@ -8,9 +8,9 @@
 ' Target: .NET Framework 4.8 / VB.NET / VSTO
 ' Dependency: Microsoft.ML.Tokenizers
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, UniversalTextWatermarkDetector (host partial/UI).
-'   • Entry points/helpers: ShowWatermarkAnalysisWindow, Analyze, AnalyzeUnicode.
+' Architecture:
+'   - Surface: ThisAddIn, UniversalTextWatermarkDetector (host partial/UI).
+'   - Entry points/helpers: ShowWatermarkAnalysisWindow, Analyze, AnalyzeUnicode.
 ' =============================================================================
 
 Option Explicit On

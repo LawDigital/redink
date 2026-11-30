@@ -12,6 +12,8 @@
 '     output while persisting only user-facing session/preferences needed for reopening.
 '   - Resolves personas/missions and optional file/directory knowledge, then composes that
 '     context with the active Word document before invoking the shared LLM bridge.
+'   - Each attached index keeps the last successful standalone question and search intents
+'     alongside selected IDs so short follow-ups survive transcript truncation.
 '   - Autorespond and "Sort It Out" are orchestration modes over the same conversation
 '     engine; alternate/special-task model scopes are temporary and restored after calls.
 '   - Optional tools are executed through Globals.ThisAddIn.ExecuteToolingLoop rather than
@@ -300,8 +302,8 @@ Public Class DiscussInky
     ' Ensures the "persist this index?" prompt is raised at most once per knowledge set, so loading
     ' several files/indexes in one operation does not ask repeatedly. Reset on delete/replace.
     Private _indexPersistenceOffered As Boolean = False
-    ' Per-index semantic conversation state (previously used segment ids), keyed by index id.
-    Private ReadOnly _indexConversationState As New Dictionary(Of String, List(Of String))(StringComparer.OrdinalIgnoreCase)
+    ' Last successful semantic search state, keyed by index id.
+    Private ReadOnly _indexConversationState As New System.Collections.Generic.Dictionary(Of System.String, SharedMethods.SemanticSearchConversationState)(StringComparer.OrdinalIgnoreCase)
 
     ' Autorespond state
     Private _autoRespondInProgress As Boolean = False
@@ -3193,6 +3195,7 @@ Public Class DiscussInky
         Dim snapshot As List(Of DiscussIndexRef) = _attachedIndexes.ToList()
         Dim total As Integer = snapshot.Count
         Dim position As Integer = 0
+        Dim unavailable As System.Int32 = 0
         Dim indexesWithHits As Integer = 0
         Dim totalSegments As Integer = 0
 
@@ -3200,14 +3203,22 @@ Public Class DiscussInky
             position += 1
 
             If String.IsNullOrWhiteSpace(indexRef.ActivePath) OrElse Not File.Exists(indexRef.ActivePath) Then
+                unavailable += 1
+                AppendSystemMessage($"Attached index '{indexRef.DisplayName}' is unavailable. Check its path or attach it again.")
                 reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' is unavailable and was skipped.")
                 Continue For
             End If
 
             reportStatus?.Invoke($"Searching index {position} of {total}: '{indexRef.DisplayName}' ...")
 
-            Dim previousIds As List(Of String) = Nothing
-            _indexConversationState.TryGetValue(indexRef.Id, previousIds)
+            Dim previous As SharedMethods.SemanticSearchConversationState = Nothing
+            _indexConversationState.TryGetValue(indexRef.Id, previous)
+            Dim turn As New SharedMethods.SemanticSearchConversationState()
+            If previous IsNot Nothing Then
+                turn.CurrentTopic = previous.CurrentTopic
+                turn.IntentSummary = previous.IntentSummary
+                turn.LastUsedEntryIds = previous.LastUsedEntryIds
+            End If
 
             Try
                 Dim options As New SharedMethods.SemanticSearchRetrievalOptions() With {
@@ -3220,8 +3231,9 @@ Public Class DiscussInky
                         _context,
                         queryText,
                         If(conversation, ""),
-                        previousIds,
-                        options).ConfigureAwait(False)
+                        turn,
+                        options, _formLifetimeCts.Token)
+                If FormLifetimeEnded Then Return ""
 
                 Dim matchCount As Integer =
                     If(retrieval IsNot Nothing AndAlso retrieval.SelectedEntryIds IsNot Nothing,
@@ -3231,6 +3243,9 @@ Public Class DiscussInky
                    retrieval.IsIndexed AndAlso
                    Not String.IsNullOrWhiteSpace(retrieval.ReducedSourceText) Then
 
+                    If Not System.String.IsNullOrWhiteSpace(retrieval.DiagnosticMessage) Then
+                        AppendSystemMessage(indexRef.DisplayName & ": " & retrieval.DiagnosticMessage)
+                    End If
                     sb.AppendLine($"<document name=""{indexRef.DisplayName}"">")
                     sb.AppendLine(retrieval.ReducedSourceText)
                     sb.AppendLine("</document>")
@@ -3240,19 +3255,28 @@ Public Class DiscussInky
                     totalSegments += matchCount
 
                     If retrieval.SelectedEntryIds IsNot Nothing AndAlso retrieval.SelectedEntryIds.Count > 0 Then
-                        _indexConversationState(indexRef.Id) = New List(Of String)(retrieval.SelectedEntryIds)
+                        ' Keep topic and identifiers. Reload source text from the attached file on each search.
+                        turn.LastLoadedSources.Clear()
+                        _indexConversationState(indexRef.Id) = turn
                     End If
 
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — {matchCount:N0} relevant segment(s) found.")
+                ElseIf retrieval Is Nothing OrElse Not retrieval.IsIndexed Then
+                    unavailable += 1
+                    AppendSystemMessage($"Could not read the semantic index in '{indexRef.DisplayName}'. Check the file or attach it again.")
                 Else
+                    _indexConversationState(indexRef.Id) = turn
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — no relevant material found.")
                 End If
-            Catch ex As Exception
+            Catch ex As System.OperationCanceledException When _formLifetimeCts.IsCancellationRequested
+                Throw
+            Catch ex As System.Exception
+                unavailable += 1
                 AppendSystemMessage($"Index retrieval failed for '{indexRef.DisplayName}': {ex.Message}")
             End Try
         Next
 
-        reportStatus?.Invoke($"Index search complete: {totalSegments:N0} relevant segment(s) from {indexesWithHits:N0} of {total:N0} index(es).")
+        reportStatus?.Invoke($"Index search complete: {totalSegments:N0} relevant segment(s) from {indexesWithHits:N0} of {total:N0} index(es). Searches unavailable or failed: {unavailable:N0}.")
 
         Return sb.ToString().TrimEnd()
     End Function
@@ -5185,6 +5209,7 @@ Public Class DiscussInky
     Private Async Sub OnClear(sender As Object, e As EventArgs)
         Try
             _history.Clear()
+            _indexConversationState.Clear()
             ClearCurrentActiveDialogueArchive()
             InitializeChatHtml()
             My.Settings.DiscussLastChat = ""
@@ -5691,7 +5716,7 @@ Public Class DiscussInky
             Dim cleanedUserText = userText
             If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userText) Then
                 archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True)
+                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=BuildConversationForAutoResponder())
                 If FormLifetimeEnded Then Return
                 cleanedUserText = archivePrepared.CleanPrompt
                 systemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
@@ -5800,7 +5825,7 @@ Public Class DiscussInky
                 If Not String.IsNullOrWhiteSpace(indexExcerpts) Then
                     UpdateAssistantThinking($"Relevant material found. {_currentPersonaName} is now thinking ...")
                 Else
-                    UpdateAssistantThinking($"No matching material found in the attached index(es). {_currentPersonaName} is now thinking ...")
+                    UpdateAssistantThinking($"No excerpts loaded from the attached index(es). {_currentPersonaName} is now thinking ...")
                 End If
             Else
                 indexExcerpts = Await BuildIndexExcerptsAsync(cleanedUserText, BuildConversationForAutoResponder())

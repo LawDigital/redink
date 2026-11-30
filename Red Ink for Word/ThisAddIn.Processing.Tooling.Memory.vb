@@ -5,7 +5,7 @@
 ' File: ThisAddIn.Processing.Tooling.Memory.vb
 ' Purpose: Memory grounding mode resolution and classification for the tooling loop.
 '
-' Responsibilities:
+' Architecture:
 '  - Classify user intent for memory access requirements via LLM classifier.
 '  - Build memory grounding system/user prompts for intent detection.
 '  - Validate memory tool availability (tools, workflow entries).

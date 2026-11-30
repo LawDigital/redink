@@ -1,5 +1,4 @@
-﻿
-' Part of "Red Ink" (SharedLibrary)
+﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
@@ -7,7 +6,7 @@
 ' Purpose: Defines shared constants, shared state, and simple definitions used by
 '          `SharedMethods` across the SharedLibrary.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Product/application identity constants (`AN`, `AN2`, `AN3`, etc.) and URLs used in
 '    multiple components.
 '  - Registry path constants used for configuration storage under `HKEY_CURRENT_USER`.
@@ -188,7 +187,10 @@ Namespace SharedLibrary
             "Copyright (c) 2016- Microsoft Corp." & vbCrLf &
             "27. Includes libgcc_s_seh-1.dll (GCC runtime support) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1 (where applicable); https://www.gnu.org/licenses/gcc-exception-3.1.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/" & vbCrLf &
             "28. Includes libstdc++-6.dll (GNU C++ runtime) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1; https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/" & vbCrLf &
-            "29. Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/" & vbCrLf & vbCrLf &
+            "29. Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/" & vbCrLf &
+            "30. Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf)." & vbCrLf &
+            "31. Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib)." & vbCrLf &
+            "32. Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt." & vbCrLf & vbCrLf &
             "THIS SOFTWARE Is PROVIDED BY THE COPYRIGHT HOLDERS And CONTRIBUTORS 'As Is' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE." & vbCrLf & vbCrLf &
             "The Word add-in calls the Draw.io online diagramming service/app (https://www.draw.io) via embed.diagrams.net for diagram editing (https://github.com/jgraph/drawio); copyright (c) 2026 by draw.io Ltd and draw.io AG (made available under Apache 2.0 license [https://github.com/jgraph/drawio?tab=Apache-2.0-1-ov-file])" & vbCrLf & vbCrLf &
             $"See the Red Ink license file ({AppsUrl}{AppsUrlDir}license.txt) for more information."
@@ -274,7 +276,7 @@ Namespace SharedLibrary
         Const Default_SP_Translate_Length_Flexible As String = "For length, this user preference overrides earlier approximate-length guidance. Allow each translation the length it needs to convey the complete meaning. Retain all required structural markers and breaks."
         Const Default_SP_Translate_Length_Similar As String = "Aim for approximately the same visible length as each corresponding source passage. Preserve every material detail even when the translation must be longer."
         Const Default_SP_Translate_Length_Fit As String = "Prefer concise natural wording that fits each original text area. Keep all facts, qualifications and structural markers. Meaning takes priority if the available space is insufficient."
-        Const Default_SP_Translate_Pdf_Line As String = "Translate only the PDF passage inside [TEXTTOPROCESS]. Context before and after is reference material. Preserve all defined terms, cross-references, numbers, identifiers, placeholders and qualifications. Return only the translated text without numbering, markup, commentary or line breaks. The requested target language, selected translation preferences and dictionary apply."
+        Const Default_SP_Translate_Pdf_Line As String = "Translate only the PDF passage inside [TEXTTOPROCESS]. Context before and after is reference material. Keep personal names intact, including their spelling, order and internal spacing. Preserve all defined terms, cross-references, numbers, identifiers, placeholders and qualifications. Return only the translated text without numbering, markup, commentary or line breaks. The requested target language, selected translation preferences and dictionary apply."
         Const Default_SP_Translate_Pdf_Group As String = "Translate the numbered passages in context. Each number identifies a separate output slot, which can contain a paragraph or a styled span. Preserve its meaning, references and formatting role. Return exactly one line per span in the original order, beginning with its [n] identifier. Return no introduction, blank lines or commentary. This numbered response format overrides the single-passage output format."
         Const Default_SP_Translate_Pdf_Retry As String = "If protected source tokens are supplied, restore their exact source spelling and occurrence count. Otherwise shorten the wording to fit the measured area. In an inline citation or compact label, use an established abbreviation when its meaning in the target language is clear from context. Retain every fact and qualification. Return only the complete translated passage."
         Const Default_SP_Translate_Office_Retry As String = "The supplied text is already in the target language and overflows its text box. Rephrase it more concisely in the same language while preserving all facts, obligations, qualifications, terminology and register. If this cannot be done, return the text unchanged. Return only one plain-text paragraph."

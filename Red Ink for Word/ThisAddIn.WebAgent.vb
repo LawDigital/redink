@@ -1,5 +1,5 @@
 ﻿' Part of "Red Ink for Word"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license terms see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
 ' File: ThisAddIn.WebAgent.vb
@@ -8,7 +8,7 @@
 '   This file contains UI-driven workflow orchestration; command semantics and
 '   step execution are implemented by `WebAgentInterpreter`.
 '
-' Responsibilities (this file):
+' Architecture:
 '   - Script discovery and selection from configured directories:
 '       * `INI_WebAgentPathLocal` (preferred) and `INI_WebAgentPath`
 '       * pattern: `{AN2}-ag-*.json` (top directory only)

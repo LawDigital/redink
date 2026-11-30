@@ -1,4 +1,4 @@
-﻿' Part of "SharedLibrary"
+﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
@@ -24,9 +24,9 @@
 '  - These helpers bypass `LLM(...)` because SSE transport returns the effective
 '    tool result on the GET stream rather than in the POST response body.
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, MCPStreamableSessionState (VB implementation).
-'   • Entry points/helpers: AcquireMCPSSESessionEndpoint, WriteMCPDebugFile,
+' Architecture:
+'   - Surface: SharedMethods, MCPStreamableSessionState (VB implementation).
+'   - Entry points/helpers: AcquireMCPSSESessionEndpoint, WriteMCPDebugFile,
 '     ExecuteMCPSSEToolCall.
 ' =============================================================================
 

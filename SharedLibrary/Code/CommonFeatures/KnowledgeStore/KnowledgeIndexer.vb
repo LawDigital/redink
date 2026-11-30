@@ -7,7 +7,7 @@
 '   Indexes source documents for a Knowledge Store by extracting readable text,
 '   deriving metadata, and optionally triggering wiki and embedding updates.
 '
-' Responsibilities:
+' Architecture:
 '   - Read supported source file types through shared text-extraction helpers.
 '   - Normalize extracted document text and derive summary metadata.
 '   - Optionally use LLM-assisted indexing for richer metadata generation.

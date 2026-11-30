@@ -1563,6 +1563,24 @@
         }
         "Entry"
         {
+        "MsmKey" = "8:_FC48D6790199F2AC72A4035DA4457572"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_81C1E56D93F2AB4EE1B0EBB324942C0E"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_9C1A24444611551A293BCA5DDCE151DE"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
         "MsmKey" = "8:_B35FA4581C015E67B7027D4C730F9EB6"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
@@ -7533,6 +7551,66 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_FC48D6790199F2AC72A4035DA4457572"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\THIRD-PARTY-NOTICES.txt"
+            "TargetName" = "8:THIRD-PARTY-NOTICES.txt"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_3E941569E6ACAFD21F683AD2BF242F9E"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_81C1E56D93F2AB4EE1B0EBB324942C0E"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\x64\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_1427B849682C92BE5199E3AD3410041F"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_9C1A24444611551A293BCA5DDCE151DE"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\x86\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_C80FE8E44AE406CECDC186C57A5C76FE"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B35FA4581C015E67B7027D4C730F9EB6"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\runtimes\\cuda\\win-x64\\ggml-base-whisper.dll"
@@ -9695,7 +9773,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7C1E63390D848ACBB5B7422727FBE3D1"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\UglyToad.PdfPig.Package.dll"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\UglyToad.PdfPig.Package.dll"
             "TargetName" = "8:UglyToad.PdfPig.Package.dll"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_59F219B692AC4E50870C188F6E2F47D2"
@@ -9715,7 +9793,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_885FB46D23C87BB6F922C1474245628A"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\UglyToad.PdfPig.Package.xml"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\UglyToad.PdfPig.Package.xml"
             "TargetName" = "8:UglyToad.PdfPig.Package.xml"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_59F219B692AC4E50870C188F6E2F47D2"
@@ -10356,6 +10434,50 @@
                             {
                             }
                         }
+                        "{9EF0B969-E518-4E46-987F-47570745A589}:_365D1423F7580E18D15ABFD34AC3658E"
+                        {
+                        "Name" = "8:Resources"
+                        "AlwaysCreate" = "11:FALSE"
+                        "Condition" = "8:"
+                        "Transitive" = "11:FALSE"
+                        "Property" = "8:_998E89686587743410B324FA2A12C7E9"
+                            "Folders"
+                            {
+                                "{9EF0B969-E518-4E46-987F-47570745A589}:_3E941569E6ACAFD21F683AD2BF242F9E"
+                                {
+                                "Name" = "8:PdfTools"
+                                "AlwaysCreate" = "11:FALSE"
+                                "Condition" = "8:"
+                                "Transitive" = "11:FALSE"
+                                "Property" = "8:_74062F949C7EBC0E87D25111A84C5F3A"
+                                    "Folders"
+                                    {
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_1427B849682C92BE5199E3AD3410041F"
+                                        {
+                                        "Name" = "8:x64"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_921343472F6E4D03AB98C1819A4E6B3F"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_C80FE8E44AE406CECDC186C57A5C76FE"
+                                        {
+                                        "Name" = "8:x86"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_91616CD9416FA0264BC2D13ABF9A8C31"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "{9EF0B969-E518-4E46-987F-47570745A589}:_56DBDA055049989D4A12F91D10BEC223"
                         {
                         "Name" = "8:runtimes"
@@ -10610,15 +10732,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Excel (Preview)"
-        "ProductCode" = "8:{5778DBDF-9831-4C15-98E8-C491FCEE61DD}"
-        "PackageCode" = "8:{8EF880B3-4932-4DCD-B866-2029F68289DF}"
+        "ProductCode" = "8:{157E31FB-3C61-4716-BD7C-3B19294DD67E}"
+        "PackageCode" = "8:{1E919FCF-5ED9-479F-B4A5-B43844785582}"
         "UpgradeCode" = "8:{71903376-5275-44CA-9A5E-30AEC2282B47}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.8.9"
+        "ProductVersion" = "8:1.8.10"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

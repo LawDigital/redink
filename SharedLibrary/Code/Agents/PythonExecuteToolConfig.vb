@@ -6,7 +6,7 @@
 ' Purpose: Parses packed `INI_PythonAgentPath` values into a normalized
 '          `RedInkPythonAgentConfiguration` for secure tool setup.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Accepts a semicolon-delimited configuration string whose first segment is
 '    the executable path and whose later segments are optional key/value pairs.
 '  - Recognizes signer and SHA256 aliases, ignoring empty or malformed optional

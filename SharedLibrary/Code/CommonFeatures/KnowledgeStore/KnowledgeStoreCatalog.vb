@@ -7,7 +7,7 @@
 '   Manages the catalog of configured Knowledge Stores across central and local
 '   configuration sources.
 '
-' Responsibilities:
+' Architecture:
 '   - Load Knowledge Store definitions from central and user-local catalog files.
 '   - Merge catalogs into a single effective store list.
 '   - Resolve store metadata paths, wiki paths, and source-root paths.

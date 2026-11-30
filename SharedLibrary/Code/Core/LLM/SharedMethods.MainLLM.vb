@@ -31,6 +31,12 @@
 '    tokens, API keys, client secrets, passwords and private-key material are redacted.
 '
 ' =============================================================================
+
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 Option Strict On
 Option Explicit On
 
@@ -794,12 +800,15 @@ Namespace SharedLibrary
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
             Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
+            Dim backgroundScope As HeadlessExecutionScope = Nothing
             Dim requestProfileScope As System.IDisposable = Nothing
             Dim requestFailureScope As System.IDisposable = Nothing
             Try
                 If transportRetryPolicy.Profile = LlmTransportRetryProfile.Unattended Then
                     ' One logical request owns its bounded retry budget. Do not reset a
                     ' mutable parent budget: other concurrent requests may still use it.
+                    backgroundScope = BeginHeadlessExecution()
+                    Hidesplash = True
                     requestProfileScope = LlmTransportRetryPolicyScope.Push(transportRetryPolicy.Profile)
                     requestFailureScope = LlmTransportRetryPolicyScope.PushIsolatedFailureBudget()
                 End If
@@ -2064,6 +2073,7 @@ PostProcess:
                     Throw
 
                 Catch ex As System.Exception
+                    If IsHeadlessExecution Then Throw
 
 #If DEBUG Then
                     Debug.WriteLine("Error: " & ex.Message)
@@ -2087,6 +2097,7 @@ PostProcess:
             Finally
                 If requestFailureScope IsNot Nothing Then requestFailureScope.Dispose()
                 If requestProfileScope IsNot Nothing Then requestProfileScope.Dispose()
+                If backgroundScope IsNot Nothing Then backgroundScope.Dispose()
                 Agents.AgentGate.Release()
             End Try
         End Function
@@ -3435,6 +3446,7 @@ PostProcess:
         ''' <returns>Access token string; returns an empty string on errors.</returns>
         Public Shared Async Function GetFreshAccessToken(context As ISharedContext, ByVal clientEmail As String, ByVal ClientScopes As String, ByVal PrivateKey As String, ByVal AuthServer As String, ByVal TLife As Long, ByVal SecondAPI As Boolean, Optional ByVal silent As Boolean = False, Optional ByVal forceRefresh As Boolean = False, Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional mcpEndpoint As System.String = "", Optional rejectedMcpToken As System.String = "") As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
+            silent = silent OrElse IsHeadlessExecution
             If IsAutomaticMCPOAuth(AuthServer) Then
                 Dim resourceEndpoint As System.String = mcpEndpoint
                 If System.String.IsNullOrWhiteSpace(resourceEndpoint) Then resourceEndpoint = If(SecondAPI, context.INI_Endpoint_2, context.INI_Endpoint)
@@ -3533,7 +3545,7 @@ PostProcess:
                     End If
                 Next
 
-                If TypeOf context Is IsolatedModelCallContext Then
+                If silent OrElse TypeOf context Is IsolatedModelCallContext Then
                     If forceRefresh OrElse System.String.IsNullOrEmpty(accessToken) OrElse System.DateTime.UtcNow >= currentexpiry Then
                         Dim lifetime As System.Int64 = If(TLife > 0, TLife, 3600)
                         Dim pemKey As System.String = "-----BEGIN PRIVATE KEY-----" & Microsoft.VisualBasic.vbLf & formattedKey & "-----END PRIVATE KEY-----" & Microsoft.VisualBasic.vbLf
@@ -3593,7 +3605,7 @@ PostProcess:
             Catch ex As System.OperationCanceledException When cancellationToken.IsCancellationRequested
                 Throw
             Catch ex As System.Exception
-                If TypeOf context Is IsolatedModelCallContext Then Throw
+                If IsHeadlessExecution OrElse TypeOf context Is IsolatedModelCallContext Then Throw
                 ' Handle exceptions explicitly with System.Exception
                 If context.INI_APIDebug Then WriteDebugError("[OAuth2 Debug] Exception in GetFreshAccessToken.", "", "", "", ex)
                 If Not silent Then

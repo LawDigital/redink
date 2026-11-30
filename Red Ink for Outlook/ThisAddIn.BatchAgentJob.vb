@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.BatchAgentJob.vb
+' Purpose:
+'   Runs file-based batch agent jobs through the Outlook host.
+'
+' Architecture:
+'   Prepares the model and tool scope, delegates each attempt to Local Chat and records
+'   resumable results.
+' =============================================================================
+
 ' Sequential, checkpointed local jobs using the existing Outlook tooling loop.
 Option Explicit On
 Option Strict On

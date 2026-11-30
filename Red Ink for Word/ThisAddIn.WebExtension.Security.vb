@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Word"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ThisAddIn.WebExtension.Security.vb
@@ -15,9 +14,9 @@
 '   - Missing My.Settings entries retain approvals only in memory for the current
 '     Word process. Missing persistence never falls back to wildcard access.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: GetLocalHttpSecurity, LogLocalHttpSecurity,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: GetLocalHttpSecurity, LogLocalHttpSecurity,
 '     ReadLocalHttpSecuritySetting.
 ' =============================================================================
 

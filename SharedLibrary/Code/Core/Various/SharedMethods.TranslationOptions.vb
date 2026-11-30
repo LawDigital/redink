@@ -1,3 +1,15 @@
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: SharedMethods.TranslationOptions.vb
+' Purpose:
+'   Collects translation preferences and maps them to configured prompt guidance.
+'
+' Architecture:
+'   Converts selected style and length options into the corresponding prompt fragments.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.Tools.Other.vb
+' File: ThisAddIn.AutoPIlot.Tools.Other.vb
 ' Purpose:
 '   Defines and executes AutoPilot internal tools for miscellaneous operations
 '   within Outlook AutoPilot Chat-Agent runs, including attachment inspection,
@@ -76,9 +76,9 @@
 '         configured; otherwise, graceful error messages are returned.
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: ExecuteGenerateImageTool, ExecuteWebGroundingTool,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: ExecuteGenerateImageTool, ExecuteWebGroundingTool,
 '     ExecuteDescribeBinaryTool.
 ' =============================================================================
 

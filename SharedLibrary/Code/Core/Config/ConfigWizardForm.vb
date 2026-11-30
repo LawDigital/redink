@@ -7,7 +7,7 @@
 '          Presents a sidebar ListBox for group navigation with a scrollable
 '          content panel showing field controls, descriptions, and branch selectors.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Wizard UI shell: Builds a fixed-dialog form with group list navigation, header,
 '     description, scrollable content panel, footer notes, and action buttons.
 '   - DPI-aware layout: Uses a DPI scale factor to size and position controls and

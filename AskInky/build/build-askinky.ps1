@@ -5,7 +5,7 @@
 #   build-askinky.ps1 -PackageOnly -ExePath <signed AskInky.exe> [-Sign]   MSI + zip from an existing EXE
 #   build-askinky.ps1 -Unsigned       release names, NOT signed (W382: delivered unsigned; Alles-signieren signs
 #                                     the EXE and rebuilds + signs the MSI from it). Paths: everything lives in AskInky\.
-# Needs the .NET 8 SDK (dotnet) and the WiX Toolset 5.0.2 build tool; the script installs WiX into
+# Needs the .NET 10 SDK (dotnet; P18 W453, .NET 8 support ended 10.11.2026) and the WiX Toolset 5.0.2 build tool; the script installs WiX into
 # .tools\wix (NuGet) when it is missing. WiX is a build tool only; nothing of it is shipped.
 param([switch]$Sign, [switch]$Unsigned, [switch]$PackageOnly, [string]$ExePath = '', [string]$Dotnet = '', [string]$Wix = '')
 $ErrorActionPreference = 'Stop'
@@ -14,9 +14,13 @@ $project = Join-Path $root 'AskInky.vbproj'
 [xml]$proj = Get-Content $project -Raw
 $version = ($proj.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
 if (-not $version) { throw 'Version fehlt in AskInky.vbproj.' }
-# W382: the .NET 8 SDK is needed to compile (and to fetch WiX once); packaging an existing EXE with a given -Wix needs none.
+# W382: the .NET 10 SDK is needed to compile (and to fetch WiX once); packaging an existing EXE with a given -Wix needs none.
 if (-not $Dotnet) { $Dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source }
-if (-not $Dotnet -and -not ($PackageOnly -and $Wix)) { throw 'dotnet (.NET 8 SDK) wurde nicht gefunden.' }
+if (-not $Dotnet -and -not ($PackageOnly -and $Wix)) { throw 'dotnet (.NET 10 SDK) wurde nicht gefunden.' }
+if ($Dotnet -and -not $PackageOnly) {
+    $sdk = (& $Dotnet --version) 2>$null
+    if (-not $sdk -or [int]($sdk.Split('.')[0]) -lt 10) { throw "Ask Inky braucht das .NET 10 SDK (gefunden: $sdk)." }
+}
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
 if ($Dotnet -and -not $env:DOTNET_ROOT) { $env:DOTNET_ROOT = Split-Path -Parent $Dotnet }
 

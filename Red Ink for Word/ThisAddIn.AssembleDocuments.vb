@@ -7,7 +7,7 @@
 '          user-provided facts and instructions, using a two-phase Plan & Execute
 '          approach that preserves template formatting through OpenXML node cloning.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - Plan & Execute: A single LLM "planning" call produces a JSON assembly plan
 '    with per-paragraph actions; a series of focused "execution" calls produce
 '    text for sections that need adaptation, merging, or generation.

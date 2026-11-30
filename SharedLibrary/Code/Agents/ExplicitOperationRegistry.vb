@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ExplicitOperationRegistry.vb
@@ -121,9 +120,9 @@
 '   Artifact identity and delivery are handled separately by ArtifactDelivery.
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ExplicitOperationRecord, ExplicitOperationIdentity (VB implementation).
-'   • Entry points/helpers: ExportRecords, ImportRecords, IsTerminal.
+' Architecture:
+'   - Surface: ExplicitOperationRecord, ExplicitOperationIdentity (VB implementation).
+'   - Entry points/helpers: ExportRecords, ImportRecords, IsTerminal.
 ' =============================================================================
 
 Option Strict On

@@ -18,9 +18,9 @@
 '   - Delete User:    Deletes the entire user directory (memory + all files).
 '   - Refresh:        Reloads the user list.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: ShowUserStorageDashboard, CloseUserStorageDashboard,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: ShowUserStorageDashboard, CloseUserStorageDashboard,
 '     CreateUserStorageDashboardForm.
 ' =============================================================================
 

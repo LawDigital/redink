@@ -1,5 +1,18 @@
-﻿' Part of "Red Ink for Word / Excel".
+﻿' Part of "Red Ink for Word / Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.FileConversion.vb
+' Purpose:
+'   Provides the file conversion and text export commands linked into Word and Excel.
+'
+' Architecture:
+'   Coordinates input selection, OCR and translation options, progress and publication with the
+'   shared conversion services. Per-run PDF OCR policies govern both single files and folders.
+'   Windows OCR and mixed-engine PDFs use plain-text output. One minimizable progress window
+'   covers a batch; current extracts can be reused before any PDF rendering or OCR.
+' =============================================================================
+
 ' Shared host adapter source: both VSTO projects compile this linked partial class.
 ' Retains the complete file conversion, PDF rasterization, preparation and indexing workflow.
 Option Explicit On
@@ -13,6 +26,8 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 Imports Slib = SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
+    Private Const ConversionOutputFolder As System.String = "extracted_text"
+
     Private Const Add_OcrMarkdownInstruction As String =
             "Provide the output as Markdown. " &
             "Use Markdown formatting where it helps preserve the original structure, including headings, lists, tables and other tabular content. " &
@@ -28,7 +43,7 @@ Partial Public Class ThisAddIn
     ''' <param name="inputPath">Input PDF file path</param>
     ''' <param name="outputPath">Output PDF file path</param>
     ''' <param name="dpi">Rasterization DPI (default 200 for balance of size/quality)</param>
-    Private Shared Sub FlattenPdfToImageOnly(inputPath As String, outputPath As String, Optional dpi As Integer = 200)
+    Private Shared Sub FlattenPdfToImageOnly(inputPath As String, outputPath As String, Optional dpi As Integer = 200, Optional token As System.Threading.CancellationToken = Nothing)
 
         Dim dbg As System.Action(Of String) = Sub(msg) System.Diagnostics.Debug.WriteLine($"[FlattenPDF] {msg}")
         dbg($"=== FlattenPdfToImageOnly START === dpi={dpi}")
@@ -40,9 +55,11 @@ Partial Public Class ThisAddIn
 #If HAS_WINRT Then
         If System.Environment.OSVersion.Version.Major >= 10 Then
             Try
-                FlattenPdfViaWindowsApi(inputPath, outputPath, dpi)
+                FlattenPdfViaWindowsApi(inputPath, outputPath, dpi, token)
                 usedWindowsPdf = True
                 dbg("Rendered via Windows.Data.Pdf — all visual elements preserved")
+            Catch ex As System.OperationCanceledException
+                Throw
             Catch ex As System.Exception
                 dbg($"Windows.Data.Pdf failed: {ex.Message} — falling back to PdfiumViewer")
                 usedWindowsPdf = False
@@ -54,13 +71,13 @@ Partial Public Class ThisAddIn
 
         If Not usedWindowsPdf Then
             dbg("WARNING: PdfiumViewer fallback may not preserve layered image objects with transparency")
-            FlattenPdfToImageOnlyViaPdfium(inputPath, outputPath, dpi)
+            FlattenPdfToImageOnlyViaPdfium(inputPath, outputPath, dpi, token:=token)
         End If
 
         dbg("=== FlattenPdfToImageOnly END ===")
     End Sub
 
-    Private Shared Sub FlattenPdfViaWindowsApi(inputPath As String, outputPath As String, dpi As Integer)
+    Private Shared Sub FlattenPdfViaWindowsApi(inputPath As String, outputPath As String, dpi As Integer, token As System.Threading.CancellationToken)
 #If Not HAS_WINRT Then
         Throw New System.PlatformNotSupportedException("Windows.Data.Pdf is not available (SDK not installed at build time).")
 #Else
@@ -71,7 +88,7 @@ Partial Public Class ThisAddIn
         Dim staThread As New System.Threading.Thread(
             Sub()
                 Try
-                    FlattenPdfViaWindowsApiCore(inputPath, outputPath, dpi, dbg)
+                    FlattenPdfViaWindowsApiCore(inputPath, outputPath, dpi, dbg, token)
                 Catch ex As System.Exception
                     renderException = ex
                 End Try
@@ -94,7 +111,7 @@ Partial Public Class ThisAddIn
 
     Private Shared Sub FlattenPdfViaWindowsApiCore(inputPath As String, outputPath As String,
                                                     dpi As Integer,
-                                                    dbg As System.Action(Of String))
+                                                    dbg As System.Action(Of String), token As System.Threading.CancellationToken)
 #If Not HAS_WINRT Then
         Throw New System.PlatformNotSupportedException("Windows.Data.Pdf is not available (SDK not installed at build time).")
 #Else
@@ -121,6 +138,7 @@ Partial Public Class ThisAddIn
         Dim scaleFactor As Double = dpi / 96.0
 
         For pageIndex As UInteger = 0 To CUInt(winPdf.PageCount - 1)
+            token.ThrowIfCancellationRequested()
             Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
 
             Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
@@ -191,7 +209,8 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Shared Sub FlattenPdfToImageOnlyViaPdfium(inputPath As String, outputPath As String,
                                                       Optional dpi As Integer = 200,
-                                                      Optional metadataSourcePath As String = Nothing)
+                                                      Optional metadataSourcePath As String = Nothing,
+                                                      Optional token As System.Threading.CancellationToken = Nothing)
 
         EnsureConversionPdfiumLoaded()
 
@@ -207,6 +226,7 @@ Partial Public Class ThisAddIn
             End Try
 
             For pageIndex As Integer = 0 To pdf.PageCount - 1
+                token.ThrowIfCancellationRequested()
                 Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
                 Dim widthPx As Integer = CInt(System.Math.Round(sizePt.Width / 72.0 * dpi))
                 Dim heightPx As Integer = CInt(System.Math.Round(sizePt.Height / 72.0 * dpi))
@@ -398,6 +418,7 @@ Partial Public Class ThisAddIn
             Dim allFiles As String() = IO.Directory.GetFiles(selectedPath, "*.*", searchOption)
 
             For Each f In allFiles
+                If IsGeneratedConversionFile(f, selectedPath, supportedExtensions) Then Continue For
                 Dim ext As String = IO.Path.GetExtension(f).ToLowerInvariant()
                 If supportedExtensions.Contains(ext) Then
                     filesToProcess.Add(f)
@@ -429,21 +450,27 @@ Partial Public Class ThisAddIn
             End If
         End If
 
-        ' Ask user about output location
-        Dim useSubdirectory As Boolean = False
-        Dim outputSubdirName As String = "extracted_text"
-
-        If filesToProcess.Count > 1 Then
-            Dim outputChoice As Integer = ShowCustomYesNoBox(
-                "Where should the extracted text files be saved?",
-                $"In a subdirectory '{outputSubdirName}'",
-                "Same location as original files")
-
-            If outputChoice = 0 Then
-                Return ' User aborted
+        Dim sourceRoot = If(isDirectory, selectedPath, System.IO.Path.GetDirectoryName(selectedPath))
+        Dim beside As System.String = "Beside each source file"
+        Dim mirrored As System.String = "In " & ConversionOutputFolder & " (keep subfolders)"
+        Dim destination As New Slib.InputParameter("Save extracts", If(filesToProcess.Count > 1, mirrored, beside), {mirrored, beside})
+        Dim reuse As New Slib.InputParameter("Skip sources with an existing extract", True)
+        Dim details As New Slib.InputParameter("Open separate OCR detail windows", False)
+        Dim options As Slib.InputParameter() = {destination, reuse, details}
+        Dim instructions = "Reuse checks the selected destination for a non-empty .txt or .md extract at least as recent as its source. Either format counts. Clear the checkbox to extract again with different settings." &
+            System.Environment.NewLine & System.Environment.NewLine & "For background OCR, leave separate detail windows off. Minimize Convert to Text and restore it from the Windows taskbar whenever you want to see progress or cancel."
+        If Not Slib.ShowCustomVariableInputForm(instructions, AN & " Convert to Text", options) Then Return
+        Dim useSubdirectory = CStr(destination.Value) = mirrored
+        If isDirectory AndAlso useSubdirectory Then
+            Dim destinationPrefix = System.IO.Path.Combine(sourceRoot, ConversionOutputFolder) & System.IO.Path.DirectorySeparatorChar
+            filesToProcess.RemoveAll(Function(path) path.StartsWith(destinationPrefix, System.StringComparison.OrdinalIgnoreCase))
+            If filesToProcess.Count = 0 Then
+                Slib.ShowCustomMessageBox("No source files remain outside the selected output folder.", AN & " Convert to Text")
+                Return
             End If
-            useSubdirectory = (outputChoice = 1)
         End If
+        Dim reuseExtracts = CBool(reuse.Value)
+        Dim showDetails = CBool(details.Value)
 
         ' Count PDF files to determine OCR behavior
         Dim pdfFiles As System.Collections.Generic.List(Of String) = filesToProcess.Where(
@@ -456,6 +483,9 @@ Partial Public Class ThisAddIn
         Dim conversionOcrLanguage As System.String = System.String.Empty
         Dim chooseLanguagePerPdf As System.Boolean = False
         Dim flattenBeforeOcr As Boolean = False
+        Dim conversionRoute As System.Nullable(Of Slib.OcrRoute) = Nothing
+        Dim windowsFromPageCount As System.Int32 = 0
+        Dim canUseModelInRun As System.Boolean = False
         Dim useMarkdownOutputWhenSupported As Boolean = False
         Dim formatChosen As System.Boolean = False
         Dim ocrCleanupMode As OcrMarkdownCleanupMode = OcrMarkdownCleanupMode.None
@@ -491,9 +521,76 @@ Partial Public Class ThisAddIn
             doOcr = (ocrChoice = 1)
         End If
 
+        If doOcr AndAlso pdfCount > 0 Then
+            Const configured As System.String = "Use configured OCR behaviour"
+            Const hybrid As System.String = "Windows first, LLM for difficult pages"
+            Const localOnly As System.String = "Windows OCR only"
+            Const bySize As System.String = "LLM for short PDFs, Windows for longer PDFs"
+            Const modelOnly As System.String = "LLM OCR only"
+            Const choosePerPdf As System.String = "Choose for each PDF using Windows OCR"
+            Dim languages = Slib.InstalledWindowsOcrLanguages()
+            Dim hasWindows = languages.Count > 0
+            Dim hasModel = Slib.IsLlmPdfOcrAvailable(_context)
+            Dim modes As New System.Collections.Generic.List(Of System.String) From {configured}
+            If hasWindows AndAlso hasModel Then modes.Add(hybrid)
+            If hasWindows Then modes.Add(localOnly)
+            If hasWindows AndAlso hasModel Then modes.Add(bySize)
+            If hasModel Then modes.Add(modelOnly)
+            Dim policy As New Slib.InputParameter("OCR for this conversion", configured, modes)
+            Dim threshold As New Slib.InputParameter("Switch to Windows at (PDF pages, size mode)", "10") With {
+                .ToolTipText = "Count all physical pages in each PDF. With 10, PDFs of 1 to 9 pages use the LLM and PDFs of 10 or more use Windows."}
+            Dim flatten As New Slib.InputParameter("Flatten before OCR", True) With {
+                .ToolTipText = "Rerender every page to bypass an unreliable text layer. Leave off to retain usable native text and OCR only suspect pages."}
+            Dim fields As New System.Collections.Generic.List(Of Slib.InputParameter) From {policy}
+            If hasWindows AndAlso hasModel Then fields.Add(threshold)
+            fields.Add(flatten)
+            Dim menu = WindowsOcrLanguageMenu(languages)
+            Dim labels As New System.Collections.Generic.List(Of System.String)(menu.Keys)
+            If pdfCount > 1 Then labels.Add(choosePerPdf)
+            Dim language As New Slib.InputParameter("Language for Windows OCR", labels(0), labels)
+            If hasWindows Then fields.Add(language)
+            Dim settings = fields.ToArray()
+            Dim prompt = "Choose once for this conversion. Windows first reads locally, including rotation retries, and sends only failed or weak pages to the LLM. The size rule uses the total pages in each PDF." &
+                System.Environment.NewLine & System.Environment.NewLine & "If existing OCR is poor, leave Flatten on to reread the pages. Otherwise, turning it off preserves usable PDF text and saves time." &
+                System.Environment.NewLine & System.Environment.NewLine & "Windows OCR produces plain text. Even if you select Markdown, PDFs using Windows OCR are saved as .txt, including those with LLM recovery."
+            If Not hasWindows Then prompt &= System.Environment.NewLine & "Windows OCR is unavailable in this host."
+            If Not hasModel Then prompt &= System.Environment.NewLine & "No PDF-capable OCR model is configured."
+            Do
+                If Not Slib.ShowCustomVariableInputForm(prompt, AN & " PDF OCR", settings, labelMaxWidth:=230) Then Return
+                Select Case CStr(policy.Value)
+                    Case configured
+                        canUseModelInRun = Slib.MayUseModelPdfOcr(_context)
+                    Case localOnly
+                        conversionRoute = Slib.OcrRoute.Windows
+                    Case modelOnly
+                        conversionRoute = Slib.OcrRoute.Model
+                        canUseModelInRun = True
+                    Case hybrid
+                        conversionRoute = Slib.OcrRoute.WindowsThenModel
+                        canUseModelInRun = True
+                    Case bySize
+                        If Not System.Int32.TryParse(CStr(threshold.Value), windowsFromPageCount) OrElse windowsFromPageCount < 1 Then
+                            windowsFromPageCount = 0
+                            Slib.ShowCustomMessageBox("Enter a positive whole number for the PDF page threshold.", AN & " PDF OCR")
+                            Continue Do
+                        End If
+                        canUseModelInRun = True
+                    Case Else
+                        Throw New System.InvalidOperationException("Unrecognized PDF OCR mode.")
+                End Select
+                Exit Do
+            Loop
+            flattenBeforeOcr = CBool(flatten.Value)
+            If hasWindows Then
+                Dim choice = CStr(language.Value)
+                chooseLanguagePerPdf = (choice = choosePerPdf)
+                If Not chooseLanguagePerPdf Then conversionOcrLanguage = menu(choice)
+            End If
+        End If
+
         ' Per-conversion override: never mutate the user's persistent model configuration.
         Dim conversionOcrBatchPages As System.Int32 = -1
-        If doOcr AndAlso pdfCount > 0 AndAlso SharedMethods.MayUseModelPdfOcr(_context) Then
+        If canUseModelInRun Then
             Dim chunkChoice As System.Int32 = ShowCustomYesNoBox(
                 "OCR normally uses ChunkOCR=" & _context.INI_ChunkOCR.ToString(System.Globalization.CultureInfo.InvariantCulture) & "." & vbCrLf & vbCrLf &
                 "Choose a temporary page batch size for all PDFs in this conversion? 0 means no chunking; failed batches are automatically reduced.",
@@ -511,41 +608,13 @@ Partial Public Class ThisAddIn
             End If
         End If
 
-        ' Offer PDF flattening before OCR when OCR is enabled
-        If doOcr AndAlso pdfCount >= 1 Then
-            Dim flattenPrompt As System.String =
-                "Some scanned PDFs contain layered images or transparency groups that OCR may miss." & vbCrLf & vbCrLf &
-                "Flattening rasterizes each page before OCR. This adds processing time but can improve results for complex scans."
-            Dim languages = SharedMethods.InstalledWindowsOcrLanguages()
-            If languages.Count > 0 Then
-                Dim menu = WindowsOcrLanguageMenu(languages)
-                Dim labels As New System.Collections.Generic.List(Of System.String)(menu.Keys)
-                Dim defaultLabel As System.String = menu.First(Function(entry) entry.Value.Length = 0).Key
-                Const choosePerPdf As System.String = "Choose for each PDF using Windows OCR"
-                If pdfCount > 1 Then labels.Add(choosePerPdf)
-                Dim settings As Slib.InputParameter() = {
-                    New Slib.InputParameter("Flatten before OCR (recommended for scans)", True),
-                    New Slib.InputParameter("Language for Windows OCR", defaultLabel, labels)}
-                If Not ShowCustomVariableInputForm(flattenPrompt, AN & " PDF OCR", settings) Then Return
-                flattenBeforeOcr = CBool(settings(0).Value)
-                Dim choice As System.String = CStr(settings(1).Value)
-                chooseLanguagePerPdf = (choice = choosePerPdf)
-                If Not chooseLanguagePerPdf Then conversionOcrLanguage = menu(choice)
-            Else
-                Dim flattenChoice As System.Int32 = ShowCustomYesNoBox(flattenPrompt,
-                    "Yes, flatten first (recommended for scans)", "No, OCR directly")
-                If flattenChoice = 0 Then Return
-                flattenBeforeOcr = (flattenChoice = 1)
-            End If
-        End If
-
         ' Create output subdirectory if needed
         Dim outputBaseDir As String = ""
         If useSubdirectory Then
             If isDirectory Then
-                outputBaseDir = IO.Path.Combine(selectedPath, outputSubdirName)
+                outputBaseDir = IO.Path.Combine(selectedPath, ConversionOutputFolder)
             Else
-                outputBaseDir = IO.Path.Combine(IO.Path.GetDirectoryName(selectedPath), outputSubdirName)
+                outputBaseDir = IO.Path.Combine(IO.Path.GetDirectoryName(selectedPath), ConversionOutputFolder)
             End If
 
             Try
@@ -558,58 +627,79 @@ Partial Public Class ThisAddIn
             End Try
         End If
 
-        ' Show progress bar
-        ProgressBarModule.GlobalProgressValue = 0
-        ProgressBarModule.GlobalProgressMax = filesToProcess.Count
-        ProgressBarModule.GlobalProgressLabel = "Initializing..."
-        ProgressBarModule.CancelOperation = False
-        ProgressBarModule.ShowProgressBarInSeparateThread(AN & " Convert to Text", "Starting text extraction...")
-
         ' Process files
         Dim successCount As Integer = 0
+        Dim reusedCount As System.Int32 = 0
         Dim partialPdfFiles As New System.Collections.Generic.List(Of System.String)()
         Dim failedFiles As New System.Collections.Generic.List(Of String)()
         Dim emptyContentFiles As New System.Collections.Generic.List(Of String)()
         Dim flattenedPdfCount As Integer = 0
         Dim markdownOutputCount As Integer = 0
+        Dim windowsTxtCount As System.Int32 = 0
         Dim markdownPdfCount As Integer = 0
         Dim markdownDocxCount As Integer = 0
         ' Collected successfully-extracted content for the optional combine/index step.
-        Dim extractedDocuments As New System.Collections.Generic.List(Of (Name As String, Content As String))()
+        Dim extractedDocuments As New System.Collections.Generic.List(Of (Name As String, OutputPath As String))()
         Dim singleExtractedOutputPath As String = Nothing
 
-        Try
+        Using progress As New Slib.OcrChunkStatusDialog("Convert to Text", System.String.Empty, allowMinimize:=True),
+              run As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(HostWindowLifetimeToken, progress.CancellationToken)
+            Try
+                Await progress.ShowAsync("Preparing conversion...", run.Token)
+            Catch ex As System.OperationCanceledException
+                Return
+            Catch ex As System.Exception
+                Slib.ShowCustomMessageBox(ex.Message, AN & " Convert to Text")
+                Return
+            End Try
+            progress.SetProgress(0, filesToProcess.Count)
             For i As Integer = 0 To filesToProcess.Count - 1
-                ' Check for cancellation
-                If ProgressBarModule.CancelOperation Then
-                    Exit For
-                End If
-
+                If run.IsCancellationRequested Then Exit For
                 Dim filePath As String = filesToProcess(i)
-                Dim fileName As String = IO.Path.GetFileName(filePath)
-
-                ' Update progress
-                ProgressBarModule.GlobalProgressValue = i
-                ProgressBarModule.GlobalProgressLabel = $"Processing file {i + 1} of {filesToProcess.Count}: {fileName}"
-
+                Dim fileName As String = System.IO.Path.GetFileName(filePath)
+                progress.UpdateStatus($"File {i + 1} of {filesToProcess.Count}: {fileName}")
+                progress.SetPhase("Checking destination")
+                Dim reusedThisFile As System.Boolean = False
                 Try
                     ' Determine OCR and Markdown settings for this file
                     Dim fileExtension As String = IO.Path.GetExtension(filePath).ToLowerInvariant()
                     Dim isPdf As Boolean = fileExtension = ".pdf"
                     Dim isDocx As Boolean = fileExtension = ".docx"
                     Dim useOcrForThisFile As Boolean = isPdf AndAlso doOcr
+                    Dim outputStem As System.String = filePath
+                    If useSubdirectory Then
+                        Dim relative = filePath.Substring(sourceRoot.TrimEnd(System.IO.Path.DirectorySeparatorChar).Length).TrimStart(System.IO.Path.DirectorySeparatorChar)
+                        outputStem = System.IO.Path.Combine(outputBaseDir, relative)
+                    End If
+                    If reuseExtracts Then
+                        Dim prior = Await System.Threading.Tasks.Task.Run(Function() FindReusableExtract(filePath, outputStem, isPdf OrElse isDocx, run.Token), run.Token)
+                        If prior IsNot Nothing Then
+                            extractedDocuments.Add((fileName, prior))
+                            singleExtractedOutputPath = prior
+                            reusedCount += 1
+                            reusedThisFile = True
+                            Continue For
+                        End If
+                    End If
+                    Dim sourceBeforeRead As New System.IO.FileInfo(filePath)
+                    Dim originalLength = sourceBeforeRead.Length
+                    Dim originalWriteTime = sourceBeforeRead.LastWriteTimeUtc
+                    progress.SetPhase("Reading source")
                     ' If flattening is requested for PDFs, flatten to temp file first
                     Dim effectiveFilePath As String = filePath
                     Dim tempFlattenedPath As String = Nothing
 
                     If isPdf AndAlso flattenBeforeOcr AndAlso useOcrForThisFile Then
                         Try
-                            ProgressBarModule.GlobalProgressLabel = $"Flattening PDF {i + 1} of {filesToProcess.Count}: {fileName}..."
+                            progress.SetPhase("Flattening PDF before OCR")
                             tempFlattenedPath = IO.Path.Combine(IO.Path.GetTempPath(), $"{AN2}_flatten_{Guid.NewGuid():N}.pdf")
-                            Await System.Threading.Tasks.Task.Run(Sub() FlattenPdfToImageOnly(filePath, tempFlattenedPath, 200))
+                            Await System.Threading.Tasks.Task.Run(Sub() FlattenPdfToImageOnly(filePath, tempFlattenedPath, 200, run.Token), run.Token)
                             effectiveFilePath = tempFlattenedPath
                             flattenedPdfCount += 1
-                            ProgressBarModule.GlobalProgressLabel = $"OCR processing file {i + 1} of {filesToProcess.Count}: {fileName}..."
+                            progress.SetPhase("Reading PDF and recognizing text")
+                        Catch ex As System.OperationCanceledException
+                            If tempFlattenedPath IsNot Nothing Then System.IO.File.Delete(tempFlattenedPath)
+                            Throw
                         Catch ex As System.Exception
                             conversionDiagnostics.AppendLine("=== " & fileName & " / PDF flattening ===")
                             conversionDiagnostics.AppendLine("Using original PDF after flattening failure: " & ex.ToString())
@@ -630,10 +720,16 @@ Partial Public Class ThisAddIn
                         Dim nativeProbe As SharedMethods.PdfReadResult = Nothing
                         If useOcrForThisFile Then
                             ' Inspect the effective input, including any flattening or fallback to the original.
-                            nativeProbe = Await SharedMethods.ReadPdfAsTextEx(effectiveFilePath, DoOCR:=False, AskUser:=False)
+                            nativeProbe = Await System.Threading.Tasks.Task.Run(Function() SharedMethods.ReadPdfAsTextEx(effectiveFilePath, DoOCR:=False, AskUser:=False, CancellationToken:=run.Token), run.Token)
                             If nativeProbe.OcrCandidatePageCount > 0 Then
-                                selectedRoute = SharedMethods.ChoosePdfOcrRoute(filePath, _context, True, nativeProbe.OcrCandidatePageCount)
-                                If selectedRoute.Value = SharedMethods.OcrRoute.Windows AndAlso chooseLanguagePerPdf Then
+                                If windowsFromPageCount > 0 Then
+                                    Dim physicalPages = nativeProbe.PageCount.GetValueOrDefault()
+                                    If physicalPages <= 0 Then Throw New System.IO.InvalidDataException("Cannot determine the PDF size for OCR engine selection.")
+                                    selectedRoute = If(physicalPages < windowsFromPageCount, Slib.OcrRoute.Model, Slib.OcrRoute.Windows)
+                                Else
+                                    selectedRoute = If(conversionRoute, Slib.ChoosePdfOcrRoute(filePath, _context, True, nativeProbe.OcrCandidatePageCount))
+                                End If
+                                If chooseLanguagePerPdf AndAlso (selectedRoute.Value = Slib.OcrRoute.Windows OrElse selectedRoute.Value = Slib.OcrRoute.WindowsThenModel) Then
                                     Dim menu = WindowsOcrLanguageMenu(SharedMethods.InstalledWindowsOcrLanguages())
                                     Dim languageSettings As Slib.InputParameter() = {
                                         New Slib.InputParameter("Language for Windows OCR", menu.First(Function(entry) entry.Value.Length = 0).Key, menu.Keys),
@@ -645,6 +741,8 @@ Partial Public Class ThisAddIn
                                         chooseLanguagePerPdf = False
                                     End If
                                 End If
+                            ElseIf Not System.String.IsNullOrEmpty(nativeProbe.ErrorCode) Then
+                                Throw New System.IO.InvalidDataException(nativeProbe.ErrorMessage)
                             Else
                                 useOcrForThisFile = False
                             End If
@@ -653,7 +751,7 @@ Partial Public Class ThisAddIn
                             (Not selectedRoute.HasValue OrElse selectedRoute.Value = SharedMethods.OcrRoute.Model))
                         If canWriteMarkdown AndAlso Not formatChosen Then
                             Dim choice = ShowCustomYesNoBox(fileName & vbCrLf & vbCrLf &
-                                "Save Markdown-capable files in this conversion as Markdown? Windows OCR output is always saved as plain text (.txt).",
+                                "Save Markdown-capable files in this conversion as Markdown? PDFs using Windows OCR, even with LLM recovery, are saved as plain text (.txt).",
                                 "Use Markdown (.md)", "Use plain text (.txt)")
                             If choice = 0 Then Throw New System.OperationCanceledException()
                             useMarkdownOutputWhenSupported = (choice = 1)
@@ -666,7 +764,7 @@ Partial Public Class ThisAddIn
                             If markdownPreparation Is Nothing Then Throw New System.OperationCanceledException()
                         End If
                         If isPdf AndAlso useMarkdownForThisFile AndAlso markdownPreparation IsNot Nothing Then
-                            markdownPreparation.ShowProgressWindow = True
+                            markdownPreparation.ShowProgressWindow = showDetails
                             markdownPreparation.SourceName = "File " & (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & " / " & filesToProcess.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & ": " & fileName
                         End If
                         ' Reuse the native inspection for plain text. An OCR run uses the selected engine.
@@ -674,7 +772,7 @@ Partial Public Class ThisAddIn
                         If nativeProbe IsNot Nothing AndAlso Not useOcrForThisFile AndAlso Not useMarkdownForThisFile Then
                             fileRead = New FileReadResult With {.Content = nativeProbe.Content, .ExtractionWarnings = nativeProbe.ExtractionWarnings, .PdfMayBeIncomplete = nativeProbe.OcrWasSkippedDueToHeuristics}
                         Else
-                            fileRead = Await GetFileContentEx(
+                            Dim readFile As System.Func(Of System.Threading.Tasks.Task(Of FileReadResult)) = Function() GetFileContentEx(
                                 effectiveFilePath,
                                 Silent:=True,
                                 DoOCR:=useOcrForThisFile,
@@ -682,11 +780,16 @@ Partial Public Class ThisAddIn
                                 AllowOcrEngineChoice:=True,
                                 selectedPdfOcrRoute:=selectedRoute, windowsOcrLanguageTag:=fileOcrLanguage,
                                 OcrAdditionalInstruction:=If(useMarkdownForThisFile AndAlso useOcrForThisFile, Add_OcrMarkdownInstruction, ""),
-                                ShowOCRProgress:=True,
+                                ShowOCRProgress:=showDetails, CancellationToken:=run.Token,
                                 ReturnMarkdown:=useMarkdownForThisFile,
                                 OcrCleanupMode:=If(useMarkdownForThisFile AndAlso useOcrForThisFile, ocrCleanupMode, OcrMarkdownCleanupMode.None),
                                 OcrBatchPages:=conversionOcrBatchPages,
                                 MarkdownPreparation:=If(isPdf AndAlso useMarkdownForThisFile, markdownPreparation, Nothing))
+                            If isPdf Then
+                                fileRead = Await System.Threading.Tasks.Task.Run(readFile, run.Token)
+                            Else
+                                fileRead = Await readFile()
+                            End If
                         End If
                         ' Capture diagnostics before empty/error Continue For paths. No report side files.
                         If fileRead.ExtractionWarnings.Count > 0 OrElse Not System.String.IsNullOrWhiteSpace(fileRead.OcrCleanupReport) OrElse fileRead.MarkdownPreparationSkipped Then
@@ -715,28 +818,21 @@ Partial Public Class ThisAddIn
                             Continue For
                         End If
 
-                        ' Determine output path
-                        Dim outputPath As String
-                        If useSubdirectory Then
-                            ' Preserve relative directory structure if processing subdirectories
-                            If isDirectory Then
-                                Dim relativePath As String = filePath.Substring(selectedPath.Length).TrimStart(IO.Path.DirectorySeparatorChar)
-                                Dim relativeDir As String = IO.Path.GetDirectoryName(relativePath)
-                                If Not String.IsNullOrEmpty(relativeDir) Then
-                                    Dim targetDir As String = IO.Path.Combine(outputBaseDir, relativeDir)
-                                    If Not IO.Directory.Exists(targetDir) Then
-                                        IO.Directory.CreateDirectory(targetDir)
-                                    End If
-                                End If
-                                outputPath = IO.Path.Combine(outputBaseDir, relativePath & outputExtension)
-                            Else
-                                outputPath = IO.Path.Combine(outputBaseDir, fileName & outputExtension)
-                            End If
-                        Else
-                            outputPath = filePath & outputExtension
+                        run.Token.ThrowIfCancellationRequested()
+                        Dim outputPath = outputStem & outputExtension
+                        sourceBeforeRead.Refresh()
+                        If Not sourceBeforeRead.Exists OrElse sourceBeforeRead.Length <> originalLength OrElse sourceBeforeRead.LastWriteTimeUtc <> originalWriteTime Then
+                            Throw New System.IO.IOException("The source changed during conversion. Run the conversion again.")
                         End If
-
-                        IO.File.WriteAllText(outputPath, content, System.Text.Encoding.UTF8)
+                        Dim existing = PublishConversionExtract(outputPath, content, isPdf AndAlso fileRead.PdfMayBeIncomplete,
+                            filePath, outputStem, reuseExtracts, isPdf OrElse isDocx, run.Token)
+                        If existing IsNot Nothing Then
+                            extractedDocuments.Add((fileName, existing))
+                            singleExtractedOutputPath = existing
+                            reusedCount += 1
+                            reusedThisFile = True
+                            Continue For
+                        End If
                         If Not System.String.IsNullOrEmpty(fileRead.OcrCleanupReport) Then
                             ' The report was captured above for the conversion clipboard log.
                             If useMarkdownForThisFile AndAlso markdownPreparation IsNot Nothing AndAlso markdownPreparation.SaveRawCopy AndAlso
@@ -754,7 +850,8 @@ Partial Public Class ThisAddIn
                             End If
                         End If
                         successCount += 1
-                        If isPdf AndAlso useOcrForThisFile AndAlso fileRead.PdfMayBeIncomplete Then partialPdfFiles.Add(fileName)
+                        If selectedRoute.HasValue AndAlso (selectedRoute.Value = Slib.OcrRoute.Windows OrElse selectedRoute.Value = Slib.OcrRoute.WindowsThenModel) Then windowsTxtCount += 1
+                        If isPdf AndAlso fileRead.PdfMayBeIncomplete Then partialPdfFiles.Add(fileName)
 
                         If useMarkdownForThisFile Then
                             markdownOutputCount += 1
@@ -765,7 +862,7 @@ Partial Public Class ThisAddIn
                             End If
                         End If
 
-                        extractedDocuments.Add((fileName, content))
+                        extractedDocuments.Add((fileName, outputPath))
                         If successCount = 1 Then
                             singleExtractedOutputPath = outputPath
                         End If
@@ -792,13 +889,11 @@ Partial Public Class ThisAddIn
                     conversionDiagnostics.AppendLine("=== " & fileName & " / conversion exception ===")
                     conversionDiagnostics.AppendLine(ex.ToString())
                     conversionDiagnostics.AppendLine()
+                Finally
+                    progress.SetProgress(i + 1, filesToProcess.Count, reusedThisFile)
                 End Try
             Next
-
-        Finally
-            ' Close progress bar
-            ProgressBarModule.CancelOperation = True
-        End Try
+        End Using
 
         ' Optional: combine multiple extracted documents into a single file and/or create a
         ' semantic-search index from them.
@@ -807,7 +902,7 @@ Partial Public Class ThisAddIn
 
         If extractedDocuments.Count > 1 Then
             Dim combineChoice As Integer = ShowCustomYesNoBox(
-                $"{extractedDocuments.Count:N0} documents were extracted." & vbCrLf & vbCrLf &
+                $"{extractedDocuments.Count:N0} extracts are available (including {reusedCount:N0} reused)." & vbCrLf & vbCrLf &
                 "Do you want to combine them into a single file using the standard document separators? " &
                 $"This is useful for feeding all documents to the AI at once or for creating a searchable index for {AN} (you can choose to create one as the next step).",
                 "Yes, combine into one file",
@@ -817,16 +912,6 @@ Partial Public Class ThisAddIn
                 Try
                     ' Combine using the canonical wrapper separator so the semantic-search generator
                     ' can align segments to document boundaries.
-                    Dim combinedBuilder As New System.Text.StringBuilder()
-                    For docIndex As Integer = 0 To extractedDocuments.Count - 1
-                        Dim docNumber As Integer = docIndex + 1
-                        Dim safeName As String = If(extractedDocuments(docIndex).Name, "").Replace("""", "'")
-                        combinedBuilder.Append($"<document{docNumber} name=""{safeName}"">").AppendLine()
-                        combinedBuilder.Append(If(extractedDocuments(docIndex).Content, "")).AppendLine()
-                        combinedBuilder.Append($"</document{docNumber}>").AppendLine()
-                        combinedBuilder.AppendLine()
-                    Next
-
                     Dim combineBaseDir As String =
                         If(useSubdirectory,
                            outputBaseDir,
@@ -839,7 +924,26 @@ Partial Public Class ThisAddIn
                     End If
 
                     combinedOutputPath = IO.Path.Combine(combineBaseDir, combineBaseName & ".combined.txt")
-                    IO.File.WriteAllText(combinedOutputPath, combinedBuilder.ToString().TrimEnd(), System.Text.Encoding.UTF8)
+                    Dim temporary = System.IO.Path.Combine(combineBaseDir, System.Guid.NewGuid().ToString("N") & ".tmp")
+                    Try
+                        Using writer As New System.IO.StreamWriter(temporary, False, System.Text.Encoding.UTF8)
+                            For docIndex As System.Int32 = 0 To extractedDocuments.Count - 1
+                                Dim document = extractedDocuments(docIndex)
+                                Dim docNumber = docIndex + 1
+                                If docIndex > 0 Then
+                                    writer.WriteLine()
+                                    writer.WriteLine()
+                                End If
+                                Dim safeName = document.Name.Replace("""", "'")
+                                writer.WriteLine($"<document{docNumber} name=""{safeName}"">")
+                                writer.WriteLine(System.IO.File.ReadAllText(document.OutputPath))
+                                writer.Write($"</document{docNumber}>")
+                            Next
+                        End Using
+                        CommitConversionFile(temporary, combinedOutputPath)
+                    Finally
+                        System.IO.File.Delete(temporary)
+                    End Try
 
                     ' Offer to also create a semantic-search index from the combined file.
                     Dim indexChoice As Integer = ShowCustomYesNoBox(
@@ -866,11 +970,11 @@ Partial Public Class ThisAddIn
         End If
 
         If String.IsNullOrWhiteSpace(indexOutputPath) AndAlso
-           successCount = 1 AndAlso
+           extractedDocuments.Count = 1 AndAlso
            Not String.IsNullOrWhiteSpace(singleExtractedOutputPath) Then
 
             Dim singleFileIndexChoice As Integer = ShowCustomYesNoBox(
-                "One file was successfully extracted." & vbCrLf & vbCrLf &
+                "One extract is available." & vbCrLf & vbCrLf &
                 "Do you also want to create a semantic-search index file from it? " &
                 $"This allows {AN} to find and retrieve content from the file even if it is too large to be sent to the AI at once. 'Discuss this, Inky' and the chatbot in Word supports these index files, for example.",
                 "Yes, create an index file",
@@ -904,7 +1008,7 @@ Partial Public Class ThisAddIn
         End If
 
         ' Build summary
-        Dim wasCancelled As Boolean = (successCount + failedFiles.Count + emptyContentFiles.Count) < filesToProcess.Count
+        Dim wasCancelled As Boolean = (successCount + reusedCount + failedFiles.Count + emptyContentFiles.Count) < filesToProcess.Count
 
         Dim summary As New System.Text.StringBuilder()
 
@@ -914,6 +1018,7 @@ Partial Public Class ThisAddIn
         End If
 
         summary.AppendLine($"Successfully converted: {successCount - partialPdfFiles.Count} file(s)")
+        If reusedCount > 0 Then summary.AppendLine($"Reused existing extracts: {reusedCount}")
         If partialPdfFiles.Count > 0 Then
             summary.AppendLine($"Saved with incomplete PDF text: {partialPdfFiles.Count} file(s). Check the page diagnostics before using these files.")
             For Each name As System.String In partialPdfFiles.Take(10)
@@ -945,6 +1050,7 @@ Partial Public Class ThisAddIn
 
         If doOcr Then
             summary.AppendLine("OCR was enabled for PDF files.")
+            If windowsTxtCount > 0 Then summary.AppendLine($"Windows OCR saved {windowsTxtCount} PDF(s) as plain text (.txt).")
             If flattenBeforeOcr Then
                 summary.AppendLine($"PDFs were flattened to images before OCR ({flattenedPdfCount} file(s)).")
             End If
@@ -1212,6 +1318,96 @@ Partial Public Class ThisAddIn
         Return outputPath
     End Function
 
+
+    Private Shared Function IsGeneratedConversionFile(path As System.String, root As System.String, supported As System.String()) As System.Boolean
+        Dim extension = System.IO.Path.GetExtension(path)
+        If Not (System.String.Equals(extension, ".txt", System.StringComparison.OrdinalIgnoreCase) OrElse
+                System.String.Equals(extension, ".md", System.StringComparison.OrdinalIgnoreCase)) Then Return False
+        Dim parent = System.IO.Path.GetDirectoryName(path)
+        Dim leaf = System.IO.Path.GetFileNameWithoutExtension(path)
+        Dim mirror = System.IO.Path.Combine(root, ConversionOutputFolder)
+        Dim prefix = mirror & System.IO.Path.DirectorySeparatorChar
+        Dim sourceDir = If(path.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase),
+            System.IO.Path.GetDirectoryName(System.IO.Path.Combine(root, path.Substring(prefix.Length))), parent)
+        Dim stem = System.IO.Path.Combine(sourceDir, leaf)
+        If supported.Contains(System.IO.Path.GetExtension(stem), System.StringComparer.OrdinalIgnoreCase) AndAlso System.IO.File.Exists(stem) Then Return True
+        ' Additional products of this converter have the name of their source or selected folder.
+        Dim original = System.Text.RegularExpressions.Regex.Replace(leaf, "\.(?:indexed|unbereinigt(?: \(\d+\))?)$", "",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+        If original <> leaf AndAlso supported.Contains(System.IO.Path.GetExtension(original), System.StringComparer.OrdinalIgnoreCase) AndAlso System.IO.File.Exists(System.IO.Path.Combine(sourceDir, original)) Then Return True
+        Dim folderName = New System.IO.DirectoryInfo(root).Name
+        Return (System.String.Equals(parent, root.TrimEnd(System.IO.Path.DirectorySeparatorChar), System.StringComparison.OrdinalIgnoreCase) OrElse
+                System.String.Equals(parent, mirror, System.StringComparison.OrdinalIgnoreCase)) AndAlso
+            (System.String.Equals(leaf, folderName & ".combined", System.StringComparison.OrdinalIgnoreCase) OrElse
+             System.String.Equals(leaf, folderName & ".indexed", System.StringComparison.OrdinalIgnoreCase))
+    End Function
+
+    Private Shared Function FindReusableExtract(source As System.String, stem As System.String, allowMarkdown As System.Boolean,
+            token As System.Threading.CancellationToken) As System.String
+        Dim sourceInfo As New System.IO.FileInfo(source)
+        If Not sourceInfo.Exists Then Throw New System.IO.FileNotFoundException("Conversion source is no longer available.", source)
+        Dim sourceTime = sourceInfo.LastWriteTimeUtc
+        Dim paths = If(allowMarkdown, New System.String() {stem & ".txt", stem & ".md"}, New System.String() {stem & ".txt"})
+        For Each path In paths.Where(Function(candidate) System.IO.File.Exists(candidate)).OrderByDescending(Function(candidate) System.IO.File.GetLastWriteTimeUtc(candidate))
+            token.ThrowIfCancellationRequested()
+            Using reader As New System.IO.StreamReader(path, System.Text.Encoding.UTF8, True)
+                If System.IO.File.Exists(ExtractStatePath(path) & ".incomplete") OrElse System.IO.File.GetLastWriteTimeUtc(path) < sourceTime Then Continue For
+                Dim buffer(4095) As System.Char
+                Do
+                    token.ThrowIfCancellationRequested()
+                    Dim count = reader.Read(buffer, 0, buffer.Length)
+                    If count = 0 Then Exit Do
+                    For index As System.Int32 = 0 To count - 1
+                        If Not System.Char.IsWhiteSpace(buffer(index)) Then Return path
+                    Next
+                Loop
+            End Using
+        Next
+        Return Nothing
+    End Function
+
+    Private Shared Function ExtractStatePath(path As System.String) As System.String
+        Using digest = System.Security.Cryptography.SHA256.Create()
+            Dim bytes = System.Text.Encoding.UTF8.GetBytes(System.IO.Path.GetFileName(path).ToUpperInvariant())
+            Dim key = System.BitConverter.ToString(digest.ComputeHash(bytes)).Replace("-", "")
+            Return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path), ".redink-extract-" & key)
+        End Using
+    End Function
+
+    Private Shared Sub CommitConversionFile(temporary As System.String, path As System.String)
+        If System.IO.File.Exists(path) Then
+            System.IO.File.Replace(temporary, path, Nothing)
+        Else
+            System.IO.File.Move(temporary, path)
+        End If
+    End Sub
+
+    Private Shared Function PublishConversionExtract(path As System.String, content As System.String, incomplete As System.Boolean,
+            source As System.String, stem As System.String, reuse As System.Boolean, allowMarkdown As System.Boolean,
+            token As System.Threading.CancellationToken) As System.String
+        Dim directory = System.IO.Path.GetDirectoryName(path)
+        System.IO.Directory.CreateDirectory(directory)
+        Dim temporary = System.IO.Path.Combine(directory, System.Guid.NewGuid().ToString("N") & ".tmp")
+        Dim state = ExtractStatePath(path)
+        Dim marker = state & ".incomplete"
+        Try
+            System.IO.File.WriteAllText(temporary, content, System.Text.Encoding.UTF8)
+            Using guard As New System.IO.FileStream(ExtractStatePath(stem) & ".lock", System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.Write,
+                    System.IO.FileShare.None, 1, System.IO.FileOptions.DeleteOnClose)
+                token.ThrowIfCancellationRequested()
+                If reuse Then
+                    Dim existing = FindReusableExtract(source, stem, allowMarkdown, token)
+                    If existing IsNot Nothing Then Return existing
+                End If
+                If incomplete Then System.IO.File.WriteAllText(marker, "Incomplete PDF extraction.")
+                CommitConversionFile(temporary, path)
+                If Not incomplete Then System.IO.File.Delete(marker)
+            End Using
+        Finally
+            System.IO.File.Delete(temporary)
+        End Try
+        Return Nothing
+    End Function
 
     Private Shared Function WindowsOcrLanguageMenu(tags As System.Collections.Generic.List(Of System.String)) As System.Collections.Generic.Dictionary(Of System.String, System.String)
         Dim menu As New System.Collections.Generic.Dictionary(Of System.String, System.String)()

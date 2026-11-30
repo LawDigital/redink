@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewModelsCatalog.vb
+' Purpose:
+'   Makes configured models available to Tabular Review operations.
+'
+' Architecture:
+'   Loads model choices from the existing configuration and builds an invoker for the selected
+'   model.
+' =============================================================================
+
 ' Reuses the existing primary/secondary/alternate model configuration contract.
 Option Explicit On
 Option Strict On

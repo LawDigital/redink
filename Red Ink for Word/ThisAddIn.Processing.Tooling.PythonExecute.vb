@@ -7,7 +7,7 @@
 '          including configuration, output publication, and host-service
 '          bridging for Word tooling execution.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Tool Registration:
 '      - `TryConfigureAndBuildPythonExecuteTool()` parses `INI_PythonAgentPath`,
 '        validates the configured executor, and builds the shared tool config.

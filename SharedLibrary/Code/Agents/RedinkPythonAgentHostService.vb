@@ -6,7 +6,7 @@
 ' Purpose: Defines safe host-service dispatch for `python_execute`, including
 '          typed host-call failures and delegate-based capability routing.
 '
-' Architecture / How it works:
+' Architecture:
 '  - `RedInkPythonAgentHostCallException` provides typed, model-safe host error
 '    signaling so raw host exceptions are not exposed back to the model.
 '  - `RedInkPythonAgentDelegatingHostServiceHandler` is a capability gate that

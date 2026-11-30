@@ -75,6 +75,7 @@ Partial Class Ribbon1
         Me.RI_Anonymize = Me.Factory.CreateRibbonButton
         Me.RI_SwitchParty = Me.Factory.CreateRibbonButton
         Me.Menu3 = Me.Factory.CreateRibbonMenu
+        Me.RI_SplitPdf = Me.Factory.CreateRibbonButton
         Me.RI_CSVAnalyze = Me.Factory.CreateRibbonButton
         Me.RI_TXTAnalyze = Me.Factory.CreateRibbonButton
         Me.RI_Extractor = Me.Factory.CreateRibbonButton
@@ -231,6 +232,7 @@ Partial Class Ribbon1
         'Menu3
         '
         Me.Menu3.Items.Add(Me.RI_ConvertFilesAnalyze)
+        Me.Menu3.Items.Add(Me.RI_SplitPdf)
         Me.Menu3.Items.Add(Me.RI_CSVAnalyze)
         Me.Menu3.Items.Add(Me.RI_TXTAnalyze)
         Me.Menu3.Items.Add(Me.RI_Extractor)
@@ -246,6 +248,10 @@ Partial Class Ribbon1
         '
         'RI_CSVAnalyze
         '
+        Me.RI_SplitPdf.Label = "Split PDF by Exhibits"
+        Me.RI_SplitPdf.Name = "RI_SplitPdf"
+        Me.RI_SplitPdf.OfficeImageId = "FileSaveAsPdfOrXps"
+        Me.RI_SplitPdf.ShowImage = True
         Me.RI_CSVAnalyze.Label = "Analyze CSV"
         Me.RI_CSVAnalyze.Name = "RI_CSVAnalyze"
         Me.RI_CSVAnalyze.OfficeImageId = "GetPowerQueryDataFromCsv"
@@ -621,6 +627,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_FreestyleNM2 As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_Undo As RibbonButton
     Friend WithEvents RI_Chat As RibbonButton
+    Friend WithEvents RI_SplitPdf As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_CSVAnalyze As RibbonButton
     Friend WithEvents RI_HelpMe As RibbonButton
     Friend WithEvents RI_Extractor As RibbonButton

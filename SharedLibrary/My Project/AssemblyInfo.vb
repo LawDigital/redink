@@ -1,4 +1,16 @@
-﻿Imports System
+﻿' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: AssemblyInfo.vb
+' Purpose:
+'   Declares the shared library's assembly identity and product metadata.
+'
+' Architecture:
+'   Defines assembly attributes, COM visibility and the type library identifier.
+' =============================================================================
+
+Imports System
 Imports System.Reflection
 Imports System.Runtime.InteropServices
 

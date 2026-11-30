@@ -1,5 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================

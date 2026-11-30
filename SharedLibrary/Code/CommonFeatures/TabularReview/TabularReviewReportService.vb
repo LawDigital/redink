@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewReportService.vb
+' Purpose:
+'   Exports Tabular Review data to a report.
+'
+' Architecture:
+'   Projects review data and evidence links into report rows and writes the output to the
+'   selected destination.
+' =============================================================================
+
 ' Render a detached, host-validated selection as a separate Open XML report.
 ' This service never opens Office COM or writes a review workbook/source document.
 Option Explicit On

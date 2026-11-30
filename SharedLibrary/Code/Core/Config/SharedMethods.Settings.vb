@@ -7,7 +7,7 @@
 '   Provides Windows Forms UI and helper methods to view and modify runtime configuration values stored
 '   on `ISharedContext` and to persist configuration changes to disk and/or `My.Settings`.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Settings UI (curated subset):
 '       `ShowSettingsWindow` builds a modal settings dialog dynamically from two dictionaries:
 '         - `Settings`:     settingKey -> label template (may contain "{model}" and "{model2}")

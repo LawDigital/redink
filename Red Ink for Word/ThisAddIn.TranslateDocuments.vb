@@ -6,7 +6,7 @@
 ' Purpose: Translates or corrects Word documents while preserving 100% of formatting by
 '          editing only OpenXML text nodes (<w:t>) inside DOCX parts.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - OpenXML Processing: Operates directly on DOCX XML and modifies only <w:t>
 '    nodes, preserving styles, runs, fields, layout, and document structure.
 '  - Paragraph Grouping: Collects all visible text runs from a paragraph,
@@ -479,13 +479,17 @@ Partial Public Class ThisAddIn
         TranslateLanguage = language
         Dim instruction = Global.SharedLibrary.SharedLibrary.SharedMethods.InterpolateTranslationTemplateAtRuntime(
             _context, SP_Translate, language, _documentTranslationDictionarySegments, AddressOf InterpolateAtRuntime) & _translationOptions.Value
-        Return Await Global.SharedLibrary.Agents.PdfFileTranslation.TranslateWithModelAsync(source, destination, instruction,
+        Return Await Global.SharedLibrary.Agents.PdfFileTranslation.TranslateWithModelAndProgressAsync(source, destination, instruction,
             _context, _useSecondAPI,
             Sub()
                 If ProgressBarModule.CancelOperation Then Throw New System.OperationCanceledException()
             End Sub,
-            Sub(message) ProgressBarModule.GlobalProgressLabel = System.IO.Path.GetFileName(source) & " — " & message,
-            System.Threading.CancellationToken.None, replaceExisting, _pdfPreferWording.Value, targetLanguage:=language)
+            Sub(message) ProgressBarModule.GlobalProgressLabel = message & " — " & System.IO.Path.GetFileName(source),
+            System.Threading.CancellationToken.None,
+            Sub(completedPages, totalPages)
+                ProgressBarModule.GlobalProgressMax = totalPages
+                ProgressBarModule.GlobalProgressValue = completedPages
+            End Sub, replaceExisting, _pdfPreferWording.Value, targetLanguage:=language)
     End Function
 
     ' --- Correction overrides (optional) ---
@@ -898,6 +902,7 @@ Partial Public Class ThisAddIn
                 Dim isPptx As Boolean = (fileExt = ".pptx")
                 Dim isPdf As System.Boolean = (fileExt = ".pdf")
 
+                ProgressBarModule.GlobalProgressMax = filesToProcess.Count
                 ProgressBarModule.GlobalProgressValue = i
                 ProgressBarModule.GlobalProgressLabel = $"{modeVerbGerund} {i + 1}/{filesToProcess.Count}: {fileName}"
 

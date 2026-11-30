@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.Tools.vb
+' File: ThisAddIn.AutoPIlot.Tools.vb
 ' Purpose:
 '   AutoPilot tool-surface aggregator for Outlook: assembles built-in tool definitions,
 '   normalizes results, tracks produced files and delegates execution to modular Office,

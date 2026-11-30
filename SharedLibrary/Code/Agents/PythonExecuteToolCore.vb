@@ -3,11 +3,11 @@
 '
 ' =============================================================================
 ' File: PythonExecuteToolCore.vb
-' Purpose: Implements the host-agnostic core of the `python_execute` tool:
+' Purpose:Implements the host-agnostic core of the `python_execute` tool:
 '          schema/instructions, request validation, option handling, and broker
 '          execution orchestration.
 '
-' Architecture / How it works:
+' Architecture:
 '  - `PythonExecuteToolCoreOptions` defines execution policy, size/time limits,
 '    allowed host operations, logging callbacks, and output publication hooks.
 '  - `PythonExecuteToolCoreResult` is the normalized return shape used by host

@@ -1665,6 +1665,24 @@
         }
         "Entry"
         {
+        "MsmKey" = "8:_D8E726BCE722EF4C40558A7380751645"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_C2A498127B993528CD3F83D5096F5421"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_18C5F6EB8D9CB201A307082B0C7DFC45"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
         "MsmKey" = "8:_45D441A07F39CEB166A6478161868AD7"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
@@ -7980,6 +7998,66 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_D8E726BCE722EF4C40558A7380751645"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\Release\\Resources\\PdfTools\\THIRD-PARTY-NOTICES.txt"
+            "TargetName" = "8:THIRD-PARTY-NOTICES.txt"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_7CAD4D46A7190BA6A040C64ABF1BF726"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C2A498127B993528CD3F83D5096F5421"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\Release\\Resources\\PdfTools\\x64\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_BAF56CA3F823CE0D0D28B366D5AE7D44"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_18C5F6EB8D9CB201A307082B0C7DFC45"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\Release\\Resources\\PdfTools\\x86\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_ABA136628C26C4DFF9DD1F4F671C144D"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_45D441A07F39CEB166A6478161868AD7"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\Release\\runtimes\\cuda\\win-x64\\ggml-base-whisper.dll"
@@ -10803,6 +10881,50 @@
                             {
                             }
                         }
+                        "{9EF0B969-E518-4E46-987F-47570745A589}:_91FA73BB7F6F15855817660B13D0F194"
+                        {
+                        "Name" = "8:Resources"
+                        "AlwaysCreate" = "11:FALSE"
+                        "Condition" = "8:"
+                        "Transitive" = "11:FALSE"
+                        "Property" = "8:_89B83160547C13C026F5E1C725D94ABB"
+                            "Folders"
+                            {
+                                "{9EF0B969-E518-4E46-987F-47570745A589}:_7CAD4D46A7190BA6A040C64ABF1BF726"
+                                {
+                                "Name" = "8:PdfTools"
+                                "AlwaysCreate" = "11:FALSE"
+                                "Condition" = "8:"
+                                "Transitive" = "11:FALSE"
+                                "Property" = "8:_95336D1E9D4D353CA3CDA46F600E4ACA"
+                                    "Folders"
+                                    {
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_BAF56CA3F823CE0D0D28B366D5AE7D44"
+                                        {
+                                        "Name" = "8:x64"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_A5B475BBED9EE9D7D3F7CA32FDF2D573"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_ABA136628C26C4DFF9DD1F4F671C144D"
+                                        {
+                                        "Name" = "8:x86"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_2396494D4CB4DFC7AC0D77B61A457CCD"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "{9EF0B969-E518-4E46-987F-47570745A589}:_913E9FB8404C9FBDEE67D2D800F08EF5"
                         {
                         "Name" = "8:runtimes"
@@ -11057,15 +11179,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Word (Preview)"
-        "ProductCode" = "8:{B64E6C52-53AA-46E4-A0FA-DA1D0A4E74D7}"
-        "PackageCode" = "8:{75A5C917-8F6D-4722-816F-A2591D73AF79}"
+        "ProductCode" = "8:{8D85235C-7691-4FC9-A2F8-2CA271178230}"
+        "PackageCode" = "8:{66536F44-108F-400D-A0BA-1A5368150EE8}"
         "UpgradeCode" = "8:{2C978631-EBB1-45F9-8304-D14C41054C28}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.8.9"
+        "ProductVersion" = "8:1.8.10"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

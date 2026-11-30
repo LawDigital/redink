@@ -6,7 +6,7 @@
 ' Purpose: Provides minimal P/Invoke declarations for calling Windows (Win32) APIs
 '          required by this library.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Exposes `Shared` (static) interop methods in a dedicated type to keep unmanaged
 '    imports centralized and easy to audit.
 '  - Uses `DllImport` to declare the native `user32.dll` function `SetForegroundWindow`.

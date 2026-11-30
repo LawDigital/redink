@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ToolingOriginalRequestLog.vb
-' PURPOSE
+' Purpose:
 '   Defines immutable original-request records and canonical tooling-log header formatting.
 '
-' KEY ARCHITECTURE
-'   • Contract: Preserves the complete host-supplied request in immutable log metadata.
-'   • Trust: Sender identifiers are descriptive, never a source of delivery authority.
+' Architecture:
+'   - Contract: Preserves the complete host-supplied request in immutable log metadata.
+'   - Trust: Sender identifiers are descriptive, never a source of delivery authority.
 ' =============================================================================
 
 '

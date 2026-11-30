@@ -5,13 +5,13 @@ Ask Inky is part of Red Ink and is subject to the Red Ink License reproduced bel
 The term Red Ink includes Ask Inky for purposes of this distribution.
 
 Ask Inky has direct package dependencies on:
-- Markdig 0.41.3 – Alexandre Mutel and contributors – BSD-2-Clause.
+- Markdig 0.45.0 – Alexandre Mutel and contributors – BSD-2-Clause.
   https://github.com/xoofx/markdig
-- Microsoft.Web.WebView2 1.0.2903.40 – Microsoft Corporation – Microsoft.Web.WebView2 license.
-  https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40
+- Microsoft.Web.WebView2 1.0.4314.35 – Microsoft Corporation – Microsoft.Web.WebView2 license.
+  https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35
 - .NET runtime components distributed with the self-contained executable – Microsoft Corporation and contributors; applicable .NET component licenses.
   https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
-- .NET 8 Windows Desktop runtime (Windows Forms, WPF including UI Automation client, used to read selected text) – Microsoft Corporation and contributors – MIT License.
+- .NET 10 Windows Desktop runtime (Windows Forms, WPF including UI Automation client, used to read selected text) – Microsoft Corporation and contributors – MIT License.
   https://github.com/dotnet/wpf/blob/main/LICENSE.TXT and https://github.com/dotnet/winforms/blob/main/LICENSE.TXT
 - The Windows Installer package (MSI) is built with the WiX Toolset 5 (Microsoft Reciprocal License, MS-RL). The MSI contains the standard WiX installer dialogs (WixUI) and the WiX utility custom action that starts Ask Inky after the installation (Wix4UtilCA, MS-RL; source code: https://github.com/wixtoolset/wix). No WiX code is included in AskInky.exe.
   https://github.com/wixtoolset/wix/blob/main/LICENSE.TXT

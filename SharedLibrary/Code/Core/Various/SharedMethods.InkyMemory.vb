@@ -12,7 +12,7 @@
 '          (2) Per-user memory at an arbitrary file path (used by AutoPilot
 '              for multi-user server-side memory).
 '
-' Architecture / How it works:
+' Architecture:
 '  - The memory file is a plain text file containing one memory item per line,
 '    prefixed with "- ".
 '  - ReadInkyMemory() / ReadInkyMemoryFromFile() read and return content

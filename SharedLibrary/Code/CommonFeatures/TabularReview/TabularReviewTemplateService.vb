@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewTemplateService.vb
+' Purpose:
+'   Loads and saves reusable Tabular Review column templates.
+'
+' Architecture:
+'   Validates template data, resolves personal or shared destinations and checks the existing
+'   version before publication.
+' =============================================================================
+
 ' Reuse complete column definitions independently of documents, answers and review identities.
 ' The host retains library selections and authorizes destinations; this service handles JSON and files.
 Option Explicit On

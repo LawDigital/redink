@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- P18 W424: self-test of the Ask Inky for macOS core (no test framework needed; runs on Windows and macOS).
+       Run "dotnet run" in Release configuration for this project; exit code 0 = all passed.
+       Live contract check against a Helper (optional): set ASKINKY_LIVE_URL, ASKINKY_LIVE_USER, ASKINKY_LIVE_TOKEN
+       and add the argument live. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AskInky.Mac.Core\AskInky.Mac.Core.csproj" />
+  </ItemGroup>
+</Project>

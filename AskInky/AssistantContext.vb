@@ -75,10 +75,12 @@ Public NotInheritable Class AssistantContext
         uiStallMonitor = New System.Threading.Timer(AddressOf CheckUiHeartbeat, Nothing, 10000, 5000)
         ' P18 W367 (DARO UID 569): start with Windows as set (first start: installer default, else on).
         ApplyAutostartSetting()
-        ' P18 W367: daily self-update check (first one a minute after start).
+        ' P18 W367/W430: self-update check a minute after start, then every 5 minutes a cheap look whether a check
+        ' (20-hour rhythm), a retry (1 hour after an unreachable Helper) or a waiting install (idle moment) is due.
+        FinishUpdateBookkeeping()
         Dim updateTimer As New System.Windows.Forms.Timer With {.Interval = 60000}
         AddHandler updateTimer.Tick, Sub(sender As Object, e As System.EventArgs)
-                                         updateTimer.Interval = 3600000
+                                         updateTimer.Interval = 300000
                                          CheckForUpdateAsync()
                                      End Sub
         updateTimer.Start()
@@ -93,6 +95,8 @@ Public NotInheritable Class AssistantContext
         ' 2.0.4 (DARO UID 577): never stay silently in the tray when the person started Ask Inky or is not signed in.
         AddHandler System.Windows.Forms.Application.Idle, AddressOf OpenOnStart
         WatchExternalStarts()
+        ' P18 W415: Lesedienst (released folders) starts with the saved sign-in.
+        LesedienstHost.Apply(config)
     End Sub
 
     Private Async Sub InitializeFirstRun(sender As Object, e As System.EventArgs)
@@ -511,6 +515,7 @@ Public NotInheritable Class AssistantContext
         End If
         ApplyMenuLanguage()
         If form IsNot Nothing AndAlso Not form.IsDisposed Then form.ApplySettings()
+        LesedienstHost.Apply(config)
         Return True
     End Function
 
@@ -530,6 +535,7 @@ Public NotInheritable Class AssistantContext
         ApplyMenuLanguage()
         initialConfigurationNeeded = False
         pendingAutoRegistered = Nothing
+        LesedienstHost.Apply(config)
     End Sub
 
     Friend Function Settings() As ClientConfig
@@ -552,39 +558,107 @@ Public NotInheritable Class AssistantContext
 
     ' P18 W367: self-update from the Helper, at most once a day, only when the admin offers it
     ' (/askinky/update.json answers 404 otherwise, also on every older Helper).
+    ' P18 W430 (DARO UID 651, BUG-4881..4883): fully automatic. No question to the user: a newer version that the
+    ' Helper offers and that passes size, SHA-256 and the Authenticode signer check is installed silently while Ask
+    ' Inky is idle (no open window, no running request); otherwise the install waits a few minutes. Ask Inky restarts
+    ' itself after the install (AUTOSTARTAFTERINSTALL=1). A version that does not install is tried at most 3 times.
     Private updateCheckRunning As Boolean
+    Private nextUpdateTryUtc As System.DateTime = System.DateTime.MinValue
+    Private pendingUpdatePath As String = ""
+    Private pendingUpdateVersion As String = ""
+    Private Const MaxUpdateAttempts As Integer = 3
+
+    Private Function UserIsActive() As Boolean
+        If busy OrElse capturing Then Return True
+        If form IsNot Nothing AndAlso Not form.IsDisposed AndAlso form.Visible Then Return True
+        If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed AndAlso settingsForm.Visible Then Return True
+        Return False
+    End Function
+
     Friend Async Sub CheckForUpdateAsync()
-        If exiting OrElse updateCheckRunning OrElse busy Then Return
-        If System.DateTime.UtcNow - config.LastUpdateCheckUtc < System.TimeSpan.FromHours(20) Then Return
+        If exiting OrElse updateCheckRunning Then Return
+        If System.DateTime.UtcNow < nextUpdateTryUtc Then Return
         If String.IsNullOrEmpty(config.DeviceTokenProtected) Then Return
         updateCheckRunning = True
         Try
+            ' A verified installer is already waiting for an idle moment.
+            If pendingUpdatePath.Length > 0 AndAlso System.IO.File.Exists(pendingUpdatePath) Then
+                TryInstallPending()
+                Return
+            End If
+            If System.DateTime.UtcNow - config.LastUpdateCheckUtc < System.TimeSpan.FromHours(20) Then Return
             Dim snapshot As ClientConfig = ConfigStore.Clone(config)
-            Dim info As UpdateInfoHolder = New UpdateInfoHolder With {.Info = Await HelperModern.CheckUpdateAsync(snapshot, System.Threading.CancellationToken.None)}
+            Dim result As HelperModern.UpdateCheckResult = Await HelperModern.CheckUpdateDetailedAsync(snapshot, System.Threading.CancellationToken.None)
+            If Not result.Answered Then
+                ' Helper not reachable (offline, VPN off): try again within the hour, not only tomorrow.
+                nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(55)
+                Return
+            End If
             Dim stamped As ClientConfig = ConfigStore.Clone(config)
             stamped.LastUpdateCheckUtc = System.DateTime.UtcNow
             ConfigStore.Save(stamped)
             config = stamped
-            If info.Info Is Nothing OrElse Not HelperModern.IsNewer(info.Info.Version, HelperModern.ClientVersion) OrElse info.Info.Version = config.SkippedUpdateVersion Then Return
-            Dim text As String = UiStrings.GetText("desktop.updateAvailable", config.UiLanguage).Replace("{version}", info.Info.Version)
-            Dim answer As System.Windows.Forms.DialogResult = System.Windows.Forms.MessageBox.Show(text, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Information)
-            If answer <> System.Windows.Forms.DialogResult.Yes Then
-                Dim skipped As ClientConfig = ConfigStore.Clone(config)
-                skipped.SkippedUpdateVersion = info.Info.Version
-                ConfigStore.Save(skipped)
-                config = skipped
+            Dim info As ClientUpdateInfo = result.Info
+            If info Is Nothing OrElse Not HelperModern.IsNewer(info.Version, HelperModern.ClientVersion) Then
+                ClientLog.Write("update.none installed=" & HelperModern.ClientVersion)
                 Return
             End If
-            Dim path As String = Await HelperModern.DownloadUpdateAsync(snapshot, info.Info, System.Threading.CancellationToken.None)
-            ClientLog.Write("update.verified version=" & info.Info.Version)
-            HelperModern.StartInstaller(path)
-            ExitThread()
+            If info.Version = config.UpdateAttemptVersion AndAlso config.UpdateAttemptCount >= MaxUpdateAttempts Then
+                ClientLog.Write("update.stopped.after-attempts version=" & info.Version)
+                Return
+            End If
+            ClientLog.Write("update.available version=" & info.Version & " installed=" & HelperModern.ClientVersion)
+            Dim path As String = Await HelperModern.DownloadUpdateAsync(snapshot, info, System.Threading.CancellationToken.None)
+            ClientLog.Write("update.verified version=" & info.Version)
+            pendingUpdatePath = path
+            pendingUpdateVersion = info.Version
+            TryInstallPending()
         Catch ex As System.Exception
+            ' Refused package (signature/hash) or download failure: logged, no dialog, next try after the 20-hour pause.
             ClientLog.Write("update.failed", ex)
-            tray.ShowBalloonTip(6000, "Ask Inky", HelperClient.Describe(ex, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
         Finally
             updateCheckRunning = False
         End Try
+    End Sub
+
+    Private Sub TryInstallPending()
+        If exiting Then Return
+        If UserIsActive() Then
+            ClientLog.Write("update.deferred.user-active version=" & pendingUpdateVersion)
+            nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(4)   ' next 5-minute tick tries again
+            Return
+        End If
+        Dim attempt As ClientConfig = ConfigStore.Clone(config)
+        attempt.UpdateAttemptCount = If(attempt.UpdateAttemptVersion = pendingUpdateVersion, attempt.UpdateAttemptCount + 1, 1)
+        attempt.UpdateAttemptVersion = pendingUpdateVersion
+        ConfigStore.Save(attempt)
+        config = attempt
+        ClientLog.Write("update.install.start version=" & pendingUpdateVersion & " attempt=" & attempt.UpdateAttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        Try
+            tray.ShowBalloonTip(4000, "Ask Inky", UiStrings.GetText("desktop.updateInstalling", config.UiLanguage).Replace("{version}", pendingUpdateVersion), System.Windows.Forms.ToolTipIcon.Info)
+        Catch ex As System.Exception
+            ClientLog.Write("update.balloon.failed", ex)
+        End Try
+        HelperModern.StartInstaller(pendingUpdatePath)
+        pendingUpdatePath = ""
+        ExitThread()
+    End Sub
+
+    ' Called once at start: a finished update clears its attempt counter, old installers are removed.
+    Private Sub FinishUpdateBookkeeping()
+        Try
+            If config.UpdateAttemptVersion.Length > 0 AndAlso Not HelperModern.IsNewer(config.UpdateAttemptVersion, HelperModern.ClientVersion) Then
+                Dim done As ClientConfig = ConfigStore.Clone(config)
+                ClientLog.Write("update.installed version=" & HelperModern.ClientVersion)
+                done.UpdateAttemptVersion = ""
+                done.UpdateAttemptCount = 0
+                ConfigStore.Save(done)
+                config = done
+            End If
+        Catch ex As System.Exception
+            ClientLog.Write("update.bookkeeping.failed", ex)
+        End Try
+        HelperModern.CleanupUpdates()
     End Sub
 
     Private Sub ApplyAutostartSetting()
@@ -662,6 +736,7 @@ Public NotInheritable Class AssistantContext
                 ClientLog.Write("hotkey.session-events.cleanup.failed", ex)
             End Try
         End If
+        LesedienstHost.Stop()
         uiStallMonitor.Dispose()
         uiHeartbeatTimer.Stop()
         uiHeartbeatTimer.Dispose()
