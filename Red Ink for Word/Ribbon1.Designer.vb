@@ -77,6 +77,7 @@ Partial Class Ribbon1
         Me.RI_Correct = Me.Factory.CreateRibbonButton
         Me.Menu4 = Me.Factory.CreateRibbonMenu
         Me.RI_Improve = Me.Factory.CreateRibbonButton
+        Me.RI_DynamicReferences = Me.Factory.CreateRibbonButton
         Me.RI_ApplyMyStyle = Me.Factory.CreateRibbonButton
         Me.RI_NoFillers = Me.Factory.CreateRibbonButton
         Me.RI_Friendly = Me.Factory.CreateRibbonButton
@@ -271,6 +272,7 @@ Partial Class Ribbon1
         Me.Menu4.Items.Add(Me.RI_BalloonMergeFullPrompt)
         Me.Menu4.Items.Add(Me.RI_StoreOriginalClause)
         Me.Menu4.Items.Add(Me.RI_JustifyMarkup)
+        Me.Menu4.Items.Add(Me.RI_DynamicReferences)
         Me.Menu4.Items.Add(Me.RI_Filibuster)
         Me.Menu4.Items.Add(Me.RI_ApplyDocStyle)
         Me.Menu4.Items.Add(Me.RI_LearnDocStyle)
@@ -287,6 +289,11 @@ Partial Class Ribbon1
         Me.RI_Improve.OfficeImageId = "Drawing1GalleryBrightness"
         Me.RI_Improve.ScreenTip = "Will improve the selected text"
         Me.RI_Improve.ShowImage = True
+        Me.RI_DynamicReferences.Name = "RI_DynamicReferences"
+        Me.RI_DynamicReferences.Label = "Dynamic cross-references"
+        Me.RI_DynamicReferences.OfficeImageId = "CrossReferenceInsert"
+        Me.RI_DynamicReferences.ShowImage = True
+        Me.RI_DynamicReferences.ScreenTip = "Convert written references in the selection or document into Word fields"
         '
         'RI_ApplyMyStyle
         '
@@ -1113,6 +1120,7 @@ Partial Class Ribbon1
         AddHandler RI_PrimLang2.Click, AddressOf RI_PrimLang2_Click
         AddHandler RI_SecLang.Click, AddressOf RI_SecLang_Click
         AddHandler RI_Improve.Click, AddressOf RI_Improve_Click
+        AddHandler RI_DynamicReferences.Click, AddressOf RI_DynamicReferences_Click
         AddHandler RI_FreestyleNM.Click, AddressOf RI_FreestyleNM_Click
         AddHandler RI_Anonymize.Click, AddressOf RI_Anonymize_Click
         AddHandler RI_Chat.Click, AddressOf RI_Chat_Click
@@ -1344,6 +1352,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_Shorten As RibbonButton
     Friend WithEvents RI_Summarize As RibbonButton
     Friend WithEvents RI_Improve As RibbonButton
+    Friend WithEvents RI_DynamicReferences As RibbonButton
     Friend WithEvents RI_FreestyleAM As RibbonButton
     Friend WithEvents RI_Translate As RibbonButton
     Friend WithEvents RI_Primlang As RibbonButton

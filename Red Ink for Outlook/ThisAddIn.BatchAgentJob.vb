@@ -828,18 +828,19 @@ Partial Public Class ThisAddIn
 
     Private Shared Sub ReportBatchProgress(manifest As BatchJobs.Manifest, item As BatchJobs.Item, message As System.String, sink As System.IProgress(Of BatchJobs.ProgressInfo))
         Dim line = System.DateTime.Now.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) & " | " & If(item Is Nothing, "Batch", item.Number.ToString(System.Globalization.CultureInfo.InvariantCulture) & "/" & manifest.Items.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & " " & item.RelativeName) & " | " & message
+        line = RedactLogText(line)
         Try
             SyncLock manifest
                 System.IO.File.AppendAllText(System.IO.Path.Combine(manifest.RootDirectory, "Progress.log"), line & System.Environment.NewLine, New System.Text.UTF8Encoding(False))
             End SyncLock
         Catch ex As System.Exception
             ' Logging cannot turn a successful tool action into another model attempt.
-            line &= " | The host could not save Progress.log: " & ex.Message
+            line &= " | The host could not save Progress.log: " & RedactLogText(ex.Message)
             System.Diagnostics.Trace.TraceWarning(line)
         End Try
-        If Not System.String.IsNullOrWhiteSpace(manifest.ReportWarning) Then line &= System.Environment.NewLine & manifest.ReportWarning
+        If Not System.String.IsNullOrWhiteSpace(manifest.ReportWarning) Then line &= System.Environment.NewLine & RedactLogText(manifest.ReportWarning)
         Try
-            If sink IsNot Nothing Then sink.Report(New BatchJobs.ProgressInfo With {.Completed = System.Linq.Enumerable.Count(manifest.Items, Function(value) value.Status = "succeeded" OrElse value.Status = "failed" OrElse value.Status = "cancelled"), .Total = manifest.Items.Count, .Failed = System.Linq.Enumerable.Count(manifest.Items, Function(value) value.Status = "failed" OrElse value.Status = "cancelled"), .Current = If(item Is Nothing, "", item.RelativeName), .Message = line, .RootDirectory = manifest.RootDirectory})
+            If sink IsNot Nothing Then sink.Report(New BatchJobs.ProgressInfo With {.Completed = System.Linq.Enumerable.Count(manifest.Items, Function(value) value.Status = "succeeded" OrElse value.Status = "failed" OrElse value.Status = "cancelled"), .Total = manifest.Items.Count, .Failed = System.Linq.Enumerable.Count(manifest.Items, Function(value) value.Status = "failed" OrElse value.Status = "cancelled"), .Current = RedactLogText(If(item Is Nothing, "", item.RelativeName)), .Message = line, .RootDirectory = manifest.RootDirectory})
         Catch ex As System.Exception
             System.Diagnostics.Trace.TraceWarning("Batch progress display: " & ex.ToString())
         End Try

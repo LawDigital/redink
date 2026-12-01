@@ -431,7 +431,7 @@ Public Class Ribbon1
 
     Private Sub RI_QuickTranslate_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_QuickTranslate.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "QuickTranslate_Outlook invoked")
-        Globals.ThisAddIn.ShowQuickTranslate()
+        Globals.ThisAddIn.ShowQuickTranslate(e.Control.Context)
     End Sub
 
 
@@ -762,6 +762,7 @@ Public Class Ribbon2
             ThisAddIn.INI_MenuBlock,
             ThisAddIn.INI_SimpleMenuOverride
         )
+        ReadMailRibbon.NotifyConfigurationChanged()
     End Sub
 
     Public Sub ApplySimpleModeToRibbonControls(
@@ -921,7 +922,7 @@ Public Class Ribbon2
 
     Private Sub RI_QuickTranslate_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_QuickTranslate.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "QuickTranslate_Outlook invoked")
-        Globals.ThisAddIn.ShowQuickTranslate()
+        Globals.ThisAddIn.ShowQuickTranslate(e.Control.Context)
     End Sub
 
 

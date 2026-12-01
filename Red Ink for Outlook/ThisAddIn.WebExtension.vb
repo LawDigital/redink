@@ -5488,7 +5488,7 @@ Partial Public Class ThisAddIn
                 Await SwitchToUi(
                     Sub()
                         translatePrompt = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(
-                            _context, SP_Translate, AN & " Translate (for Browser)", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+                            _context, SP_Translate, AN & " Translate (for Browser)", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
                     End Sub)
                 If dictionarySelectionCancelled Then Return ""
 

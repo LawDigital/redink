@@ -78,7 +78,7 @@ Partial Public Class ThisAddIn
     Private Function BuildPromptDiagnosticStub(text As String,
                                               Optional maxExcerptChars As Integer = 120) As String
         Dim raw As String = If(text, "")
-        Dim excerpt As String = Regex.Replace(raw, "\s+", " ").Trim()
+        Dim excerpt As String = Regex.Replace(ThisAddIn.RedactLogText(raw), "\s+", " ").Trim()
 
         If excerpt.Length > maxExcerptChars Then
             excerpt = excerpt.Substring(0, maxExcerptChars) & "..."

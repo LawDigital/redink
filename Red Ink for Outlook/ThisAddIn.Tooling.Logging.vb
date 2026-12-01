@@ -324,7 +324,6 @@ Partial Public Class ThisAddIn
             Dim header As New StringBuilder()
             ' This immutable machine-readable block is always first, before any
             ' model/tool content. It is file-only and never sent to a UI log sink.
-            header.Append(SharedLibrary.Agents.ToolingOriginalRequestLog.BuildHeader(originalRequest))
             header.AppendLine("=" & New String("="c, 78))
             header.AppendLine($"{AN} - Tooling Log")
             header.AppendLine($"Started: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}")
@@ -338,16 +337,18 @@ Partial Public Class ThisAddIn
             header.AppendLine("=" & New String("="c, 78))
             header.AppendLine()
 
-            File.WriteAllText(_logPath, header.ToString())
+            Dim safeHeader = SharedLibrary.Agents.ToolingOriginalRequestLog.BuildHeader(originalRequest, ThisAddIn.INI_LogRedactionTerms) &
+                             ThisAddIn.RedactLogText(header.ToString())
+            File.WriteAllText(_logPath, safeHeader)
             If Not String.IsNullOrWhiteSpace(_desktopMirrorPath) Then
                 Try
-                    File.WriteAllText(_desktopMirrorPath, header.ToString())
+                    File.WriteAllText(_desktopMirrorPath, safeHeader)
                 Catch
                 End Try
             End If
             If Not String.IsNullOrWhiteSpace(_archiveMirrorPath) Then
                 Try
-                    File.WriteAllText(_archiveMirrorPath, header.ToString())
+                    File.WriteAllText(_archiveMirrorPath, safeHeader)
                 Catch
                 End Try
             End If
@@ -500,7 +501,7 @@ Partial Public Class ThisAddIn
             Dim toolInstr = SafeStr(INI_APICall_ToolInstructions_2)
             WriteLine("LLM", $"  INI_APICall_ToolInstructions_2: ({toolInstr.Length} chars)")
 
-            Dim toolResp = SafeStr(INI_APICall_ToolResponses_2)
+            Dim toolResp = ThisAddIn.RedactLogText(SafeStr(INI_APICall_ToolResponses_2))
             If toolResp.Length <= 500 Then
                 WriteLine("LLM", $"  INI_APICall_ToolResponses_2: {toolResp}")
             Else
@@ -550,9 +551,9 @@ Partial Public Class ThisAddIn
         Public Shared Sub LogRawResponseStub(source As String, rawResponse As String, Optional excerptLength As Integer = 200)
             If Not _isEnabled OrElse String.IsNullOrWhiteSpace(_logPath) Then Return
 
-            Dim safe As String = SafeStr(rawResponse)
-            Dim charCount As Integer = safe.Length
-            Dim excerpt As String = If(charCount <= excerptLength,
+            Dim charCount As Integer = SafeStr(rawResponse).Length
+            Dim safe As String = ThisAddIn.RedactLogText(SafeStr(rawResponse))
+            Dim excerpt As String = If(safe.Length <= excerptLength,
                 safe,
                 safe.Substring(0, excerptLength) & "...")
 
@@ -633,6 +634,7 @@ Partial Public Class ThisAddIn
         ''' <param name="category">Category identifier (STEP/WARN/ERR/etc.).</param>
         ''' <param name="message">Message text.</param>
         Private Shared Sub WriteLine(category As String, message As String)
+            message = ThisAddIn.RedactLogText(message)
             SyncLock _lock
                 Dim entry = $"[{DateTime.Now:HH:mm:ss.fff}] [{category}] {message}"
                 Try
@@ -660,6 +662,7 @@ Partial Public Class ThisAddIn
         ''' <param name="category">Unused category label; retained to match caller signature.</param>
         ''' <param name="raw">Raw text to append.</param>
         Private Shared Sub WriteRaw(category As String, raw As String)
+            raw = ThisAddIn.RedactLogText(raw)
             SyncLock _lock
                 Try
                     ' Raw is written as-is; only prefixed by one timestamp line already.
@@ -743,19 +746,20 @@ Partial Public Class ThisAddIn
                 sb.AppendLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {If(source, "")}")
                 sb.AppendLine(If(rawResponse, ""))
                 sb.AppendLine("---")
+                Dim safeReturn = ThisAddIn.RedactLogText(sb.ToString())
 
                 SyncLock _lock
-                    IO.File.AppendAllText(_subAgentLogPath, sb.ToString(), System.Text.Encoding.UTF8)
+                    IO.File.AppendAllText(_subAgentLogPath, safeReturn, System.Text.Encoding.UTF8)
                     If Not String.IsNullOrWhiteSpace(_desktopSubAgentMirrorPath) Then
                         Try
-                            IO.File.AppendAllText(_desktopSubAgentMirrorPath, sb.ToString(), System.Text.Encoding.UTF8)
+                            IO.File.AppendAllText(_desktopSubAgentMirrorPath, safeReturn, System.Text.Encoding.UTF8)
                         Catch
                         End Try
                     End If
                     If Not String.IsNullOrWhiteSpace(_archiveSubAgentMirrorPath) AndAlso
                        Not String.Equals(_subAgentLogPath, _archiveSubAgentMirrorPath, System.StringComparison.OrdinalIgnoreCase) Then
                         Try
-                            IO.File.AppendAllText(_archiveSubAgentMirrorPath, sb.ToString(), System.Text.Encoding.UTF8)
+                            IO.File.AppendAllText(_archiveSubAgentMirrorPath, safeReturn, System.Text.Encoding.UTF8)
                         Catch
                         End Try
                     End If
@@ -813,7 +817,7 @@ Partial Public Class ThisAddIn
             SyncLock _lock
                 If Not _isEnabled Then Return
                 If Not String.IsNullOrWhiteSpace(_topLevelSkillSlug) Then Return
-                _topLevelSkillSlug = SanitizeSlug(skillName)
+                _topLevelSkillSlug = SanitizeSlug(ThisAddIn.RedactLogText(skillName))
             End SyncLock
         End Sub
 
@@ -897,7 +901,7 @@ Partial Public Class ThisAddIn
     Private Function BuildPromptDiagnosticStub(text As String,
                                             Optional maxExcerptChars As Integer = 120) As String
         Dim raw As String = If(text, "")
-        Dim excerpt As String = Regex.Replace(raw, "\s+", " ").Trim()
+        Dim excerpt As String = Regex.Replace(ThisAddIn.RedactLogText(raw), "\s+", " ").Trim()
 
         If excerpt.Length > maxExcerptChars Then
             excerpt = excerpt.Substring(0, maxExcerptChars) & "..."

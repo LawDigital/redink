@@ -67,6 +67,7 @@ Namespace SharedLibrary
         Private _isDisplaySettingsHooked As Boolean = False
         Private _dialogOwnerScope As System.IDisposable = Nothing
         Private _hasPersistedBounds As System.Boolean = False
+        Private _showWithoutActivation As System.Boolean
 
         ' Win32 API for cue banner (placeholder text)
         Private Const EM_SETCUEBANNER As Integer = &H1501
@@ -748,6 +749,40 @@ Namespace SharedLibrary
             End If
 
             txtInput.Focus()
+        End Sub
+
+        Protected Overrides ReadOnly Property ShowWithoutActivation As System.Boolean
+            Get
+                Return _showWithoutActivation OrElse MyBase.ShowWithoutActivation
+            End Get
+        End Property
+
+        Public Sub ShowWidgetWithoutActivation(placementWindow As System.Windows.Forms.IWin32Window)
+            ' The singleton can outlive the invoking Inspector. Use that window only for placement.
+            If Not Me.Visible AndAlso Not _hasPersistedBounds Then
+                PositionOnScreen(SharedMethods.IfOwnerOnCurrentThread(placementWindow))
+            End If
+            If Me.WindowState = System.Windows.Forms.FormWindowState.Minimized Then
+                Const SW_SHOWNOACTIVATE As System.Int32 = 4
+                NativeMethods.ShowWindow(Me.Handle, SW_SHOWNOACTIVATE)
+            End If
+            EnsureWidgetVisible()
+            If Me.Visible Then
+                Const SWP_NOSIZE As System.UInt32 = 1UI
+                Const SWP_NOMOVE As System.UInt32 = 2UI
+                Const SWP_NOACTIVATE As System.UInt32 = &H10UI
+                Dim topmost As New System.IntPtr(-1)
+                If Not NativeMethods.SetWindowPos(Me.Handle, topmost, 0, 0, 0, 0, SWP_NOSIZE Or SWP_NOMOVE Or SWP_NOACTIVATE) Then
+                    System.Diagnostics.Trace.TraceWarning("Could not raise the Quick Translate widget without activation.")
+                End If
+            Else
+                _showWithoutActivation = True
+                Try
+                    Me.Show()
+                Finally
+                    _showWithoutActivation = False
+                End Try
+            End If
         End Sub
 
         ''' <summary>

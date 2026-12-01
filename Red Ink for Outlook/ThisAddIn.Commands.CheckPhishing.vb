@@ -19,22 +19,24 @@ Option Explicit On
 Partial Public Class ThisAddIn
     Private _phishingCheckRunning As System.Boolean
 
-    Public Async Sub CheckPhishing()
+    Public Async Sub CheckPhishing(Optional selectedMail As Microsoft.Office.Interop.Outlook.MailItem = Nothing)
         If _phishingCheckRunning Then Return
         _phishingCheckRunning = True
         Try
-            Dim mail As Microsoft.Office.Interop.Outlook.MailItem = Nothing
-            Dim inspector = GetActiveInspector()
-            If inspector IsNot Nothing Then
-                mail = TryCast(inspector.CurrentItem, Microsoft.Office.Interop.Outlook.MailItem)
-            Else
-                Dim explorer = Me.Application.ActiveExplorer()
-                If explorer IsNot Nothing AndAlso explorer.Selection.Count > 1 Then
-                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Select exactly one e-mail for Check Phishing.", "Red Ink - Check Phishing")
-                    Return
-                End If
-                If explorer IsNot Nothing AndAlso explorer.Selection.Count = 1 Then
-                    mail = TryCast(explorer.Selection.Item(1), Microsoft.Office.Interop.Outlook.MailItem)
+            Dim mail = selectedMail
+            If mail Is Nothing Then
+                Dim inspector = GetActiveInspector()
+                If inspector IsNot Nothing Then
+                    mail = TryCast(inspector.CurrentItem, Microsoft.Office.Interop.Outlook.MailItem)
+                Else
+                    Dim explorer = Me.Application.ActiveExplorer()
+                    If explorer IsNot Nothing AndAlso explorer.Selection.Count > 1 Then
+                        Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Select exactly one e-mail for Check Phishing.", "Red Ink - Check Phishing")
+                        Return
+                    End If
+                    If explorer IsNot Nothing AndAlso explorer.Selection.Count = 1 Then
+                        mail = TryCast(explorer.Selection.Item(1), Microsoft.Office.Interop.Outlook.MailItem)
+                    End If
                 End If
             End If
             If mail Is Nothing Then
