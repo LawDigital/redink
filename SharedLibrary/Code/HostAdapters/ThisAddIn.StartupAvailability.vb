@@ -337,9 +337,11 @@ Friend NotInheritable Class OfficeStartupRibbon
                 For Each item In firstGroup.Items
                     DisableControl(item)
                 Next
-                For Each item In shortcuts.Items
-                    DisableControl(item)
-                Next
+                If shortcuts IsNot Nothing Then
+                    For Each item In shortcuts.Items
+                        DisableControl(item)
+                    Next
+                End If
             ElseIf saved.Count > 0 Then
                 For Each item In saved
                     item.Key.Enabled = item.Value

@@ -9,7 +9,7 @@
 '
 ' Architecture:
 '   - Async entry points dispatch legacy COM readers to the captured Office host STA; sandboxed readers stay on the caller.
-'   - Word/Excel: early-bound Microsoft Office Interop with explicit COM release (SafeCloseWord/SafeCloseExcel).
+'   - Word/Excel: early-bound Microsoft Office Interop with explicit COM release (SafeCloseWord/UnattendedExcel).
 '   - PowerPoint: late binding (CreateObject) to avoid PIA dependency; manual COM release.
 '   - Excel extraction: attempts bulk 2D array retrieval (Value2 and Formula) then per-cell fallback.
 '   - PowerPoint extraction: iterates slides, shapes, optional notes.
@@ -215,23 +215,13 @@ Partial Public Class ThisAddIn
         If Not SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
             Throw New System.InvalidOperationException("Office text extraction requires the captured host UI thread.")
         End If
-        Dim app As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
         Dim sb As New System.Text.StringBuilder(4096)
-        Dim weOwnApp As System.Boolean = False
+        Dim session As UnattendedExcel = Nothing
 
         Try
-            ' Try to reuse an existing Excel instance
-            Try
-                app = CType(System.Runtime.InteropServices.Marshal.GetActiveObject("Excel.Application"),
-                            Microsoft.Office.Interop.Excel.Application)
-            Catch ex As System.Runtime.InteropServices.COMException
-                app = New Microsoft.Office.Interop.Excel.Application()
-                weOwnApp = True
-            End Try
-
-            app.Visible = False
-            wb = app.Workbooks.Open(Filename:=path, ReadOnly:=True, AddToMru:=False)
+            session = New UnattendedExcel()
+            wb = session.OpenWorkbook(path, True)
 
             For Each shObj As System.Object In wb.Worksheets
                 Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
@@ -342,7 +332,7 @@ Partial Public Class ThisAddIn
         Catch ex As System.Exception
             Throw
         Finally
-            SafeCloseExcel(wb, app, weOwnApp)
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
     End Function
 
@@ -365,31 +355,6 @@ Partial Public Class ThisAddIn
         Return chars.ToString()
     End Function
 
-    ''' <summary>
-    ''' Safely closes and releases Excel Workbook and Application COM objects without saving changes.
-    ''' </summary>
-    ''' <param name="wb">Excel workbook instance.</param>
-    ''' <param name="app">Excel application instance.</param>
-    Private Sub SafeCloseExcel(
-    ByVal wb As Microsoft.Office.Interop.Excel.Workbook,
-    ByVal app As Microsoft.Office.Interop.Excel.Application,
-    ByVal weOwnApp As System.Boolean
-)
-        Try
-            If wb IsNot Nothing Then
-                Try : wb.Close(SaveChanges:=False) : Catch : End Try
-                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wb) : Catch : End Try
-            End If
-        Finally
-            If app IsNot Nothing Then
-                ' Only quit if we created this instance
-                If weOwnApp Then
-                    Try : app.Quit() : Catch : End Try
-                End If
-                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(app) : Catch : End Try
-            End If
-        End Try
-    End Sub
 
     '──────────────────────────────────────────────────────────────────────────────
     ' POWERPOINT

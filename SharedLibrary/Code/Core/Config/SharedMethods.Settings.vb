@@ -1915,6 +1915,8 @@ Namespace SharedLibrary
                     Return context.INI_SimpleMenuHide
                 Case "MenuBlock"
                     Return context.INI_MenuBlock
+                Case "LogRedactionTerms"
+                    Return context.INI_LogRedactionTerms
                 Case "WebServerBlock"
                     Return context.INI_WebServerBlock.ToString()
                 Case "SimpleMenuDefault"
@@ -2395,6 +2397,8 @@ Namespace SharedLibrary
                     context.INI_SimpleMenuHide = value
                 Case "MenuBlock"
                     context.INI_MenuBlock = value
+                Case "LogRedactionTerms"
+                    context.INI_LogRedactionTerms = value
                 Case "WebServerBlock"
                     context.INI_WebServerBlock = Integer.Parse(value)
                 Case "SimpleMenuDefault"
@@ -2998,6 +3002,7 @@ Namespace SharedLibrary
                     {"SimpleMenuHide", context.INI_SimpleMenuHide},
                     {"SimpleMenuDefault", context.INI_SimpleMenuDefault.ToString()},
                     {"MenuBlock", context.INI_MenuBlock},
+                    {"LogRedactionTerms", context.INI_LogRedactionTerms},
                     {"WebServerBlock", context.INI_WebServerBlock.ToString()},
                     {"ShortcutsWordExcel", context.INI_ShortcutsWordExcel},
                     {"ContextMenu", context.INI_ContextMenu.ToString()},
@@ -4705,6 +4710,7 @@ Namespace SharedLibrary
             variableValues.Add("SimpleMenuHide", context.INI_SimpleMenuHide)
             variableValues.Add("SimpleMenuDefault", context.INI_SimpleMenuDefault)
             variableValues.Add("MenuBlock", context.INI_MenuBlock)
+            variableValues.Add("LogRedactionTerms", context.INI_LogRedactionTerms)
             variableValues.Add("WebServerBlock", context.INI_WebServerBlock)
             variableValues.Add("ISearch", context.INI_ISearch)
             variableValues.Add("ISearch_Approve", context.INI_ISearch_Approve)
@@ -5190,6 +5196,7 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("SimpleMenuHide") Then context.INI_SimpleMenuHide = CStr(updatedValues("SimpleMenuHide"))
                 If updatedValues.ContainsKey("SimpleMenuDefault") Then context.INI_SimpleMenuDefault = CBool(updatedValues("SimpleMenuDefault"))
                 If updatedValues.ContainsKey("MenuBlock") Then context.INI_MenuBlock = CStr(updatedValues("MenuBlock"))
+                If updatedValues.ContainsKey("LogRedactionTerms") Then context.INI_LogRedactionTerms = CStr(updatedValues("LogRedactionTerms"))
                 If updatedValues.ContainsKey("WebServerBlock") Then context.INI_WebServerBlock = CInt(updatedValues("WebServerBlock"))
                 If updatedValues.ContainsKey("ShortcutsWordExcel") Then context.INI_ShortcutsWordExcel = CStr(updatedValues("ShortcutsWordExcel"))
                 If updatedValues.ContainsKey("ContextMenu") Then context.INI_ContextMenu = CBool(updatedValues("ContextMenu"))

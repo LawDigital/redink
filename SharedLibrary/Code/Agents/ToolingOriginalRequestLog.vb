@@ -7,13 +7,13 @@
 '   Defines immutable original-request records and canonical tooling-log header formatting.
 '
 ' Architecture:
-'   - Contract: Preserves the complete host-supplied request in immutable log metadata.
+'   - Contract: Retains immutable host input. Log headers apply configured term redaction before calculating their length and checksum.
 '   - Trust: Sender identifiers are descriptive, never a source of delivery authority.
 ' =============================================================================
 
 '
 ' Host-independent original-request log contract. The first three lines of a new
-' tooling log contain the complete, immutable host-supplied request. Model/tool
+' tooling log contain the host-supplied request with the configured log redactions. Model/tool
 ' output can never replace this header or supply its recipient metadata.
 
 Option Explicit On
@@ -89,17 +89,24 @@ Namespace Agents
         ''' No truncation, trimming, summarization or UI logging is performed here.
         ''' </summary>
         Public Shared Function BuildHeader(originalRequest As Record) As System.String
+            Return BuildHeader(originalRequest, System.String.Empty)
+        End Function
+
+        Public Shared Function BuildHeader(originalRequest As Record, redactionTerms As System.String) As System.String
             Dim snapshot As Record = If(originalRequest, New Record(System.String.Empty, source:="host_request_unavailable"))
+            Dim filter As System.Func(Of System.String, System.String) =
+                Function(value) Global.SharedLibrary.SharedLibrary.SharedMethods.RedactLogText(redactionTerms, value)
+            Dim requestText As System.String = filter(snapshot.RequestText)
             Dim payload As New Newtonsoft.Json.Linq.JObject From {
                 {"schema", 1},
-                {"request_text", snapshot.RequestText},
-                {"request_chars", snapshot.RequestText.Length},
-                {"request_sha256", ComputeRequestSha256(snapshot.RequestText)},
-                {"subject", snapshot.Subject},
-                {"sender_email", snapshot.SenderEmail},
-                {"source", snapshot.Source},
-                {"message_id", snapshot.MessageId},
-                {"workflow_id", snapshot.WorkflowId},
+                {"request_text", requestText},
+                {"request_chars", requestText.Length},
+                {"request_sha256", ComputeRequestSha256(requestText)},
+                {"subject", filter(snapshot.Subject)},
+                {"sender_email", filter(snapshot.SenderEmail)},
+                {"source", filter(snapshot.Source)},
+                {"message_id", filter(snapshot.MessageId)},
+                {"workflow_id", filter(snapshot.WorkflowId)},
                 {"is_workflow_resume", snapshot.IsWorkflowResume},
                 {"recorded_utc", snapshot.RecordedUtc.ToString("o", System.Globalization.CultureInfo.InvariantCulture)}
             }

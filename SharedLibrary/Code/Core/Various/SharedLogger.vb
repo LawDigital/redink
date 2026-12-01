@@ -79,13 +79,14 @@ Public Module SharedLogger
             Dim fileName As String = $"{AN2}-" & fileHash & "-" & observed.ToString("yyyyMM", System.Globalization.CultureInfo.InvariantCulture) & "-" & appCode & ".log"
             Dim fullPath As String = System.IO.Path.Combine(logDir, fileName)
 
+            functionName = SharedMethods.RedactLogText(context.INI_LogRedactionTerms, functionName)
             Dim line As String =
                 "[" & observed.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) & "] " &
                 userHash & " " &
                 version & " " &
                 functionName
 
-            Debug.WriteLine($"[SharedLogger] Enqueue write -> dir='{logDir}', file='{fileName}', fn='{functionName}'")
+            Debug.WriteLine(SharedMethods.RedactLogText(context.INI_LogRedactionTerms, $"[SharedLogger] Enqueue write -> dir='{logDir}', file='{fileName}', fn='{functionName}'"))
 
             _logQueue.Add(
                 Sub()
@@ -104,10 +105,10 @@ Public Module SharedLogger
                             End Using
                         End Using
 
-                        Debug.WriteLine($"[SharedLogger] Wrote line -> '{fullPath}'")
+                        Debug.WriteLine(SharedMethods.RedactLogText(context.INI_LogRedactionTerms, $"[SharedLogger] Wrote line -> '{fullPath}'"))
 
                     Catch ex As Exception
-                        Debug.WriteLine($"[SharedLogger] Write failed: {ex.GetType().Name}: {ex.Message}")
+                        Debug.WriteLine(SharedMethods.RedactLogText(context.INI_LogRedactionTerms, $"[SharedLogger] Write failed: {ex.GetType().Name}: {ex.Message}"))
                         Try
                             ' Optional diagnostic log written alongside the primary logs.
                             Dim dbgPath As String = System.IO.Path.Combine(logDir, $"{AN2}-logger-debug.log")
@@ -115,7 +116,7 @@ Public Module SharedLogger
                                     "[" & observed.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) & "] " &
                                     "ERROR " & ex.GetType().Name & ": " & ex.Message & " | fullPath=" & fullPath
                             System.IO.Directory.CreateDirectory(logDir)
-                            System.IO.File.AppendAllText(dbgPath, dbgLine & Environment.NewLine, Encoding.UTF8)
+                            System.IO.File.AppendAllText(dbgPath, SharedMethods.RedactLogText(context.INI_LogRedactionTerms, dbgLine) & Environment.NewLine, Encoding.UTF8)
                         Catch
                         End Try
 

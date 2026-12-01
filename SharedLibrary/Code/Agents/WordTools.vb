@@ -386,6 +386,7 @@ Namespace Agents
                         results.Add(
                             New With {
                                 Key .operation_id = t.OperationId,
+                                Key .step_id = t.StepId,
                                 Key .op = op,
                                 Key .applied = True
                             })
@@ -399,6 +400,7 @@ Namespace Agents
                         results.Add(
                             New With {
                                 Key .operation_id = t.OperationId,
+                                Key .step_id = t.StepId,
                                 Key .op = op,
                                 Key .applied = False,
                                 Key .reason = "missing_find",
@@ -414,6 +416,7 @@ Namespace Agents
                         results.Add(
                             New With {
                                 Key .operation_id = t.OperationId,
+                                Key .step_id = t.StepId,
                                 Key .op = op,
                                 Key .find = t.Find,
                                 Key .applied = False,
@@ -501,6 +504,7 @@ Namespace Agents
                         results.Add(
                             New With {
                                 Key .operation_id = t.OperationId,
+                                Key .step_id = t.StepId,
                                 Key .op = op,
                                 Key .find = t.Find,
                                 Key .applied = True,
@@ -512,6 +516,7 @@ Namespace Agents
                         results.Add(
                             New With {
                                 Key .operation_id = t.OperationId,
+                                Key .step_id = t.StepId,
                                 Key .op = op,
                                 Key .find = t.Find,
                                 Key .applied = False,
@@ -621,6 +626,7 @@ Namespace Agents
 
         Private Structure MarkupTask
             Public OperationId As String
+            Public StepId As System.String
             Public Op As String
             Public Find As String
             Public Text As String
@@ -1353,6 +1359,7 @@ Namespace Agents
                 For Each it As JToken In CType(token, JArray)
                     result.Add(New MarkupTask With {
                         .OperationId = JStr(it, "operation_id"),
+                        .StepId = JStr(it, "step_id"),
                         .Op = NormOp(JStr(it, "op")),
                         .Find = JStr(it, "find"),
                         .Text = JStr(it, "text"),
@@ -1365,6 +1372,7 @@ Namespace Agents
             Else
                 result.Add(New MarkupTask With {
                     .OperationId = GetStr(args, "operation_id"),
+                    .StepId = GetStr(args, "step_id"),
                     .Op = NormOp(GetStr(args, "op")),
                     .Find = GetStr(args, "find"),
                     .Text = GetStr(args, "text"),
@@ -1527,6 +1535,7 @@ Namespace Agents
 
                         results.Add(New With {
                             Key .operation_id = t.OperationId,
+                            Key .step_id = t.StepId,
                             Key .find = t.Find,
                             Key .applied = False,
                             Key .reason = "missing_find"
@@ -1540,6 +1549,7 @@ Namespace Agents
 
                         results.Add(New With {
                             Key .operation_id = t.OperationId,
+                            Key .step_id = t.StepId,
                             Key .find = t.Find,
                             Key .applied = False,
                             Key .reason = "missing_text"
@@ -1553,6 +1563,7 @@ Namespace Agents
 
                         results.Add(New With {
                             Key .operation_id = t.OperationId,
+                            Key .step_id = t.StepId,
                             Key .find = t.Find,
                             Key .applied = False,
                             Key .reason = "multi_paragraph_find"
@@ -1609,6 +1620,7 @@ Namespace Agents
 
                         results.Add(New With {
                             Key .operation_id = t.OperationId,
+                            Key .step_id = t.StepId,
                             Key .find = t.Find,
                             Key .applied = True,
                             Key .comment_id = newId
@@ -1618,6 +1630,7 @@ Namespace Agents
 
                         results.Add(New With {
                             Key .operation_id = t.OperationId,
+                            Key .step_id = t.StepId,
                             Key .find = t.Find,
                             Key .applied = False,
                             Key .reason = "no_match",
@@ -1659,6 +1672,7 @@ Namespace Agents
 
         Private Structure CommentTask
             Public OperationId As String
+            Public StepId As System.String
             Public Find As String
             Public Text As String
             Public Author As String
@@ -1683,6 +1697,7 @@ Namespace Agents
                 For Each it As JToken In CType(token, JArray)
                     result.Add(New CommentTask With {
                         .OperationId = JStr(it, "operation_id"),
+                        .StepId = JStr(it, "step_id"),
                         .Find = JStr(it, "find"),
                         .Text = JStr(it, "text"),
                         .Author = JStr(it, "author"),
@@ -1692,6 +1707,7 @@ Namespace Agents
             Else
                 result.Add(New CommentTask With {
                     .OperationId = GetStr(args, "operation_id"),
+                    .StepId = GetStr(args, "step_id"),
                     .Find = GetStr(args, "find"),
                     .Text = GetStr(args, "text"),
                     .Author = GetStr(args, "author"),
@@ -3047,6 +3063,7 @@ Namespace Agents
                     """parameters"":{""type"":""object"",""properties"":{" &
                     """path"":{""type"":""string""}," &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id. Reuse exactly for retries of the same logical operation.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
@@ -3056,6 +3073,7 @@ Namespace Agents
                     """inherit_numbering"":{""type"":""boolean"",""description"":""For insert_paragraph_before/after only. Default false; when true, copy the anchor paragraph numbering properties to the first inserted paragraph.""}," &
                     """tasks"":{""type"":""array"",""description"":""Batch of edits applied in order; each may match text produced by earlier tasks."",""items"":{""type"":""object"",""properties"":{" &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id for this task.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
@@ -3088,6 +3106,7 @@ Namespace Agents
                     """parameters"":{""type"":""object"",""properties"":{" &
                     """path"":{""type"":""string""}," &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id. Reuse exactly for retries of the same logical operation.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
@@ -3098,6 +3117,7 @@ Namespace Agents
                     """inherit_numbering"":{""type"":""boolean"",""description"":""For insert_paragraph_before/after only. Default false; when true, copy the anchor paragraph numbering properties to the first inserted paragraph.""}," &
                     """tasks"":{""type"":""array"",""description"":""Batch of edits applied in order; each may match text produced by earlier tasks."",""items"":{""type"":""object"",""properties"":{" &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id for this task.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
@@ -3130,12 +3150,14 @@ Namespace Agents
                     """parameters"":{""type"":""object"",""properties"":{" &
                     """path"":{""type"":""string""}," &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id. Reuse exactly for retries of the same logical operation.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
                     """author"":{""type"":""string""}," &
                     """initials"":{""type"":""string""}," &
                     """tasks"":{""type"":""array"",""items"":{""type"":""object"",""properties"":{" &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id for this task.""}," &
+                    """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
                     """author"":{""type"":""string""}," &

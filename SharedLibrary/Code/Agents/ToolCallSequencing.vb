@@ -502,6 +502,8 @@ Namespace Agents
             Public Property UpdatedUtc As System.DateTime = System.DateTime.UtcNow
         End Class
 
+        Private Const UnappliedTaskCode As System.String = "unapplied_mutation_task"
+
         Public NotInheritable Class ToolingRunState
             Public Property FallbackReview As New FallbackReviewState()
             Public Property HasUnresolvedToolFailure As Boolean
@@ -2505,6 +2507,7 @@ Namespace Agents
                         System.String.Equals(item.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) AndAlso
                         System.String.Equals(item.RecoveryScopeKey, scopeKey, System.StringComparison.Ordinal)).
                     OrderByDescending(Function(item) item.Sequence).FirstOrDefault()
+                If failed IsNot Nothing AndAlso failed.ErrorCode = UnappliedTaskCode Then Return System.String.Empty
                 If failed Is Nothing OrElse failed.Terminal OrElse Not failed.RepairReferenceEnabled OrElse
                    Not System.String.Equals(failed.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) OrElse
                    Not System.String.Equals(failed.RecoveryScopeKey, scopeKey, System.StringComparison.Ordinal) OrElse
@@ -2898,6 +2901,7 @@ Namespace Agents
                 For i As Integer = UnresolvedToolFailures.Count - 1 To 0 Step -1
                     Dim candidate As ToolFailureRecord = UnresolvedToolFailures(i)
                     If candidate Is Nothing Then Continue For
+                    If candidate.ErrorCode = UnappliedTaskCode Then Continue For
                     ' Neutral calls may repair only their own host-correlated preflight failure.
                     ' They never count as substantive progress or recover another tool's failure.
                     If administrativeSuccess AndAlso
@@ -3100,8 +3104,70 @@ Namespace Agents
                 End If
             End Sub
 
+            Public Function RecordBatchMutationResult(toolName As System.String,
+                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                responseText As System.String) As System.String
+                Dim root = ReadBatchMutationResult(responseText)
+                If root Is Nothing OrElse arguments Is Nothing Then Return System.String.Empty
+                Dim tasks = DirectCast(root("tasks"), Newtonsoft.Json.Linq.JArray)
+                Dim inputs = arguments
+                If arguments.ContainsKey("tasks") Then
+                    inputs = New System.Collections.Generic.Dictionary(Of System.String, System.Object) From {{"tasks", arguments("tasks")}}
+                End If
+                Dim identities = ExplicitOperationRegistry.ExtractOperationIdentities(inputs)
+                If identities.Count = 0 Then Return System.String.Empty
+                Dim target = root.Value(Of System.String)("path")
+                Dim scopes As New System.Collections.Generic.Dictionary(Of System.String, System.Boolean)(System.StringComparer.Ordinal)
+                Dim labels As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+                Dim appliedCount As System.Int32
+                Dim failedCount As System.Int32
+                If Not System.Int32.TryParse(root("applied_count").ToString(), appliedCount) OrElse
+                   Not System.Int32.TryParse(root("failed_count").ToString(), failedCount) OrElse
+                   tasks.Count = 0 OrElse tasks.Count <> identities.Count Then Return "invalid_task_result"
+
+                For Each token In tasks
+                    Dim item = TryCast(token, Newtonsoft.Json.Linq.JObject)
+                    If item Is Nothing OrElse item("operation_id") Is Nothing OrElse
+                       item("operation_id").Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse
+                       item("applied") Is Nothing OrElse item("applied").Type <> Newtonsoft.Json.Linq.JTokenType.Boolean Then Return "invalid_task_result"
+                    Dim id = item.Value(Of System.String)("operation_id")
+                    Dim stepToken = item("step_id")
+                    If stepToken IsNot Nothing AndAlso stepToken.Type <> Newtonsoft.Json.Linq.JTokenType.String AndAlso
+                       stepToken.Type <> Newtonsoft.Json.Linq.JTokenType.Null Then Return "invalid_task_result"
+                    Dim identity = ExplicitOperationRegistry.ResolveInputIdentity(identities, id, item.Value(Of System.String)("step_id"))
+                    If identity Is Nothing Then Return "invalid_task_result"
+                    Dim stepId = If(System.String.IsNullOrEmpty(identity.StepId), "__default__", identity.StepId)
+                    Dim scope = "task_result:" & ComputeToolCallAuditSha256(Newtonsoft.Json.JsonConvert.SerializeObject(
+                        New System.String() {target, identity.OperationId, stepId}))
+                    If scopes.ContainsKey(scope) Then Return "invalid_task_result"
+                    scopes.Add(scope, item.Value(Of System.Boolean)("applied"))
+                    labels.Add(scope, "operation_id=" & identity.OperationId & ", step_id=" & stepId)
+                Next
+                Dim successes = scopes.Values.Where(Function(applied) applied).Count()
+                Dim status = root.Value(Of System.String)("status")
+                If successes <> appliedCount OrElse scopes.Count - successes <> failedCount OrElse
+                   status <> If(failedCount = 0, "complete", If(successes = 0, "none", "partial")) Then Return "invalid_task_result"
+
+                ' Validate the entire result before changing any failure records.
+                For Each task In scopes
+                    If task.Value Then
+                        ClearMatchingFailure(UnappliedTaskCode, toolName, BuildFailureStepKey(toolName, task.Key))
+                    Else
+                        NoteToolFailure(toolName, UnappliedTaskCode,
+                            "Task was not applied. Re-read the target and retry only the outstanding step: " & labels(task.Key),
+                            recoveryScopeKey:=task.Key)
+                    End If
+                Next
+                Return status
+            End Function
+
             Public Function ClearLatestFailureByCode(errorCode As String,
                                                      recoveryLabel As String) As Boolean
+                Return ClearMatchingFailure(errorCode, recoveryLabel, Nothing)
+            End Function
+
+            Private Function ClearMatchingFailure(errorCode As System.String, recoveryLabel As System.String,
+                                                  requiredStepKey As System.String) As System.Boolean
                 If UnresolvedToolFailures Is Nothing OrElse UnresolvedToolFailures.Count = 0 Then
                     Return False
                 End If
@@ -3112,6 +3178,12 @@ Namespace Agents
                     If candidate Is Nothing Then Continue For
                     If Not System.String.Equals(candidate.ErrorCode, normalizedErrorCode, System.StringComparison.OrdinalIgnoreCase) Then Continue For
 
+                    If requiredStepKey IsNot Nothing Then
+                        If Not System.String.Equals(candidate.StepKey, requiredStepKey, System.StringComparison.Ordinal) Then Continue For
+                        If RetryInvariantPendingFailureTools IsNot Nothing Then
+                            RetryInvariantPendingFailureTools.Remove(BuildRetryInvariantKey(candidate.ToolName, candidate.RecoveryScopeKey))
+                        End If
+                    End If
                     UnresolvedToolFailures.RemoveAt(i)
                     If UnresolvedToolFailures.Count > 0 Then
                         ProjectLatestUnresolvedFailure()
@@ -5235,6 +5307,9 @@ Namespace Agents
                 prompt &= " recoveryScope=" & recoveryScopeKey & "."
             End If
 
+            If failure.ErrorCode = UnappliedTaskCode Then
+                Return prompt & " " & FormatRepairDiagnosticValue(failure.ErrorMessage, 512) & ". Use the same tool, target and exact operation identity. Keep already applied steps out of the retry."
+            End If
             prompt &= runState.BuildRepairReferenceHint(failure.ToolName, failure.RecoveryScopeKey, failure.Sequence)
             If Not System.String.IsNullOrWhiteSpace(failure.DeliverableTargetCorrelationSignature) Then
                 prompt &= " Failed output identity: " & failure.DeliverableTargetCorrelationSignature & ". " &
@@ -5743,7 +5818,7 @@ Namespace Agents
             End If
 
             If code.Contains("schema") OrElse code.Contains("argument") OrElse code.Contains("validation") OrElse
-               code = "invalid_tool_arguments" OrElse code = "no_change_applied" Then
+               code = "invalid_tool_arguments" OrElse code = UnappliedTaskCode OrElse code = "invalid_task_result" OrElse code = "no_change_applied" Then
                 Return ToolFailureCategory.Validation
             End If
 
@@ -6922,6 +6997,32 @@ Namespace Agents
             Return (producesUserDeliverable AndAlso created) OrElse references.Count > 0
         End Function
 
+        ' Recognize the file mutation result contract. Other result schemas keep their own semantics.
+        Private Shared Function ReadBatchMutationResult(responseText As System.String) As Newtonsoft.Json.Linq.JObject
+            If System.String.IsNullOrEmpty(responseText) OrElse
+               responseText.IndexOf("""failed_count""", System.StringComparison.Ordinal) < 0 Then Return Nothing
+            Try
+                Dim root = TryCast(Newtonsoft.Json.Linq.JToken.Parse(responseText), Newtonsoft.Json.Linq.JObject)
+                If root Is Nothing OrElse Not TypeOf root("tasks") Is Newtonsoft.Json.Linq.JArray OrElse
+                   root("path") Is Nothing OrElse root("path").Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse
+                   root("status") Is Nothing OrElse root("status").Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse
+                   System.String.IsNullOrWhiteSpace(root.Value(Of System.String)("path")) OrElse
+                   root("applied_count") Is Nothing OrElse root("failed_count") Is Nothing Then Return Nothing
+                Dim status = root.Value(Of System.String)("status")
+                If status = "complete" OrElse status = "partial" OrElse status = "none" Then Return root
+            Catch ex As Newtonsoft.Json.JsonException
+                Return Nothing
+            Catch ex As System.InvalidCastException
+                Return Nothing
+            End Try
+            Return Nothing
+        End Function
+
+        Friend Shared Function GetBatchMutationStatus(responseText As System.String) As System.String
+            Dim root = ReadBatchMutationResult(responseText)
+            Return If(root Is Nothing, System.String.Empty, root.Value(Of System.String)("status"))
+        End Function
+
         ''' <summary>
         ''' Classifies a transport-successful tool result as an operation no-op when it
         ''' reports that zero changes were applied. Mutation tools (Word write/markup/comment)
@@ -7779,6 +7880,7 @@ Namespace Agents
             failure As ToolFailureRecord) As System.Boolean
 
             If runState Is Nothing OrElse failure Is Nothing Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "outcome_state_unavailable")
+            If failure.ErrorCode = UnappliedTaskCode Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "task_application_evidence_required")
             If failure.Terminal Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "terminal_failure")
             If failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed AndAlso
                failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.DifferentAlternativeSuccessOnly Then

@@ -186,6 +186,14 @@ Partial Public Class ThisAddIn
         Public Property OriginalCallJson As String
 
         Public Property ResultKind As String
+        <Newtonsoft.Json.JsonIgnore>
+        Public Property MutationTaskStatus As System.String
+        <Newtonsoft.Json.JsonIgnore>
+        Public ReadOnly Property SucceededInFull As System.Boolean
+            Get
+                Return Success AndAlso (System.String.IsNullOrEmpty(MutationTaskStatus) OrElse MutationTaskStatus = "complete")
+            End Get
+        End Property
         Public Property ErrorCode As String
         ' Diagnostic data only; source retry hints do not authorize execution/recovery.
         Public Property ServiceErrorDetails As SharedLibrary.Agents.ToolServiceErrorInfo
@@ -3262,6 +3270,10 @@ Partial Public Class ThisAddIn
 
                         toolResponse.OriginalCallJson = tc.RawJson
                         toolResponse.NormalizedCallSignature = normalizedToolCallSignature
+                        If toolResponse.Success AndAlso Not toolResponse.WasDuplicateReplay AndAlso context.SequencingState IsNot Nothing Then
+                            toolResponse.MutationTaskStatus = context.SequencingState.RecordBatchMutationResult(
+                                tc.ToolName, tc.Arguments, toolResponse.Response)
+                        End If
                         AddToolResponseToHistory(context, toolResponse)
 
                         If Not toolResponse.WasDuplicateReplay Then
@@ -3269,7 +3281,7 @@ Partial Public Class ThisAddIn
                                 context.SequencingState,
                                 tc.ToolName,
                                 tc.Arguments,
-                                toolResponse.Success)
+                                toolResponse.SucceededInFull)
 
                             If toolResponse.Success Then
                                 SharedLibrary.Agents.ToolCallSequencing.NoteToolResultForRepair(
@@ -3326,7 +3338,7 @@ Partial Public Class ThisAddIn
                                 ' Feed exact caller-supplied logical operation ids and their
                                 ' structured outcomes into the shared operation registry.
                                 ' Calls without operation_id are unaffected.
-                                If context.SequencingState IsNot Nothing AndAlso
+                                If toolResponse.MutationTaskStatus <> "invalid_task_result" AndAlso context.SequencingState IsNot Nothing AndAlso
                                    context.SequencingState.OperationRegistry IsNot Nothing Then
 
                                     context.SequencingState.OperationRegistry.ApplyToolResult(
@@ -3347,7 +3359,13 @@ Partial Public Class ThisAddIn
                                 Dim isZeroChangeOp As Boolean =
                                     SharedLibrary.Agents.ToolCallSequencing.IsZeroChangeOperationResult(toolResponse.Response)
 
-                                If isZeroChangeOp Then
+                                If toolResponse.MutationTaskStatus = "invalid_task_result" Then
+                                    context.SequencingState.NoteToolFailure(tc.ToolName, toolResponse.MutationTaskStatus,
+                                        "Task result counts or operation identities did not match the request.", recoveryScopeKey:=recoveryScopeKey)
+                                ElseIf toolResponse.MutationTaskStatus = "partial" OrElse toolResponse.MutationTaskStatus = "none" Then
+                                    context.LogWarn("Some requested operations were not applied. Retry only the unresolved steps.",
+                                                    details:=$"host={context.HostKind}; tool={tc.ToolName}; status={toolResponse.MutationTaskStatus}")
+                                ElseIf isZeroChangeOp Then
                                     If context.SequencingState IsNot Nothing Then
                                         context.SequencingState.NoteToolFailure(
                                             tc.ToolName,
@@ -5437,8 +5455,16 @@ Partial Public Class ThisAddIn
                     outcome = "aborted"
                     errorCode = "execution_outcome_unavailable"
                 ElseIf correlatedResponse.Success Then
-                    outcome = "succeeded"
                     errorCode = System.String.Empty
+                    Select Case correlatedResponse.MutationTaskStatus
+                        Case "partial", "none"
+                            outcome = correlatedResponse.MutationTaskStatus
+                        Case "invalid_task_result"
+                            outcome = "failed"
+                            errorCode = correlatedResponse.MutationTaskStatus
+                        Case Else
+                            outcome = "succeeded"
+                    End Select
                 Else
                     outcome = "failed"
                     errorCode = If(correlatedResponse.ErrorCode, System.String.Empty)
@@ -5503,7 +5529,7 @@ Partial Public Class ThisAddIn
         If context Is Nothing OrElse response Is Nothing Then Return
         response.ProducedIteration = context.CurrentIteration
         context.AllToolResponses.Add(response)
-        If response.Success Then
+        If response.SucceededInFull Then
             context.ContextProgress.RecordSuccess(response.ToolName, response.Response, response.NormalizedCallSignature)
         End If
     End Sub

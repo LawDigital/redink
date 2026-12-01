@@ -1908,6 +1908,17 @@ Namespace SharedLibrary
             RunOnStaThread(Sub() ShowHTMLCustomMessageBoxInternal(bodyText, header, extraButtonText, extraButtonAction, CloseAfterExtra, additionalButtons, onClose, False), "Red Ink HTML preview", alwaysUseWorker:=Not SharedMethods.IsOnHostNeutralSta)
         End Sub
 
+        Public Shared Sub ShowIndependentHtmlResult(bodyText As System.String, header As System.String)
+            ShowIndependentHtmlResult(bodyText, header, Nothing)
+        End Sub
+
+        Public Shared Sub ShowIndependentHtmlResult(bodyText As System.String, header As System.String,
+                                                    resolveOwner As System.Func(Of System.Windows.Forms.IWin32Window))
+            RequireInteractiveExecution("html_dialog")
+            ObserveCustomFormDispatch(SharedMethods.PostToHostUiAsync(
+                Sub() ShowHTMLCustomMessageBoxInternal(bodyText, header, Nothing, Nothing, False, Nothing, Nothing, independentResult:=True, resolveOwner:=resolveOwner)))
+        End Sub
+
         Private Shared Sub ShowHTMLCustomMessageBoxInternal(
             ByVal bodyText As String,
             header As String,
@@ -1916,7 +1927,9 @@ Namespace SharedLibrary
             CloseAfterExtra As Boolean,
             additionalButtons As System.Tuple(Of System.String, System.Action, System.Boolean)(),
             onClose As System.Action,
-            Optional showModelessOnHost As System.Boolean = False
+            Optional showModelessOnHost As System.Boolean = False,
+            Optional independentResult As System.Boolean = False,
+            Optional resolveOwner As System.Func(Of System.Windows.Forms.IWin32Window) = Nothing
         )
             ' Create and configure form
             Dim retainedByHost As System.Boolean = False
@@ -2061,25 +2074,34 @@ Namespace SharedLibrary
                                                        End Sub
             End If
 
-            AddHandler HTMLMessageForm.Shown,
-                Sub(sender, e)
-                    SharedMethods.ForceDialogToForeground(HTMLMessageForm)
-                End Sub
+            If Not independentResult Then
+                AddHandler HTMLMessageForm.Shown, Sub(sender, e) SharedMethods.ForceDialogToForeground(HTMLMessageForm)
+            End If
 
             HTMLMessageForm.Opacity = 1
-                If showModelessOnHost Then
-                    SharedMethods.ShowHostUiForm(HTMLMessageForm)
-                    retainedByHost = True
+            If independentResult Then
+                SharedMethods.RegisterHostUiForm(HTMLMessageForm)
+                Dim owner As System.Windows.Forms.IWin32Window = Nothing
+                If resolveOwner IsNot Nothing Then owner = SharedMethods.IfOwnerOnCurrentThread(resolveOwner())
+                If owner IsNot Nothing AndAlso SharedMethods.CanReceiveHostForeground(owner.Handle) Then
+                    ' Modeless ownership keeps the result above this mail while allowing it to scroll.
+                    Dim area = System.Windows.Forms.Screen.FromHandle(owner.Handle).WorkingArea
+                    HTMLMessageForm.StartPosition = System.Windows.Forms.FormStartPosition.Manual
+                    HTMLMessageForm.Location = New System.Drawing.Point(
+                        area.Left + System.Math.Max(0, (area.Width - HTMLMessageForm.Width) \ 2),
+                        area.Top + System.Math.Max(0, (area.Height - HTMLMessageForm.Height) \ 2))
+                    HTMLMessageForm.Show(owner)
                 Else
-            Dim __owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
-            If __owner IsNot Nothing Then
-                HTMLMessageForm.ShowDialog(__owner)
-            Else
-                HTMLMessageForm.ShowDialog()
-            End If
+                    If resolveOwner IsNot Nothing Then RiCrashLogger.LogMarker("HTML_RESULT_OWNER_UNAVAILABLE", "Opening result independently.")
+                    HTMLMessageForm.Show()
                 End If
-
-
+                retainedByHost = True
+            ElseIf showModelessOnHost Then
+                SharedMethods.ShowHostUiForm(HTMLMessageForm)
+                retainedByHost = True
+            Else
+                HTMLMessageForm.ShowDialog(SharedMethods.ResolveSameThreadDialogOwner())
+            End If
             Finally
                 If Not retainedByHost AndAlso Not HTMLMessageForm.IsDisposed Then HTMLMessageForm.Dispose()
             End Try

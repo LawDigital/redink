@@ -62,15 +62,23 @@ Partial Public Class ThisAddIn
         Public Property ContentHash As System.String = System.String.Empty
 
         Public Function ToPromptJson() As System.String
-            Return New Newtonsoft.Json.Linq.JObject(
+            Return FormatRedactedDiagnosticJson(New Newtonsoft.Json.Linq.JObject(
                 New Newtonsoft.Json.Linq.JProperty("exclude_problem_keys", New Newtonsoft.Json.Linq.JArray(ExcludedKeys)),
                 New Newtonsoft.Json.Linq.JProperty("exclude_issue_types", New Newtonsoft.Json.Linq.JArray(ExcludedTypes)),
                 New Newtonsoft.Json.Linq.JProperty("exclude_categories", New Newtonsoft.Json.Linq.JArray(ExcludedCategories)),
                 New Newtonsoft.Json.Linq.JProperty("exclude_literal_topics", New Newtonsoft.Json.Linq.JArray(ExcludedTopics)),
                 New Newtonsoft.Json.Linq.JProperty("watch_topics", New Newtonsoft.Json.Linq.JArray(WatchTopics))
-            ).ToString(Newtonsoft.Json.Formatting.None)
+            ))
         End Function
     End Class
+
+    ' The caller builds a fresh prompt object. Filter its values before JSON escaping.
+    Private Shared Function FormatRedactedDiagnosticJson(payload As Newtonsoft.Json.Linq.JObject) As System.String
+        For Each item In payload.Descendants().OfType(Of Newtonsoft.Json.Linq.JValue)()
+            If item.Type = Newtonsoft.Json.Linq.JTokenType.String Then item.Value = RedactLogText(CStr(item.Value))
+        Next
+        Return payload.ToString(Newtonsoft.Json.Formatting.None)
+    End Function
 
     Private Function GetAutoPilotLogDiagnosticTopicPolicyPath() As System.String
         Dim configured As System.String = If(_apConfig?.SenderToolPolicyPath, System.String.Empty).Trim()
@@ -653,7 +661,7 @@ Partial Public Class ThisAddIn
         ' Freeze one small facts block for all parts of this analysis. No resource-tree reads or extra model calls.
         Dim hostContext As Newtonsoft.Json.Linq.JObject = BuildAutoPilotLogDiagnosticHostContext(
             If(inputCharLimit > 0, System.Math.Max(1200, inputCharLimit \ 4), AP_LogDiagnosticsHostFactsMaxChars))
-        Dim hostContextJson As System.String = hostContext.ToString(Newtonsoft.Json.Formatting.None)
+        Dim hostContextJson As System.String = FormatRedactedDiagnosticJson(hostContext)
         Dim chunks As System.Collections.Generic.List(Of System.String) = SplitAutoPilotLogDiagnosticText(logText, inputCharLimit)
         If chunks.Count > 1 Then
             System.Diagnostics.Debug.WriteLine("AutoPilot log diagnostics run " & bundle.RunId & ": configured input limit requires " & chunks.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & " parts; all parts will be analysed without overlap.")
@@ -743,7 +751,7 @@ Partial Public Class ThisAddIn
                                                 "SUBAGENT RETURNS",
                                                 "TOOLING LOG")
                 sb.AppendLine("===== " & label & " =====")
-                sb.AppendLine(System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8))
+                sb.AppendLine(RedactLogText(System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8)))
                 sb.AppendLine()
             Next
         End SyncLock
@@ -963,7 +971,7 @@ Partial Public Class ThisAddIn
         confidence = System.Math.Max(0, System.Math.Min(100, confidence))
         If confidence < 70 Then Return Nothing
 
-        Dim problemKey As System.String = NormalizeAutoPilotLogDiagnosticProblemKey(source.Value(Of System.String)("problem_key"), source.Value(Of System.String)("title"))
+        Dim problemKey As System.String = NormalizeAutoPilotLogDiagnosticProblemKey(RedactLogText(source.Value(Of System.String)("problem_key")), RedactLogText(source.Value(Of System.String)("title")))
         Dim evidenceLevel As System.String = If(source.Value(Of System.String)("evidence_level"), "suggestive").Trim().ToLowerInvariant()
         Select Case evidenceLevel
             Case "confirmed", "strong", "suggestive"
@@ -1069,7 +1077,7 @@ Partial Public Class ThisAddIn
 
     Private Shared Function SanitizeAutoPilotLogDiagnosticText(value As System.String,
                                                                maxChars As System.Int32) As System.String
-        Dim text As System.String = If(value, System.String.Empty)
+        Dim text As System.String = RedactLogText(If(value, System.String.Empty))
         If text.Length = 0 Then Return System.String.Empty
 
         text = System.Text.RegularExpressions.Regex.Replace(
@@ -1935,7 +1943,7 @@ Partial Public Class ThisAddIn
             attachmentPath = System.IO.Path.Combine(
                 System.IO.Path.GetTempPath(),
                 "RedInk_AutoPilot_Engineering_Diagnostics_" & System.DateTime.Now.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture) & "_" & System.Guid.NewGuid().ToString("N") & ".txt")
-            System.IO.File.WriteAllText(attachmentPath, reportText, New System.Text.UTF8Encoding(False))
+            System.IO.File.WriteAllText(attachmentPath, RedactLogText(reportText), New System.Text.UTF8Encoding(False))
             attachment = mail.Attachments.Add(attachmentPath, Microsoft.Office.Interop.Outlook.OlAttachmentType.olByValue)
 
             accounts = Application.Session.Accounts

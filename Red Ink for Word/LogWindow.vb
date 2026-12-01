@@ -357,6 +357,7 @@ Public Class LogWindow
     ''' Uses SuspendLayout/ResumeLayout to reduce flicker during rapid output.
     ''' </remarks>
     Private Sub AppendLogInternal(message As String, level As String)
+        message = ThisAddIn.RedactLogText(message)
         If String.IsNullOrEmpty(message) Then Return
         If rtbLog.IsDisposed Then Return
 

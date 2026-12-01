@@ -456,11 +456,11 @@ Partial Public Class ThisAddIn
 
         If normalizedOutput.StartsWith("Tool execution failed:", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
-            sb.AppendLine(normalizedOutput)
+            sb.AppendLine(RedactLogText(normalizedOutput))
             sb.AppendLine()
         ElseIf normalizedOutput.StartsWith("Aborting because the same failing tool call was repeated", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
-            sb.AppendLine(normalizedOutput)
+            sb.AppendLine(RedactLogText(normalizedOutput))
             sb.AppendLine()
         ElseIf normalizedOutput.Equals("Operation was canceled by the user.", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
@@ -489,7 +489,7 @@ Partial Public Class ThisAddIn
                     line &= $" ({elapsedSeconds}s)"
                 End If
 
-                sb.AppendLine(line)
+                sb.AppendLine(RedactLogText(line))
 
                 If Not String.IsNullOrWhiteSpace(entry.ResultExcerpt) Then
                     sb.AppendLine("  - Result: " & entry.ResultExcerpt.Trim())
@@ -510,7 +510,7 @@ Partial Public Class ThisAddIn
                     line &= " — " & entry.ParamSummary.Trim()
                 End If
 
-                sb.AppendLine(line)
+                sb.AppendLine(RedactLogText(line))
             Next
             sb.AppendLine()
         End If
@@ -4279,16 +4279,13 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Function CreateExcelInventoryReport(reportPath As String, sourceRel As String, items As List(Of Dictionary(Of String, Object))) As String
-        Dim app As Excel.Application = Nothing
+        Dim session As UnattendedExcel = Nothing
         Dim wb As Excel.Workbook = Nothing
         Dim ws As Excel.Worksheet = Nothing
 
         Try
-            app = New Excel.Application()
-            app.Visible = False
-            app.DisplayAlerts = False
-
-            wb = app.Workbooks.Add()
+            session = New UnattendedExcel()
+            wb = session.App.Workbooks.Add()
             ws = CType(wb.Worksheets(1), Excel.Worksheet)
             ws.Name = "Inventory"
 
@@ -4316,33 +4313,15 @@ Partial Public Class ThisAddIn
             ws.Range("A1:F1").Font.Bold = True
             ws.Columns("A:F").AutoFit()
 
-            wb.SaveAs(reportPath)
-            wb.Close(SaveChanges:=False)
-            app.Quit()
-
+            session.SaveWorkbook(wb, reportPath, Excel.XlFileFormat.xlOpenXMLWorkbook)
             Return Nothing
-        Catch ex As Exception
-            Try
-                If wb IsNot Nothing Then wb.Close(SaveChanges:=False)
-            Catch
-            End Try
-
-            Try
-                If app IsNot Nothing Then app.Quit()
-            Catch
-            End Try
-
+        Catch ex As System.Exception
             Return ex.Message
         Finally
             If ws IsNot Nothing Then
                 Try : Marshal.FinalReleaseComObject(ws) : Catch : End Try
             End If
-            If wb IsNot Nothing Then
-                Try : Marshal.FinalReleaseComObject(wb) : Catch : End Try
-            End If
-            If app IsNot Nothing Then
-                Try : Marshal.FinalReleaseComObject(app) : Catch : End Try
-            End If
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
     End Function
 

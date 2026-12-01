@@ -103,6 +103,7 @@ Partial Public Class ThisAddIn
         Public Property AttachmentNames As String
         Public Property BodyExcerpt As String
         Public Property SourceFolderPath As String
+        Public Property SourceStoreID As String
         Public Property SuggestedFolder As String   ' LLM suggestion (Nothing = unsure)
         Public Property Confidence As String        ' "high", "medium", "low", ""
         Public Property SelectedFolder As String    ' User's final choice (Nothing = skip)
@@ -134,7 +135,11 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Main entry point for the MailMover feature.
     ''' </summary>
-    Public Async Sub MailMover()
+    Public Sub MailMover()
+        MailMover(Nothing)
+    End Sub
+
+    Private Async Sub MailMover(readMail As Microsoft.Office.Interop.Outlook.MailItem)
 
         Try
             ' 1. Load and select rules
@@ -143,7 +148,20 @@ Partial Public Class ThisAddIn
 
             ' 2. Determine mail source and the store that owns the current folder
             Dim activeStore As Outlook.Store = Nothing
-            Dim mails As List(Of MailMoverEntry) = CollectMailsForProcessing(activeStore)
+            Dim mails As System.Collections.Generic.List(Of MailMoverEntry)
+            If readMail Is Nothing Then
+                mails = CollectMailsForProcessing(activeStore)
+            Else
+                Dim parentFolder = TryCast(readMail.Parent, Microsoft.Office.Interop.Outlook.MAPIFolder)
+                If parentFolder Is Nothing OrElse String.IsNullOrEmpty(readMail.EntryID) Then
+                    ShowCustomMessageBox("Save this message to an Outlook folder before using Mail Mover.", $"{AN} - Mail Mover")
+                    Return
+                End If
+                activeStore = parentFolder.Store
+                Dim singleMail = BuildMailEntry(readMail, isSent:=False)
+                singleMail.SourceStoreID = parentFolder.StoreID
+                mails = New System.Collections.Generic.List(Of MailMoverEntry) From {singleMail}
+            End If
             If mails Is Nothing OrElse mails.Count = 0 Then Return
 
             ' 3. Ask body mode: latest reply only or full body (capped)
@@ -214,7 +232,7 @@ Partial Public Class ThisAddIn
             For Each entry In _mailMoverUndoList
                 Try
                     Dim entryId As String = entry.EntryID
-                    Dim mi As MailItem = TryCast(ComRetry(Of Object)(Function() ns.GetItemFromID(entryId)), MailItem)
+                    Dim mi As MailItem = ResolveMailMoverItem(ns, entryId, entry.StoreID)
                     If mi Is Nothing Then
                         failedCount += 1
                         Continue For
@@ -1417,6 +1435,13 @@ Partial Public Class ThisAddIn
 
 #Region "MailMover Move Execution"
 
+    Private Function ResolveMailMoverItem(mailNamespace As Microsoft.Office.Interop.Outlook.NameSpace, entryId As String, storeId As String) As Microsoft.Office.Interop.Outlook.MailItem
+        If String.IsNullOrEmpty(storeId) Then
+            Return TryCast(ComRetry(Of Object)(Function() mailNamespace.GetItemFromID(entryId)), Microsoft.Office.Interop.Outlook.MailItem)
+        End If
+        Return TryCast(ComRetry(Of Object)(Function() mailNamespace.GetItemFromID(entryId, storeId)), Microsoft.Office.Interop.Outlook.MailItem)
+    End Function
+
     ''' <summary>
     ''' Moves all mails that have a SelectedFolder and records undo metadata.
     ''' </summary>
@@ -1453,7 +1478,7 @@ Partial Public Class ThisAddIn
                 Dim entry As MailMoverEntry = toMove(i)
                 Try
                     Dim entryId As String = entry.EntryID
-                    Dim mi As MailItem = TryCast(ComRetry(Of Object)(Function() ns.GetItemFromID(entryId)), MailItem)
+                    Dim mi As MailItem = ResolveMailMoverItem(ns, entryId, entry.SourceStoreID)
                     If mi Is Nothing Then
                         failedCount += 1
                         failedNames.Add(entry.Subject)

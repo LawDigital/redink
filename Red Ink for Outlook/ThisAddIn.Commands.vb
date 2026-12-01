@@ -862,12 +862,24 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="RI_Command">Internal command string selecting operation.</param>
     Public Sub MainMenu(RI_Command As String)
+        MainMenu(RI_Command, Nothing)
+    End Sub
+
+    Friend Sub MainMenu(RI_Command As String, readInspector As Microsoft.Office.Interop.Outlook.Inspector)
         If Not StartupCommandsAvailable Then Return
 
         ' Acquire single-entry guard; if already in MainMenu, bail out
         If System.Threading.Interlocked.CompareExchange(inMainMenu, 1, 0) <> 0 Then Return
 
         Try
+            Dim readMail As Microsoft.Office.Interop.Outlook.MailItem = Nothing
+            If readInspector IsNot Nothing Then
+                readMail = TryCast(ComRetry(Function() readInspector.CurrentItem), Microsoft.Office.Interop.Outlook.MailItem)
+                If readMail Is Nothing Then
+                    SLib.ShowCustomMessageBox("Open a mail message to use this command.")
+                    Return
+                End If
+            End If
             If IsInResumeCooldown() Then
                 SLib.ShowCustomMessageBox("Outlook is resuming from sleep. Please try again in a few seconds.")
                 Return
@@ -893,6 +905,10 @@ Partial Public Class ThisAddIn
 
             If GPTSetupError OrElse INIValuesMissing() Or Not INIloaded Then Return
 
+            If readMail IsNot Nothing Then
+                RunReadMailCommand(RI_Command, readMail, readInspector)
+                Return
+            End If
             If RI_Command = "CheckPhishing" Then CheckPhishing() : Return
             If RI_Command = "MarkdownEditor" Then
                 Global.SharedLibrary.SharedLibrary.MarkdownEditorForm.ShowEditor("Outlook")
@@ -951,7 +967,7 @@ Partial Public Class ThisAddIn
                 Case "PrimLang"
                     TranslateLanguage = INI_Language1
                     Dim dictionarySelectionCancelled As System.Boolean = False
-                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
+                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=False)
                     If dictionarySelectionCancelled Then Return
                     Command_InsertAfter(translatePrompt, False, INI_KeepFormat1, INI_ReplaceText1)
                 Case "Correct"
@@ -1200,43 +1216,14 @@ Partial Public Class ThisAddIn
                     End If
                 Else
                     ' Only one email is selected.
-                    If Sumup Then
-                        Dim selectedItem As Object = selection(1)
-                        If TypeOf selectedItem Is Outlook.MailItem Then
-                            Dim mail As Outlook.MailItem = CType(selectedItem, Outlook.MailItem)
-                            Dim selectedText As String = GetMailBody(mail)
-                            ShowSumup(selectedText)
-                            Return
-                        Else
+                    If Sumup OrElse Translate Then
+                        Dim mail = TryCast(selection(1), Outlook.MailItem)
+                        If mail Is Nothing Then
                             ShowCustomMessageBox("The selected item is not an email.")
-                            Return
-                        End If
-                    ElseIf Translate Then
-                        Dim selectedItem As Object = selection(1)
-                        If TypeOf selectedItem Is Outlook.MailItem Then
-
-                            If Command = "Translate" Then
-                                TranslateLanguage = ""
-                                TranslateLanguage = Global.SharedLibrary.SharedLibrary.SharedMethods.PromptForTargetLanguage(
-                                    "Enter your target language:",
-                                    $"{AN} Translate",
-                                    INI_Language2,
-                                    _context)
-                                If String.IsNullOrEmpty(TranslateLanguage) Then Return
-                            Else
-                                TranslateLanguage = INI_Language1
-                            End If
-
-                            ' In OpenInspectorAndReapplySelection, replace the Translate single-item part:
-                            Dim mail As Outlook.MailItem = CType(selectedItem, Outlook.MailItem)
-                            Dim selectedText As String = GetMailBody(mail)
-                            ShowTranslate(selectedText)
-                            Return
-
                         Else
-                            ShowCustomMessageBox("The selected item is not an email.")
-                            Return
+                            RunReadMailCommand(Command, mail, oExplorer)
                         End If
+                        Return
                     Else
                         ShowCustomMessageBox("You can only use this function when you are editing one (single) e-mail.")
                         Return
@@ -1318,6 +1305,27 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+
+    Private Sub RunReadMailCommand(command As String, mail As Microsoft.Office.Interop.Outlook.MailItem, sourceWindow As System.Object)
+        Select Case command
+            Case "Sumup"
+                ShowSumup(GetMailBody(mail))
+            Case "Translate", "PrimLang"
+                If command = "Translate" Then
+                    TranslateLanguage = SLib.PromptForTargetLanguage("Enter your target language:", $"{AN} Translate", INI_Language2, _context)
+                    If String.IsNullOrEmpty(TranslateLanguage) Then Return
+                Else
+                    TranslateLanguage = INI_Language1
+                End If
+                ShowTranslate(GetMailBody(mail), sourceWindow, choosePreferences:=(command = "Translate"))
+            Case "CheckPhishing"
+                CheckPhishing(mail)
+            Case "QuickTranslate"
+                ShowQuickTranslate(sourceWindow)
+            Case "MailMover"
+                MailMover(mail)
+        End Select
+    End Sub
 
     Private Function GetMailBody(mi As Outlook.MailItem) As String
         If mi Is Nothing Then Return ""
@@ -1492,18 +1500,18 @@ Partial Public Class ThisAddIn
         ' fragments; complete Word-exported HTML retains its own native styles.
         Dim htmlFragment As String = BuildSumupHtmlFragment(htmlText)
 
-        ShowHTMLCustomMessageBox(htmlFragment, $"{AN} Sum-up")
+        SLib.ShowIndependentHtmlResult(htmlFragment, $"{AN} Sum-up")
 
     End Sub
 
     ''' <summary>
     ''' Performs translation of selected text using SP_Translate, optional post-correction, converts Markdown to HTML, displays translation.
     ''' </summary>
-    Private Async Sub ShowTranslate(selectedtext As String)
+    Private Async Sub ShowTranslate(selectedtext As String, sourceWindow As System.Object, choosePreferences As Boolean)
 
         Dim LLMResult As String = ""
         Dim dictionarySelectionCancelled As System.Boolean = False
-        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
+        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=choosePreferences)
         If dictionarySelectionCancelled Then Return
 
         LLMResult = Await LLM(translatePrompt, "<TEXTTOPROCESS>" & selectedtext & "</TEXTTOPROCESS>", "", "", 0, EnsureUI:=False)
@@ -1519,7 +1527,7 @@ Partial Public Class ThisAddIn
 
         Dim htmlText As String = Markdown.ToHtml(Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeMarkdownForHtmlDisplay(LLMResult), markdownPipeline)
 
-        ShowHTMLCustomMessageBox(htmlText, $"{AN} Translation")
+        SLib.ShowIndependentHtmlResult(htmlText, $"{AN} Translation", Function() GetOutlookWindowOwner(sourceWindow))
 
     End Sub
 
@@ -1550,7 +1558,7 @@ Partial Public Class ThisAddIn
         ' fragments; complete Word-exported HTML retains its own native styles.
         Dim htmlFragment As String = BuildSumupHtmlFragment(htmlText)
 
-        ShowHTMLCustomMessageBox(htmlFragment, $"{AN} Sum-up (of unanswered/unread mails)")
+        SLib.ShowIndependentHtmlResult(htmlFragment, $"{AN} Sum-up (of unanswered/unread mails)")
 
     End Sub
 

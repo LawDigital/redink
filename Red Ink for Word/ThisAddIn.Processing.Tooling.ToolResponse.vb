@@ -74,6 +74,14 @@ Partial Public Class ThisAddIn
         Public Property OriginalCallJson As String
 
         Public Property ResultKind As String
+        <Newtonsoft.Json.JsonIgnore>
+        Public Property MutationTaskStatus As System.String
+        <Newtonsoft.Json.JsonIgnore>
+        Public ReadOnly Property SucceededInFull As System.Boolean
+            Get
+                Return Success AndAlso (System.String.IsNullOrEmpty(MutationTaskStatus) OrElse MutationTaskStatus = "complete")
+            End Get
+        End Property
         Public Property ErrorCode As String
         ' Diagnostic data only; source retry hints do not authorize execution/recovery.
         Public Property ServiceErrorDetails As SharedLibrary.Agents.ToolServiceErrorInfo

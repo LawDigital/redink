@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 30.11.2026
+' 01.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -83,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.301126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.011226" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20

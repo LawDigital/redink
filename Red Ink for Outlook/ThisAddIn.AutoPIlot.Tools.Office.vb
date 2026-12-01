@@ -6310,20 +6310,10 @@ Partial Public Class ThisAddIn
             Dim success = Await SwitchToUi(Function()
                                                Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
                                                Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
-                                               Dim weOwnApp As Boolean = False
+                                               Dim session As UnattendedExcel = Nothing
                                                Try
-                                                   ' Try to reuse an existing Excel instance
-                                                   Try
-                                                       excelApp = CType(System.Runtime.InteropServices.Marshal.GetActiveObject("Excel.Application"),
-                                                                        Microsoft.Office.Interop.Excel.Application)
-                                                   Catch ex As System.Runtime.InteropServices.COMException
-                                                       excelApp = New Microsoft.Office.Interop.Excel.Application()
-                                                       weOwnApp = True
-                                                   End Try
-
-                                                   excelApp.Visible = False
-                                                   excelApp.DisplayAlerts = False
-                                                   excelApp.ScreenUpdating = False
+                                                   session = New UnattendedExcel()
+                                                   excelApp = session.App
 
                                                    If design IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(design.TemplatePath) Then
                                                        wb = excelApp.Workbooks.Add(design.TemplatePath)
@@ -6525,14 +6515,14 @@ Partial Public Class ThisAddIn
 
                                                    ' ── Save ──
                                                    Dim fmt = If(hasVba, xlOpenXMLWorkbookMacroEnabled, xlOpenXMLWorkbook)
-                                                   wb.SaveAs(outputPath, fmt)
+                                                   session.SaveWorkbook(wb, outputPath, CType(fmt, Microsoft.Office.Interop.Excel.XlFileFormat))
                                                    Return True
 
                                                Catch ex As System.Exception
                                                    Debug.WriteLine($"CreateExcel error: {ex.Message}")
                                                    Return False
                                                Finally
-                                                   SafeCloseExcel(wb, excelApp, weOwnApp)
+                                                   If session IsNot Nothing Then session.CloseWorkbook(wb)
                                                End Try
                                            End Function)
 
