@@ -334,6 +334,7 @@ Namespace SharedLibrary
                 context.INI_InkyMemoryCap = If(configDict.ContainsKey("InkyMemoryCap"), CInt(configDict("InkyMemoryCap")), DEFAULT_INKY_MEMORY_CAP)
                 context.INI_SimpleMenuHide = If(configDict.ContainsKey("SimpleMenuHide"), configDict("SimpleMenuHide"), DEFAULT_SIMPLEMENUHIDE)
                 context.INI_MenuBlock = If(configDict.ContainsKey("MenuBlock"), configDict("MenuBlock"), "")
+                context.INI_LogRedactionTerms = If(configDict.ContainsKey("LogRedactionTerms"), configDict("LogRedactionTerms"), "")
                 context.INI_WebServerBlock = If(configDict.ContainsKey("WebServerBlock"), CInt(configDict("WebServerBlock")), DEFAULT_WEB_SERVER_BLOCK)
 
                 ' Restore shared user settings from the registry backup if My.Settings was lost.

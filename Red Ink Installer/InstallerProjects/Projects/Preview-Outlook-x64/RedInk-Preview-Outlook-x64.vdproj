@@ -447,7 +447,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_75C9B49564E031E180ABB02E9BFE188D"
+        "MsmKey" = "8:_AC6A205FE945A7920D1F59E5E19E89E7"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -483,13 +483,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_6769B2A4D8F8D0BED9534EE16EE894B7"
+        "MsmKey" = "8:_BC8A8A1417D19CF962A59AFA20AB77FB"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_CCB6585793F04DD62E6211407889F1CD"
+        "MsmKey" = "8:_7B44BBCD3D466128CCC0C3C10025424C"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -531,7 +531,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_670869C77E8E51A7A66AF57C2CC0661E"
+        "MsmKey" = "8:_52253E6D120D6E22359A5B1CCF32C4F3"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -549,13 +549,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_766BCFD2FEF6F39B0FE8A7324C6A4EED"
+        "MsmKey" = "8:_B8C4F7318C0361A873DC7BD37B20C83E"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_15474D055D5C10DE620D50682A0655BC"
+        "MsmKey" = "8:_766BCFD2FEF6F39B0FE8A7324C6A4EED"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -573,25 +573,31 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_F4EB73A5185A43259DDC06E4D039A651"
+        "MsmKey" = "8:_26F998781FB5D6BE1BD1F0DAFF23ECCC"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_C95642FFD0578F0EF19C64E9133340C6"
+        "MsmKey" = "8:_DC273111A112D4A90FC78E1A8B750E05"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_5AF3DC5AECE0689894D6EAE6F4346A98"
+        "MsmKey" = "8:_665F8F6454A44D49D181A5B481B6C287"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_C535F668AC250F9B1060916B62EA4461"
+        "MsmKey" = "8:_A0663E6A7CF418D570F8BA8A7E1192CF"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_CE742A097BDA47F954FC48D8CD641828"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -621,13 +627,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_B818651983D60833B0D35509F8728434"
+        "MsmKey" = "8:_A73130E99170C5E19E652EB3403EADE3"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_366EC85FE61392867E7BFE6740C532EC"
+        "MsmKey" = "8:_B818651983D60833B0D35509F8728434"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -645,7 +651,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_555923252168236951A88C9F50C7A0E8"
+        "MsmKey" = "8:_9FDD20A318D584D12DC376D3A09B4508"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -669,7 +675,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_42FF2D6649A6CB23A70F68B594C2F1F9"
+        "MsmKey" = "8:_7315D1986ACFDE0AE8916F370B226A3B"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -3903,10 +3909,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_75C9B49564E031E180ABB02E9BFE188D"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_AC6A205FE945A7920D1F59E5E19E89E7"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-CQ8RZGBm.js"
-            "TargetName" = "8:codeMirrorModule-CQ8RZGBm.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-D5SeAdMv.js"
+            "TargetName" = "8:codeMirrorModule-D5SeAdMv.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_5B7D09D579F4EE2E9AD74D387690D073"
             "Condition" = "8:"
@@ -4023,10 +4029,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_6769B2A4D8F8D0BED9534EE16EE894B7"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_BC8A8A1417D19CF962A59AFA20AB77FB"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-AwgwcYie.css"
-            "TargetName" = "8:index-AwgwcYie.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-BnQkOdFO.css"
+            "TargetName" = "8:index-BnQkOdFO.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_5B7D09D579F4EE2E9AD74D387690D073"
             "Condition" = "8:"
@@ -4043,10 +4049,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_CCB6585793F04DD62E6211407889F1CD"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7B44BBCD3D466128CCC0C3C10025424C"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-hRvO4yU2.js"
-            "TargetName" = "8:index-hRvO4yU2.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-C_gcIYdA.js"
+            "TargetName" = "8:index-C_gcIYdA.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_5B7D09D579F4EE2E9AD74D387690D073"
             "Condition" = "8:"
@@ -4183,10 +4189,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_670869C77E8E51A7A66AF57C2CC0661E"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_52253E6D120D6E22359A5B1CCF32C4F3"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-DK72OMRi.js"
-            "TargetName" = "8:codeMirrorModule-DK72OMRi.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-ClnuDfLq.js"
+            "TargetName" = "8:codeMirrorModule-ClnuDfLq.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_A9CB24F646BDD851A47F965BC69C0FDB"
             "Condition" = "8:"
@@ -4243,10 +4249,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_766BCFD2FEF6F39B0FE8A7324C6A4EED"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B8C4F7318C0361A873DC7BD37B20C83E"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BZpYJZ-P.css"
-            "TargetName" = "8:index-BZpYJZ-P.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BwOPSdeb.js"
+            "TargetName" = "8:index-BwOPSdeb.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_A9CB24F646BDD851A47F965BC69C0FDB"
             "Condition" = "8:"
@@ -4263,10 +4269,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_15474D055D5C10DE620D50682A0655BC"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_766BCFD2FEF6F39B0FE8A7324C6A4EED"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-Cn0mmDuv.js"
-            "TargetName" = "8:index-Cn0mmDuv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BZpYJZ-P.css"
+            "TargetName" = "8:index-BZpYJZ-P.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_A9CB24F646BDD851A47F965BC69C0FDB"
             "Condition" = "8:"
@@ -4323,10 +4329,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_F4EB73A5185A43259DDC06E4D039A651"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_26F998781FB5D6BE1BD1F0DAFF23ECCC"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-BEB2e8M3.js"
-            "TargetName" = "8:codeMirrorModule-BEB2e8M3.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-DNqxPF-E.js"
+            "TargetName" = "8:codeMirrorModule-DNqxPF-E.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_559BA620A0460EFC0D285D0BEBF02ADE"
             "Condition" = "8:"
@@ -4343,10 +4349,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C95642FFD0578F0EF19C64E9133340C6"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_DC273111A112D4A90FC78E1A8B750E05"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView-D-g2vrvf.js"
-            "TargetName" = "8:defaultSettingsView-D-g2vrvf.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView-BQT9Z6FV.js"
+            "TargetName" = "8:defaultSettingsView-BQT9Z6FV.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_559BA620A0460EFC0D285D0BEBF02ADE"
             "Condition" = "8:"
@@ -4363,10 +4369,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_5AF3DC5AECE0689894D6EAE6F4346A98"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_665F8F6454A44D49D181A5B481B6C287"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-L3liM589.js"
-            "TargetName" = "8:urlMatch-L3liM589.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\rolldown-runtime-QTnfLwEv.js"
+            "TargetName" = "8:rolldown-runtime-QTnfLwEv.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_559BA620A0460EFC0D285D0BEBF02ADE"
             "Condition" = "8:"
@@ -4383,10 +4389,30 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C535F668AC250F9B1060916B62EA4461"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_A0663E6A7CF418D570F8BA8A7E1192CF"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-B794rD2Z.js"
-            "TargetName" = "8:xtermModule-B794rD2Z.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-Cgl6axSs.js"
+            "TargetName" = "8:urlMatch-Cgl6axSs.js"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_559BA620A0460EFC0D285D0BEBF02ADE"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_CE742A097BDA47F954FC48D8CD641828"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-Cv6bi7od.js"
+            "TargetName" = "8:xtermModule-Cv6bi7od.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_559BA620A0460EFC0D285D0BEBF02ADE"
             "Condition" = "8:"
@@ -4483,10 +4509,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B818651983D60833B0D35509F8728434"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_A73130E99170C5E19E652EB3403EADE3"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.html"
-            "TargetName" = "8:index.html"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.BY2vkw8A.js"
+            "TargetName" = "8:index.BY2vkw8A.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_74999F29D94C4D970DF11EEDFD1E4957"
             "Condition" = "8:"
@@ -4503,10 +4529,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_366EC85FE61392867E7BFE6740C532EC"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B818651983D60833B0D35509F8728434"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.oNry3Hjv.js"
-            "TargetName" = "8:index.oNry3Hjv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.html"
+            "TargetName" = "8:index.html"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_74999F29D94C4D970DF11EEDFD1E4957"
             "Condition" = "8:"
@@ -4563,10 +4589,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_555923252168236951A88C9F50C7A0E8"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_9FDD20A318D584D12DC376D3A09B4508"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.B_Jk1wbt.js"
-            "TargetName" = "8:snapshot.B_Jk1wbt.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.-ChLTbql.js"
+            "TargetName" = "8:snapshot.-ChLTbql.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_74999F29D94C4D970DF11EEDFD1E4957"
             "Condition" = "8:"
@@ -4643,10 +4669,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_42FF2D6649A6CB23A70F68B594C2F1F9"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7315D1986ACFDE0AE8916F370B226A3B"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.CYwC_gH1.js"
-            "TargetName" = "8:uiMode.CYwC_gH1.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Outlook\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.DuLwZHRf.js"
+            "TargetName" = "8:uiMode.DuLwZHRf.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_74999F29D94C4D970DF11EEDFD1E4957"
             "Condition" = "8:"
@@ -10978,15 +11004,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Outlook (Preview)"
-        "ProductCode" = "8:{2E3A3273-6A07-45BA-8B07-32B9F9825B89}"
-        "PackageCode" = "8:{F5646008-BC1D-44F0-ABB7-58BF08C12067}"
+        "ProductCode" = "8:{1FAB1CDA-200D-4C81-9A28-4379B14F576A}"
+        "PackageCode" = "8:{2A955F44-F9F3-4AD0-B51D-EF0DD7B7BB09}"
         "UpgradeCode" = "8:{3FF21BD8-0E2D-4561-B224-D40A4C6049ED}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.8.11"
+        "ProductVersion" = "8:1.8.12"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

@@ -294,7 +294,7 @@ Partial Public Class ThisAddIn
                 msg = _lastProgressText
             End If
 
-            msg = msg.Trim()
+            msg = ThisAddIn.RedactLogText(msg.Trim())
             If msg = "" Then Return
             If String.Equals(_lastEmittedProgress, msg, StringComparison.Ordinal) Then Return
             _lastEmittedProgress = msg
@@ -328,6 +328,7 @@ Partial Public Class ThisAddIn
         End Function
 
         Private Sub AppendVisibleLogInternal(message As String, level As String)
+            message = ThisAddIn.RedactLogText(message)
             If Not TryRegisterVisibleLog(message, level) Then
                 Return
             End If
@@ -377,7 +378,7 @@ Partial Public Class ThisAddIn
                     hostName:=HostKind,
                     leadingMarker:=leadingMarker)
 
-            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {fullMessage}"
+            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {ThisAddIn.RedactLogText(fullMessage)}"
             LogEntries.Add(entry)
             Debug.WriteLine($"[Tooling] {entry}")
 

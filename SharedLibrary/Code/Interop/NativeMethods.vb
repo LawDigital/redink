@@ -74,6 +74,14 @@ Namespace SharedLibrary
         End Function
 
         <Runtime.InteropServices.DllImport("user32.dll")>
+        Public Shared Function ShowWindow(hWnd As System.IntPtr, command As System.Int32) As System.Boolean
+        End Function
+
+        <System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling:=True)>
+        Public Shared Function GetAncestor(hWnd As System.IntPtr, flags As System.UInt32) As System.IntPtr
+        End Function
+
+        <System.Runtime.InteropServices.DllImport("user32.dll")>
         Public Shared Function SetWindowPos(hWnd As IntPtr, hWndInsertAfter As IntPtr, X As Integer, Y As Integer, cx As Integer, cy As Integer, uFlags As UInteger) As Boolean
         End Function
 

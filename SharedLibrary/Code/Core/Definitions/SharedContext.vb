@@ -140,6 +140,7 @@ Namespace SharedLibrary
             Property INI_SimpleMenuDefault As Boolean
             Property INI_SimpleMenuHide As String
             Property INI_MenuBlock As String
+            Property INI_LogRedactionTerms As String
             Property INI_WebServerBlock As Integer
             Property DecodedAPI As String
             Property DecodedAPI_2 As String
@@ -582,6 +583,7 @@ Namespace SharedLibrary
         Public Property INI_SimpleMenuDefault As Boolean Implements ISharedContext.INI_SimpleMenuDefault
         Public Property INI_SimpleMenuHide As String Implements ISharedContext.INI_SimpleMenuHide
         Public Property INI_MenuBlock As String Implements ISharedContext.INI_MenuBlock
+        Public Property INI_LogRedactionTerms As String Implements ISharedContext.INI_LogRedactionTerms
         Public Property INI_WebServerBlock As Integer Implements ISharedContext.INI_WebServerBlock
         Public Property DecodedAPI As String Implements ISharedContext.DecodedAPI
         Public Property DecodedAPI_2 As String Implements ISharedContext.DecodedAPI_2

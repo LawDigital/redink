@@ -268,12 +268,14 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
 
         Try
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, True)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, True)
 
             Dim worksheets As New JArray()
             Dim defaultWorksheetName As String = Nothing
@@ -326,7 +328,7 @@ Partial Public Class ThisAddIn
             response.ErrorMessage = ex.Message
             response.Response = $"Error listing live Excel worksheets: {ex.Message}"
         Finally
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
 
         Return response
@@ -342,6 +344,7 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
         Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
@@ -358,8 +361,9 @@ Partial Public Class ThisAddIn
             Dim includeProtectionDetails As Boolean = GetArgBool(toolCall.Arguments, "include_protection_details", False)
             Dim includeConditionalFormatting As Boolean = GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
 
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, True)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, True)
 
             ws = APExcelFindWorksheet(wb, worksheetName)
             If ws Is Nothing Then
@@ -445,7 +449,7 @@ Partial Public Class ThisAddIn
         Finally
             APExcelReleaseComObject(targetRange)
             APExcelReleaseComObject(ws)
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
 
         Return response
@@ -461,6 +465,7 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
 
@@ -476,8 +481,9 @@ Partial Public Class ThisAddIn
             Dim outputPath As String =
                 If(saveInPlace, att.TempFilePath, APExcelResolveOutputPath(requestedOutputName))
 
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, False)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, False)
 
             If String.IsNullOrWhiteSpace(defaultWorksheetName) Then
                 Dim firstWs As Microsoft.Office.Interop.Excel.Worksheet = Nothing
@@ -522,8 +528,8 @@ Partial Public Class ThisAddIn
             payload("issues") = updateResult.Issues
 
             If updateResult.AppliedCount > 0 Then
-                Const xlOpenXMLWorkbook As Integer = 51
-                wb.SaveAs(outputPath, xlOpenXMLWorkbook)
+                Dim format = If(saveInPlace, wb.FileFormat, Microsoft.Office.Interop.Excel.XlFileFormat.xlOpenXMLWorkbook)
+                session.SaveWorkbook(wb, outputPath, format, saveInPlace)
 
                 Dim registrationTarget As AutoPilotAttachmentInfo = APExcelResolveRegistrationTarget(att)
                 If registrationTarget IsNot Nothing Then
@@ -573,48 +579,10 @@ Partial Public Class ThisAddIn
             response.ErrorMessage = ex.Message
             response.Response = $"Error completing live Excel workbook: {ex.Message}"
         Finally
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
 
         Return response
-    End Function
-
-    Private Function APExcelCreateApplication() As Microsoft.Office.Interop.Excel.Application
-        Dim app As New Microsoft.Office.Interop.Excel.Application()
-
-        app.Visible = False
-        app.DisplayAlerts = False
-        app.ScreenUpdating = False
-
-        Try
-            app.EnableEvents = False
-        Catch
-        End Try
-
-        Try
-            app.AskToUpdateLinks = False
-        Catch
-        End Try
-
-        Try
-            app.Calculation = Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationAutomatic
-        Catch
-        End Try
-
-        Return app
-    End Function
-
-    Private Function APExcelOpenWorkbook(
-            app As Microsoft.Office.Interop.Excel.Application,
-            path As String,
-            isReadOnly As Boolean) As Microsoft.Office.Interop.Excel.Workbook
-
-        Return app.Workbooks.Open(
-            Filename:=path,
-            UpdateLinks:=0,
-            ReadOnly:=isReadOnly,
-            AddToMru:=False,
-            IgnoreReadOnlyRecommended:=True)
     End Function
 
     Private Function APExcelFindWorksheet(

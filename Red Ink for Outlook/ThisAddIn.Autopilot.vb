@@ -149,8 +149,8 @@ Partial Public Class ThisAddIn
 
             ' Archive retention is pruned by the nightly AutoPilot maintenance pass.
 
-            Dim safeUser As String = SanitizeAutoPilotToolingLogFileSegment(userLabel, "unknown-user")
-            Dim safeSubject As String = SanitizeAutoPilotToolingLogFileSegment(subjectLabel, "no-subject")
+            Dim safeUser As String = SanitizeAutoPilotToolingLogFileSegment(RedactLogText(userLabel), "unknown-user")
+            Dim safeSubject As String = SanitizeAutoPilotToolingLogFileSegment(RedactLogText(subjectLabel), "no-subject")
             Dim stamp As String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", Globalization.CultureInfo.InvariantCulture)
             Dim baseName As String = $"{stamp}__{safeUser}__{safeSubject}"
             Dim candidate As String = System.IO.Path.Combine(archiveDirectory, baseName & "__Tooling.txt")
@@ -7431,7 +7431,7 @@ Partial Public Class ThisAddIn
     Private Sub ApDashboardLog(message As String,
                                level As String,
                                Optional mirrorToLocalToolingLog As Boolean = False)
-        message = SharedLibrary.Agents.SubAgentLogScope.FormatMessage(message)
+        message = RedactLogText(SharedLibrary.Agents.SubAgentLogScope.FormatMessage(message))
         Debug.WriteLine($"[AutoPilot] [{level}] {message}")
 
         MarkAutoPilotJobActivity()

@@ -674,7 +674,7 @@ Namespace Agents
             Return If(operationId, "").Trim() & ChrW(31) & NormalizeStepId(stepId)
         End Function
 
-        Private Shared Function ResolveInputIdentity(inputIdentities As System.Collections.Generic.IEnumerable(Of ExplicitOperationIdentity),
+        Friend Shared Function ResolveInputIdentity(inputIdentities As System.Collections.Generic.IEnumerable(Of ExplicitOperationIdentity),
                                                      operationId As String,
                                                      resultStepId As String) As ExplicitOperationIdentity
             Dim id As String = If(operationId, "").Trim()
@@ -963,7 +963,8 @@ Namespace Agents
 
             Dim operationId As System.String = ""
             Dim stepId As System.String = ""
-            If HasCapability(tool) AndAlso TryGetTopLevelOperationIdentity(arguments, operationId, stepId) Then
+            If HasCapability(tool) AndAlso TryGetTopLevelOperationIdentity(arguments, operationId, stepId) AndAlso
+               ToolCallSequencing.GetBatchMutationStatus(responseText) <> "partial" Then
                 registry.MarkSucceeded(operationId, stepId)
             End If
             registry.CaptureSucceededResult(tool.ToolName, arguments, responseText)

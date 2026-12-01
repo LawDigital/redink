@@ -203,6 +203,8 @@ Partial Public Class ThisAddIn
                     {"source", originalRequest.Source}, {"createdUtc", originalRequest.RecordedUtc.ToString("o", System.Globalization.CultureInfo.InvariantCulture)},
                     {"status", "awaiting_log"}, {"request", originalRequest.RequestText}, {"subject", originalRequest.Subject},
                     {"requestHash", Global.SharedLibrary.Agents.ToolingOriginalRequestLog.ComputeRequestSha256(originalRequest.RequestText)},
+                    {"logHeaderHash", Global.SharedLibrary.Agents.ToolingOriginalRequestLog.ComputeRequestSha256(
+                        Global.SharedLibrary.Agents.ToolingOriginalRequestLog.BuildHeader(originalRequest, INI_LogRedactionTerms))},
                     {"completedByHost", False}, {"workflowResume", originalRequest.IsWorkflowResume},
                     {"responseState", "awaiting_delivery"}, {"failedAttempts", 0}, {"nextPart", 0}
                 }
@@ -317,8 +319,17 @@ Partial Public Class ThisAddIn
             If Not System.IO.Path.GetFileName(sourcePath).EndsWith("__Tooling.txt", System.StringComparison.OrdinalIgnoreCase) Then Continue For
             Dim originalHeader As Global.SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing
             If Not Global.SharedLibrary.Agents.ToolingOriginalRequestLog.TryReadHeader(System.IO.File.ReadAllText(sourcePath, System.Text.Encoding.UTF8), originalHeader) OrElse
-               originalHeader Is Nothing OrElse
-               Global.SharedLibrary.Agents.ToolingOriginalRequestLog.ComputeRequestSha256(originalHeader.RequestText) <> job.Value(Of System.String)("requestHash") OrElse
+               originalHeader Is Nothing Then
+                Throw New System.IO.InvalidDataException("The original-request tooling header could not be verified.")
+            End If
+            Dim expectedHeaderHash As System.String = job.Value(Of System.String)("logHeaderHash")
+            If expectedHeaderHash IsNot Nothing Then
+                Dim actualHash = Global.SharedLibrary.Agents.ToolingOriginalRequestLog.ComputeRequestSha256(
+                    Global.SharedLibrary.Agents.ToolingOriginalRequestLog.BuildHeader(originalHeader))
+                If Not System.String.Equals(actualHash, expectedHeaderHash, System.StringComparison.Ordinal) Then
+                    Throw New System.IO.InvalidDataException("The tooling header does not match its host-owned recommendation job.")
+                End If
+            ElseIf Global.SharedLibrary.Agents.ToolingOriginalRequestLog.ComputeRequestSha256(originalHeader.RequestText) <> job.Value(Of System.String)("requestHash") OrElse
                Not System.String.Equals(originalHeader.Subject, job.Value(Of System.String)("subject"), System.StringComparison.Ordinal) OrElse
                NormalizeAutoPilotPromptCoachingEmail(originalHeader.SenderEmail) <> job.Value(Of System.String)("sender") OrElse
                Not System.String.Equals(originalHeader.Source, job.Value(Of System.String)("source"), System.StringComparison.Ordinal) Then

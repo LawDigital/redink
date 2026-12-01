@@ -570,7 +570,56 @@ Partial Public Class ThisAddIn
 
     Private _quickTranslateWidget As Global.SharedLibrary.SharedLibrary.QuickTranslateWidget = Nothing
 
+    ' The Ribbon supplies the actual Inspector or Explorer. Query it on Outlook's UI thread
+    ' when needed so a closed Inspector cannot leave an HWND cached across an awaited call.
+    <System.Runtime.InteropServices.ComImport,
+     System.Runtime.InteropServices.Guid("00000114-0000-0000-C000-000000000046"),
+     System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)>
+    Private Interface IOleWindow
+        <System.Runtime.InteropServices.PreserveSig>
+        Function GetWindow(ByRef hwnd As System.IntPtr) As System.Int32
+        <System.Runtime.InteropServices.PreserveSig>
+        Function ContextSensitiveHelp(enterMode As System.Int32) As System.Int32
+    End Interface
+
+    Private Shared Function GetOutlookWindowOwner(sourceWindow As System.Object) As System.Windows.Forms.IWin32Window
+        Try
+            Dim native = TryCast(sourceWindow, IOleWindow)
+            Dim hwnd As System.IntPtr = System.IntPtr.Zero
+            If native IsNot Nothing AndAlso native.GetWindow(hwnd) = 0 AndAlso hwnd <> System.IntPtr.Zero Then
+                Const GA_ROOT As System.UInt32 = 2UI
+                Dim rootWindow = Global.SharedLibrary.SharedLibrary.NativeMethods.GetAncestor(hwnd, GA_ROOT)
+                Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.IfOwnerOnCurrentThread(
+                    New Global.SharedLibrary.SharedLibrary.WindowWrapper(rootWindow))
+                If owner IsNot Nothing Then Return owner
+            End If
+        Catch ex As System.Runtime.InteropServices.COMException
+            System.Diagnostics.Trace.TraceInformation("Outlook source window unavailable: " & ex.ErrorCode.ToString("X8"))
+        Catch ex As System.Runtime.InteropServices.InvalidComObjectException
+            System.Diagnostics.Trace.TraceInformation("Outlook source window disconnected.")
+        End Try
+        ' Some Outlook builds do not expose IOleWindow. Only use the foreground handle
+        ' while Outlook itself identifies the original Ribbon context as its active window.
+        Try
+            If sourceWindow IsNot Nothing AndAlso sourceWindow Is Globals.ThisAddIn.Application.ActiveWindow() Then
+                Dim hwnd = Global.SharedLibrary.SharedLibrary.NativeMethods.GetForegroundWindow()
+                If Global.SharedLibrary.SharedLibrary.SharedMethods.IsWindowOnCurrentThread(hwnd) Then
+                    Return New Global.SharedLibrary.SharedLibrary.WindowWrapper(hwnd)
+                End If
+            End If
+        Catch ex As System.Runtime.InteropServices.COMException
+            System.Diagnostics.Trace.TraceInformation("Outlook foreground window unavailable: " & ex.ErrorCode.ToString("X8"))
+        Catch ex As System.Runtime.InteropServices.InvalidComObjectException
+            System.Diagnostics.Trace.TraceInformation("Outlook foreground window disconnected.")
+        End Try
+        Return Nothing
+    End Function
+
     Public Sub ShowQuickTranslate()
+        ShowQuickTranslate(Application.ActiveWindow())
+    End Sub
+
+    Friend Sub ShowQuickTranslate(sourceWindow As System.Object)
         If _quickTranslateWidget Is Nothing OrElse _quickTranslateWidget.IsDisposed Then
             _quickTranslateWidget = New Global.SharedLibrary.SharedLibrary.QuickTranslateWidget(
                 Async Function(text, lang, sourcelang, token)
@@ -599,7 +648,8 @@ Partial Public Class ThisAddIn
                     Global.SharedLibrary.SharedLibrary.SharedMethods.EditUserDictionaryFile(_context)
                 End Sub)
         End If
-        _quickTranslateWidget.ShowWidget(RegisterHostModelessForm(_quickTranslateWidget))
+        RegisterHostModelessForm(_quickTranslateWidget)
+        _quickTranslateWidget.ShowWidgetWithoutActivation(GetOutlookWindowOwner(sourceWindow))
     End Sub
 
 

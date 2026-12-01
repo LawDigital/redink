@@ -231,6 +231,7 @@ Public Class Ribbon1
             New TalkToMeRibbonCommandEntry With {.Name = "apply_comment_to_para_edit", .Category = "Improve", .Button = RI_BalloonMergeFullPrompt, .Execute = AddressOf RunBalloonMergeFullPromptCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "store_original_clause", .Category = "Improve", .Button = RI_StoreOriginalClause, .Execute = AddressOf RunStoreOriginalClauseCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "justify_markup", .Category = "Improve", .Button = RI_JustifyMarkup, .Execute = AddressOf RunJustifyMarkupCommand},
+            New TalkToMeRibbonCommandEntry With {.Name = "dynamic_cross_references", .Category = "Improve", .Button = RI_DynamicReferences, .Execute = AddressOf RunDynamicReferencesCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "filibuster", .Category = "Improve", .Button = RI_Filibuster, .Execute = AddressOf RunFilibusterCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "apply_doc_style", .Category = "Improve", .Button = RI_ApplyDocStyle, .Execute = AddressOf RunApplyDocStyleCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "learn_doc_style", .Category = "Improve", .Button = RI_LearnDocStyle, .Execute = AddressOf RunLearnDocStyleCommand},
@@ -346,6 +347,7 @@ Public Class Ribbon1
             {"primary language", AddressOf RunPrimaryLanguageCommand},
             {"secondary language", AddressOf RunSecondaryLanguageCommand},
             {"improve", AddressOf RunImproveCommand},
+            {"dynamic_cross_references", AddressOf RunDynamicReferencesCommand},
             {"chat", AddressOf RunChatCommand},
             {"search", AddressOf RunSearchCommand},
             {"help me", AddressOf RunHelpMeCommand},
@@ -729,6 +731,14 @@ Public Class Ribbon1
 
     Private Sub RunSecondaryLanguageCommand()
         ExecuteLoggedCommand("SecLang_Word invoked", Sub() Globals.ThisAddIn.InLanguage2())
+    End Sub
+
+    Private Sub RunDynamicReferencesCommand()
+        ExecuteLoggedCommand("Dynamic cross-references invoked", Sub() Globals.ThisAddIn.ConvertDynamicCrossReferences())
+    End Sub
+
+    Private Sub RI_DynamicReferences_Click(sender As Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs)
+        RunDynamicReferencesCommand()
     End Sub
 
     Private Sub RunImproveCommand()
