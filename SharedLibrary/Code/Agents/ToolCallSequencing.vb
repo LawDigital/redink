@@ -2523,21 +2523,25 @@ Namespace Agents
 
             Private Function LinkedRepairHasVerifiedOutput(
                 failure As ToolFailureRecord,
-                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object)) As System.Boolean
+                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object), ByRef reason As System.String) As System.Boolean
                 Dim raw As System.Object = Nothing
                 If arguments Is Nothing OrElse Not arguments.TryGetValue("repair_of_failure", raw) Then Return True
+                reason = "sequence_mismatch"
                 Dim sequence As System.Int64
                 If Not TryReadRepairSequence(raw, sequence) OrElse sequence <> failure.Sequence Then Return False
                 Dim target As System.String = System.String.Empty
                 TryBuildDeliverableTargetCorrelation(arguments, target)
                 If target.Length = 0 Then
                     ' No new output claim: keep the existing same-step success semantics.
+                    reason = "output_identity_required"
                     Return System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) AndAlso Not failure.DeclaredOutputIntent
                 End If
                 Dim identity As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(target)
                 Dim logicalId As System.String = identity.Value(Of System.String)("logical_deliverable_id")
                 Dim slotId As System.String = identity.Value(Of System.String)("output_slot_id")
+                reason = If(HasExpectedDeliverableContract, "expected_slot_unsatisfied", "expected_output_contract_missing")
                 If Not IsExpectedDeliverableSlotSatisfied(logicalId, slotId) Then Return False
+                reason = "verified_retry_artifact_missing"
                 For Each artifact As DeliverableArtifact In RegisteredDeliverableArtifacts
                     If artifact IsNot Nothing AndAlso artifact.VerifiedAfterFailureSequence >= failure.Sequence AndAlso
                        System.String.Equals(artifact.LogicalDeliverableId, logicalId, System.StringComparison.Ordinal) AndAlso
@@ -2872,6 +2876,26 @@ Namespace Agents
             Public Sub NoteSuccessfulProgress(Optional toolName As String = "",
                                               Optional recoveryScopeKey As String = "",
                                               Optional successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object) = Nothing)
+                NoteSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, Nothing)
+            End Sub
+
+            Public Sub NoteSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
+                                              successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                              reportLinkedRepair As System.Action(Of System.String))
+                Dim raw As System.Object = Nothing
+                Dim linked As System.Boolean = successfulArguments IsNot Nothing AndAlso successfulArguments.TryGetValue("repair_of_failure", raw)
+                Dim sequence As System.Int64 = 0
+                Dim validSequence = linked AndAlso TryReadRepairSequence(raw, sequence)
+                Dim decision As System.String = If(validSequence, "sequence_not_open", "sequence_invalid")
+                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision)
+                If linked AndAlso reportLinkedRepair IsNot Nothing Then
+                    reportLinkedRepair("phase=linked_repair; failureSequence=" & sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) & "; reason=" & decision)
+                End If
+            End Sub
+
+            Private Sub RecordSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
+                                                 successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                                 sequence As System.Int64, ByRef decision As System.String)
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
 
@@ -2901,7 +2925,10 @@ Namespace Agents
                 For i As Integer = UnresolvedToolFailures.Count - 1 To 0 Step -1
                     Dim candidate As ToolFailureRecord = UnresolvedToolFailures(i)
                     If candidate Is Nothing Then Continue For
+                    Dim reporting = sequence > 0 AndAlso candidate.Sequence = sequence
+                    If reporting Then decision = "task_evidence_required"
                     If candidate.ErrorCode = UnappliedTaskCode Then Continue For
+                    If reporting Then decision = "step_or_correlation_mismatch"
                     ' Neutral calls may repair only their own host-correlated preflight failure.
                     ' They never count as substantive progress or recover another tool's failure.
                     If administrativeSuccess AndAlso
@@ -2923,7 +2950,14 @@ Namespace Agents
                             normalizedToolName,
                             System.StringComparison.OrdinalIgnoreCase)
                     If Not sameStep AndAlso Not sameExplicitSubAgentTask AndAlso Not sameToolScopeReboundRetry Then Continue For
-                    If candidate.Terminal OrElse Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments) Then Continue For
+                    If reporting Then decision = "terminal_failure"
+                    Dim outputDecision As System.String = ""
+                    If candidate.Terminal Then Continue For
+                    If Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments, outputDecision) Then
+                        If reporting Then decision = outputDecision
+                        Continue For
+                    End If
+                    If reporting Then decision = "policy_disallows_retry"
 
                     If candidate.RecoveryPolicy <> ToolFailureRecoveryPolicy.SameToolSuccessOnly AndAlso
                        candidate.RecoveryPolicy <> ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed Then
@@ -2931,6 +2965,7 @@ Namespace Agents
                     End If
 
                     If Not System.String.IsNullOrWhiteSpace(candidate.RetryCorrelationSignature) Then
+                        If reporting Then decision = "ambiguous_retry"
                         correlatedRetryMatchCount += 1
                         correlatedRetryRecoveryIndex = i
                         Continue For
@@ -2946,6 +2981,10 @@ Namespace Agents
 
                 If recoveryIndex >= 0 Then
                     Dim recovered As ToolFailureRecord = UnresolvedToolFailures(recoveryIndex)
+                    If recovered.Sequence = sequence Then
+                        Dim outputIdentity As System.String = ""
+                        decision = If(TryBuildDeliverableTargetCorrelation(successfulArguments, outputIdentity), "verified_slot_reconciled", "same_step_reconciled")
+                    End If
                     LastRecoveredFailureSummary = BuildFailureRecoverySummary(recovered, normalizedToolName)
                     UnresolvedToolFailures.RemoveAt(recoveryIndex)
 
@@ -5144,6 +5183,11 @@ Namespace Agents
 
             Select Case parsed.Status
                 Case TaskStatusKind.Complete
+                    If runState IsNot Nothing AndAlso runState.SubAgentTaskRegistry IsNot Nothing AndAlso
+                       Not runState.SubAgentTaskRegistry.HasRequiredDisclosures(parsed.FooterJson, parsed.TextBeforeFooter) Then
+                        result.InvalidReason = "delegated_work_disclosure_required"
+                        Return result
+                    End If
                     If runState IsNot Nothing AndAlso runState.OutputContractReviewRequired Then
                         Dim outputRejection As System.String = System.String.Empty
                         Dim outputReview As Newtonsoft.Json.Linq.JToken = Nothing
@@ -5249,6 +5293,7 @@ Namespace Agents
             Return reason.StartsWith("complete_missing_required_successful_tools:", System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(reason, "invalid_nonessential_failure_acknowledgement", System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(reason, "complete_with_unresolved_tool_failure", System.StringComparison.OrdinalIgnoreCase) OrElse
+                System.String.Equals(reason, "delegated_work_disclosure_required", System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(reason, "complete_unreconciled_legacy_outputs", System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(reason, RequestedDeliverableNotCreatedCode, System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(reason, RequestedDeliverableSlotsIncompleteCode, System.StringComparison.OrdinalIgnoreCase)
@@ -5387,6 +5432,11 @@ Namespace Agents
             End If
 
             Select Case normalizedInvalidReason
+                Case "delegated_work_disclosure_required"
+                    Return "A delegated result has outstanding requested work. Keep its usable output. Retry only explicitly retryable missing steps under the same task identity, within its remaining budget. " &
+                        "Otherwise explain each task's actual remaining work in the user's language, including the count and concrete limitation, and present the available file. " &
+                        "Use reason=partial_result with the complete footer to finish with disclosed limitations. Copy these entries to delegated_limitations and add text to each entry containing the exact corresponding sentence in the visible answer: " &
+                        If(runState Is Nothing OrElse runState.SubAgentTaskRegistry Is Nothing, "[]", runState.SubAgentTaskRegistry.OpenTaskCounts().ToString(Newtonsoft.Json.Formatting.None))
                 Case "output_contract_review_required"
                     Return "Review only the missing output contract metadata first; do not repeat successful work. " &
                         If(runState Is Nothing, System.String.Empty, runState.BuildOutputContractPrompt())

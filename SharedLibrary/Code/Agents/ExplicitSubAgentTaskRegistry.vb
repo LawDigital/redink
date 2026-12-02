@@ -42,6 +42,7 @@ Option Explicit On
 
 Imports System
 Imports System.Collections.Generic
+Imports Newtonsoft.Json.Linq
 
 Namespace Agents
 
@@ -58,6 +59,7 @@ Namespace Agents
         Public Property AgentName As String = ""
         Public Property Status As ExplicitSubAgentTaskStatus =
             ExplicitSubAgentTaskStatus.Active
+        Public Property OpenStepsJson As System.String = ""
         Public Property TerminalReason As String = ""
         Public Property AttemptCount As System.Int32 = 0
         Public Property UpdatedUtc As DateTime = System.DateTime.UtcNow
@@ -80,6 +82,7 @@ Namespace Agents
                         .TaskId = source.TaskId,
                         .AgentName = source.AgentName,
                         .Status = source.Status,
+                        .OpenStepsJson = source.OpenStepsJson,
                         .TerminalReason = source.TerminalReason,
                         .AttemptCount = source.AttemptCount,
                         .UpdatedUtc = source.UpdatedUtc
@@ -103,6 +106,7 @@ Namespace Agents
                             .TaskId = taskId,
                             .AgentName = If(source.AgentName, "").Trim(),
                             .Status = source.Status,
+                            .OpenStepsJson = If(source.OpenStepsJson, ""),
                             .TerminalReason = If(source.TerminalReason, ""),
                             .AttemptCount = System.Math.Max(0, source.AttemptCount),
                             .UpdatedUtc = source.UpdatedUtc
@@ -209,6 +213,108 @@ Namespace Agents
                 End If
             End SyncLock
         End Sub
+
+        ' Observe only the explicit delegated outcome contract, never arbitrary nested domain data.
+        Public Sub RecordReturnedWork(agentName As System.String, taskId As System.String,
+                                      result As Newtonsoft.Json.Linq.JToken, proof As ExplicitOperationRegistry)
+            Dim entries = SubAgentRuntimeHardening.DeclaredOpenOperations(result)
+            SyncLock _syncRoot
+                Dim record As ExplicitSubAgentTaskRecord = Nothing
+                If Not _records.TryGetValue(BuildKey(agentName, taskId), record) Then
+                    If System.String.IsNullOrWhiteSpace(taskId) Then Return
+                    MarkActive(agentName, taskId)
+                    record = _records(BuildKey(agentName, taskId))
+                End If
+                Dim remaining As New Newtonsoft.Json.Linq.JArray()
+                If Not System.String.IsNullOrEmpty(record.OpenStepsJson) Then
+                    For Each previous As Newtonsoft.Json.Linq.JObject In Newtonsoft.Json.Linq.JArray.Parse(record.OpenStepsJson)
+                        Dim id = previous.Value(Of System.String)("id")
+                        Dim stepId = previous.Value(Of System.String)("step_id")
+                        If proof IsNot Nothing AndAlso Not System.String.IsNullOrEmpty(stepId) AndAlso
+                           Not System.String.IsNullOrEmpty(id) AndAlso proof.IsSucceeded(id, stepId) Then Continue For
+                        remaining.Add(previous.DeepClone())
+                    Next
+                End If
+                Dim oldOccurrences As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)(System.StringComparer.Ordinal)
+                For Each pending In remaining
+                    Dim identity = pending.ToString(Newtonsoft.Json.Formatting.None)
+                    Dim count As System.Int32
+                    oldOccurrences.TryGetValue(identity, count)
+                    oldOccurrences(identity) = count + 1
+                Next
+                Dim knownSteps As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+                Dim retryable As System.Boolean = False
+                If entries IsNot Nothing Then
+                    For Each entry As Newtonsoft.Json.Linq.JToken In entries
+                        Dim item = TryCast(entry, Newtonsoft.Json.Linq.JObject)
+                        Dim id As System.String = "", stepId As System.String = ""
+                        If item IsNot Nothing Then
+                            If item("id") IsNot Nothing AndAlso item("id").Type = Newtonsoft.Json.Linq.JTokenType.String Then id = item("id").ToString()
+                            If item("step_id") IsNot Nothing AndAlso item("step_id").Type = Newtonsoft.Json.Linq.JTokenType.String Then stepId = item("step_id").ToString()
+                            If id.Length > 0 AndAlso stepId.Length > 0 AndAlso item("retryable") IsNot Nothing AndAlso
+                               item("retryable").Type = Newtonsoft.Json.Linq.JTokenType.Boolean AndAlso CBool(item("retryable")) Then retryable = True
+                        End If
+                        Dim key As New Newtonsoft.Json.Linq.JObject(New Newtonsoft.Json.Linq.JProperty("id", id), New Newtonsoft.Json.Linq.JProperty("step_id", stepId))
+                        Dim identity = key.ToString(Newtonsoft.Json.Formatting.None)
+                        If id.Length > 0 AndAlso stepId.Length > 0 AndAlso Not knownSteps.Add(identity) Then Continue For
+                        Dim count As System.Int32
+                        If oldOccurrences.TryGetValue(identity, count) AndAlso count > 0 Then
+                            oldOccurrences(identity) = count - 1
+                        Else
+                            remaining.Add(key)
+                        End If
+                    Next
+                End If
+                If remaining.Count = 0 Then
+                    record.OpenStepsJson = ""
+                    MarkCompleted(agentName, taskId)
+                Else
+                    record.OpenStepsJson = remaining.ToString(Newtonsoft.Json.Formatting.None)
+                    MarkUnresolved(agentName, taskId, "delegated_steps_open", forceTerminal:=Not retryable)
+                End If
+            End SyncLock
+        End Sub
+
+        Public Function OpenTaskCounts() As Newtonsoft.Json.Linq.JArray
+            Dim tasks As New Newtonsoft.Json.Linq.JArray()
+            SyncLock _syncRoot
+                For Each record As ExplicitSubAgentTaskRecord In _records.Values
+                    If System.String.IsNullOrEmpty(record.OpenStepsJson) Then Continue For
+                    tasks.Add(New Newtonsoft.Json.Linq.JObject(
+                        New Newtonsoft.Json.Linq.JProperty("agent", record.AgentName),
+                        New Newtonsoft.Json.Linq.JProperty("task_id", record.TaskId),
+                        New Newtonsoft.Json.Linq.JProperty("remaining", Newtonsoft.Json.Linq.JArray.Parse(record.OpenStepsJson).Count)))
+                Next
+            End SyncLock
+            Return tasks
+        End Function
+
+        Public Function HasRequiredDisclosures(footer As System.String, visibleText As System.String) As System.Boolean
+            Dim openTasks = OpenTaskCounts()
+            If openTasks.Count = 0 Then Return True
+            Dim obj = Newtonsoft.Json.Linq.JObject.Parse(footer)
+            Dim reason = obj("reason")
+            If reason Is Nothing OrElse reason.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse reason.ToString() <> "partial_result" Then Return False
+            Dim entries = TryCast(obj("delegated_limitations"), Newtonsoft.Json.Linq.JArray)
+            If entries Is Nothing Then Return False
+            For Each task As Newtonsoft.Json.Linq.JObject In openTasks
+                Dim disclosed As System.Boolean = False
+                For Each token As Newtonsoft.Json.Linq.JToken In entries
+                    Dim entry = TryCast(token, Newtonsoft.Json.Linq.JObject)
+                    If entry Is Nothing OrElse Not Newtonsoft.Json.Linq.JToken.DeepEquals(entry("agent"), task("agent")) OrElse
+                       Not Newtonsoft.Json.Linq.JToken.DeepEquals(entry("task_id"), task("task_id")) OrElse
+                       Not Newtonsoft.Json.Linq.JToken.DeepEquals(entry("remaining"), task("remaining")) Then Continue For
+                    Dim sentence = entry("text")
+                    If sentence IsNot Nothing AndAlso sentence.Type = Newtonsoft.Json.Linq.JTokenType.String AndAlso
+                       Not System.String.IsNullOrWhiteSpace(sentence.ToString()) AndAlso visibleText.Contains(sentence.ToString().Trim()) Then
+                        disclosed = True
+                        Exit For
+                    End If
+                Next
+                If Not disclosed Then Return False
+            Next
+            Return True
+        End Function
 
         Public Sub MarkCompleted(agentName As String, taskId As String)
             SetTerminal(

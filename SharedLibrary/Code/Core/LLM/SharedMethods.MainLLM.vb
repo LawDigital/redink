@@ -793,13 +793,38 @@ Namespace SharedLibrary
                                         AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile)
         End Function
 
-        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing) As System.Threading.Tasks.Task(Of String)
+        Private Shared ReadOnly reviewEndpoints As New System.Collections.Concurrent.ConcurrentDictionary(Of System.String, System.Threading.SemaphoreSlim)(System.StringComparer.OrdinalIgnoreCase)
+
+        ' Structured callers use an isolated context and handle transport failures separately from model content.
+        Friend Shared Function RequestReviewTextAsync(context As ISharedContext, promptSystem As System.String, promptUser As System.String,
+                timeout As System.Int64, secondary As System.Boolean, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Timeout:=timeout, UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation, propagateFailure:=True)
+        End Function
+
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
-            Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
+            Dim isolatedGate As System.Threading.SemaphoreSlim = Nothing
+            If propagateFailure AndAlso TypeOf context Is IsolatedModelCallContext AndAlso Not context.INI_APIDebug Then
+                Dim configuredModel = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
+                Dim anon = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
+                Dim template = If(UseSecondAPI, context.INI_APICall_2, context.INI_APICall)
+                Dim endpoint As System.Uri = Nothing
+                ' Interactive parameters, anonymization maps and diagnostic files use shared state.
+                If System.String.IsNullOrWhiteSpace(anon) AndAlso System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel)) AndAlso
+                    Not System.Text.RegularExpressions.Regex.IsMatch(If(configuredModel, "") & If(template, ""), "\{\s*parameter", System.Text.RegularExpressions.RegexOptions.IgnoreCase) AndAlso
+                    System.Uri.TryCreate(If(UseSecondAPI, context.INI_Endpoint_2, context.INI_Endpoint), System.UriKind.Absolute, endpoint) Then
+                    isolatedGate = reviewEndpoints.GetOrAdd(endpoint.Authority, Function(key) New System.Threading.SemaphoreSlim(4, 4))
+                End If
+            End If
+            If isolatedGate Is Nothing Then
+                Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
+            Else
+                Await isolatedGate.WaitAsync(cancellationToken).ConfigureAwait(False)
+            End If
             Dim backgroundScope As HeadlessExecutionScope = Nothing
             Dim requestProfileScope As System.IDisposable = Nothing
             Dim requestFailureScope As System.IDisposable = Nothing
@@ -1318,6 +1343,7 @@ Namespace SharedLibrary
                             End If
 
                         Catch ex As System.Exception
+                    If propagateFailure Then Throw
                             If Not Hidesplash Then ShowCustomMessageBox($"Error encoding '{FileObject}': {ex.Message}") Else Return $"Error encoding '{FileObject}': {ex.Message}"
                             Return ""
                         End Try
@@ -1468,6 +1494,7 @@ Namespace SharedLibrary
                                                 Continue For
                                             Else
                                                 Dim errorContent As String = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
+                                                If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(response.StatusCode).ToString() & ". Check the model connection and service limits.")
                                                 Dim errMsg As String = $"HTTP Error {response.StatusCode} when accessing the LLM endpoint: {errorContent}"
                                                 If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, errorContent)
                                                 If Not Hidesplash Then ShowCustomMessageBox(errMsg)
@@ -1524,7 +1551,7 @@ Namespace SharedLibrary
 
                                         Select Case root.Type
                                             Case Newtonsoft.Json.Linq.JTokenType.Object
-                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                             Case Newtonsoft.Json.Linq.JTokenType.Array
                                                 Dim hasLoop = Regex.IsMatch(ResponseKey, "\{\%\s*for\s+", RegexOptions.Singleline)
                                                 If hasLoop Then
@@ -1532,7 +1559,7 @@ Namespace SharedLibrary
                                                 Else
                                                     For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                         If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
-                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                         End If
                                                     Next
                                                 End If
@@ -1543,17 +1570,20 @@ Namespace SharedLibrary
                                         End Select
 
                                     Catch ex As System.Net.Http.HttpRequestException When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw
                                         If context.INI_APIDebug Then WriteDebugError("HTTP request exception (multipart).", Endpoint, requestBody, "", ex)
                                         If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint.")
                                     Catch ex As TaskCanceledException When ct.IsCancellationRequested
                                         Throw New OperationCanceledException(ct)
                                     Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
                                         If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
                                         If splash IsNot Nothing Then splash.Close()
                                         If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                                     Catch ex As LlmTransientTransportException
                                         Throw
                                     Catch ex As System.Exception When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw
                                         If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
                                         If splash IsNot Nothing Then splash.Close()
                                         If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
@@ -1679,6 +1709,7 @@ Namespace SharedLibrary
                                     LlmTransportRetryPolicyScope.ReportTransientAttempt(transportRetryPolicy.Profile, result.StatusCode, attempt + 1, maxRetries + 1, pendingRetryDelayMs)
                                     Continue For
                                 Else
+                                    If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(result.StatusCode).ToString() & ". Check the model connection and service limits.")
                                     Dim errMsg As String = $"HTTP Error {result.StatusCode} when accessing the LLM endpoint: {result.Body}"
                                     System.Diagnostics.Debug.WriteLine($"[LLM FATAL] " & errMsg)
                                     If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, result.Body)
@@ -1891,7 +1922,7 @@ Namespace SharedLibrary
                                 Select Case root2.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim obj2 As Newtonsoft.Json.Linq.JObject = CType(root2, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1904,7 +1935,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                 End If
                                             Next
                                         End If
@@ -1951,7 +1982,7 @@ Namespace SharedLibrary
                                 Select Case root.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim jsonObject As Newtonsoft.Json.Linq.JObject = CType(root, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1964,7 +1995,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                 End If
                                             Next
                                         End If
@@ -1980,15 +2011,18 @@ Namespace SharedLibrary
                         Catch ex As SemanticSearchRequestBudgetException
                             Throw
                         Catch ex As System.Net.WebException When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw
                             If context.INI_APIDebug Then WriteDebugError("HTTP request exception when accessing the LLM endpoint (2).", Endpoint, requestBody, "", ex)
                             If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint (2).")
                         Catch ex As TaskCanceledException When ct.IsCancellationRequested
                             Throw New OperationCanceledException(ct)
                         Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
                             If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
                             If splash IsNot Nothing Then splash.Close()
                             If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                         Catch ex As System.Exception When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw
                             If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
                             If splash IsNot Nothing Then splash.Close()
                             If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
@@ -2073,6 +2107,7 @@ PostProcess:
                     Throw
 
                 Catch ex As System.Exception
+                    If propagateFailure Then Throw
                     If IsHeadlessExecution Then Throw
 
 #If DEBUG Then
@@ -2098,7 +2133,11 @@ PostProcess:
                 If requestFailureScope IsNot Nothing Then requestFailureScope.Dispose()
                 If requestProfileScope IsNot Nothing Then requestProfileScope.Dispose()
                 If backgroundScope IsNot Nothing Then backgroundScope.Dispose()
-                Agents.AgentGate.Release()
+                If isolatedGate Is Nothing Then
+                    Agents.AgentGate.Release()
+                Else
+                    isolatedGate.Release()
+                End If
             End Try
         End Function
 
@@ -2807,13 +2846,14 @@ PostProcess:
         ''' <param name="DetectToolCall">Regex pattern for tool call detection.</param>
         ''' <param name="binaryOutputDirectory">Optional directory where binary outputs (images) are saved instead of the Desktop.</param>
         ''' <returns>Extracted response text; empty string on handled error.</returns>
-        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False) As String
+        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False) As String
 
             ' Extract the "error" segment
             Dim text As String = FindJsonProperty(jsonObject, "error")
 
             If Not String.IsNullOrEmpty(text) Then
                 text = FindJsonProperty(jsonObject, "message")
+                If propagateFailure Then Throw New System.IO.IOException("The model service rejected the request. " & Left(If(text, ""), 256))
                 If Not Hidesplash Then
                     ShowCustomMessageBox($"The LLM API generated the following error message: {Environment.NewLine}{text}{Environment.NewLine}{ResponseText}")
                 End If

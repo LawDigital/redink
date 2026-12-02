@@ -55,6 +55,7 @@ Partial Public Class ThisAddIn
         startupReason = "Red Ink is checking its configuration and license. You can continue using Office."
         Try
             Await System.Threading.Tasks.Task.Yield()
+            Await SLib.SwitchToHostUiThread()
             If token.IsCancellationRequested OrElse startupStopping Then Return
             UpdateStartupStatus()
             Dim hostVersion = startupHostName & " (" & Version & ")"
@@ -74,7 +75,11 @@ Partial Public Class ThisAddIn
                 End If
             End If
             If attempt Is Nothing OrElse attempt.ConfigurationSaved Then
-                attempt = Await System.Threading.Tasks.Task.Run(Function() startupSession.Check(hostVersion, False, token), token)
+                Dim check = System.Threading.Tasks.Task.Run(Function() startupSession.Check(hostVersion, False, token), token)
+                ' Observe both success and failure on Office's thread, including status/cleanup in Finally.
+                Await System.Threading.Tasks.Task.WhenAny(Of SLib.OfficeStartupAttempt)(check).ConfigureAwait(False)
+                Await SLib.SwitchToHostUiThread()
+                attempt = Await check
                 If System.String.IsNullOrEmpty(attempt.ActivationMessage) Then attempt.ActivationMessage = activation
             End If
             If token.IsCancellationRequested OrElse startupStopping OrElse IsHostModelessClosing Then Return

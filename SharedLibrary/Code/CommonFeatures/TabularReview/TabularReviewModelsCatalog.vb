@@ -16,8 +16,16 @@ Option Explicit On
 Option Strict On
 
 Namespace Global.SharedLibrary.TabularReview
+    Friend NotInheritable Class ReviewModelUnavailableException
+        Inherits System.IO.IOException
+        Public Sub New(message As System.String, cause As System.Exception)
+            MyBase.New(message, cause)
+        End Sub
+    End Class
+
     Public NotInheritable Class ReviewModelChoice
         Public Property Key As System.String
+        Public Property CharacterBudget As System.Int32 = 28000
         Public Property Label As System.String
         <Newtonsoft.Json.JsonIgnore>
         Public Property PrimaryNumber As System.Int32
@@ -63,6 +71,25 @@ Namespace Global.SharedLibrary.TabularReview
                     If log IsNot Nothing Then log("Alternate models could not be loaded: " & ex.Message)
                 End Try
             End If
+            For Each choice In result
+                Dim tokenWindow As System.Int32 = 0
+                Dim reserve As System.Int32 = If(choice.Secondary, context.INI_MaxOutputToken_2, context.INI_MaxOutputToken)
+                If choice.Configuration IsNot Nothing Then
+                    tokenWindow = choice.Configuration.ContextWindowTokens
+                    reserve = choice.Configuration.MaxOutputToken
+                ElseIf choice.PrimaryNumber > 0 Then
+                    tokenWindow = Global.SharedLibrary.SharedLibrary.PrimaryModelManager.ReviewModelSetting(choice.PrimaryNumber, "ContextWindowTokens")
+                    reserve = Global.SharedLibrary.SharedLibrary.PrimaryModelManager.ReviewModelSetting(choice.PrimaryNumber, "MaxOutputToken")
+                End If
+                Dim configured = context.INI_TextAnalyzeMaxSourceChars
+                Dim limit As System.Int64 = If(configured >= 2048, configured, 28000)
+                If tokenWindow > 0 Then
+                    limit = System.Math.Min(limit, (CLng(tokenWindow) - System.Math.Max(512, reserve) - 256L) * 2L)
+                Else
+                    limit = System.Math.Min(limit, 28000L)
+                End If
+                choice.CharacterBudget = CInt(System.Math.Max(0L, limit))
+            Next
             Return result
         End Function
 
@@ -81,10 +108,19 @@ Namespace Global.SharedLibrary.TabularReview
                 If invalid Then Throw New System.InvalidOperationException("The selected alternate model configuration is invalid.")
             End If
             Dim secondary As System.Boolean = choice.Secondary
-            Return Function(systemPrompt As System.String, userPrompt As System.String, cancellation As System.Threading.CancellationToken)
-                       Return Global.SharedLibrary.SharedLibrary.SharedMethods.LLM(isolated, systemPrompt, userPrompt,
-                           Timeout:=If(secondary AndAlso isolated.INI_Timeout_2 > 0, isolated.INI_Timeout_2, isolated.INI_Timeout),
-                           UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation)
+            Return Async Function(systemPrompt As System.String, userPrompt As System.String, cancellation As System.Threading.CancellationToken)
+                       Dim response As System.String
+                       Try
+                           response = Await Global.SharedLibrary.SharedLibrary.SharedMethods.RequestReviewTextAsync(isolated, systemPrompt, userPrompt,
+                               If(secondary AndAlso isolated.INI_Timeout_2 > 0, isolated.INI_Timeout_2, isolated.INI_Timeout), secondary, cancellation).ConfigureAwait(False)
+                           cancellation.ThrowIfCancellationRequested()
+                           If System.String.IsNullOrWhiteSpace(response) Then Throw New System.IO.IOException("The model returned no response.")
+                       Catch ex As System.OperationCanceledException When cancellation.IsCancellationRequested
+                           Throw
+                       Catch ex As System.Exception
+                           Throw New ReviewModelUnavailableException(ex.Message, ex)
+                       End Try
+                       Return response
                    End Function
         End Function
     End Class

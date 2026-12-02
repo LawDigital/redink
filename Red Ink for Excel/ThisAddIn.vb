@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 01.12.2026
+' 02.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -77,7 +77,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.011226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.021226" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
@@ -253,12 +253,7 @@ Partial Public Class ThisAddIn
 
         ' 2) Capture synchronization context & scheduler exactly once.
         _uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
-        _uiContext = SynchronizationContext.Current
-        If _uiContext Is Nothing Then
-            ' Fallback: install a WindowsFormsSynchronizationContext explicitly.
-            _uiContext = New WindowsFormsSynchronizationContext()
-            SynchronizationContext.SetSynchronizationContext(_uiContext)
-        End If
+        _uiContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CaptureOfficeUiContext()
         _uiScheduler = TaskScheduler.FromCurrentSynchronizationContext()
         Global.SharedLibrary.SharedLibrary.LogWindow.InitializeUiDispatcher(_uiContext, _hostModelessWindows)
 

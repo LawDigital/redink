@@ -564,6 +564,21 @@ Partial Public Class ThisAddIn
     ''' <summary>Guard to prevent overlapping notification checks.</summary>
     Private _apNotificationCheckRunning As Integer = 0
 
+    ' A timer owns this state for exactly one AutoPilot session. The interlocked
+    ' check guard serializes its accesses. Cache only scheduling metadata, never mail objects.
+    Private NotInheritable Class QueueNoticeSession
+        Public ReadOnly Token As System.Threading.CancellationToken
+        Public ReadOnly Categories As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
+        Public ReadOnly LastAttempts As New System.Collections.Generic.Dictionary(Of System.String, System.DateTime)(System.StringComparer.OrdinalIgnoreCase)
+
+        Public Sub New(token As System.Threading.CancellationToken)
+            Me.Token = token
+        End Sub
+    End Class
+
+    Private Const AP_MaxQueueNoticeAttemptsPerTick As System.Int32 = 2
+    Private Const AP_MaxQueueClassificationsPerTick As System.Int32 = 8
+
     ''' <summary>Interval (seconds) at which the heartbeat status file is refreshed. Mirrors the notification timer cadence.</summary>
     Private Const AP_HeartbeatIntervalSeconds As Integer = 15
 
@@ -1087,7 +1102,7 @@ Partial Public Class ThisAddIn
         ' can fire even while a long tool execution blocks the pump.
         _apNotificationTimer = New System.Threading.Timer(
     AddressOf NotificationTimerCallback,
-    Nothing,
+    New QueueNoticeSession(_apCts.Token),
     dueTime:=TimeSpan.FromSeconds(15),
     period:=TimeSpan.FromSeconds(15))
 
@@ -2428,24 +2443,26 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Async Sub NotificationTimerCallback(state As Object)
         ' Guard: skip if AutoPilot is not active, draining or already checking
-        If Not _apActive OrElse IsAutoPilotDrainRequested() Then Return
+        Dim session = DirectCast(state, QueueNoticeSession)
+        If session.Token.IsCancellationRequested OrElse Not _apActive OrElse IsAutoPilotDrainRequested() Then Return
         If Interlocked.CompareExchange(_apNotificationCheckRunning, 1, 0) <> 0 Then Return
 
         Try
             If IsAutoPilotDrainRequested() Then Return
             WriteAutoPilotHeartbeat("running")
-            Dim ct = _apCts?.Token
-            If ct Is Nothing OrElse ct.Value.IsCancellationRequested Then Return
+            Dim ct = session.Token
+            ct.ThrowIfCancellationRequested()
             ' Engineering diagnostics run only during genuine AutoPilot idle periods and
             ' are launched without blocking the heartbeat/notification timer itself.
             If _apMailQueue.IsEmpty AndAlso
                System.String.IsNullOrWhiteSpace(_apCurrentProcessingEntryId) Then
-                TryStartAutoPilotLogDiagnosticsIdle(ct.Value)
+                TryStartAutoPilotLogDiagnosticsIdle(ct)
             End If
 
             ' Notification failures must not prevent the independent idle diagnostics launch.
-            Await SendQueuePositionNotificationsAsync(ct.Value)
-            Await SendActiveJobProgressNotificationAsync(ct.Value)
+            Await SendQueuePositionNotificationsAsync(session)
+            If ct.IsCancellationRequested OrElse IsAutoPilotDrainRequested() Then Return
+            Await SendActiveJobProgressNotificationAsync(ct)
         Catch ex As OperationCanceledException
             ' Expected during shutdown
         Catch ex As System.Exception
@@ -2813,11 +2830,14 @@ Partial Public Class ThisAddIn
     ''' Must be called via SwitchToUi for COM access.
     ''' </summary>
     ''' <returns>True if the mail would pass all filters and be processed.</returns>
-    Private Function WouldMailBeProcessed(mi As MailItem, Optional entryId As String = Nothing) As Boolean
+    Private Function WouldMailBeProcessed(mi As MailItem, Optional entryId As String = Nothing,
+                                          Optional mailInfo As AutoPilotMailInfo = Nothing,
+                                          Optional includeScanJobs As System.Boolean = True) As Boolean
         Try
             If _apConfig.EnableScanProcessing Then
-                Dim info = ExtractMailInfo(mi)
-                If MatchScanRule(mi, info) IsNot Nothing Then
+                If mailInfo Is Nothing Then mailInfo = ExtractMailInfo(mi)
+                If MatchScanRule(mi, mailInfo) IsNot Nothing Then
+                    If Not includeScanJobs Then Return False
                     Return System.String.IsNullOrWhiteSpace(_apConfig.MonitoredMailbox) OrElse ScanMailbox(mi).Equals(_apConfig.MonitoredMailbox, System.StringComparison.OrdinalIgnoreCase)
                 End If
             End If
@@ -2841,7 +2861,7 @@ Partial Public Class ThisAddIn
                 If Not _apConfig.MonitoredMailbox.Equals(recipientAddress, StringComparison.OrdinalIgnoreCase) Then Return False
             End If
 
-            Dim mailInfo = ExtractMailInfo(mi)
+            If mailInfo Is Nothing Then mailInfo = ExtractMailInfo(mi)
             If mailInfo Is Nothing Then Return False
 
             ' Loop prevention
@@ -2886,157 +2906,174 @@ Partial Public Class ThisAddIn
     End Function
 
     ''' <summary>
-    ''' Checks all currently queued mails and sends a holding notification to any
+    ''' Sends a bounded number of holding notifications per tick to queued mails
     ''' that have been waiting in the queue for at least AP_QueueNotifyThresholdSeconds
     ''' of real wall-clock time. The message includes the queue position and a
     ''' qualitative description of expected wait based on attachment classification.
     ''' Only mails that pass the full filter pipeline receive a notification.
     ''' Called by the periodic notification timer.
     ''' </summary>
-    Private Async Function SendQueuePositionNotificationsAsync(ct As CancellationToken) As Task
-        Dim queueSnapshot = _apMailQueue.ToArray()
-        If queueSnapshot.Length = 0 Then Return
-
-        ' Classify every queued mail and build position/weight info
-        Dim queueEntries As New List(Of (EntryId As String, Position As Integer, Category As String))()
-        For i As Integer = 0 To queueSnapshot.Length - 1
-            Dim queuedId = queueSnapshot(i)
-            Dim qCat As String = AP_Cat_TextOnly
-            Try
-                qCat = Await SwitchToUi(Function() As String
-                                            Try
-                                                Dim ns = Application.GetNamespace("MAPI")
-                                                Dim obj = ns.GetItemFromID(queuedId)
-                                                If TypeOf obj Is MailItem Then
-                                                    Dim mi = DirectCast(obj, MailItem)
-                                                    Try : Return ClassifyMailCategory(mi)
-                                                    Finally : Marshal.ReleaseComObject(mi) : End Try
-                                                End If
-                                            Catch : End Try
-                                            Return AP_Cat_TextOnly
-                                        End Function)
-            Catch : End Try
-            queueEntries.Add((queuedId, i + 1, qCat))
+    Private Async Function SendQueuePositionNotificationsAsync(session As QueueNoticeSession) As System.Threading.Tasks.Task
+        Dim snapshot = _apMailQueue.ToArray()
+        Dim queued As New System.Collections.Generic.HashSet(Of System.String)(snapshot, System.StringComparer.OrdinalIgnoreCase)
+        For Each id In session.Categories.Keys.Where(Function(key) Not queued.Contains(key)).ToArray()
+            session.Categories.Remove(id)
+        Next
+        For Each id In session.LastAttempts.Keys.Where(Function(key) Not queued.Contains(key)).ToArray()
+            session.LastAttempts.Remove(id)
         Next
 
-        ' Include the currently-processing mail's category for "ahead" description
-        Dim currentIsHeavy As Boolean = (_apCurrentProcessingCategory = AP_Cat_HeavyDoc OrElse _apCurrentProcessingCategory = AP_Cat_HeavyPdf)
+        Dim now = System.DateTime.UtcNow
+        Dim due As New System.Collections.Generic.List(Of System.Int32)()
+        For i As System.Int32 = 0 To snapshot.Length - 1
+            Dim id = snapshot(i)
+            Dim enqueued, sent, attempted As System.DateTime
+            If Not _apQueueEnqueueTimes.TryGetValue(id, enqueued) OrElse
+               (now - enqueued).TotalSeconds < AP_QueueNotifyThresholdSeconds Then Continue For
+            If _apQueueNotifiedEntryIds.TryGetValue(id, sent) AndAlso
+               (now - sent).TotalSeconds < AP_QueueNotifyRepeatIntervalSeconds Then Continue For
+            If session.LastAttempts.TryGetValue(id, attempted) AndAlso
+               (now - attempted).TotalSeconds < AP_QueueNotifyRepeatIntervalSeconds Then Continue For
+            due.Add(i)
+            If due.Count = AP_MaxQueueNoticeAttemptsPerTick Then Exit For
+        Next
+        If due.Count = 0 Then Return
 
-        Dim now = DateTime.UtcNow
-
-        For Each entry In queueEntries
-            ' Only notify mails that have been waiting >= threshold seconds
-            Dim enqueueTime As DateTime = Nothing
-            If Not _apQueueEnqueueTimes.TryGetValue(entry.EntryId, enqueueTime) Then Continue For
-            Dim waitedSeconds = (now - enqueueTime).TotalSeconds
-            If waitedSeconds < AP_QueueNotifyThresholdSeconds Then Continue For
-
-            ' Allow repeat notifications every AP_QueueNotifyRepeatIntervalSeconds
-            Dim lastNotifiedUtc As DateTime = DateTime.MinValue
-            If _apQueueNotifiedEntryIds.TryGetValue(entry.EntryId, lastNotifiedUtc) Then
-                Dim sinceLastNotify = (now - lastNotifiedUtc).TotalSeconds
-                If sinceLastNotify < AP_QueueNotifyRepeatIntervalSeconds Then Continue For
-            End If
-
-            ' Record / update notification time
-            _apQueueNotifiedEntryIds(entry.EntryId) = now
-
-            Try
-                Dim mi As MailItem = Await SwitchToUi(Function() As MailItem
-                                                          Try
-                                                              Dim ns = Application.GetNamespace("MAPI")
-                                                              Dim obj = ns.GetItemFromID(entry.EntryId)
-                                                              If TypeOf obj Is MailItem Then Return DirectCast(obj, MailItem)
-                                                          Catch : End Try
-                                                          Return Nothing
-                                                      End Function)
-                If mi Is Nothing Then Continue For
-
+        Dim heavyAhead As System.Int32 = If(_apCurrentProcessingCategory = AP_Cat_HeavyDoc OrElse
+                                              _apCurrentProcessingCategory = AP_Cat_HeavyPdf, 1, 0)
+        Dim inspected As System.Int32 = 0
+        For i As System.Int32 = 0 To due(due.Count - 1)
+            If session.Token.IsCancellationRequested OrElse IsAutoPilotDrainRequested() Then Return
+            Dim entryId = snapshot(i)
+            If due.Contains(i) Then
+                Dim position = i + 1
+                Dim ahead = heavyAhead
+                session.LastAttempts(entryId) = now
                 Try
-                    ' Full filter pipeline check
-                    Dim wouldProcess = Await SwitchToUi(Function() WouldMailBeProcessed(mi, entry.EntryId))
-
-                    If Not wouldProcess Then
-                        ApDashboardLog($"Queue notification skipped (would not be processed): {entry.EntryId.Substring(0, Math.Min(20, entry.EntryId.Length))}...", "step")
-                        Continue For
-                    End If
-
-                    Dim mailInfo = Await SwitchToUi(Function() ExtractMailInfo(mi))
-                    If _apConfig.EnableScanProcessing AndAlso Await SwitchToUi(Function() MatchScanRule(mi, mailInfo)) IsNot Nothing Then Continue For
-                    Dim senderLabel = If(mailInfo IsNot Nothing, mailInfo.SenderEmail, "unknown")
-
-                    ' Count heavy jobs ahead of this mail (including current processing)
-                    Dim heavyAhead As Integer = If(currentIsHeavy, 1, 0)
-                    For Each other In queueEntries
-                        If other.Position >= entry.Position Then Exit For
-                        If other.Category = AP_Cat_HeavyDoc OrElse other.Category = AP_Cat_HeavyPdf Then heavyAhead += 1
-                    Next
-
-                    ' Build position text
-                    Dim positionText = If(entry.Position = 1,
-                        "Your request is next in line.",
-                        $"Your request is at position {entry.Position} in the queue.")
-
-                    ' Build qualitative wait description based on what's ahead
-                    Dim waitDescription As String = ""
-                    If heavyAhead > 0 Then
-                        If heavyAhead = 1 Then
-                            waitDescription = " There is a document processing request ahead of yours which may take a while to complete."
-                        Else
-                            waitDescription = $" There are {heavyAhead} document processing requests ahead of yours which may each take a while to complete."
-                        End If
-                    ElseIf entry.Position > 3 Then
-                        waitDescription = " There are several requests ahead of yours."
-                    End If
-
-                    Dim stallWarning As String =
-                        " Please also note that occasional delays may occur if the system requires operator attention."
-
-                    Dim localChatHint As String =
-                        $" If you need immediate assistance, you can also use the {AN} add-in's corresponding feature to have your tasks done right away. Use 'Help me, Inky' or the chatbot on https://redink.ai if you need instructions. Last but not least, a similar 'agent mode' is available in the Local Chat feature in the Outlook add-in if configured accordingly."
-
-                    Dim isRepeat = (lastNotifiedUtc <> DateTime.MinValue)
-
-                    Dim monitorStatus = BuildMonitorLinkStatusMessage()
-                    Dim monitorStatusText = If(String.IsNullOrEmpty(monitorStatus), "", monitorStatus & " ")
-
-                    Dim holdingMessage As String
-                    Dim template As System.String = _context.INI_AutoPilotQueueMessage
-                    If Not System.String.IsNullOrWhiteSpace(template) Then
-                        holdingMessage = template.Trim().Replace("{Position}", entry.Position.ToString(System.Globalization.CultureInfo.InvariantCulture)).
-                            Replace("{PositionText}", positionText).Replace("{WaitDescription}", waitDescription.Trim())
-                        If holdingMessage.Contains("{MonitorStatus}") Then
-                            holdingMessage = holdingMessage.Replace("{MonitorStatus}", monitorStatus).Trim()
-                        ElseIf monitorStatus.Length > 0 Then
-                            holdingMessage &= " " & monitorStatus
-                        End If
-                    ElseIf isRepeat Then
-                        holdingMessage =
-                            $"Thank you for your continued patience. This is an automated queue status update — your request is still awaiting processing. " &
-                            $"{positionText}{waitDescription}{stallWarning}{localChatHint} {monitorStatusText}" &
-                            $"I will get back to you with a substantive reply as soon as possible. — {AN6}"
-                    Else
-                        holdingMessage =
-                            $"Thank you for your message. This is an automated queue status notification — your request has not yet been processed in substance. " &
-                            $"{positionText}{waitDescription}{stallWarning}{localChatHint} {monitorStatusText}" &
-                            $"I will get back to you with a substantive reply as soon as possible. — {AN6}"
-                    End If
-
-                    Await SwitchToUi(Sub() SendReplyToSender(mi, holdingMessage, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True))
-
-                    ' Track that this mail has only received a holding notice
-                    _apHoldingOnlyEntryIds.TryAdd(entry.EntryId, True)
-
-                    Dim repeatTag = If(isRepeat, " [repeat]", "")
-                    ApDashboardLog($"📨 Queue notification{repeatTag} sent to {senderLabel} (position {entry.Position}, waited {waitedSeconds:F0}s, {heavyAhead} heavy ahead)", "info")
-                Finally
-                    Try : Marshal.ReleaseComObject(mi) : Catch : End Try
+                    Await SwitchToUi(Sub() SendQueuedNoticeOnUi(entryId, position, ahead, session.Token))
+                Catch ex As System.Exception
+                    ApDashboardLog($"Queue notification error: {ex.Message}", "warn")
                 End Try
-            Catch ex As System.Exception
-                ApDashboardLog($"Queue notification error: {ex.Message}", "warn")
-            End Try
+            End If
+            If i = due(due.Count - 1) Then Exit For
+            Dim category As System.String = Nothing
+            If Not session.Categories.TryGetValue(entryId, category) Then
+                If inspected >= AP_MaxQueueClassificationsPerTick Then Return
+                inspected += 1
+                category = Await SwitchToUi(Function() As System.String
+                                                If session.Token.IsCancellationRequested OrElse IsAutoPilotDrainRequested() Then Return AP_Cat_TextOnly
+                                                Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
+                                                Dim obj As System.Object = Nothing
+                                                Try
+                                                    ns = Application.Session
+                                                    obj = ns.GetItemFromID(entryId)
+                                                    Dim mi = TryCast(obj, Microsoft.Office.Interop.Outlook.MailItem)
+                                                    If mi IsNot Nothing Then Return ClassifyMailCategory(mi)
+                                                Catch ex As System.Runtime.InteropServices.COMException
+                                                    ' An item may have moved since the snapshot.
+                                                Finally
+                                                    ReleaseAutoPilotOutlookReference(obj)
+                                                    ReleaseAutoPilotOutlookReference(ns)
+                                                End Try
+                                                Return AP_Cat_TextOnly
+                                            End Function)
+                session.Categories(entryId) = category
+            End If
+            If category = AP_Cat_HeavyDoc OrElse category = AP_Cat_HeavyPdf Then heavyAhead += 1
         Next
     End Function
+
+    Private Function CanSendQueuedNotice(entryId As System.String, ct As System.Threading.CancellationToken) As System.Boolean
+        Dim state As System.String = Nothing
+        Return Not ct.IsCancellationRequested AndAlso _apActive AndAlso Not IsAutoPilotDrainRequested() AndAlso
+            _apQueueStates.TryGetValue(entryId, state) AndAlso state = AP_QueueStateQueued
+    End Function
+
+    Private Sub SendQueuedNoticeOnUi(entryId As System.String, position As System.Int32, heavyAhead As System.Int32,
+                                     ct As System.Threading.CancellationToken)
+        If Not CanSendQueuedNotice(entryId, ct) Then Return
+        Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
+        Dim obj As System.Object = Nothing
+        Try
+            ApDashboardLog($"Checking queue notice at position {position}.", "step")
+            ns = Application.Session
+            obj = ns.GetItemFromID(entryId)
+            Dim mi = TryCast(obj, Microsoft.Office.Interop.Outlook.MailItem)
+            If mi Is Nothing Then Return
+            Dim mailInfo = ExtractMailInfo(mi)
+            If mailInfo Is Nothing OrElse Not WouldMailBeProcessed(mi, entryId, mailInfo, includeScanJobs:=False) Then
+                ApDashboardLog($"Queue notice skipped at position {position} (ineligible).", "step")
+                Return
+            End If
+            Dim senderLabel = mailInfo.SenderEmail
+            Dim lastNotifiedUtc, enqueued As System.DateTime
+            _apQueueNotifiedEntryIds.TryGetValue(entryId, lastNotifiedUtc)
+            If Not _apQueueEnqueueTimes.TryGetValue(entryId, enqueued) Then Return
+            Dim waitedSeconds = (System.DateTime.UtcNow - enqueued).TotalSeconds
+
+            ' Build position text
+            Dim positionText = If(position = 1,
+                "Your request is next in line.",
+                $"Your request is at position {position} in the queue.")
+
+            ' Build qualitative wait description based on what's ahead
+            Dim waitDescription As String = ""
+            If heavyAhead > 0 Then
+                If heavyAhead = 1 Then
+                    waitDescription = " There is a document processing request ahead of yours which may take a while to complete."
+                Else
+                    waitDescription = $" There are {heavyAhead} document processing requests ahead of yours which may each take a while to complete."
+                End If
+            ElseIf position > 3 Then
+                waitDescription = " There are several requests ahead of yours."
+            End If
+
+            Dim stallWarning As String =
+                " Please also note that occasional delays may occur if the system requires operator attention."
+
+            Dim localChatHint As String =
+                $" If you need immediate assistance, you can also use the {AN} add-in's corresponding feature to have your tasks done right away. Use 'Help me, Inky' or the chatbot on https://redink.ai if you need instructions. Last but not least, a similar 'agent mode' is available in the Local Chat feature in the Outlook add-in if configured accordingly."
+
+            Dim isRepeat = (lastNotifiedUtc <> DateTime.MinValue)
+
+            Dim monitorStatus = BuildMonitorLinkStatusMessage()
+            Dim monitorStatusText = If(String.IsNullOrEmpty(monitorStatus), "", monitorStatus & " ")
+
+            Dim holdingMessage As String
+            Dim template As System.String = _context.INI_AutoPilotQueueMessage
+            If Not System.String.IsNullOrWhiteSpace(template) Then
+                holdingMessage = template.Trim().Replace("{Position}", position.ToString(System.Globalization.CultureInfo.InvariantCulture)).
+                    Replace("{PositionText}", positionText).Replace("{WaitDescription}", waitDescription.Trim())
+                If holdingMessage.Contains("{MonitorStatus}") Then
+                    holdingMessage = holdingMessage.Replace("{MonitorStatus}", monitorStatus).Trim()
+                ElseIf monitorStatus.Length > 0 Then
+                    holdingMessage &= " " & monitorStatus
+                End If
+            ElseIf isRepeat Then
+                holdingMessage =
+                    $"Thank you for your continued patience. This is an automated queue status update — your request is still awaiting processing. " &
+                    $"{positionText}{waitDescription}{stallWarning}{localChatHint} {monitorStatusText}" &
+                    $"I will get back to you with a substantive reply as soon as possible. — {AN6}"
+            Else
+                holdingMessage =
+                    $"Thank you for your message. This is an automated queue status notification — your request has not yet been processed in substance. " &
+                    $"{positionText}{waitDescription}{stallWarning}{localChatHint} {monitorStatusText}" &
+                    $"I will get back to you with a substantive reply as soon as possible. — {AN6}"
+            End If
+
+            If Not CanSendQueuedNotice(entryId, ct) Then Return
+            SendReplyToSender(mi, holdingMessage, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True,
+                              onPrimarySubmitted:=Sub()
+                                                      _apQueueNotifiedEntryIds(entryId) = System.DateTime.UtcNow
+                                                      _apHoldingOnlyEntryIds.TryAdd(entryId, True)
+                                                  End Sub)
+            Dim repeatTag = If(isRepeat, " [repeat]", "")
+            ApDashboardLog($"📨 Queue notification{repeatTag} sent to {senderLabel} (position {position}, waited {waitedSeconds:F0}s, {heavyAhead} heavy ahead)", "info")
+        Finally
+            ReleaseAutoPilotOutlookReference(obj)
+            ReleaseAutoPilotOutlookReference(ns)
+        End Try
+    End Sub
 
     ''' <summary>
     ''' Sends a progress notification to the sender of the mail that is currently
@@ -6857,9 +6894,8 @@ Partial Public Class ThisAddIn
             ' =====================================================================
 
             Dim sentPrimarySubject As String = reply.Subject
-            Dim sentPrimaryTo As String = reply.To
             Dim scanFollowUpCc = ScanReplyCcAddresses(originalMail, reply)
-            SubmitAutoPilotMailOnce(reply)
+            SubmitAutoPilotMailOnce(reply, fileInInkyReplies:=True)
 
             If onPrimarySubmitted IsNot Nothing Then
                 Try
@@ -6868,18 +6904,6 @@ Partial Public Class ThisAddIn
                     Debug.WriteLine("[AutoPilot] Primary-send callback error: " & callbackEx.Message)
                 End Try
             End If
-
-            ' Keep existing Sent Items / Inky Replies handling.
-            Try
-                MoveLastSentToInkyReplies(
-                cleanupGroupId,
-                cleanupIsEligible,
-                cleanupAnsweredUtc,
-                cleanupDeleteAfterUtc,
-                sentPrimarySubject,
-                sentPrimaryTo)
-            Catch
-            End Try
 
             ' If the result attachments would have exceeded the conservative transport
             ' target, deliver them only after the primary reply has been submitted.
@@ -7033,126 +7057,46 @@ Partial Public Class ThisAddIn
         Return "<div style='" & encodedFontCss & "'>" & htmlBody & "</div>"
     End Function
 
-    ''' <summary>Moves the most recent AutoPilot reply into the Inky Replies folder.</summary>
-    Private Sub MoveLastSentToInkyReplies(Optional groupId As String = Nothing,
-                                          Optional isEligible As Boolean = False,
-                                          Optional answeredUtc As DateTime? = Nothing,
-                                          Optional deleteAfterUtc As DateTime? = Nothing,
-                                          Optional expectedSubject As String = Nothing,
-                                          Optional expectedTo As String = Nothing)
+    Private Shared Sub ReleaseAutoPilotOutlookReference(value As System.Object)
+        If value Is Nothing Then Return
         Try
-            Dim ns = Application.GetNamespace("MAPI")
-            Dim sentFolder = ns.GetDefaultFolder(OlDefaultFolders.olFolderSentMail)
-            Dim inkyFolder As MAPIFolder = Nothing
-            Dim items As Items = Nothing
+            If System.Runtime.InteropServices.Marshal.IsComObject(value) Then System.Runtime.InteropServices.Marshal.ReleaseComObject(value)
+        Catch ex As System.Runtime.InteropServices.InvalidComObjectException
+            System.Diagnostics.Debug.WriteLine(ex.Message)
+        End Try
+    End Sub
 
+    ' Let Outlook file the actual sent copy after transport completes. An immediate
+    ' search of Sent Items can exhaust a large folder while the copy is still in transit.
+    Private Sub SetAutoPilotSentFolder(mail As Microsoft.Office.Interop.Outlook.MailItem)
+        Dim account As Microsoft.Office.Interop.Outlook.Account = Nothing
+        Dim store As Microsoft.Office.Interop.Outlook.Store = Nothing
+        Dim session As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
+        Dim sent As Microsoft.Office.Interop.Outlook.MAPIFolder = Nothing
+        Dim children As Microsoft.Office.Interop.Outlook.Folders = Nothing
+        Dim target As Microsoft.Office.Interop.Outlook.MAPIFolder = Nothing
+        Try
+            account = mail.SendUsingAccount
+            If account Is Nothing Then
+                session = Application.Session
+                sent = session.GetDefaultFolder(Microsoft.Office.Interop.Outlook.OlDefaultFolders.olFolderSentMail)
+            Else
+                store = account.DeliveryStore
+                sent = store.GetDefaultFolder(Microsoft.Office.Interop.Outlook.OlDefaultFolders.olFolderSentMail)
+            End If
+            children = sent.Folders
             Try
-                Try
-                    inkyFolder = sentFolder.Folders(AP_SentSubfolder)
-                Catch
-                    inkyFolder = sentFolder.Folders.Add(AP_SentSubfolder, OlDefaultFolders.olFolderSentMail)
-                End Try
-
-                items = sentFolder.Items
-                items.Sort("[ReceivedTime]", True)
-
-                For Each item As Object In items
-                    Dim mi2 As MailItem = Nothing
-                    Dim movedObj As Object = Nothing
-                    Dim movedMail As MailItem = Nothing
-
-                    Try
-                        mi2 = TryCast(item, MailItem)
-                        If mi2 Is Nothing Then Continue For
-                        If mi2.Categories Is Nothing OrElse Not mi2.Categories.Contains(AP_CategoryName) Then Continue For
-
-                        ' Never move/save an item whose submit flag is still set (i.e. it is a
-                        ' pending outbound copy that has not yet fully transmitted). Moving or
-                        ' saving it here would clear PR_SUBMIT_FLAGS and strand it. Only operate
-                        ' on genuinely sent copies.
-                        Try
-                            Const PR_SUBMIT_FLAGS As String = "http://schemas.microsoft.com/mapi/proptag/0x0E0B0003"
-                            Dim submitFlags As Integer = CInt(mi2.PropertyAccessor.GetProperty(PR_SUBMIT_FLAGS))
-                            If (submitFlags And 1) <> 0 Then Continue For
-                        Catch
-                            ' Property unavailable on this store type — fall through and rely on
-                            ' the Sent Items folder scope to keep this safe.
-                        End Try
-
-                        If Not String.IsNullOrWhiteSpace(groupId) Then
-                            Dim itemGroupId = GetCleanupGroupId(mi2)
-
-                            If Not String.Equals(itemGroupId, groupId, StringComparison.OrdinalIgnoreCase) Then
-                                Dim isFallbackMatch As Boolean = False
-
-                                If String.IsNullOrWhiteSpace(itemGroupId) AndAlso HasAutoReplyHeader(mi2) Then
-                                    Dim subjectMatches As Boolean = True
-                                    If Not String.IsNullOrWhiteSpace(expectedSubject) Then
-                                        subjectMatches = String.Equals(
-                                            If(mi2.Subject, ""),
-                                            expectedSubject,
-                                            StringComparison.OrdinalIgnoreCase)
-                                    End If
-
-                                    Dim toMatches As Boolean = True
-                                    If Not String.IsNullOrWhiteSpace(expectedTo) Then
-                                        Dim toValue As String = ""
-                                        Try
-                                            toValue = If(mi2.To, "")
-                                        Catch
-                                        End Try
-
-                                        If Not String.IsNullOrWhiteSpace(toValue) Then
-                                            toMatches = toValue.IndexOf(expectedTo, StringComparison.OrdinalIgnoreCase) >= 0
-                                        End If
-                                    End If
-
-                                    isFallbackMatch = subjectMatches AndAlso toMatches
-                                End If
-
-                                If Not isFallbackMatch Then
-                                    Continue For
-                                End If
-
-                                ApDashboardLog(
-                                    "🗑 Auto-delete fallback matched sent copy without persisted cleanup group metadata; stamping after move.",
-                                    "warn")
-                            End If
-                        End If
-
-                        movedObj = mi2.Move(inkyFolder)
-                        movedMail = TryCast(movedObj, MailItem)
-
-                        If movedMail IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(groupId) Then
-                            StampCleanupMetadata(
-                                movedMail,
-                                groupId,
-                                isEligible:=isEligible,
-                                answeredUtc:=answeredUtc,
-                                deleteAfterUtc:=deleteAfterUtc,
-                                saveItem:=True)
-                        End If
-
-                        Exit For
-                    Finally
-                        If movedMail IsNot Nothing Then Try : Marshal.ReleaseComObject(movedMail) : Catch : End Try
-                        If movedObj IsNot Nothing AndAlso Not ReferenceEquals(movedObj, movedMail) Then
-                            Try : Marshal.ReleaseComObject(movedObj) : Catch : End Try
-                        End If
-                        If mi2 IsNot Nothing Then Try : Marshal.ReleaseComObject(mi2) : Catch : End Try
-                        If item IsNot Nothing AndAlso Not ReferenceEquals(item, mi2) Then
-                            Try : Marshal.ReleaseComObject(item) : Catch : End Try
-                        End If
-                    End Try
-                Next
-            Finally
-                If items IsNot Nothing Then Try : Marshal.ReleaseComObject(items) : Catch : End Try
-                If inkyFolder IsNot Nothing Then Try : Marshal.ReleaseComObject(inkyFolder) : Catch : End Try
-                If sentFolder IsNot Nothing Then Try : Marshal.ReleaseComObject(sentFolder) : Catch : End Try
-                If ns IsNot Nothing Then Try : Marshal.ReleaseComObject(ns) : Catch : End Try
+                target = children(AP_SentSubfolder)
+            Catch ex As System.Runtime.InteropServices.COMException
+                target = children.Add(AP_SentSubfolder)
             End Try
+            mail.SaveSentMessageFolder = target
         Catch ex As System.Exception
-            Debug.WriteLine($"MoveLastSentToInkyReplies error: {ex.Message}")
+            ApDashboardLog("Outlook will use its configured sent-copy location. Could not select Inky Replies: " & ex.Message, "warn")
+        Finally
+            For Each owned As System.Object In New System.Object() {target, children, sent, store, account, session}
+                ReleaseAutoPilotOutlookReference(owned)
+            Next
         End Try
     End Sub
 
@@ -9668,19 +9612,7 @@ Partial Public Class ThisAddIn
             End Try
 
             Dim sentPrimarySubject As String = newMail.Subject
-            Dim sentPrimaryTo As String = newMail.To
-            SubmitAutoPilotMailOnce(newMail)
-
-            Try
-                MoveLastSentToInkyReplies(
-                    cleanupGroupId,
-                    cleanupIsEligible,
-                    cleanupAnsweredUtc,
-                    cleanupDeleteAfterUtc,
-                    sentPrimarySubject,
-                    sentPrimaryTo)
-            Catch
-            End Try
+            SubmitAutoPilotMailOnce(newMail, fileInInkyReplies:=True)
 
             SendAutoPilotAttachmentFollowUps(
                 New String() {recipientEmail},

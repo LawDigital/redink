@@ -229,6 +229,17 @@ Namespace SharedLibrary
         Private Shared _hostUiDispatchThreadId As System.Int32
         Private Shared _hostUiDispatchRegistry As HostModelessFormRegistry
 
+        ' Called by the VSTO Startup event after creating the host control handle on its STA.
+        Public Shared Function CaptureOfficeUiContext() As System.Threading.SynchronizationContext
+            Dim current = System.Threading.SynchronizationContext.Current
+            Dim dispatcher = TryCast(current, System.Windows.Forms.WindowsFormsSynchronizationContext)
+            If dispatcher Is Nothing Then dispatcher = New System.Windows.Forms.WindowsFormsSynchronizationContext()
+            If current Is Nothing OrElse current.GetType() Is GetType(System.Threading.SynchronizationContext) Then
+                System.Threading.SynchronizationContext.SetSynchronizationContext(dispatcher)
+            End If
+            Return dispatcher
+        End Function
+
         Public Shared Sub InitializeHostUiDispatcher(context As System.Threading.SynchronizationContext,
                                                       registry As HostModelessFormRegistry)
             If context Is Nothing Then Throw New System.ArgumentNullException(NameOf(context))

@@ -18,6 +18,7 @@ Option Strict On
 
 Namespace Global.SharedLibrary.TabularReview
     Public NotInheritable Class ReviewProject
+        Public Property HistoryArchiveId As System.String = ""
         Public Property GroupEdits As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.Dictionary(Of System.String, ReviewAnswer))()
         Public Property SchemaVersion As System.Int32 = 3
         Public Property Id As System.String = System.Guid.NewGuid().ToString("N")
@@ -373,6 +374,7 @@ Namespace Global.SharedLibrary.TabularReview
 
     ' Detached export values. The report renderer never reaches into a live workbook.
     Public NotInheritable Class ReviewReportDefinition
+        Public Property FlagLabel As System.String = ""
         Public Property TableLayout As System.String = "combined"
         Public Property Id As System.String = System.Guid.NewGuid().ToString("N")
         Public Property Name As System.String = ""
@@ -417,6 +419,7 @@ Namespace Global.SharedLibrary.TabularReview
     End Class
 
     Public NotInheritable Class ReviewReportDocument
+        Public Property Priority As System.String = ""
         Public Property Id As System.String = ""
         Public Property Number As System.String = ""
         Public Property FileName As System.String = ""
@@ -475,6 +478,7 @@ Namespace Global.SharedLibrary.TabularReview
     End Class
 
     Public NotInheritable Class ReviewHostCallbacks
+        Public Property StorageNotice As System.Func(Of System.String)
         Public Property EnsureAvailable As System.Action
         Public Property SaveProject As System.Action(Of ReviewProject)
         Public Property ReloadProject As System.Func(Of ReviewProject)
@@ -578,7 +582,7 @@ Namespace Global.SharedLibrary.TabularReview
                     If Not criterionIds.Contains(pair.Key) OrElse pair.Value Is Nothing Then Throw New System.IO.InvalidDataException("An answer has no matching criterion.")
                     Dim answer As ReviewAnswer = pair.Value
                     If answer.RiskFlag Is Nothing Then answer.RiskFlag = ""
-                    If Not Contains(New System.String() {"pending", "draft", "reviewed", "stale", "error", "imported"}, answer.Status) Then Throw New System.IO.InvalidDataException("Unknown answer status.")
+                    If Not Contains(New System.String() {"pending", "draft", "reviewed", "stale", "error", "imported", "unverified"}, answer.Status) Then Throw New System.IO.InvalidDataException("Unknown answer status.")
                     If answer.Text Is Nothing OrElse answer.Evidence Is Nothing OrElse answer.History Is Nothing OrElse answer.FollowUps Is Nothing Then Throw New System.IO.InvalidDataException("Incomplete answer data.")
                     For Each evidence As ReviewEvidence In answer.Evidence
                         If evidence Is Nothing Then Throw New System.IO.InvalidDataException("Missing evidence.")
@@ -604,7 +608,7 @@ Namespace Global.SharedLibrary.TabularReview
             Next
             If project.ReportFiles Is Nothing Then project.ReportFiles = New System.Collections.Generic.List(Of ReviewReportFile)()
             For Each report As ReviewReportFile In project.ReportFiles
-                If report Is Nothing OrElse System.String.IsNullOrWhiteSpace(report.Path) OrElse Not Contains(New System.String() {"issues", "qa", "report", "matrix_xlsx", "matrix_docx", "document_report"}, report.Kind) Then Throw New System.IO.InvalidDataException("Invalid exported-report reference.")
+                If report Is Nothing OrElse System.String.IsNullOrWhiteSpace(report.Path) OrElse Not Contains(New System.String() {"issues", "qa", "report", "matrix_xlsx", "matrix_docx", "document_report", "flag_memo", "question_list"}, report.Kind) Then Throw New System.IO.InvalidDataException("Invalid exported-report reference.")
                 If report.RelativePath Is Nothing Then report.RelativePath = ""
                 If report.RelativePath.Length > 0 AndAlso Not IsSafeRelativePath(report.RelativePath) Then Throw New System.IO.InvalidDataException("Invalid relative report path.")
             Next
@@ -634,7 +638,7 @@ Namespace Global.SharedLibrary.TabularReview
             For Each definition As ReviewReportDefinition In definitions
                 If definition Is Nothing OrElse System.String.IsNullOrWhiteSpace(definition.Id) OrElse Not ids.Add(definition.Id) OrElse
                    System.String.IsNullOrWhiteSpace(definition.Name) Then Throw New System.IO.InvalidDataException("Give each report a name and a unique identity.")
-                If Not Contains(New System.String() {"matrix_xlsx", "matrix_docx", "document_report"}, definition.Kind) OrElse
+                If Not Contains(New System.String() {"matrix_xlsx", "matrix_docx", "document_report", "flag_memo", "question_list"}, definition.Kind) OrElse
                    Not Contains(New System.String() {"portrait", "landscape"}, definition.Orientation) Then Throw New System.IO.InvalidDataException("Choose a supported report format and orientation.")
                 If Not Contains(New System.String() {"A4", "A3"}, definition.PaperSize) Then Throw New System.IO.InvalidDataException("Choose A4 or A3 for the report.")
                 If definition.TableLayout <> "combined" AndAlso definition.TableLayout <> "types" Then Throw New System.IO.InvalidDataException("Choose a supported table layout.")
@@ -665,9 +669,7 @@ Namespace Global.SharedLibrary.TabularReview
             Next
             Dim sortColumn As System.String = If(view.SortColumn, "")
             Dim sortDirection As System.String = If(view.SortDirection, "")
-            Dim sortable As System.Boolean = sortColumn = "document" OrElse project.Criteria.Exists(
-                Function(criterion As ReviewCriterion) Not criterion.Archived AndAlso criterion.Id = sortColumn AndAlso
-                    (criterion.Kind = "flag" OrElse criterion.Kind = "priority"))
+            Dim sortable As System.Boolean = validColumns.Contains(sortColumn)
             If Not sortable OrElse (sortDirection <> "asc" AndAlso sortDirection <> "desc") Then
                 view.SortColumn = ""
                 view.SortDirection = ""

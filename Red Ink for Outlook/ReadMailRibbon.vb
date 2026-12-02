@@ -42,6 +42,7 @@ Public Class ReadMailRibbon
         AddAction("QuickTranslate", "Quick Translate", "TranslateMenu")
         AddAction("MailMover", "Mail Mover", "SearchUpscopeToThisMailbox")
         AddAction("CheckPhishing", "Check Phishing", "ProtectDocument")
+        AddAction("CalendarFromMail", "Create calendar item…", "")
         availability = New OfficeStartupRibbon(Factory, group, Nothing, AddressOf RefreshAfterStartup)
         AddHandler Me.Load, AddressOf OnRibbonLoad
         AddHandler ConfigurationChanged, AddressOf RefreshCommands
@@ -51,7 +52,11 @@ Public Class ReadMailRibbon
         Dim button = Factory.CreateRibbonButton()
         button.Name = "ReadMail" & command
         button.Label = labelText
-        button.OfficeImageId = imageId
+        If command = "CalendarFromMail" Then
+            button.Image = ThisAddIn.CalendarCommandImage
+        Else
+            button.OfficeImageId = imageId
+        End If
         button.ShowImage = True
         AddHandler button.Click,
             Sub(sender, args)
@@ -78,7 +83,7 @@ Public Class ReadMailRibbon
     Private Sub RefreshCommands()
         If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim explorerMenu = Globals.Ribbons.Ribbon2
-        Dim sourceButtons As Microsoft.Office.Tools.Ribbon.RibbonButton() = {explorerMenu.RI_Sumup, explorerMenu.RI_Primlang,
+        Dim sourceButtons As Microsoft.Office.Tools.Ribbon.RibbonButton() = {explorerMenu.RI_CalendarFromMail, explorerMenu.RI_Sumup, explorerMenu.RI_Primlang,
                                                explorerMenu.RI_Translate, explorerMenu.RI_QuickTranslate,
                                                explorerMenu.RI_MailMover, explorerMenu.RI_CheckPhishing}
         For Each source In sourceButtons

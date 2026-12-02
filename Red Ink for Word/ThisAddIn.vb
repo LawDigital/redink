@@ -13,7 +13,7 @@
 '   agent, UI, transcription, and command behavior to the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 01.12.2026
+' 02.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -75,7 +75,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.011226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.021226" & SharedMethods.VersionQualifier
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
     Public Const AN5 As String = "RI" ' for bubble comments 
@@ -588,20 +588,9 @@ Partial Public Class ThisAddIn
         ' 1) Force the creation of the Control's handle on the Office UI thread
         Dim dummy = mainThreadControl.Handle
 
-        ' Ensure a WinForms sync context exists on the UI thread, then capture it.
-        If System.Threading.SynchronizationContext.Current Is Nothing Then
-            System.Threading.SynchronizationContext.SetSynchronizationContext(
-        New System.Windows.Forms.WindowsFormsSynchronizationContext())
-        End If
-        UiSyncContext = System.Threading.SynchronizationContext.Current
+        _uiContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CaptureOfficeUiContext()
+        UiSyncContext = _uiContext
         UiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
-
-        ' 2) Capture synchronization context & scheduler after handle exists
-        _uiContext = SynchronizationContext.Current
-        If _uiContext Is Nothing Then
-            _uiContext = New WindowsFormsSynchronizationContext()
-            SynchronizationContext.SetSynchronizationContext(_uiContext)
-        End If
         _uiScheduler = TaskScheduler.FromCurrentSynchronizationContext()
         Global.SharedLibrary.SharedLibrary.LogWindow.InitializeUiDispatcher(_uiContext, _hostModelessWindows)
 

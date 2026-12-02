@@ -86,6 +86,7 @@ Partial Class Ribbon1
         Me.RI_Clipboard = Me.Factory.CreateRibbonButton
         Me.RI_HelpMe = Me.Factory.CreateRibbonButton
         Me.RI_CompareSelected = Me.Factory.CreateRibbonButton
+        Me.RI_CalendarFromMail = Me.Factory.CreateRibbonButton
         Me.RI_ResetSpacing = Me.Factory.CreateRibbonButton
         Me.Settings = Me.Factory.CreateRibbonButton
         Me.Group2 = Me.Factory.CreateRibbonGroup
@@ -132,6 +133,7 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_ResetSpacing)
         Me.Menu1.Items.Add(Me.RI_Clipboard)
         Me.Menu1.Items.Add(Me.RI_DefineMyStyle)
+        Me.Menu1.Items.Add(Me.RI_CalendarFromMail)
         Me.Menu1.Items.Add(Me.RI_HelpMe)
         Me.Menu1.Items.Add(Me.Settings)
         Me.Menu1.KeyTip = "S"
@@ -357,6 +359,11 @@ Partial Class Ribbon1
         'Ribbon1
         '
         Me.Name = "Ribbon1"
+        Me.RI_CalendarFromMail.Name = "RI_CalendarFromMail"
+        Me.RI_CalendarFromMail.Label = "Create calendar item…"
+        Me.RI_CalendarFromMail.Image = ThisAddIn.CalendarCommandImage
+        Me.RI_CalendarFromMail.ShowImage = True
+        Me.RI_CalendarFromMail.ScreenTip = "Create an appointment or meeting from the message you are editing"
         Me.RibbonType = "Microsoft.Outlook.Mail.Compose"
         Me.Tabs.Add(Me.Tab1)
         Me.Tab1.ResumeLayout(False)
@@ -435,6 +442,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_DefineMyStyle As RibbonButton
     Friend WithEvents RI_HelpMe As RibbonButton
     Friend WithEvents RI_CompareSelected As RibbonButton
+    Friend WithEvents RI_CalendarFromMail As RibbonButton
     Friend WithEvents RI_ResetSpacing As RibbonButton
 End Class
 
@@ -512,6 +520,7 @@ Partial Class Ribbon2
         Me.RI_Shorten = Me.Factory.CreateRibbonButton
         Me.RI_Summarize = Me.Factory.CreateRibbonButton
         Me.RI_Sumup = Me.Factory.CreateRibbonButton
+        Me.RI_CalendarFromMail = Me.Factory.CreateRibbonButton
         Me.RI_Answers = Me.Factory.CreateRibbonButton
         Me.RI_Freestyle = Me.Factory.CreateRibbonButton
         Me.RI_CompareSelected = Me.Factory.CreateRibbonButton
@@ -571,6 +580,7 @@ Partial Class Ribbon2
         Me.Menu1.Items.Add(Me.RI_Shorten)
         Me.Menu1.Items.Add(Me.RI_Summarize)
         Me.Menu1.Items.Add(Me.RI_Sumup)
+        Me.Menu1.Items.Add(Me.RI_CalendarFromMail)
         Me.Menu1.Items.Add(Me.RI_Answers)
         Me.Menu1.Items.Add(Me.RI_Freestyle)
         Me.Menu1.Items.Add(Me.RI_CompareSelected)
@@ -702,6 +712,11 @@ Partial Class Ribbon2
         Me.RI_Sumup.OfficeImageId = "MessageDeliveryInformation"
         Me.RI_Sumup.ScreenTip = "Will create a summary of the mail chain"
         Me.RI_Sumup.ShowImage = True
+        Me.RI_CalendarFromMail.Name = "RI_CalendarFromMail"
+        Me.RI_CalendarFromMail.Label = "Create calendar item…"
+        Me.RI_CalendarFromMail.Image = ThisAddIn.CalendarCommandImage
+        Me.RI_CalendarFromMail.ScreenTip = "Choose dates from this message for an appointment or meeting"
+        Me.RI_CalendarFromMail.ShowImage = True
         '
         'RI_Answers
         '
@@ -1004,6 +1019,7 @@ Partial Class Ribbon2
     Friend WithEvents RI_Correct2 As RibbonButton
     Friend WithEvents Settings As RibbonButton
     Friend WithEvents RI_Sumup As RibbonButton
+    Friend WithEvents RI_CalendarFromMail As RibbonButton
     Friend WithEvents RI_Sumup2 As RibbonButton
     Friend WithEvents Menu2 As RibbonMenu
     Friend WithEvents RI_Improve As RibbonButton

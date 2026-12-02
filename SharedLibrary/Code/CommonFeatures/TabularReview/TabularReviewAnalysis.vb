@@ -17,6 +17,15 @@ Option Explicit On
 Option Strict On
 
 Namespace Global.SharedLibrary.TabularReview
+    Friend NotInheritable Class UnverifiedAnswerException
+        Inherits System.Exception
+        Public ReadOnly CandidateText As System.String
+        Public Sub New(value As System.String, reason As System.String)
+            MyBase.New(reason)
+            CandidateText = value
+        End Sub
+    End Class
+
     Public NotInheritable Class ReviewAnalysisEngine
         Private ReadOnly _invoke As System.Func(Of System.String, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task(Of System.String))
         Private ReadOnly _sourceBudget As System.Int32
@@ -74,6 +83,73 @@ Namespace Global.SharedLibrary.TabularReview
                                             followUp As System.String, cancellationToken As System.Threading.CancellationToken,
                                             Optional progress As System.Action(Of System.String) = Nothing,
                                             Optional checkpoint As System.Func(Of ReviewAnalysisCheckpoint, System.Threading.Tasks.Task) = Nothing) As System.Threading.Tasks.Task(Of ReviewAnswer)
+            Return Await GenerateCoreAsync(document, criterion, outputLanguage, modelKey, followUp, cancellationToken, progress, checkpoint, Nothing, Nothing).ConfigureAwait(False)
+        End Function
+
+        Friend NotInheritable Class BatchAnswer
+            Public Property Answer As ReviewAnswer
+            Public Property Failure As System.Exception
+        End Class
+
+        Friend Async Function GenerateBatchAsync(document As ReviewDocument, columns As System.Collections.Generic.List(Of ReviewCriterion),
+                language As System.String, modelKey As System.String, followUp As System.String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.String, BatchAnswer))
+            Dim outcomes As New System.Collections.Generic.Dictionary(Of System.String, BatchAnswer)(System.StringComparer.Ordinal)
+            Dim questions As New Newtonsoft.Json.Linq.JArray()
+            Dim responses As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String))()
+            For Each column In columns
+                Dim previous As ReviewAnswer = Nothing
+                document.Answers.TryGetValue(column.Id, previous)
+                questions.Add(Newtonsoft.Json.Linq.JToken.FromObject(New With {.id = column.Id, .criterion = New With {column.Title, column.Instruction, column.Kind, column.Options, .flagValues = column.FlagValues(), column.FlagConditions},
+                    .currentAnswer = If(previous Is Nothing, "", previous.Text), .currentAssessment = If(previous Is Nothing, "", previous.Assessment)}, Newtonsoft.Json.JsonSerializer.Create(ReviewContract.JsonSettings)))
+                responses.Add(column.Id, New System.Collections.Generic.List(Of System.String)())
+            Next
+            Dim systemPrompt = WorkerPrompt & " For this batch apply the single-criterion contract independently to every question. Return a JSON object keyed by each supplied question id, with that question's complete result as its value."
+            Dim makeRequest As System.Func(Of System.Collections.Generic.List(Of SourcePart), System.Int32, System.Int32, System.String) =
+                Function(parts, number, total) ReviewContract.Serialize(New With {.questions = questions, .outputLanguage = language, .followUp = followUp,
+                    .sourceCoverage = document.ExtractionStatus, .coverageNotice = document.ExtractionMessage, .partNumber = number, .partCount = total, .sourceParts = parts})
+            Dim available = _sourceBudget - systemPrompt.Length - makeRequest(New System.Collections.Generic.List(Of SourcePart)(), System.Int32.MaxValue, System.Int32.MaxValue).Length - 768
+            Dim chunks As System.Collections.Generic.List(Of System.Collections.Generic.List(Of SourcePart)) = Nothing
+            If available >= 2048 Then
+                chunks = BuildChunks(document, available, cancellation)
+                For index As System.Int32 = 0 To chunks.Count - 1
+                    cancellation.ThrowIfCancellationRequested()
+                    Dim request = makeRequest(chunks(index), index + 1, chunks.Count)
+                    If request.Length + systemPrompt.Length > _sourceBudget Then Throw New System.IO.InvalidDataException("The batch exceeds the configured model budget.")
+                    Dim raw = Await _invoke(systemPrompt, request, cancellation).ConfigureAwait(False)
+                    Dim returned As Newtonsoft.Json.Linq.JObject = Nothing
+                    Try
+                        returned = Newtonsoft.Json.Linq.JObject.Parse(raw, New Newtonsoft.Json.Linq.JsonLoadSettings With {.DuplicatePropertyNameHandling = Newtonsoft.Json.Linq.DuplicatePropertyNameHandling.Error})
+                    Catch malformed As Newtonsoft.Json.JsonException
+                        System.Diagnostics.Trace.WriteLine("[TabularReview:batch_response] Invalid batch envelope. Validate each missing cell independently.")
+                    End Try
+                    For Each column In columns
+                        Dim item = If(returned Is Nothing, Nothing, TryCast(returned(column.Id), Newtonsoft.Json.Linq.JObject))
+                        responses(column.Id).Add(If(item Is Nothing, Nothing, item.ToString(Newtonsoft.Json.Formatting.None)))
+                    Next
+                Next
+            End If
+            For Each column In columns
+                cancellation.ThrowIfCancellationRequested()
+                Dim value As New BatchAnswer()
+                Try
+                    value.Answer = Await GenerateCoreAsync(document, column, language, modelKey, followUp, cancellation, Nothing, Nothing, chunks, responses(column.Id)).ConfigureAwait(False)
+                Catch ex As System.OperationCanceledException
+                    Throw
+                Catch ex As System.Exception
+                    value.Failure = ex
+                End Try
+                outcomes.Add(column.Id, value)
+            Next
+            Return outcomes
+        End Function
+
+        Private Async Function GenerateCoreAsync(document As ReviewDocument, criterion As ReviewCriterion,
+                                            outputLanguage As System.String, modelKey As System.String,
+                                            followUp As System.String, cancellationToken As System.Threading.CancellationToken,
+                                            progress As System.Action(Of System.String),
+                                            checkpoint As System.Func(Of ReviewAnalysisCheckpoint, System.Threading.Tasks.Task),
+                    sharedChunks As System.Collections.Generic.List(Of System.Collections.Generic.List(Of SourcePart)),
+                    responses As System.Collections.Generic.List(Of System.String)) As System.Threading.Tasks.Task(Of ReviewAnswer)
             If document Is Nothing OrElse criterion Is Nothing Then Throw New System.ArgumentNullException("review")
             If document.Segments.Count = 0 Then Throw New System.InvalidOperationException("This document has no readable source. Link or refresh its source before generating an answer.")
             If document.ExtractionStatus <> "complete" AndAlso document.ExtractionStatus <> "partial" Then Throw New System.InvalidOperationException("Refresh this document's source before generating an answer (" & document.ExtractionStatus & ").")
@@ -86,7 +162,7 @@ Namespace Global.SharedLibrary.TabularReview
             Dim previousAssessment As System.String = If(previous IsNot Nothing, previous.Assessment, "")
             Dim prepared As SourceRequestPlan = PrepareSourceRequests(document, criterion, outputLanguage, followUp, previousText, previousAssessment, cancellationToken)
             Dim workerRequest As System.Func(Of System.Collections.Generic.List(Of SourcePart), System.Int32, System.Int32, System.String) = prepared.Request
-            Dim chunks As System.Collections.Generic.List(Of System.Collections.Generic.List(Of SourcePart)) = prepared.Chunks
+            Dim chunks As System.Collections.Generic.List(Of System.Collections.Generic.List(Of SourcePart)) = If(sharedChunks, prepared.Chunks)
             Dim completedSynthesis As System.Int32 = 0
             Dim plannedSynthesis As System.Int32 = 0
             Dim findings As New System.Collections.Generic.List(Of Finding)()
@@ -94,7 +170,7 @@ Namespace Global.SharedLibrary.TabularReview
                 cancellationToken.ThrowIfCancellationRequested()
                 If progress IsNot Nothing Then progress("Reviewing " & document.FileName & " / " & criterion.Title & " — part " & (index + 1).ToString() & " of " & chunks.Count.ToString())
                 Dim request As System.String = workerRequest(chunks(index), index + 1, chunks.Count)
-                findings.Add(Await ReadFindingAsync(criterion.FlagValues(), chunks.Count = 1, WorkerPrompt, request, document, chunks(index), Nothing, cancellationToken).ConfigureAwait(False))
+                findings.Add(Await ReadFindingAsync(criterion.FlagValues(), chunks.Count = 1, WorkerPrompt, request, document, chunks(index), Nothing, cancellationToken, If(sharedChunks Is Nothing, Nothing, responses(index))).ConfigureAwait(False))
                 If checkpoint IsNot Nothing Then Await checkpoint(CreateCheckpoint(findings(findings.Count - 1), "source", index + 1, chunks.Count, completedSynthesis, plannedSynthesis)).ConfigureAwait(False)
             Next
 
@@ -153,9 +229,6 @@ Namespace Global.SharedLibrary.TabularReview
                 .Status = "draft", .CriterionRevision = criterion.Revision, .SourceHash = document.SourceHash,
                 .ModelKey = modelKey, .UpdatedUtc = System.DateTime.UtcNow.ToString("o")
             }
-            If document.ExtractionStatus <> "complete" Then
-                result.Error = "Partial source: " & document.ExtractionMessage & " The answer covers the available extract only."
-            End If
             If previous IsNot Nothing Then
                 Dim retained As ReviewAnswer = Newtonsoft.Json.JsonConvert.DeserializeObject(Of ReviewAnswer)(ReviewContract.Serialize(previous), ReviewContract.JsonSettings)
                 ReviewContract.ArchiveAnswer(retained, "Before model generation")
@@ -301,14 +374,23 @@ Namespace Global.SharedLibrary.TabularReview
         Private Async Function ReadFindingAsync(flags As System.Collections.Generic.List(Of System.String), finalPass As System.Boolean, systemPrompt As System.String, request As System.String,
                                                 document As ReviewDocument, parts As System.Collections.Generic.List(Of SourcePart),
                                                 allowed As System.Collections.Generic.Dictionary(Of System.String, ReviewEvidence),
-                                                cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of Finding)
+                                                cancellationToken As System.Threading.CancellationToken, Optional initialResponse As System.String = Nothing) As System.Threading.Tasks.Task(Of Finding)
             Dim validationError As System.String = ""
-            For attempt As System.Int32 = 0 To 1
+            Dim lastAnswer As System.String = ""
+            For attempt As System.Int32 = 0 To 2
                 cancellationToken.ThrowIfCancellationRequested()
                 Dim correction As System.String = If(validationError.Length = 0, "", System.Environment.NewLine & "Your prior response failed host validation: " & validationError & ". Return a corrected complete JSON response using only the supplied sources.")
                 If CLng(systemPrompt.Length) + correction.Length + request.Length > _sourceBudget Then Throw New System.IO.InvalidDataException("The complete review request exceeds its configured character budget. No source content was truncated.")
-                Dim raw As System.String = Await _invoke(systemPrompt & correction, request, cancellationToken).ConfigureAwait(False)
+                Dim raw As System.String = initialResponse
+                If attempt > 0 OrElse raw Is Nothing Then raw = Await _invoke(systemPrompt & correction, request, cancellationToken).ConfigureAwait(False)
                 cancellationToken.ThrowIfCancellationRequested()
+                Try
+                    lastAnswer = ""
+                    Dim candidate = TryCast(Newtonsoft.Json.Linq.JToken.Parse(raw), Newtonsoft.Json.Linq.JObject)
+                    If candidate IsNot Nothing Then lastAnswer = ReadText(candidate, "answer", "text")
+                Catch ex As System.Exception When TypeOf ex Is Newtonsoft.Json.JsonException OrElse TypeOf ex Is System.IO.InvalidDataException
+                    lastAnswer = ""
+                End Try
                 Try
                     Dim finding As Finding = ParseFinding(raw, document, parts, allowed)
                     If flags.Count > 0 AndAlso (finalPass OrElse finding.RiskFlag.Length > 0) AndAlso Not flags.Contains(finding.RiskFlag) Then Throw New System.IO.InvalidDataException("riskFlag must be one of criterion.flagValues.")
@@ -320,7 +402,7 @@ Namespace Global.SharedLibrary.TabularReview
                     validationError = "Invalid JSON object or field type."
                 End Try
             Next
-            Throw New System.IO.InvalidDataException("The model returned an invalid review after one correction attempt: " & validationError)
+            Throw New UnverifiedAnswerException(lastAnswer, "Review this proposal manually. It may cover only one source section. The host could not validate the model response after two corrections. " & validationError)
         End Function
 
         Private Shared Function ParseFinding(raw As System.String, document As ReviewDocument,
@@ -366,11 +448,13 @@ Namespace Global.SharedLibrary.TabularReview
                     Dim hint As System.Int32 = -1
                     Dim startToken As Newtonsoft.Json.Linq.JToken = GetField(citation, "start")
                     If startToken IsNot Nothing AndAlso Not System.Int32.TryParse(startToken.ToString(), hint) Then hint = -1
-                    Dim evidence As ReviewEvidence = ValidateEvidence(document, segmentId, quote, hint)
-                    If evidence.MatchStatus = "unverified" Then Throw New System.IO.InvalidDataException("A quotation is absent or ambiguous in its source segment. Copy a distinctive exact quotation and its original segment offset.")
-                    If parts IsNot Nothing AndAlso Not parts.Exists(Function(part As SourcePart) part.SegmentId = evidence.SegmentId AndAlso evidence.Start >= part.Start AndAlso CLng(evidence.Start) + evidence.Length <= CLng(part.Start) + part.Text.Length) Then Throw New System.IO.InvalidDataException("A citation falls outside the supplied source parts.")
-                    Dim key As System.String = evidence.SegmentId & ":" & evidence.Start.ToString() & ":" & evidence.Length.ToString()
-                    If added.Add(key) Then result.Evidence.Add(evidence)
+                    Dim citations = ResolveCitation(document, segmentId, quote, hint)
+                    If citations.Count = 0 Then Throw New System.IO.InvalidDataException("The host could not locate this quotation. Copy a distinctive quotation and its original segment offset.")
+                    For Each evidence In citations
+                        If parts IsNot Nothing AndAlso Not parts.Exists(Function(part As SourcePart) part.SegmentId = evidence.SegmentId AndAlso evidence.Start >= part.Start AndAlso CLng(evidence.Start) + evidence.Length <= CLng(part.Start) + part.Text.Length) Then Throw New System.IO.InvalidDataException("A citation falls outside the supplied source parts.")
+                        Dim key As System.String = evidence.SegmentId & ":" & evidence.Start.ToString() & ":" & evidence.Length.ToString()
+                        If added.Add(key) Then result.Evidence.Add(evidence)
+                    Next
                 Next
             End If
             If result.NotFound AndAlso result.Evidence.Count > 0 Then Throw New System.IO.InvalidDataException("An absence result must not claim supporting evidence.")
@@ -391,6 +475,32 @@ Namespace Global.SharedLibrary.TabularReview
             If token Is Nothing Then Return ""
             If token.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Throw New System.IO.InvalidDataException("Expected a text field.")
             Return token.ToString()
+        End Function
+
+        Private Shared Function ResolveCitation(document As ReviewDocument, segmentId As System.String, quote As System.String, hint As System.Int32) As System.Collections.Generic.List(Of ReviewEvidence)
+            Dim matches As New System.Collections.Generic.List(Of ReviewEvidence)()
+            Dim direct = ValidateEvidence(document, segmentId, quote, hint)
+            If direct.MatchStatus <> "unverified" Then
+                matches.Add(direct)
+                Return matches
+            End If
+            Dim first = document.Segments.FindIndex(Function(segment) segment.Id = segmentId)
+            If first < 0 OrElse first + 1 >= document.Segments.Count OrElse System.String.IsNullOrWhiteSpace(quote) Then Return matches
+            Dim leftSegment = document.Segments(first)
+            Dim rightSegment = document.Segments(first + 1)
+            Dim boundary = leftSegment.Text.Length
+            Dim pair As New ReviewDocument()
+            pair.Segments.Add(New ReviewSourceSegment With {.Id = segmentId, .Text = leftSegment.Text & " " & rightSegment.Text})
+            Dim span = ValidateEvidence(pair, segmentId, quote, hint)
+            If span.MatchStatus = "unverified" OrElse span.Start >= boundary OrElse span.Start + span.Length <= boundary + 1 Then Return matches
+            Dim left = ValidateEvidence(document, segmentId, leftSegment.Text.Substring(span.Start), span.Start)
+            Dim rightLength = span.Start + span.Length - boundary - 1
+            Dim right = ValidateEvidence(document, rightSegment.Id, rightSegment.Text.Substring(0, rightLength), 0)
+            If left.MatchStatus <> "unverified" AndAlso right.MatchStatus <> "unverified" Then
+                matches.Add(left)
+                matches.Add(right)
+            End If
+            Return matches
         End Function
 
         Public Shared Function ValidateEvidence(document As ReviewDocument, segmentId As System.String,
@@ -421,6 +531,13 @@ Namespace Global.SharedLibrary.TabularReview
             Dim normalizedQuote As System.String = NormalizeWhitespace(quote, quoteOffsets, quoteEndings).Trim()
             If normalizedQuote.Length = 0 Then Return result
             Dim at As System.Int32 = normalized.IndexOf(normalizedQuote, System.StringComparison.Ordinal)
+            Dim usedTypography As System.Boolean = False
+            If at < 0 Then
+                normalized = NormalizeQuoteMarks(normalized)
+                normalizedQuote = NormalizeQuoteMarks(normalizedQuote)
+                at = normalized.IndexOf(normalizedQuote, System.StringComparison.Ordinal)
+                usedTypography = True
+            End If
             If at < 0 OrElse normalized.IndexOf(normalizedQuote, at + 1, System.StringComparison.Ordinal) >= 0 Then Return result
             result.Start = offsets(at)
             result.Length = endings(at + normalizedQuote.Length - 1) - result.Start
@@ -430,7 +547,8 @@ Namespace Global.SharedLibrary.TabularReview
                 Return result
             End If
             result.Quote = segment.Text.Substring(result.Start, result.Length)
-            result.MatchStatus = "whitespace"
+            ' The stored quotation is always the exact source substring at the verified offset.
+            result.MatchStatus = If(usedTypography, "exact", "whitespace")
             Return result
         End Function
 
@@ -484,6 +602,11 @@ Namespace Global.SharedLibrary.TabularReview
 
         Private Shared Function IsNumericSeparator(character As System.Char) As System.Boolean
             Return character = "."c OrElse character = ","c OrElse character = "'"c OrElse character = Microsoft.VisualBasic.ChrW(&H2019)
+        End Function
+
+        Private Shared Function NormalizeQuoteMarks(value As System.String) As System.String
+            Return value.Replace(ChrW(&H2018), "'"c).Replace(ChrW(&H2019), "'"c).
+                         Replace(ChrW(&H201C), ChrW(34)).Replace(ChrW(&H201D), ChrW(34)).Replace(ChrW(&H201E), ChrW(34))
         End Function
 
         ''' <summary>Only whitespace is normalized. Numbers, signs, punctuation and

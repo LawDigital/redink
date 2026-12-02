@@ -310,7 +310,7 @@ Namespace Global.SharedLibrary.TabularReview
 
         Private Shared Function OpenWriteLock(lockPath As System.String) As System.IO.FileStream
             Try
-                Return New System.IO.FileStream(lockPath, System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)
+                Return New System.IO.FileStream(lockPath, System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None, 4096, System.IO.FileOptions.DeleteOnClose)
             Catch failure As System.Exception When TypeOf failure Is System.IO.IOException OrElse
                 TypeOf failure Is System.UnauthorizedAccessException OrElse TypeOf failure Is System.Security.SecurityException
                 System.Diagnostics.Trace.TraceWarning("[TabularReview:template_lock_failed] " & failure.GetType().FullName & " | " & failure.Message)
@@ -320,7 +320,7 @@ Namespace Global.SharedLibrary.TabularReview
 
         Private Shared Function PrepareLibrarySave(existingBytes As System.Byte(), template As ReviewColumnTemplate,
                                                    replaceName As System.String) As System.String
-            Dim snapshot As ReviewTemplateFileSnapshot = If(existingBytes Is Nothing, New ReviewTemplateFileSnapshot With {.IsCatalog = True}, ParseFileJson(DecodeJson(existingBytes)))
+            Dim snapshot As ReviewTemplateFileSnapshot = If(existingBytes Is Nothing, New ReviewTemplateFileSnapshot With {.IsCatalog = True}, ParseFileJson(DecodeJson(existingBytes), True))
             If replaceName Is Nothing Then
                 For Each existing As ReviewColumnTemplate In snapshot.Templates
                     If System.String.Equals(existing.Name, template.Name, System.StringComparison.OrdinalIgnoreCase) Then
@@ -510,7 +510,7 @@ Namespace Global.SharedLibrary.TabularReview
             End If
         End Sub
 
-        Private Shared Function ParseFileJson(json As System.String) As ReviewTemplateFileSnapshot
+        Private Shared Function ParseFileJson(json As System.String, Optional updatingExisting As System.Boolean = False) As ReviewTemplateFileSnapshot
             RequireText(json, "column settings JSON", True)
             If StrictUtf8.GetByteCount(json) > MaximumJsonBytes Then Throw New System.IO.InvalidDataException("This column settings JSON exceeds 32 MiB. Split the library into smaller files; no definitions have been shortened.")
             If json(0) = System.Convert.ToChar(&HFEFF) Then json = json.Substring(1)
@@ -533,17 +533,17 @@ Namespace Global.SharedLibrary.TabularReview
             End Try
             If root Is Nothing Then Throw New System.IO.InvalidDataException("Column settings must contain a JSON object with a format and version.")
             Dim header As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken) = ReadObjectFields(root,
-                New System.String() {"format", "version", "name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions", "templates"}, "column settings")
+                New System.String() {"format", "version", "name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions", "templates"}, "column settings", updatingExisting)
             Dim format As System.String = StringValue(header, "format", "").Trim().ToLowerInvariant()
             If IntegerValue(header, "version", False).GetValueOrDefault() <> CurrentVersion Then Throw New System.IO.InvalidDataException("This column settings version is unsupported. Use a compatible Red Ink version.")
             Dim snapshot As New ReviewTemplateFileSnapshot()
             If format = ColumnsFormat Then
                 Dim fields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken) = ReadObjectFields(root,
-                    New System.String() {"format", "version", "name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions"}, "column template")
-                snapshot.Templates.Add(ParseTemplate(fields))
+                    New System.String() {"format", "version", "name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions"}, "column template", updatingExisting)
+                snapshot.Templates.Add(ParseTemplate(fields, updatingExisting))
             ElseIf format = LibraryFormat Then
                 Dim fields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken) = ReadObjectFields(root,
-                    New System.String() {"format", "version", "templates"}, "template library")
+                    New System.String() {"format", "version", "templates"}, "template library", updatingExisting)
                 Dim templates As Newtonsoft.Json.Linq.JArray = TryCast(RequiredValue(fields, "templates"), Newtonsoft.Json.Linq.JArray)
                 If templates Is Nothing Then Throw New System.IO.InvalidDataException("A template library needs a templates array.")
                 snapshot.IsCatalog = True
@@ -551,7 +551,7 @@ Namespace Global.SharedLibrary.TabularReview
                     Dim item As Newtonsoft.Json.Linq.JObject = TryCast(value, Newtonsoft.Json.Linq.JObject)
                     If item Is Nothing Then Throw New System.IO.InvalidDataException("Every library entry must be a column template object.")
                     snapshot.Templates.Add(ParseTemplate(ReadObjectFields(item,
-                        New System.String() {"name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions"}, "library template")))
+                        New System.String() {"name", "description", "columns", "documentColumnWidth", "flagColors", "reportDefinitions"}, "library template", updatingExisting), updatingExisting))
                 Next
                 RequireUniqueNames(snapshot.Templates)
             Else
@@ -560,7 +560,7 @@ Namespace Global.SharedLibrary.TabularReview
             Return snapshot
         End Function
 
-        Private Shared Function ParseTemplate(fields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken)) As ReviewColumnTemplate
+        Private Shared Function ParseTemplate(fields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken), updatingExisting As System.Boolean) As ReviewColumnTemplate
             Dim template As New ReviewColumnTemplate With {
                 .Name = StringValue(fields, "name", ""), .Description = StringValue(fields, "description", ""),
                 .DocumentColumnWidth = IntegerValue(fields, "documentColumnWidth", True)
@@ -571,7 +571,7 @@ Namespace Global.SharedLibrary.TabularReview
                 Dim item As Newtonsoft.Json.Linq.JObject = TryCast(value, Newtonsoft.Json.Linq.JObject)
                 If item Is Nothing Then Throw New System.IO.InvalidDataException("Each column definition must be a JSON object.")
                 Dim columnFields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken) = ReadObjectFields(item,
-                    New System.String() {"title", "instruction", "kind", "options", "width", "category", "flagScale", "flagConditions"}, "column definition")
+                    New System.String() {"title", "instruction", "kind", "options", "width", "category", "flagScale", "flagConditions"}, "column definition", updatingExisting)
                 Dim column As New ReviewTemplateColumn With {
                     .Category = StringValue(columnFields, "category", ""), .FlagScale = StringValue(columnFields, "flagScale", ""),
                     .Title = StringValue(columnFields, "title", ""), .Instruction = StringValue(columnFields, "instruction", ""),
@@ -612,9 +612,9 @@ Namespace Global.SharedLibrary.TabularReview
                     Dim reportObject As Newtonsoft.Json.Linq.JObject = TryCast(reportToken, Newtonsoft.Json.Linq.JObject)
                     If reportObject Is Nothing Then Throw New System.IO.InvalidDataException("Each report must contain an object.")
                     Dim reportFields As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken) = ReadObjectFields(reportObject,
-                        New System.String() {"id", "name", "title", "documentScope", "kind", "orientation", "design", "paperSize", "tableLayout", "fields"}, "report definition")
+                        New System.String() {"id", "name", "title", "documentScope", "flagLabel", "kind", "orientation", "design", "paperSize", "tableLayout", "fields"}, "report definition", updatingExisting)
                     Dim report As New ReviewReportDefinition With {.Id = StringValue(reportFields, "id", ""), .Name = StringValue(reportFields, "name", ""),
-                        .Title = StringValue(reportFields, "title", ""), .DocumentScope = StringValue(reportFields, "documentScope", "filtered"), .Kind = StringValue(reportFields, "kind", ""), .TableLayout = StringValue(reportFields, "tableLayout", "combined"), .PaperSize = StringValue(reportFields, "paperSize", "A4"), .Design = StringValue(reportFields, "design", "redink"), .Orientation = StringValue(reportFields, "orientation", "")}
+                        .Title = StringValue(reportFields, "title", ""), .FlagLabel = StringValue(reportFields, "flagLabel", ""), .DocumentScope = StringValue(reportFields, "documentScope", "filtered"), .Kind = StringValue(reportFields, "kind", ""), .TableLayout = StringValue(reportFields, "tableLayout", "combined"), .PaperSize = StringValue(reportFields, "paperSize", "A4"), .Design = StringValue(reportFields, "design", "redink"), .Orientation = StringValue(reportFields, "orientation", "")}
                     Dim keys As Newtonsoft.Json.Linq.JArray = TryCast(RequiredValue(reportFields, "fields"), Newtonsoft.Json.Linq.JArray)
                     If keys Is Nothing Then Throw New System.IO.InvalidDataException("Report fields must be an ordered array.")
                     For Each key As Newtonsoft.Json.Linq.JToken In keys
@@ -628,11 +628,11 @@ Namespace Global.SharedLibrary.TabularReview
         End Function
 
         Private Shared Function ReadObjectFields(value As Newtonsoft.Json.Linq.JObject, allowed As System.String(),
-                                       context As System.String) As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken)
+                                       context As System.String, Optional updatingExisting As System.Boolean = False) As System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken)
             Dim names As New System.Collections.Generic.HashSet(Of System.String)(allowed, System.StringComparer.OrdinalIgnoreCase)
             Dim result As New System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken)(System.StringComparer.OrdinalIgnoreCase)
             For Each propertyValue As Newtonsoft.Json.Linq.JProperty In value.Properties()
-                If Not names.Contains(propertyValue.Name) Then Throw New System.IO.InvalidDataException("The " & context & " contains an unsupported field: " & propertyValue.Name & ". Use a compatible format; no unknown fields will be discarded.")
+                If Not names.Contains(propertyValue.Name) AndAlso updatingExisting Then Throw New System.IO.InvalidDataException("The " & context & " contains an unsupported field: " & propertyValue.Name & ". Use a compatible format; no unknown fields will be discarded.")
                 If result.ContainsKey(propertyValue.Name) Then Throw New System.IO.InvalidDataException("The " & context & " repeats a field with different capitalization. Keep each field only once.")
                 result.Add(propertyValue.Name, propertyValue.Value)
             Next
