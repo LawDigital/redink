@@ -75,6 +75,7 @@ Namespace SharedLibrary
                 mc.APICall = GetConfigString(configDict, "APICall")
                 mc.APICall_Object = GetConfigString(configDict, "APICall_Object")
                 mc.Timeout = GetConfigLong(configDict, "Timeout", 0)
+                mc.ContextWindowTokens = GetConfigInt(configDict, "ContextWindowTokens", 0)
                 mc.MaxOutputToken = GetConfigInt(configDict, "MaxOutputToken", 0)
                 mc.Temperature = GetConfigString(configDict, "Temperature")
                 mc.Model = GetConfigString(configDict, "Model")

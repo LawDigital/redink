@@ -892,7 +892,7 @@ Partial Public Class ThisAddIn
             Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
             For lineNumber As System.Int32 = logLines.Length To 1 Step -1
                 If Not System.Text.RegularExpressions.Regex.IsMatch(logLines(lineNumber - 1),
-                    "\A\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[WARN\] (?:Invalid active-tooling turn rejected; |Active-tooling repair exhausted; returning host-generated blocked message\. |\[subagent-host\] phase=model_resolution )") Then Continue For
+                    "\A\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[WARN\] (?:Linked repair checked; phase=linked_repair; |Invalid active-tooling turn rejected; |Active-tooling repair exhausted; returning host-generated blocked message\. |\[subagent-host\] phase=model_resolution )") Then Continue For
                 Dim fields = ReadAutoPilotDiagnosticEvidence(New Newtonsoft.Json.Linq.JArray(lineNumber), logLines)
                 If fields.Count = 0 OrElse Not seen.Add(fields(0).ToString()) Then Continue For
                 hostEvents.Insert(0, New Newtonsoft.Json.Linq.JValue($"part={chunkNumber} line={lineNumber}; " & fields(0).ToString()))

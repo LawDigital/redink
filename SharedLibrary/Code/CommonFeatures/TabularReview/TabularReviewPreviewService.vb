@@ -107,6 +107,8 @@ Namespace Global.SharedLibrary.TabularReview
                     Return Fallback("The file contents have changed since this document was extracted. No new-file preview is combined with the old evidence. Refresh the source before reviewing it; the stored extraction remains available.")
                 End If
 
+                If extension = ".xlsx" OrElse extension = ".xlsm" Then Return Fallback("Spreadsheet preview shows the extracted worksheets and cells. Open original to inspect formatting and pagination.", "info")
+
                 Dim nativePdf As System.String = System.IO.Path.Combine(cacheDirectory, "native-" & hash & ".pdf")
                 If Not System.IO.File.Exists(nativePdf) Then
                     If extension = ".pdf" Then

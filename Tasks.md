@@ -1,5 +1,35 @@
 # Tasks
 
+## 2026-12-02 — Delegated steps and linked repair diagnostics
+
+- Preserve multi-action step identities in the shared document editor. Track outstanding delegated actions through Word and Outlook checkpoints and require a visible limitation or matching host proof. Record the linked retry decision at execution using bounded technical fields.
+
+## 2026-12-02 — Tabular Review compile fix
+
+- Declare the copied evidence item explicitly in the import loop to avoid binding to the inherited WinForms Anchor property.
+
+## 2026-12-02 — Audit follow-up and Outlook calendar editing
+
+- Build on the earlier calendar and Tabular Review delivery. Add event-specific calendar summaries in the email language, the compose Inspector command, a shared calendar icon and padded actions. Keep local draft review and the multi-date picker.
+- Add Excel streaming checkpoints, independent slot storage for immutable source and historical blocks, partial record recovery, per-workbook windows, model batching, document concurrency, import/OCR handling, comparison and reporting options. History is retained by default. The explicit Archive history action verifies a full external copy before trimming the workbook. Analyze accepts optional timing and input-price assumptions.
+- The QA archive records executable portable checks and the outstanding native Office acceptance cases.
+
+## 2026-12-02 — Outlook calendar drafts and Excel Tabular Review
+
+- Base RI_Gen2_261202_1912.zip. Explorer and read Inspector capture the originating mail. The host verifies date proposals and opens editable Outlook calendar drafts for the selected options. Users decide when to save or send.
+- Write workbook snapshot chunks as literal text. Verify original payloads and retain existing checksums, slot activation and legacy reads. Remove unused slot rows and clean temporary first-save worksheets.
+- Share file and folder eligibility checks, report skipped paths, support explicit multi-file selection and drops, and verify moved sources by content. Preserve cell identities on unambiguous relinks and equivalent column replacement.
+- Keep failed generated answers available for a matching retry or explicit JSON export. Save named workbooks at safe run checkpoints, retain the existing worksheet conflict checks, distinguish empty model responses, and avoid cloning the review for view-only validation.
+- Review remaining recommendations and native acceptance cases in the QA delivery. No new deployment dependencies. Windows/VSTO compilation and Office GUI acceptance remain pending.
+
+## 2026-12-02 — Outlook AutoPilot startup and queue notifications
+
+- Capture a WinForms dispatcher on the Office startup thread. Resume configuration and AutoPilot countdown choices on that thread. Dispose the timer with its modeless form.
+- Determine due notices from the in-memory queue before reading Outlook items. Limit each 15-second pass to two attempts and eight new classifications, cache scalar categories within the session, and record a holding commitment after primary submission.
+- Set the outgoing item's sent-copy folder in its sending store before submission. Remove synchronous post-send Sent Items searches from replies, voicemail, scheduler results and attachment follow-ups. Preserve pre-send metadata and the existing single submission guard.
+- Log the start and elapsed time of the separate retention eligibility scan when auto-delete is active.
+- Validate source and archive invariants and exercise a scheduling model. Windows/VSTO compilation, Outlook cold start, sent-copy provider behavior and sustained queue load require a Windows test.
+
 ## 2026-12-01 — Outlook translation windows, cross-reference layout and task outcomes
 
 - Open read-mail translation results modelessly above their originating Outlook window. Launch or restore the Outlook translation widget without activating it.

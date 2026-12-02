@@ -441,6 +441,11 @@ Public Class Ribbon1
         Globals.ThisAddIn.ShowSettings()
     End Sub
 
+    Private Sub CalendarFromCompose_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_CalendarFromMail.Click
+        Dim inspector = TryCast(e.Control.Context, Microsoft.Office.Interop.Outlook.Inspector)
+        If inspector IsNot Nothing Then Globals.ThisAddIn.MainMenu("CalendarFromMail", inspector)
+    End Sub
+
     Private Sub RI_Sumup_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Sumup.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Sumup_Outlook invoked")
         Globals.ThisAddIn.MainMenu("Sumup")
@@ -929,6 +934,10 @@ Public Class Ribbon2
     Private Sub Settings_Click(sender As Object, e As RibbonControlEventArgs) Handles Settings.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Settings_Outlook invoked")
         Globals.ThisAddIn.ShowSettings()
+    End Sub
+
+    Private Sub CalendarFromMail_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_CalendarFromMail.Click
+        Globals.ThisAddIn.MainMenu("CalendarFromMail", Nothing, TryCast(e.Control.Context, Microsoft.Office.Interop.Outlook.Explorer))
     End Sub
 
     Private Sub RI_Sumup_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Sumup.Click

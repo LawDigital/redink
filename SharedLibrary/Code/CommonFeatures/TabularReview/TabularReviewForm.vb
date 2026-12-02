@@ -42,10 +42,14 @@ Namespace Global.SharedLibrary.TabularReview
         Private _sourceRequest As System.Threading.CancellationTokenSource
         Private _flush As System.Threading.Tasks.TaskCompletionSource(Of System.Boolean)
         Private _flushId As System.String = ""
+        Private _flushBlockedByDialog As System.Boolean
         Private _persistedViewJson As System.String = ""
         Private _pendingMetadata As System.Boolean
         Private _savingWorkbook As System.Boolean
         Private _filenameDeclined As System.Boolean
+        Private ReadOnly uncommittedAnswers As New System.Collections.Generic.Dictionary(Of System.String, ReviewAnswer)()
+        Private nextRunSave As System.DateTime = System.DateTime.UtcNow.AddMinutes(1)
+        Private lastImportSummary As System.String = ""
         Private _lastSavedUtc As System.String = ""
         Private _persistenceMessage As System.String = ""
         Private _portableNotice As System.String = ""
@@ -53,6 +57,7 @@ Namespace Global.SharedLibrary.TabularReview
         Private _consistencyPlanRevision As System.Int64 = -1
         Private _consistencyPlanScope As System.String = ""
         Private _consistencyPlanModel As System.String = ""
+        Private _pairwisePlan As System.Boolean
         Private _consistencyPlanInstruction As System.String = ""
         Private _cachedLogoDataUrl As System.String
         Private ReadOnly _columnTemplateEntries As New System.Collections.Generic.Dictionary(Of System.String, ReviewTemplateLibraryEntry)(System.StringComparer.Ordinal)
@@ -276,6 +281,26 @@ Namespace Global.SharedLibrary.TabularReview
         Private Async Sub InitializeAsync(sender As System.Object, args As System.EventArgs)
             Try
                 EnsureAvailable()
+                Try
+                    Dim recoveryFolder = ReviewDataFolder("Recovery")
+                    If System.IO.Directory.Exists(recoveryFolder) Then
+                        Dim copies = System.IO.Directory.GetFiles(recoveryFolder, WorkbookRecoveryKey() & "-r" & _project.Revision.ToString() & "-*.json.gz")
+                        System.Array.Sort(copies, System.StringComparer.Ordinal)
+                        If copies.Length > 0 Then
+                            Using ownerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                                If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox("A local recovery copy exists for this workbook. Inspect the latest copy?", "Inspect", "Continue", "Red Ink — Tabular Review") = 1 Then
+                                    Try
+                                        RestoreRecovery(copies(copies.Length - 1))
+                                    Catch recoveryError As System.Exception
+                                        Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(recoveryError.Message)
+                                    End Try
+                                End If
+                            End Using
+                        End If
+                    End If
+                Catch accessFailure As System.Exception When TypeOf accessFailure Is System.IO.IOException OrElse TypeOf accessFailure Is System.UnauthorizedAccessException
+                    _persistenceMessage = "Local recovery files could not be checked. " & accessFailure.Message
+                End Try
                 Await RelocatePortableSourcesAsync(_lifetime.Token)
                 Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
                 EnsureAvailable()
@@ -348,6 +373,7 @@ Namespace Global.SharedLibrary.TabularReview
             Dim requestId As System.String = ""
             Dim command As System.String = ""
             Dim enteredOperation As System.Boolean = False
+            Dim filePickerCancelled As System.Boolean = False
             Dim selectedFolder As System.String = Nothing
             Dim saveResult As ReviewWorkbookSaveResult = Nothing
             Dim reportResult As ReviewReportExportResult = Nothing
@@ -363,7 +389,10 @@ Namespace Global.SharedLibrary.TabularReview
                 If requestId.Length > 128 Then Throw New System.IO.InvalidDataException("Invalid request identity.")
                 command = TextField(request, "command")
                 If command = "flushed" Then
-                    If requestId = _flushId AndAlso _flush IsNot Nothing Then _flush.TrySetResult(BooleanField(request, "ok"))
+                    If requestId = _flushId AndAlso _flush IsNot Nothing Then
+                        _flushBlockedByDialog = BooleanField(request, "dialogOpen")
+                        _flush.TrySetResult(BooleanField(request, "ok"))
+                    End If
                     Return
                 End If
                 If command = "rememberReviewer" Then
@@ -422,6 +451,28 @@ Namespace Global.SharedLibrary.TabularReview
                                 SaveFinding(request)
                             Case "removeFindings", "restoreFindings"
                                 SetFindingsArchived(request, command = "removeFindings")
+                            Case "reviewColumn"
+                                Dim actor = RequireReviewer(request)
+                                Dim candidate = ReviewContract.Clone(_project)
+                                Dim criterion = FindCriterion(TextField(request, "criterionId"), candidate)
+                                Dim reviewed As System.Int32 = 0
+                                Dim scopeIds = StringList(request("documentIds"))
+                                For Each document In candidate.Documents
+                                    Dim answer As ReviewAnswer = Nothing
+                                    If document.Archived OrElse Not scopeIds.Contains(document.Id) OrElse Not criterion.AppliesTo(document) OrElse Not document.Answers.TryGetValue(criterion.Id, answer) Then Continue For
+                                    If answer.Status <> "draft" OrElse System.String.IsNullOrWhiteSpace(answer.Text) OrElse answer.Error.Length > 0 OrElse answer.SourceHash <> document.SourceHash OrElse answer.CriterionRevision <> criterion.Revision OrElse
+                                        (document.ExtractionStatus <> "complete" AndAlso document.ExtractionStatus <> "partial") OrElse answer.Evidence.Exists(Function(anchor) anchor.MatchStatus = "unverified") Then Continue For
+                                    If criterion.FlagValues().Count > 0 AndAlso Not criterion.FlagValues().Contains(answer.RiskFlag) Then Continue For
+                                    ReviewContract.ArchiveAnswer(answer, "Before column review")
+                                    answer.Status = "reviewed"
+                                    answer.UpdatedUtc = System.DateTime.UtcNow.ToString("o")
+                                    answer.ReviewedUtc = answer.UpdatedUtc
+                                    answer.UpdatedBy = actor
+                                    answer.ReviewedBy = actor
+                                    reviewed += 1
+                                Next
+                                If reviewed = 0 Then Throw New System.InvalidOperationException("This column has no current draft answers eligible for review in the visible documents.")
+                                Commit(candidate, "column_reviewed", reviewed.ToString() & " draft answers marked as reviewed.", criterionId:=criterion.Id, actor:=actor)
                             Case "saveAnswer"
                                 SaveAnswer(request)
                             Case "dissolveGroup"
@@ -439,6 +490,21 @@ Namespace Global.SharedLibrary.TabularReview
                                 Commit(candidate, "autosave_preference", If(candidate.View.AutoSave, "Enabled review autosave.", "Disabled review autosave."), actor:=RequireReviewer(request))
                             Case "saveWorkbook", "saveWorkbookAs"
                                 saveResult = SaveWorkbookCore(command = "saveWorkbookAs", False)
+                            Case "exportImportReport"
+                                Dim entry = _project.Audit.FindLast(Function(item) item.Action = "import_report")
+                                Dim reportText = If(lastImportSummary.Length > 0, lastImportSummary, If(entry Is Nothing, "", entry.Detail))
+                                If reportText.Length = 0 Then Throw New System.InvalidOperationException("Import sources first to create a file-by-file report.")
+                                Using dialog As New System.Windows.Forms.SaveFileDialog With {.Filter = "Text (*.txt)|*.txt", .FileName = "Review-import.txt"}
+                                    If dialog.ShowDialog(Me) = System.Windows.Forms.DialogResult.OK Then System.IO.File.WriteAllText(dialog.FileName, reportText, New System.Text.UTF8Encoding(True))
+                                End Using
+                            Case "exportPending"
+                                Using dialog As New System.Windows.Forms.SaveFileDialog With {.Filter = "JSON (*.json)|*.json", .FileName = "Pending-review-answers.json"}
+                                    If dialog.ShowDialog(Me) = System.Windows.Forms.DialogResult.OK Then System.IO.File.WriteAllText(dialog.FileName, ReviewContract.Serialize(uncommittedAnswers), New System.Text.UTF8Encoding(False))
+                                End Using
+                            Case "archiveHistory"
+                                ArchiveHistory()
+                            Case "recoverReview"
+                                RestoreRecovery()
                             Case "reloadExcel"
                                 Dim refreshed As ReviewProject = _callbacks.ReloadProject.Invoke()
                                 If refreshed Is Nothing Then Throw New System.InvalidOperationException("This workbook no longer contains the review.")
@@ -448,20 +514,39 @@ Namespace Global.SharedLibrary.TabularReview
                                 _persistenceMessage = ""
                                 _message = "Loaded direct Excel edits. Changed questions and answers require review."
                                 SendState()
-                            Case "scanFolder", "importSelection", "refreshDocument", "relinkDocument", "generate", "generateAll", "classifyDocuments", "reviewGroups", "planContradictions", "checkContradictions", "exportReport",
+                            Case "scanFolder", "importFiles", "dropFiles", "importSelection", "refreshDocument", "relinkDocument", "generate", "generateAll", "classifyDocuments", "reviewGroups", "planContradictions", "checkContradictions", "exportReport",
                                  "listColumnTemplates", "loadColumnTemplate", "importColumnTemplates", "saveColumnTemplate", "exportColumnTemplate"
                                 _busy = True
                                 enteredOperation = True
                                 _operation = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token)
                                 _operationDone = New System.Threading.Tasks.TaskCompletionSource(Of System.Boolean)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
                                 SendState()
-                                If command = "scanFolder" Then
+                                If command = "dropFiles" Then
+                                    Dim paths As New System.Collections.Generic.List(Of System.String)()
+                                    For Each attached In e.AdditionalObjects
+                                        Dim file = TryCast(attached, Microsoft.Web.WebView2.Core.CoreWebView2File)
+                                        If file Is Nothing OrElse System.String.IsNullOrWhiteSpace(file.Path) Then Throw New System.IO.InvalidDataException("Drop files from File Explorer or use Select files.")
+                                        paths.Add(file.Path)
+                                    Next
+                                    If paths.Count = 0 Then Throw New System.IO.InvalidDataException("Drop files from File Explorer or use Select files.")
+                                    Await ScanFolderAsync(request, _operation.Token, paths.ToArray())
+                                ElseIf command = "importFiles" Then
+                                    Dim paths As System.String() = Nothing
+                                    Using picker As New System.Windows.Forms.OpenFileDialog With {.Multiselect = True, .CheckFileExists = True,
+                                            .Title = "Select documents for Tabular Review", .Filter = "Documents|*.*"},
+                                          ownerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                                        If System.IO.Directory.Exists(_project.SourceRoot) Then picker.InitialDirectory = _project.SourceRoot
+                                        If picker.ShowDialog(Me) = System.Windows.Forms.DialogResult.OK Then paths = picker.FileNames
+                                    End Using
+                                    filePickerCancelled = paths Is Nothing
+                                    If paths IsNot Nothing Then Await ScanFolderAsync(request, _operation.Token, paths)
+                                ElseIf command = "scanFolder" Then
                                     Await ScanFolderAsync(request, _operation.Token)
                                 ElseIf command = "importSelection" Then
                                     Dim importedIds As System.Collections.Generic.List(Of System.String) = ImportSelection()
                                     Await LoadRegisteredSourcesAsync(importedIds, _operation.Token)
                                 ElseIf command = "refreshDocument" OrElse command = "relinkDocument" Then
-                                    Await RefreshDocumentAsync(TextField(request, "documentId"), command = "relinkDocument", _operation.Token)
+                                    Await RefreshDocumentAsync(TextField(request, "documentId"), command = "relinkDocument", _operation.Token, BooleanField(request, "useOcr", _project.UseOcr))
                                 ElseIf command = "classifyDocuments" Then
                                     Await ClassifyDocumentsAsync(request, _operation.Token)
                                 ElseIf command = "reviewGroups" Then
@@ -483,14 +568,31 @@ Namespace Global.SharedLibrary.TabularReview
                                 ElseIf command = "exportColumnTemplate" Then
                                     templateResult = Await ExportColumnTemplateAsync(request, _operation.Token)
                                 Else
-                                    Await GenerateAsync(request, command = "generateAll", _operation.Token)
+                                    Dim retry As System.Boolean
+                                    Try
+                                        Await GenerateAsync(request, command = "generateAll", _operation.Token)
+                                    Catch failure As System.IO.IOException When uncommittedAnswers.Count > 0
+                                        Using ownerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                                            retry = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                                                failure.Message & System.Environment.NewLine & "Import worksheet edits and resume the remaining cells now?",
+                                                "Reload and continue", "Keep in window", "Red Ink — Analysis paused") = 1
+                                        End Using
+                                        If Not retry Then Throw
+                                    End Try
+                                    If retry Then
+                                        Dim refreshed = _callbacks.ReloadProject.Invoke()
+                                        If refreshed Is Nothing Then Throw New System.InvalidOperationException("The review has no committed state yet. Use Recover review in a blank workbook.")
+                                        _project = refreshed
+                                        request("resumePending") = New Newtonsoft.Json.Linq.JValue(True)
+                                        Await GenerateAsync(request, command = "generateAll", _operation.Token)
+                                    End If
                                 End If
                             Case Else
                                 Throw New System.IO.InvalidDataException("Unknown review command.")
                         End Select
                 End Select
                 Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
-                SendAck(requestId, True, "", selectedFolder, saveResult, reportResult, consistencyPlan, templateResult, criteriaResult)
+                SendAck(requestId, True, "", selectedFolder, saveResult, reportResult, consistencyPlan, templateResult, criteriaResult, filePickerCancelled)
             Catch ex As System.OperationCanceledException
                 If command = "source" Then
                     SendAck(requestId, False, "The selected source changed; the new source request takes precedence.")
@@ -501,6 +603,7 @@ Namespace Global.SharedLibrary.TabularReview
             Catch ex As System.Exception
                 If Not _closed AndAlso Not _hostLifetime.IsCancellationRequested Then
                     _message = ex.Message
+                    WriteReviewTrace(command, ex)
                     System.Diagnostics.Trace.WriteLine("[TabularReview] command=" & command & "; " & ex.ToString())
                     If command = "saveWorkbook" OrElse command = "saveWorkbookAs" OrElse command = "autoSaveWorkbook" Then
                         _persistenceMessage = ex.Message
@@ -555,6 +658,165 @@ Namespace Global.SharedLibrary.TabularReview
             Return criterion
         End Function
 
+        Private Shared ReadOnly logLock As New System.Object()
+        Private Sub WriteReviewTrace(command As System.String, failure As System.Exception)
+            Try
+                Dim folder = ReviewDataFolder("Logs")
+                System.IO.Directory.CreateDirectory(folder)
+                Dim path = System.IO.Path.Combine(folder, "TabularReview-" & System.DateTime.UtcNow.ToString("yyyyMMdd") & ".log")
+                Dim line = System.DateTime.UtcNow.ToString("o") & " " & command & " " & failure.GetType().Name & " 0x" & failure.HResult.ToString("X8")
+                SyncLock logLock
+                    For Each old In System.IO.Directory.GetFiles(folder, "TabularReview-*.log*")
+                        If System.IO.File.GetLastWriteTimeUtc(old) < System.DateTime.UtcNow.AddDays(-7) Then System.IO.File.Delete(old)
+                    Next
+                    If System.IO.File.Exists(path) AndAlso New System.IO.FileInfo(path).Length >= 1048576 Then
+                        If System.IO.File.Exists(path & ".1") Then System.IO.File.Delete(path & ".1")
+                        System.IO.File.Move(path, path & ".1")
+                    End If
+                    System.IO.File.AppendAllText(path, line & System.Environment.NewLine)
+                End SyncLock
+            Catch logFailure As System.Exception
+                System.Diagnostics.Trace.WriteLine("[TabularReview:diagnostic_file] " & logFailure.GetType().Name)
+            End Try
+        End Sub
+
+        Private Shared Function ReviewDataFolder(name As System.String) As System.String
+            Return System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "Red Ink", "TabularReview", name)
+        End Function
+
+        Private Function WorkbookRecoveryKey() As System.String
+            Dim path = If(_callbacks.WorkbookPath Is Nothing, "", _callbacks.WorkbookPath.Invoke())
+            Return ReviewContract.Digest(If(System.String.IsNullOrWhiteSpace(path), _project.Id, path.ToUpperInvariant()))
+        End Function
+
+        Private NotInheritable Class RecoveryCopy
+            Public Property CandidateDigest As System.String
+            Public Property BaseDigest As System.String
+            Public Property Candidate As ReviewProject
+        End Class
+
+        Private Shared Function ReadRecovery(path As System.String) As RecoveryCopy
+            Using file = System.IO.File.OpenRead(path)
+                Using check As New System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionMode.Decompress, True)
+                    Dim buffer(32767) As System.Byte
+                    Dim total As System.Int64
+                    Do
+                        Dim n = check.Read(buffer, 0, buffer.Length)
+                        If n = 0 Then Exit Do
+                        total += n
+                        If total > 536870912L Then Throw New System.IO.InvalidDataException("The recovery file exceeds the supported review size.")
+                    Loop
+                End Using
+                file.Position = 0
+                Using gzip As New System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionMode.Decompress)
+                    Using text As New System.IO.StreamReader(gzip, New System.Text.UTF8Encoding(False, True))
+                        Using reader As New Newtonsoft.Json.JsonTextReader(text)
+                            Dim serializer = Newtonsoft.Json.JsonSerializer.Create(ReviewContract.JsonSettings)
+                            Dim copy = serializer.Deserialize(Of RecoveryCopy)(reader)
+                            If copy Is Nothing OrElse copy.Candidate Is Nothing OrElse reader.Read() Then Throw New System.IO.InvalidDataException("Incomplete recovery file.")
+                            If copy.CandidateDigest <> ReviewContract.Digest(ReviewContract.Serialize(copy.Candidate)) Then Throw New System.IO.InvalidDataException("The recovery file failed its checksum.")
+                            ReviewContract.Validate(copy.Candidate)
+                            Return copy
+                        End Using
+                    End Using
+                End Using
+            End Using
+        End Function
+
+        Private Sub WriteVerifiedRecovery(temporary As System.String, candidate As ReviewProject)
+            Dim copy As New RecoveryCopy With {.CandidateDigest = ReviewContract.Digest(ReviewContract.Serialize(candidate)), .BaseDigest = ReviewContract.Digest(ReviewContract.Serialize(_project)), .Candidate = candidate}
+            Using file As New System.IO.FileStream(temporary, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                Using gzip As New System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionMode.Compress)
+                    Using writer As New System.IO.StreamWriter(gzip, New System.Text.UTF8Encoding(False, True))
+                        Newtonsoft.Json.JsonSerializer.Create(ReviewContract.JsonSettings).Serialize(writer, copy)
+                    End Using
+                End Using
+            End Using
+            Dim verified = ReadRecovery(temporary)
+            If ReviewContract.Digest(ReviewContract.Serialize(verified.Candidate)) <> ReviewContract.Digest(ReviewContract.Serialize(candidate)) Then Throw New System.IO.IOException("Recovery verification failed.")
+        End Sub
+
+        Private Sub ArchiveHistory()
+            If Not ConfirmReviewAction("Save a full recovery archive, then keep the last 32 versions and follow-ups per answer, 8 previous extracts per document, and 500 activity entries in this workbook? Recover review can open the full archive in a blank workbook.", "Choose archive…", "Cancel") Then Return
+            Dim path As System.String
+            Using dialog As New System.Windows.Forms.SaveFileDialog With {.Filter = "Full review archive (*.json.gz)|*.json.gz", .FileName = "Review-history-" & System.DateTime.Now.ToString("yyyyMMdd-HHmmss") & ".json.gz", .OverwritePrompt = True}
+                If dialog.ShowDialog(Me) <> System.Windows.Forms.DialogResult.OK Then Return
+                path = dialog.FileName
+            End Using
+            If System.IO.File.Exists(path) Then Throw New System.IO.IOException("Choose a new archive name to preserve both copies.")
+            Dim temporary = path & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
+            Try
+                WriteVerifiedRecovery(temporary, _project)
+                System.IO.File.Move(temporary, path)
+            Finally
+                If System.IO.File.Exists(temporary) Then System.IO.File.Delete(temporary)
+            End Try
+            Dim candidate = ReviewContract.Clone(_project)
+            For Each document In candidate.Documents
+                TrimArchive(document.SourceHistory, 8)
+                For Each answer In document.Answers.Values
+                    TrimArchive(answer.History, 32)
+                    TrimArchive(answer.FollowUps, 32)
+                Next
+            Next
+            For Each group In candidate.GroupEdits.Values
+                For Each answer In group.Values
+                    TrimArchive(answer.History, 32)
+                    TrimArchive(answer.FollowUps, 32)
+                Next
+            Next
+            TrimArchive(candidate.Audit, 499)
+            candidate.HistoryArchiveId = System.Guid.NewGuid().ToString("N")
+            Commit(candidate, "history_archive", "Full history retained in the verified archive " & path)
+        End Sub
+
+        Private Shared Sub TrimArchive(Of T)(entries As System.Collections.Generic.List(Of T), keep As System.Int32)
+            If entries IsNot Nothing AndAlso entries.Count > keep Then entries.RemoveRange(0, entries.Count - keep)
+        End Sub
+
+        Private Sub SaveProjectWithRecovery(candidate As ReviewProject)
+            Try
+                _callbacks.SaveProject.Invoke(candidate)
+            Catch failure As System.Exception
+                Dim location As System.String
+                Try
+                    Dim folder = ReviewDataFolder("Recovery")
+                    System.IO.Directory.CreateDirectory(folder)
+                    location = System.IO.Path.Combine(folder, WorkbookRecoveryKey() & "-r" & candidate.Revision.ToString() & "-" & System.DateTime.UtcNow.ToString("yyyyMMddHHmmssfffffff") & "-" & System.Guid.NewGuid().ToString("N") & ".json.gz")
+                    Dim temporary = location & ".tmp"
+                    Try
+                        WriteVerifiedRecovery(temporary, candidate)
+                        System.IO.File.Move(temporary, location)
+                    Finally
+                        If System.IO.File.Exists(temporary) Then System.IO.File.Delete(temporary)
+                    End Try
+                Catch recoveryFailure As System.Exception
+                    Throw New System.IO.IOException(failure.Message & " The recovery copy also failed: " & recoveryFailure.Message, failure)
+                End Try
+                Throw New System.IO.IOException(failure.Message & " Use Recover review to open the verified copy: " & location, failure)
+            End Try
+        End Sub
+
+        Private Sub RestoreRecovery(Optional savedPath As System.String = Nothing)
+            Dim folder = ReviewDataFolder("Recovery")
+            If savedPath Is Nothing Then
+                Using picker As New System.Windows.Forms.OpenFileDialog With {.Title = "Recover a Tabular Review", .Filter = "Review recovery (*.json.gz)|*.json.gz", .InitialDirectory = folder}
+                    If picker.ShowDialog(Me) <> System.Windows.Forms.DialogResult.OK Then Return
+                    savedPath = picker.FileName
+                End Using
+            End If
+            Dim copy = ReadRecovery(savedPath)
+            Dim emptyReview = _project.Revision = 0 AndAlso Not HasReviewContent()
+            If Not emptyReview AndAlso (copy.Candidate.Id <> _project.Id OrElse copy.Candidate.Revision <> _project.Revision OrElse copy.BaseDigest <> ReviewContract.Digest(ReviewContract.Serialize(_project))) Then
+                Throw New System.InvalidOperationException("This workbook contains different or newer changes. Open Tabular Review in a blank workbook and choose Recover review to inspect the recovered project separately.")
+            End If
+            Using ownerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox("Restore " & copy.Candidate.Title & " (" & copy.Candidate.Documents.Count.ToString() & " documents) into this workbook?", "Restore", "Cancel", "Red Ink — Recover review") <> 1 Then Return
+            End Using
+            If emptyReview Then copy.Candidate.Revision = 0
+            Commit(copy.Candidate, "recovery", "Restored a user-selected local recovery copy.")
+        End Sub
+
         Private Sub Commit(candidate As ReviewProject, action As System.String, detail As System.String,
                            Optional documentId As System.String = "", Optional criterionId As System.String = "",
                            Optional targetWorkbookPath As System.String = Nothing, Optional actor As System.String = "")
@@ -569,12 +831,22 @@ Namespace Global.SharedLibrary.TabularReview
             SynchronizeFindingFreshness(candidate)
             ReviewContract.AddAudit(candidate, action, detail, documentId, criterionId, actor)
             ReviewContract.Validate(candidate)
-            _callbacks.SaveProject.Invoke(candidate)
+            SaveProjectWithRecovery(candidate)
             _project = candidate
             _persistedViewJson = ReviewContract.Serialize(_project.View)
             _pendingMetadata = False
-            _persistenceMessage = ""
+            _persistenceMessage = If(_callbacks.StorageNotice Is Nothing, "", _callbacks.StorageNotice.Invoke())
             _message = If(_project.View.AutoSave, "Updated in Excel. Autosave keeps the named workbook up to date.", "Updated in Excel. Choose Save to keep the review on disk.")
+            If _busy AndAlso Not _closing AndAlso Not _savingWorkbook AndAlso _project.View.AutoSave AndAlso
+               System.DateTime.UtcNow >= nextRunSave AndAlso Not System.String.IsNullOrWhiteSpace(workbookPath) Then
+                nextRunSave = System.DateTime.UtcNow.AddMinutes(1)
+                Try
+                    SaveWorkbookCore(False, True)
+                Catch ex As System.Exception
+                    _persistenceMessage = "Excel could not autosave the workbook. " & ex.Message
+                    System.Diagnostics.Trace.WriteLine("[TabularReview:run_autosave] " & ex.ToString())
+                End Try
+            End If
             SendState()
         End Sub
 
@@ -605,10 +877,10 @@ Namespace Global.SharedLibrary.TabularReview
                 _project.SourceRootRelativePath = relativeRoot
                 _pendingMetadata = True
             End If
-            If includeEmptyReview OrElse _project.Revision = 0 OrElse HasPendingView() Then
+            If _project.Revision = 0 OrElse HasPendingView() Then
                 ' Keep the same optimistic workbook/fingerprint checks as every edit.
                 ' A layout-only save must never overwrite independent Excel edits.
-                _callbacks.SaveProject.Invoke(_project)
+                SaveProjectWithRecovery(_project)
                 _persistedViewJson = ReviewContract.Serialize(_project.View)
                 _pendingMetadata = False
             End If
@@ -630,7 +902,19 @@ Namespace Global.SharedLibrary.TabularReview
             If callback Is Nothing Then Throw New System.InvalidOperationException("The workbook host does not support this save action. Rebuild the Excel and SharedLibrary projects together.")
             _savingWorkbook = True
             Try
-                PersistPendingView(Not automatic)
+                Dim viewWarning As System.String = ""
+                Try
+                    PersistPendingView(Not automatic)
+                Catch failure As System.Exception When Not automatic AndAlso _project.Revision > 0
+                    Using Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                        If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                            failure.Message & System.Environment.NewLine & "Save the current Excel workbook with its last committed review? Pending review-view changes will stay in this window.",
+                            "Save workbook", "Cancel", "Red Ink — Tabular Review") <> 1 Then
+                            Return New ReviewWorkbookSaveResult With {.Status = "cancelled", .Message = "Workbook save cancelled."}
+                        End If
+                    End Using
+                    viewWarning = " Pending review-view changes still need a checkpoint."
+                End Try
                 ' The native adapter owns file dialogs and workbook identity. A cancelled
                 ' picker is different from an Excel event refusing or changing a save.
                 Dim result As ReviewWorkbookSaveResult
@@ -646,7 +930,9 @@ Namespace Global.SharedLibrary.TabularReview
                 _persistenceMessage = result.Message
                 If result.Status = "saved" Then
                     _lastSavedUtc = System.DateTime.UtcNow.ToString("o")
-                    _message = If(automatic, "Workbook autosaved.", "Workbook saved. You can reopen it to resume this review.")
+                    result.Message &= viewWarning
+                    _persistenceMessage = result.Message
+                    _message = If(automatic, "Workbook autosaved.", "Workbook saved.") & viewWarning
                 ElseIf Not automatic Then
                     _message = result.Message
                 End If
@@ -801,7 +1087,12 @@ Namespace Global.SharedLibrary.TabularReview
             End If
             candidate.View.LayoutVersion = 3
             candidate.View.ColumnOrder = ActiveCriterionIds(candidate)
-            Commit(candidate, "criteria", ReviewContract.Serialize(New With {.previous = _project.Criteria, .current = definitions,
+            Dim priorById = _project.Criteria.ToDictionary(Function(column) column.Id)
+            Dim currentById = definitions.ToDictionary(Function(column) column.Id)
+            Dim previousDelta = _project.Criteria.FindAll(Function(column) Not currentById.ContainsKey(column.Id) OrElse ReviewContract.Serialize(column) <> ReviewContract.Serialize(currentById(column.Id)))
+            Dim changedDelta = definitions.FindAll(Function(column) Not priorById.ContainsKey(column.Id) OrElse ReviewContract.Serialize(column) <> ReviewContract.Serialize(priorById(column.Id)))
+            Commit(candidate, "criteria", ReviewContract.Serialize(New With {.previous = previousDelta, .current = changedDelta,
+                .previousOrder = _project.Criteria.ConvertAll(Function(column) column.Id), .currentOrder = definitions.ConvertAll(Function(column) column.Id),
                 .previousWidths = _project.View.ColumnWidths, .currentWidths = candidate.View.ColumnWidths,
                 .previousColors = _project.FlagColors, .currentColors = candidate.FlagColors,
                 .previousReports = _project.ReportDefinitions, .currentReports = candidate.ReportDefinitions}), actor:=RequireReviewer(request))
@@ -1256,7 +1547,7 @@ Namespace Global.SharedLibrary.TabularReview
         Private Sub SaveView(request As Newtonsoft.Json.Linq.JObject)
             Dim value As Newtonsoft.Json.Linq.JObject = TryCast(request("view"), Newtonsoft.Json.Linq.JObject)
             If value Is Nothing Then Throw New System.IO.InvalidDataException("Missing view state.")
-            Dim candidate As ReviewProject = ReviewContract.Clone(_project)
+            Dim candidate As New ReviewProject With {.Documents = _project.Documents, .Criteria = _project.Criteria}
             Dim view As ReviewViewState = Newtonsoft.Json.JsonConvert.DeserializeObject(Of ReviewViewState)(value.ToString(), ReviewContract.JsonSettings)
             If view Is Nothing Then Throw New System.IO.InvalidDataException("Missing view state.")
             ' Autosave is changed explicitly, so an older queued layout message
@@ -1337,12 +1628,50 @@ Namespace Global.SharedLibrary.TabularReview
             If ids.Count > 0 Then _message = "Imported answers remain unchanged. Read " & paths.Count.ToString() & " linked source file(s). Use Link source or scan the source folder for unresolved files; verify imported answers against their sources."
         End Function
 
-        Private Async Function ScanFolderAsync(request As Newtonsoft.Json.Linq.JObject, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        Private Async Function ScanFolderAsync(request As Newtonsoft.Json.Linq.JObject, cancellation As System.Threading.CancellationToken,
+                                               Optional selectedFiles As System.String() = Nothing) As System.Threading.Tasks.Task
             ' Validate and enumerate before modifying Excel. Picker and typed paths
             ' now follow the same pipeline and only the first imported file commits.
             Dim rawRoot As System.String = TextField(request, "sourceRoot", _project.SourceRoot).Trim()
-            If rawRoot.Length = 0 Then Throw New System.InvalidOperationException("Choose a source folder first.")
-            Dim root As System.String = NormalizeLocalPath(rawRoot)
+            If selectedFiles Is Nothing AndAlso rawRoot.Length = 0 Then Throw New System.InvalidOperationException("Choose a folder or select documents.")
+            Dim root As System.String = _project.SourceRoot
+            If selectedFiles Is Nothing Then
+                Dim typed = NormalizeLocalPath(rawRoot)
+                If System.IO.File.Exists(typed) Then
+                    selectedFiles = New System.String() {typed}
+                Else
+                    root = typed
+                End If
+            End If
+            If selectedFiles IsNot Nothing AndAlso System.Array.Exists(selectedFiles, Function(path) System.String.Equals(System.IO.Path.GetExtension(path), ".zip", System.StringComparison.OrdinalIgnoreCase)) Then
+                Dim expanded As New System.Collections.Generic.List(Of System.String)()
+                For Each archiveInput In selectedFiles
+                    If Not System.String.Equals(System.IO.Path.GetExtension(archiveInput), ".zip", System.StringComparison.OrdinalIgnoreCase) Then
+                        expanded.Add(archiveInput)
+                        Continue For
+                    End If
+                    Dim destination As System.String
+                    Using picker As New System.Windows.Forms.FolderBrowserDialog With {.Description = "Choose where to keep the source files from " & System.IO.Path.GetFileName(archiveInput)}
+                        If picker.ShowDialog(Me) <> System.Windows.Forms.DialogResult.OK Then Continue For
+                        destination = picker.SelectedPath
+                    End Using
+                    Dim unpacked = Await System.Threading.Tasks.Task.Run(Function() ReviewSourceService.UnpackSelectedArchive(archiveInput, destination, cancellation), cancellation)
+                    expanded.AddRange(unpacked)
+                    Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                    EnsureAvailable()
+                Next
+                selectedFiles = expanded.ToArray()
+                If selectedFiles.Length = 0 Then Return
+            End If
+            If selectedFiles IsNot Nothing AndAlso selectedFiles.Length > 0 AndAlso System.String.IsNullOrWhiteSpace(root) Then
+                root = System.IO.Path.GetDirectoryName(selectedFiles(0))
+                While Not System.String.IsNullOrEmpty(root)
+                    Dim prefix = root.TrimEnd(System.IO.Path.DirectorySeparatorChar) & System.IO.Path.DirectorySeparatorChar
+                    If System.Array.TrueForAll(selectedFiles, Function(path) path.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase)) Then Exit While
+                    root = System.IO.Path.GetDirectoryName(root)
+                End While
+                root = If(root, "")
+            End If
             Dim recursive As System.Boolean = BooleanField(request, "includeSubfolders", _project.IncludeSubfolders)
             Dim useOcr As System.Boolean = BooleanField(request, "useOcr", _project.UseOcr)
             Dim allowLegacy As System.Boolean = _context.INI_AllowLegacyDocFiles
@@ -1353,15 +1682,24 @@ Namespace Global.SharedLibrary.TabularReview
             Next
             _message = "Checking the source folder and excluding Tabular Review reports and review workbooks."
             SendState()
-            Dim files As System.Collections.Generic.List(Of System.String) = Await System.Threading.Tasks.Task.Run(Function() ReviewSourceService.EnumerateFiles(root, recursive, allowLegacy, excluded, cancellation), cancellation)
+            Dim skipped As New System.Collections.Generic.List(Of System.String)()
+            Dim files As System.Collections.Generic.List(Of System.String) = Await System.Threading.Tasks.Task.Run(Function() ReviewSourceService.EnumerateFiles(root, recursive, allowLegacy, excluded, cancellation, selectedFiles, skipped), cancellation)
             Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             EnsureAvailable()
-            If files.Count = 0 Then Throw New System.InvalidOperationException("No supported source documents remain after excluding Tabular Review reports and review workbooks. Choose another folder or check its file types.")
+            If files.Count = 0 Then
+                lastImportSummary = System.String.Join(System.Environment.NewLine, skipped)
+                Throw New System.InvalidOperationException("No documents to import. " & lastImportSummary)
+            End If
             Dim linked As ReviewProject = ReviewContract.Clone(_project)
             linked.SourceRoot = root
             linked.IncludeSubfolders = recursive
             linked.UseOcr = useOcr
-            If ResolveMissingSources(linked, files, root) Then Commit(linked, "source_links", "Resolved missing sources by exact relative path or a unique filename within the selected folder. Ambiguous files remain unlinked.")
+            Dim relinked = Await System.Threading.Tasks.Task.Run(Function() ResolveMissingSources(linked, files, root, cancellation), cancellation)
+            Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+            If relinked Then Commit(linked, "source_links", "Linked missing sources by verified content or an exact path for an imported row without a saved hash.")
+            Dim addedIds As New System.Collections.Generic.List(Of System.String)()
+            Dim ocrIds As New System.Collections.Generic.List(Of System.String)()
+            Dim summary As New System.Collections.Generic.List(Of System.String)()
             For index As System.Int32 = 0 To files.Count - 1
                 cancellation.ThrowIfCancellationRequested()
                 Dim path As System.String = files(index)
@@ -1379,8 +1717,33 @@ Namespace Global.SharedLibrary.TabularReview
                 Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
                 EnsureAvailable()
                 Dim matches As System.Collections.Generic.List(Of ReviewDocument) = _project.Documents.FindAll(Function(item As ReviewDocument) Not item.Archived AndAlso System.String.Equals(item.SourcePath, path, System.StringComparison.OrdinalIgnoreCase))
-                If matches.Count = 0 AndAlso _project.Documents.Exists(Function(item As ReviewDocument) item.Archived AndAlso System.String.Equals(item.SourcePath, path, System.StringComparison.OrdinalIgnoreCase)) Then Continue For
+                If matches.Count = 0 AndAlso _project.Documents.Exists(Function(item As ReviewDocument) item.Archived AndAlso System.String.Equals(item.SourcePath, path, System.StringComparison.OrdinalIgnoreCase)) Then
+                    If selectedFiles Is Nothing OrElse Not ConfirmReviewAction("Restore the archived document at " & path & " with its saved answers?", "Restore", "Skip") Then
+                        skipped.Add(path & " — archived")
+                        Continue For
+                    End If
+                    Dim restoredProject = ReviewContract.Clone(_project)
+                    For Each entry In restoredProject.Documents
+                        If entry.Archived AndAlso System.String.Equals(entry.SourcePath, path, System.StringComparison.OrdinalIgnoreCase) Then entry.Archived = False
+                    Next
+                    Commit(restoredProject, "documents_restored", "Restored an archived source through file import.")
+                    matches = _project.Documents.FindAll(Function(item) Not item.Archived AndAlso System.String.Equals(item.SourcePath, path, System.StringComparison.OrdinalIgnoreCase))
+                End If
+                If matches.Count = 0 AndAlso hash.Length > 0 Then
+                    Dim existingCopy = _project.Documents.Find(Function(d) Not d.Archived AndAlso d.SourceHash = hash)
+                    If existingCopy IsNot Nothing Then
+                        Using scope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                            If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                                System.IO.Path.GetFileName(path) & " has the same contents as " & existingCopy.FileName & ". Import it as a separate document?",
+                                "Import copy", "Skip", "Red Ink — Tabular Review") <> 1 Then
+                                skipped.Add(path & " — identical contents to " & existingCopy.FileName)
+                                Continue For
+                            End If
+                        End Using
+                    End If
+                End If
                 If failure.Length = 0 AndAlso matches.Count > 0 AndAlso matches.TrueForAll(Function(item As ReviewDocument) CanReuseExtraction(item, hash)) Then
+                    summary.Add(path & " — already in review, reused verified extraction")
                     Dim restored As ReviewProject = Nothing
                     Dim relative As System.String = RelativePath(root, path)
                     For Each matching As ReviewDocument In matches
@@ -1416,13 +1779,41 @@ Namespace Global.SharedLibrary.TabularReview
                 If extracted Is Nothing Then extracted = New ReviewDocument With {.FileName = System.IO.Path.GetFileName(path), .SourcePath = path, .RelativePath = RelativePath(root, path), .Number = DocumentNumber(root, path), .ExtractionStatus = "error", .ExtractionMessage = failure}
                 If matches.Count = 0 Then
                     If extracted.Number.Length = 0 Then extracted.Number = DocumentNumber(root, path)
+                    Dim baseNumber = extracted.Number
+                    Dim suffix As System.Int32 = 1
+                    While candidate.Documents.Exists(Function(other) System.String.Equals(other.Number, extracted.Number, System.StringComparison.OrdinalIgnoreCase))
+                        suffix += 1
+                        extracted.Number = baseNumber & " (" & suffix.ToString() & ")"
+                    End While
                     candidate.Documents.Add(extracted)
+                    addedIds.Add(extracted.Id)
                 Else
                     For Each matching As ReviewDocument In matches
                         ApplySource(FindDocument(matching.Id, candidate), extracted)
                     Next
                 End If
-                Commit(candidate, "source_import", If(failure.Length > 0, failure, extracted.ExtractionStatus & ": " & extracted.ExtractionMessage), extracted.Id)
+                If matches.Count = 0 AndAlso extracted.TextHash.Length > 0 Then
+                    Dim original = _project.Documents.Find(Function(other) Not other.Archived AndAlso other.SourceHash = extracted.SourceHash AndAlso other.TextHash = extracted.TextHash AndAlso other.Answers.Count > 0)
+                    If original IsNot Nothing AndAlso ConfirmReviewAction("Reuse current machine-generated drafts from the identical extract in " & original.FileName & "?", "Reuse drafts", "Leave empty") Then
+                        For Each column In candidate.Criteria
+                            Dim previous As ReviewAnswer = Nothing
+                            If column.Archived OrElse Not column.AppliesTo(extracted) OrElse Not original.Answers.TryGetValue(column.Id, previous) Then Continue For
+                            If previous.Status <> "draft" OrElse previous.UserEdited OrElse previous.Error.Length > 0 OrElse previous.SourceHash <> extracted.SourceHash OrElse previous.CriterionRevision <> column.Revision OrElse previous.Evidence.Exists(Function(anchor) anchor.MatchStatus = "unverified") Then Continue For
+                            Dim duplicate = Newtonsoft.Json.JsonConvert.DeserializeObject(Of ReviewAnswer)(ReviewContract.Serialize(previous), ReviewContract.JsonSettings)
+                            duplicate.FollowUps.Clear()
+                            duplicate.History.Clear()
+                            For Each evidenceItem As Global.SharedLibrary.TabularReview.ReviewEvidence In duplicate.Evidence
+                                evidenceItem.Id = System.Guid.NewGuid().ToString("N")
+                            Next
+                            extracted.Answers.Add(column.Id, duplicate)
+                            ReviewContract.AddAudit(candidate, "identical_extract", "Reused a matching draft from " & original.Id, extracted.Id, column.Id)
+                        Next
+                    End If
+                End If
+                Dim affectedId = If(matches.Count > 0, matches(0).Id, extracted.Id)
+                If Not useOcr AndAlso (ReviewSourceService.IsImagePath(path) OrElse System.String.Equals(System.IO.Path.GetExtension(path), ".pdf", System.StringComparison.OrdinalIgnoreCase)) AndAlso extracted.ExtractionStatus = "error" Then ocrIds.Add(affectedId)
+                summary.Add(path & " — " & extracted.ExtractionStatus & If(extracted.ExtractionMessage.Length = 0, "", " — " & extracted.ExtractionMessage))
+                Commit(candidate, "source_import", If(failure.Length > 0, failure, extracted.ExtractionStatus & ": " & extracted.ExtractionMessage), affectedId)
             Next
             ' A scan can encounter only unchanged sources. Persist the confirmed
             ' folder settings in that case too, without forcing a pre-scan save.
@@ -1433,23 +1824,70 @@ Namespace Global.SharedLibrary.TabularReview
                 candidate.UseOcr = useOcr
                 Commit(candidate, "source_folder", "Updated source folder and scan options.")
             End If
-            _message = "Folder import completed. Review source warnings, configure columns, then generate answers. Save the workbook to keep the imported sources."
+            If skipped.Count > 0 Then Commit(ReviewContract.Clone(_project), "source_import_skipped", System.String.Join(System.Environment.NewLine, skipped))
+            summary.AddRange(skipped)
+            lastImportSummary = System.String.Join(System.Environment.NewLine, summary)
+            Commit(ReviewContract.Clone(_project), "import_report", lastImportSummary)
+            If ocrIds.Count > 0 AndAlso ConfirmReviewAction(ocrIds.Count.ToString() & " image or PDF source(s) have no usable extraction. Retry with OCR?", "Run OCR", "Skip") Then
+                For Each id In ocrIds
+                    cancellation.ThrowIfCancellationRequested()
+                    Await RefreshDocumentAsync(id, False, cancellation, True)
+                Next
+            End If
+            Dim ready = addedIds.FindAll(Function(id) FindDocument(id).Segments.Count > 0)
+            If ready.Count > 0 AndAlso _project.Criteria.Exists(Function(column) Not column.Archived AndAlso column.Kind <> "text") AndAlso
+                ConfirmReviewAction("Analyze pending cells in the " & ready.Count.ToString() & " newly imported readable document(s) using the current model?", "Analyze", "Later") Then
+                Dim scope As New Newtonsoft.Json.Linq.JObject()
+                scope("documentIds") = Newtonsoft.Json.Linq.JArray.FromObject(ready)
+                Await GenerateAsync(scope, False, cancellation)
+                Return
+            End If
+            _message = $"Checked {files.Count} source file(s). Skipped {skipped.Count}. " &
+                       If(skipped.Count > 0, "Open Activity for the paths and reasons. ", "") & "Review the document statuses before analysis."
         End Function
 
-        Private Shared Function ResolveMissingSources(project As ReviewProject, files As System.Collections.Generic.List(Of System.String), root As System.String) As System.Boolean
+        Private Function ConfirmReviewAction(message As System.String, yes As System.String, no As System.String) As System.Boolean
+            Using ownerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                Return Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(message, yes, no, "Red Ink — Tabular Review") = 1
+            End Using
+        End Function
+
+        Private Shared Function ResolveMissingSources(project As ReviewProject, files As System.Collections.Generic.List(Of System.String), root As System.String, cancellation As System.Threading.CancellationToken) As System.Boolean
+            Dim missing = project.Documents.FindAll(Function(d) Not d.Archived AndAlso Not System.IO.File.Exists(d.SourcePath))
+            If missing.Count = 0 Then Return False
+            Dim byHash As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String))(System.StringComparer.OrdinalIgnoreCase)
+            For Each path In files
+                cancellation.ThrowIfCancellationRequested()
+                If project.Documents.Exists(Function(d) System.String.Equals(d.SourcePath, path, System.StringComparison.OrdinalIgnoreCase)) Then Continue For
+                Try
+                    Dim hash = ReviewSourceService.FileHash(path, cancellation)
+                    If Not byHash.ContainsKey(hash) Then byHash.Add(hash, New System.Collections.Generic.List(Of System.String)())
+                    byHash(hash).Add(path)
+                Catch ex As System.IO.IOException
+                    ' The import loop reports inaccessible files individually.
+                Catch ex As System.UnauthorizedAccessException
+                End Try
+            Next
             Dim changed As System.Boolean = False
-            For Each document As ReviewDocument In project.Documents
-                If document.Archived OrElse System.IO.File.Exists(document.SourcePath) Then Continue For
-                Dim matches As System.Collections.Generic.List(Of System.String) = files.FindAll(
-                    Function(path As System.String) System.String.Equals(RelativePath(root, path).Replace("/", "\"), If(document.RelativePath, "").Replace("/", "\"), System.StringComparison.OrdinalIgnoreCase))
-                If matches.Count = 0 AndAlso Not System.String.IsNullOrWhiteSpace(document.FileName) Then
-                    matches = files.FindAll(Function(path As System.String) System.String.Equals(System.IO.Path.GetFileName(path), document.FileName, System.StringComparison.OrdinalIgnoreCase))
+            For Each document In missing
+                Dim matches As System.Collections.Generic.List(Of System.String) = Nothing
+                If Not System.String.IsNullOrEmpty(document.SourceHash) Then
+                    If Not byHash.TryGetValue(document.SourceHash, matches) OrElse matches.Count <> 1 Then Continue For
+                    If missing.FindAll(Function(d) d.SourceHash = document.SourceHash).Count <> 1 Then Continue For
+                Else
+                    If System.String.IsNullOrWhiteSpace(root) OrElse System.String.IsNullOrWhiteSpace(document.RelativePath) Then Continue For
+                    matches = files.FindAll(Function(path) System.String.Equals(RelativePath(root, path), document.RelativePath, System.StringComparison.OrdinalIgnoreCase))
+                    If matches.Count <> 1 Then Continue For
                 End If
-                If matches.Count = 1 Then
-                    document.SourcePath = matches(0)
-                    changed = True
-                ElseIf matches.Count > 1 Then
-                    document.ExtractionMessage = "More than one file matches this imported source name. Use Link source to choose the correct document."
+                document.SourcePath = matches(0)
+                document.FileName = System.IO.Path.GetFileName(matches(0))
+                document.RelativePath = RelativePath(root, matches(0))
+                changed = True
+            Next
+            For Each document In missing
+                If Not System.IO.File.Exists(document.SourcePath) AndAlso document.ExtractionStatus <> "missing" Then
+                    document.ExtractionStatus = "missing"
+                    document.ExtractionMessage = "The registered original is unavailable. Restore or relink it before analysis."
                     changed = True
                 End If
             Next
@@ -1469,13 +1907,13 @@ Namespace Global.SharedLibrary.TabularReview
             document.ExtractionMessage = document.StoredExtractionMessage
         End Sub
 
-        Private Async Function RefreshDocumentAsync(id As System.String, choosePath As System.Boolean, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        Private Async Function RefreshDocumentAsync(id As System.String, choosePath As System.Boolean, cancellation As System.Threading.CancellationToken, useOcr As System.Boolean) As System.Threading.Tasks.Task
             Dim document As ReviewDocument = FindDocument(id)
             Dim path As System.String = document.SourcePath
             Dim sourceChosen As System.Boolean = choosePath OrElse Not System.IO.File.Exists(path)
             If sourceChosen Then
                 Using dialog As New System.Windows.Forms.OpenFileDialog With {.Title = "Link the source document", .CheckFileExists = True, .Multiselect = False,
-                    .Filter = "Review documents|*.pdf;*.docx;*.docm;*.doc;*.rtf;*.xlsx;*.xlsm;*.pptx;*.pptm;*.txt;*.md;*.csv;*.tsv;*.json;*.xml;*.html;*.htm;*.log;*.ini;*.yaml;*.yml;*.eml;*.msg|All files|*.*"}
+                    .Filter = "Review documents|*.pdf;*.docx;*.docm;*.doc;*.rtf;*.xlsx;*.xlsm;*.pptx;*.pptm;*.txt;*.md;*.csv;*.tsv;*.json;*.xml;*.html;*.htm;*.log;*.ini;*.yaml;*.yml;*.eml;*.msg;*.jpg;*.jpeg;*.png;*.tif;*.tiff|All files|*.*"}
                     If System.IO.Directory.Exists(_project.SourceRoot) Then dialog.InitialDirectory = _project.SourceRoot
                     If dialog.ShowDialog(Me) <> System.Windows.Forms.DialogResult.OK Then Return
                     path = NormalizeLocalPath(dialog.FileName)
@@ -1485,14 +1923,14 @@ Namespace Global.SharedLibrary.TabularReview
                 Dim check As SourceFileCheck = Await CheckSourceFileAsync(path, cancellation)
                 Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
                 EnsureAvailable()
-                If check.Status.Length = 0 AndAlso CanReuseExtraction(document, check.Hash) Then
+                If Not useOcr AndAlso check.Status.Length = 0 AndAlso CanReuseExtraction(document, check.Hash) Then
                     Dim restored As ReviewProject = ReviewContract.Clone(_project)
                     RestoreCachedSource(FindDocument(id, restored), path, _project.SourceRoot)
                     Commit(restored, "source_relinked", "The selected original matches the saved hash. Reused the saved extraction and retained review history.", id)
                     Return
                 End If
             End If
-            Dim extracted As ReviewDocument = Await ReviewSourceService.ExtractAsync(path, _project.SourceRoot, _context, _project.UseOcr, cancellation)
+            Dim extracted As ReviewDocument = Await ReviewSourceService.ExtractAsync(path, _project.SourceRoot, _context, useOcr, cancellation)
             Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             EnsureAvailable()
             Dim candidate As ReviewProject = ReviewContract.Clone(_project)
@@ -1560,8 +1998,7 @@ Namespace Global.SharedLibrary.TabularReview
             Dim operationModelKey As System.String = ResolveOperationModel(request)
             Dim choice As ReviewModelChoice = _models.Find(Function(item As ReviewModelChoice) item.Key = operationModelKey)
             Dim invoke As System.Func(Of System.String, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task(Of System.String)) = ReviewModelCatalog.CreateInvoker(_context, choice)
-            Dim configuredBudget As System.Int32 = _context.INI_TextAnalyzeMaxSourceChars
-            Dim budget As System.Int32 = If(configuredBudget >= 2048, System.Math.Min(28000, configuredBudget), 28000)
+            Dim budget = choice.CharacterBudget
             Dim engine As New ReviewAnalysisEngine(invoke, budget)
             Dim types As New System.Collections.Generic.List(Of System.String)()
             Dim known As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
@@ -1610,12 +2047,52 @@ Namespace Global.SharedLibrary.TabularReview
             _message = "Classified " & assigned.ToString() & " of " & selected.Count.ToString() & " documents. Ambiguous assignments were retained."
         End Function
 
+        Private Function CanGenerateCell(document As ReviewDocument, criterion As ReviewCriterion, protectExisting As System.Boolean) As System.Boolean
+            If Not criterion.AppliesTo(document) Then Return False
+            Dim existing As ReviewAnswer = Nothing
+            document.Answers.TryGetValue(criterion.Id, existing)
+            If protectExisting AndAlso existing IsNot Nothing Then
+                If existing.UserEdited OrElse existing.Status = "reviewed" OrElse existing.Status = "imported" Then Return False
+                If existing.Status <> "pending" AndAlso existing.Status <> "stale" AndAlso existing.Status <> "error" Then
+                    If System.String.IsNullOrEmpty(existing.Error) Then Return False
+                    Dim lastAttempt = _project.Audit.FindLast(Function(entry) entry.DocumentId = document.Id AndAlso
+                        entry.CriterionId = criterion.Id AndAlso (entry.Action = "analysis" OrElse entry.Action = "analysis_failed"))
+                    If lastAttempt Is Nothing OrElse lastAttempt.Action <> "analysis_failed" Then Return False
+                End If
+            End If
+            Return True
+        End Function
+
+        Private Function GenerationKey(document As ReviewDocument, criterion As ReviewCriterion, existing As ReviewAnswer, operationModelKey As System.String, request As Newtonsoft.Json.Linq.JObject) As System.String
+            Return ReviewContract.Digest(ReviewContract.Serialize(New With {
+                        .projectId = _project.Id, .documentId = document.Id, .source = document.SourceHash, .text = document.TextHash,
+                        .column = criterion, .previousAnswer = existing, .model = operationModelKey, .language = _project.OutputLanguage,
+                        .instruction = TextField(request, "instruction")}))
+        End Function
+
+        Private Shared Async Function PrefetchDocumentAsync(document As ReviewDocument, columns As System.Collections.Generic.List(Of ReviewCriterion), engine As ReviewAnalysisEngine,
+                language As System.String, modelKey As System.String, instruction As System.String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.String, ReviewAnalysisEngine.BatchAnswer))
+            Dim values As New System.Collections.Generic.Dictionary(Of System.String, ReviewAnalysisEngine.BatchAnswer)()
+            Try
+                If document.Segments.Count = 0 OrElse (document.ExtractionStatus <> "complete" AndAlso document.ExtractionStatus <> "partial") OrElse
+                    Not System.IO.File.Exists(document.SourcePath) OrElse ReviewSourceService.FileHash(document.SourcePath, cancellation) <> document.SourceHash Then Return values
+                If columns.Count > 1 Then Return Await engine.GenerateBatchAsync(document, columns, language, modelKey, instruction, cancellation).ConfigureAwait(False)
+                If columns.Count = 1 Then values(columns(0).Id) = New ReviewAnalysisEngine.BatchAnswer With {.Answer = Await engine.GenerateAsync(document, columns(0), language, modelKey, instruction, cancellation).ConfigureAwait(False)}
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                For Each column In columns
+                    values(column.Id) = New ReviewAnalysisEngine.BatchAnswer With {.Failure = ex}
+                Next
+            End Try
+            Return values
+        End Function
+
         Private Async Function GenerateAsync(request As Newtonsoft.Json.Linq.JObject, allDocuments As System.Boolean, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task
             Dim operationModelKey As System.String = ResolveOperationModel(request)
             Dim choice As ReviewModelChoice = _models.Find(Function(item As ReviewModelChoice) item.Key = operationModelKey)
             Dim invoke As System.Func(Of System.String, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task(Of System.String)) = ReviewModelCatalog.CreateInvoker(_context, choice)
-            Dim configuredBudget As System.Int32 = _context.INI_TextAnalyzeMaxSourceChars
-            Dim budget As System.Int32 = If(configuredBudget >= 2048, System.Math.Min(28000, configuredBudget), 28000)
+            Dim budget = choice.CharacterBudget
             Dim engine As New ReviewAnalysisEngine(invoke, budget)
             Dim targets As System.Collections.Generic.List(Of ReviewDocument)
             If allDocuments Then
@@ -1625,7 +2102,7 @@ Namespace Global.SharedLibrary.TabularReview
             Else
                 targets = New System.Collections.Generic.List(Of ReviewDocument) From {FindDocument(TextField(request, "documentId"))}
             End If
-            Dim protectExisting As System.Boolean = allDocuments OrElse targets.Count > 1
+            Dim protectExisting As System.Boolean = allDocuments OrElse targets.Count > 1 OrElse BooleanField(request, "resumePending") OrElse request("documentIds") IsNot Nothing
             Dim criterionId As System.String = TextField(request, "criterionId")
             Dim criteria As System.Collections.Generic.List(Of ReviewCriterion)
             If criterionId.Length > 0 Then
@@ -1640,15 +2117,26 @@ Namespace Global.SharedLibrary.TabularReview
             End If
             If criteria.Count = 0 Then Throw New System.InvalidOperationException("Add an analysis column with a detailed question first.")
             If targets.Count = 0 Then Throw New System.InvalidOperationException("Import documents first.")
+            Dim timer = System.Diagnostics.Stopwatch.StartNew()
+            Dim planned As System.Int32 = 0
+            For Each source In targets
+                planned += criteria.FindAll(Function(column) CanGenerateCell(source, column, protectExisting)).Count
+            Next
+            Dim statusPrefix As System.String = ""
             Dim completed As System.Int32 = 0
             Dim failures As System.Int32 = 0
+            Dim transportFailures As System.Int32 = 0
             Dim progress As New System.Progress(Of System.String)(
                 Sub(message As System.String)
                     If Not _closed AndAlso Not _hostLifetime.IsCancellationRequested AndAlso Not cancellation.IsCancellationRequested Then
-                        _message = message
+                        _message = statusPrefix & message
                         SendState()
                     End If
                 End Sub)
+            Dim concurrency As System.Int32
+            If Not System.Int32.TryParse(TextField(request, "parallelism"), concurrency) Then concurrency = 1
+            concurrency = System.Math.Max(1, System.Math.Min(4, concurrency))
+            Dim ahead As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.Dictionary(Of System.String, ReviewAnalysisEngine.BatchAnswer))()
             For Each target As ReviewDocument In targets
                 cancellation.ThrowIfCancellationRequested()
                 EnsureAvailable()
@@ -1684,71 +2172,194 @@ Namespace Global.SharedLibrary.TabularReview
                     restored.ExtractionMessage = restored.StoredExtractionMessage
                     Commit(recovered, "source_available", "The original bytes match the saved extract again; reused the cached text.", document.Id)
                 End If
-                For Each criterion As ReviewCriterion In criteria
-                    If Not criterion.AppliesTo(document) Then Continue For
-                    cancellation.ThrowIfCancellationRequested()
-                    document = FindDocument(target.Id)
-                    Dim existing As ReviewAnswer = Nothing
-                    document.Answers.TryGetValue(criterion.Id, existing)
-                    If protectExisting AndAlso existing IsNot Nothing AndAlso (existing.UserEdited OrElse existing.Status = "reviewed" OrElse existing.Status = "imported" OrElse (existing.Status <> "pending" AndAlso existing.Status <> "stale" AndAlso existing.Status <> "error")) Then Continue For
-                    Dim result As ReviewAnswer = Nothing
-                    Dim failure As System.String = sourceIssue
-                    If failure.Length = 0 Then
-                        Try
-                            Dim language As System.String = _project.OutputLanguage
-                            Dim instruction As System.String = TextField(request, "instruction")
-                            result = Await System.Threading.Tasks.Task.Run(
-                                Function() engine.GenerateAsync(document, criterion, language, operationModelKey,
-                                    instruction, cancellation, Sub(value As System.String) DirectCast(progress, System.IProgress(Of System.String)).Report(value)), cancellation)
-                        Catch ex As System.OperationCanceledException
-                            Throw
-                        Catch ex As System.Exception
-                            failure = ex.Message
-                        End Try
-                    End If
+                Dim staged As ReviewProject = Nothing
+                Dim stagedKeys As New System.Collections.Generic.List(Of System.String)()
+                Dim checkpointClock = System.Diagnostics.Stopwatch.StartNew()
+                Dim flush As System.Action =
+                    Sub()
+                        If staged Is Nothing Then Return
+                        Dim candidate = staged
+                        staged = Nothing
+                        Commit(candidate, "analysis_checkpoint", stagedKeys.Count.ToString() & " generated cell(s) checkpointed.")
+                        For Each savedKey In stagedKeys
+                            uncommittedAnswers.Remove(savedKey)
+                        Next
+                        staged = Nothing
+                        stagedKeys.Clear()
+                        checkpointClock.Restart()
+                    End Sub
+                Dim prefetched As New System.Collections.Generic.Dictionary(Of System.String, ReviewAnalysisEngine.BatchAnswer)()
+                If concurrency > 1 AndAlso Not ahead.ContainsKey(target.Id) AndAlso sourceIssue.Length = 0 Then
+                    Dim pending As New System.Collections.Generic.Dictionary(Of System.String, System.Threading.Tasks.Task(Of System.Collections.Generic.Dictionary(Of System.String, ReviewAnalysisEngine.BatchAnswer)))()
+                    For index As System.Int32 = targets.IndexOf(target) To System.Math.Min(targets.Count - 1, targets.IndexOf(target) + concurrency - 1)
+                        Dim source = FindDocument(targets(index).Id)
+                        Dim columns As New System.Collections.Generic.List(Of ReviewCriterion)()
+                        For Each item In criteria
+                            If Not CanGenerateCell(source, item, protectExisting) Then Continue For
+                            Dim prior As ReviewAnswer = Nothing
+                            source.Answers.TryGetValue(item.Id, prior)
+                            If Not uncommittedAnswers.ContainsKey(GenerationKey(source, item, prior, operationModelKey, request)) Then columns.Add(item)
+                            If columns.Count = 8 Then Exit For
+                        Next
+                        Dim isolatedEngine As New ReviewAnalysisEngine(ReviewModelCatalog.CreateInvoker(_context, choice), budget)
+                        Dim language = _project.OutputLanguage
+                        Dim instruction = TextField(request, "instruction")
+                        pending.Add(source.Id, System.Threading.Tasks.Task.Run(Function() PrefetchDocumentAsync(source, columns, isolatedEngine, language, operationModelKey, instruction, cancellation), cancellation))
+                    Next
+                    Await System.Threading.Tasks.Task.WhenAll(pending.Values)
                     Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
                     EnsureAvailable()
-                    If result IsNot Nothing Then
-                        Try
-                            Dim currentHash As System.String = Await System.Threading.Tasks.Task.Run(Function() ReviewSourceService.FileHash(document.SourcePath, cancellation), cancellation)
-                            If currentHash <> document.SourceHash Then
-                                failure = "The source changed while the model was running. Refresh the document and run this criterion again."
-                                sourceState = "changed"
+                    For Each entry In pending
+                        Dim values = Await entry.Value
+                        ahead(entry.Key) = values
+                        Dim source = FindDocument(entry.Key)
+                        For Each pair In values
+                            If pair.Value.Answer Is Nothing Then Continue For
+                            Dim prior As ReviewAnswer = Nothing
+                            source.Answers.TryGetValue(pair.Key, prior)
+                            uncommittedAnswers(GenerationKey(source, FindCriterion(pair.Key), prior, operationModelKey, request)) = pair.Value.Answer
+                        Next
+                    Next
+                End If
+                If ahead.ContainsKey(target.Id) Then
+                    prefetched = ahead(target.Id)
+                    ahead.Remove(target.Id)
+                End If
+                Try
+                    For Each criterion As ReviewCriterion In criteria
+                        If Not criterion.AppliesTo(document) Then Continue For
+                        cancellation.ThrowIfCancellationRequested()
+                        document = FindDocument(target.Id)
+                        Dim existing As ReviewAnswer = Nothing
+                        document.Answers.TryGetValue(criterion.Id, existing)
+                        If Not CanGenerateCell(document, criterion, protectExisting) Then Continue For
+                        Dim finished = completed + failures
+                        statusPrefix = finished.ToString() & "/" & planned.ToString() & " cells. "
+                        If finished > 0 Then statusPrefix &= "Estimated " & System.Math.Ceiling(timer.Elapsed.TotalMinutes * System.Math.Max(0, planned - finished) / finished).ToString() & " min remaining. "
+                        _message = statusPrefix & "Analyzing " & document.FileName & " / " & criterion.Title
+                        SendState()
+                        Dim inputKey = GenerationKey(document, criterion, existing, operationModelKey, request)
+                        Dim result As ReviewAnswer = Nothing
+                        Dim failure As System.String = sourceIssue
+                        Dim unverifiedText As System.String = ""
+                        Dim transportFailed As System.Boolean = False
+                        If failure.Length = 0 AndAlso Not uncommittedAnswers.TryGetValue(inputKey, result) Then
+                            Try
+                                Dim language As System.String = _project.OutputLanguage
+                                Dim instruction As System.String = TextField(request, "instruction")
+                                If criteria.Count > 1 AndAlso document.Segments.Count > 0 AndAlso (document.ExtractionStatus = "complete" OrElse document.ExtractionStatus = "partial") AndAlso Not prefetched.ContainsKey(criterion.Id) Then
+                                    Dim batch As New System.Collections.Generic.List(Of ReviewCriterion)()
+                                    For index As System.Int32 = criteria.IndexOf(criterion) To criteria.Count - 1
+                                        Dim item = criteria(index)
+                                        If Not CanGenerateCell(document, item, protectExisting) Then Continue For
+                                        Dim prior As ReviewAnswer = Nothing
+                                        document.Answers.TryGetValue(item.Id, prior)
+                                        If Not uncommittedAnswers.ContainsKey(GenerationKey(document, item, prior, operationModelKey, request)) Then batch.Add(item)
+                                        If batch.Count = 8 Then Exit For
+                                    Next
+                                    If batch.Count > 1 Then
+                                        Try
+                                            prefetched = Await System.Threading.Tasks.Task.Run(Function() engine.GenerateBatchAsync(document, batch, language, operationModelKey, instruction, cancellation), cancellation)
+                                            For Each item In batch
+                                                Dim fetched = prefetched(item.Id)
+                                                If fetched.Answer Is Nothing Then Continue For
+                                                Dim prior As ReviewAnswer = Nothing
+                                                document.Answers.TryGetValue(item.Id, prior)
+                                                uncommittedAnswers(GenerationKey(document, item, prior, operationModelKey, request)) = fetched.Answer
+                                            Next
+                                        Catch serviceFailure As ReviewModelUnavailableException
+                                            For Each item In batch
+                                                prefetched(item.Id) = New ReviewAnalysisEngine.BatchAnswer With {.Failure = serviceFailure}
+                                            Next
+                                        End Try
+                                    End If
+                                End If
+                                Dim cell As ReviewAnalysisEngine.BatchAnswer = Nothing
+                                If prefetched.TryGetValue(criterion.Id, cell) Then
+                                    If cell.Failure IsNot Nothing Then Throw cell.Failure
+                                    result = cell.Answer
+                                Else
+                                    result = Await System.Threading.Tasks.Task.Run(
+                                        Function() engine.GenerateAsync(document, criterion, language, operationModelKey,
+                                            instruction, cancellation, Sub(value As System.String) DirectCast(progress, System.IProgress(Of System.String)).Report(value)), cancellation)
+                                End If
+                            Catch ex As System.OperationCanceledException
+                                Throw
+                            Catch ex As ReviewModelUnavailableException
+                                transportFailed = True
+                                failure = ex.Message
+                            Catch ex As UnverifiedAnswerException
+                                unverifiedText = ex.CandidateText
+                                failure = ex.Message
+                            Catch ex As System.Exception
+                                failure = ex.Message
+                            End Try
+                        End If
+                        Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                        EnsureAvailable()
+                        If result IsNot Nothing Then
+                            Try
+                                Dim currentHash As System.String = Await System.Threading.Tasks.Task.Run(Function() ReviewSourceService.FileHash(document.SourcePath, cancellation), cancellation)
+                                If currentHash <> document.SourceHash Then
+                                    failure = "The source changed while the model was running. Refresh the document and run this criterion again."
+                                    sourceState = "changed"
+                                End If
+                            Catch ex As System.OperationCanceledException
+                                Throw
+                            Catch ex As System.Exception
+                                failure = "The original source could not be checked after analysis: " & ex.Message
+                                sourceState = "missing"
+                            End Try
+                        End If
+                        Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                        EnsureAvailable()
+                        Dim candidate As ReviewProject = If(staged, ReviewContract.Clone(_project))
+                        Dim edited As ReviewDocument = FindDocument(target.Id, candidate)
+                        If failure.Length > 0 Then
+                            failures += 1
+                            If sourceState.Length > 0 Then
+                                edited.ExtractionStatus = sourceState
+                                edited.ExtractionMessage = failure
+                                ReviewContract.Invalidate(edited)
                             End If
-                        Catch ex As System.OperationCanceledException
-                            Throw
-                        Catch ex As System.Exception
-                            failure = "The original source could not be checked after analysis: " & ex.Message
-                            sourceState = "missing"
-                        End Try
-                    End If
-                    Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
-                    EnsureAvailable()
-                    Dim candidate As ReviewProject = ReviewContract.Clone(_project)
-                    Dim edited As ReviewDocument = FindDocument(target.Id, candidate)
-                    If failure.Length > 0 Then
-                        failures += 1
-                        If sourceState.Length > 0 Then
-                            edited.ExtractionStatus = sourceState
-                            edited.ExtractionMessage = failure
-                            ReviewContract.Invalidate(edited)
+                            Dim failed As ReviewAnswer = Nothing
+                            If Not edited.Answers.TryGetValue(criterion.Id, failed) Then
+                                failed = New ReviewAnswer With {.Status = "error"}
+                                edited.Answers(criterion.Id) = failed
+                            End If
+                            If unverifiedText.Length > 0 AndAlso System.String.IsNullOrEmpty(failed.Text) AndAlso Not failed.UserEdited Then
+                                failed.Status = "unverified"
+                                failed.Text = unverifiedText
+                                failed.ModelKey = operationModelKey
+                                failed.SourceHash = document.SourceHash
+                                failed.CriterionRevision = criterion.Revision
+                                failed.UpdatedUtc = System.DateTime.UtcNow.ToString("o")
+                            ElseIf unverifiedText.Length > 0 Then
+                                failure &= System.Environment.NewLine & "Unverified model proposal: " & unverifiedText
+                            End If
+                            failed.Error = failure
+                            ' A failed attempt does not change the previous accepted text/status.
+                            ReviewContract.AddAudit(candidate, "analysis_failed", failure, edited.Id, criterion.Id)
+                            staged = candidate
+                            flush()
+                            transportFailures = If(transportFailed, transportFailures + 1, 0)
+                            If transportFailures >= 2 Then Throw New System.IO.IOException("Analysis paused after two consecutive model-service failures. Check the model connection, then resume pending cells. " & failure)
+                        Else
+                            transportFailures = 0
+                            completed += 1
+                            edited.Answers(criterion.Id) = result
+                            edited.ReviewStatus = "in_review"
+                            edited.LastReviewedUtc = ""
+                            ReviewContract.AddAudit(candidate, "analysis", "Generated a draft using " & choice.Label & ". Host validated every cited quotation against the stored source.", edited.Id, criterion.Id)
+                            staged = candidate
+                            stagedKeys.Add(inputKey)
+                            uncommittedAnswers(inputKey) = result
+                            If stagedKeys.Count >= 8 OrElse checkpointClock.Elapsed.TotalSeconds >= 15 Then flush()
                         End If
-                        Dim failed As ReviewAnswer = Nothing
-                        If Not edited.Answers.TryGetValue(criterion.Id, failed) Then
-                            failed = New ReviewAnswer With {.Status = "error"}
-                            edited.Answers(criterion.Id) = failed
-                        End If
-                        failed.Error = failure
-                        ' A failed attempt does not change the previous accepted text/status.
-                        Commit(candidate, "analysis_failed", failure, edited.Id, criterion.Id)
-                    Else
-                        completed += 1
-                        edited.Answers(criterion.Id) = result
-                        edited.ReviewStatus = "in_review"
-                        edited.LastReviewedUtc = ""
-                        Commit(candidate, "analysis", "Generated a draft using " & choice.Label & ". Host validated every cited quotation against the stored source.", edited.Id, criterion.Id)
-                    End If
-                Next
+                    Next
+                Finally
+                    If Not _closed AndAlso Not _hostLifetime.IsCancellationRequested Then flush()
+                End Try
             Next
             _message = completed.ToString() & " answer(s) generated; " & failures.ToString() & " failed. Existing manual, imported and reviewed answers remain protected in batch runs. Save the workbook."
         End Function
@@ -1792,7 +2403,7 @@ Namespace Global.SharedLibrary.TabularReview
         Private Function ConsistencyEngine(modelKey As System.String) As ReviewContradictionEngine
             Dim choice As ReviewModelChoice = _models.Find(Function(item As ReviewModelChoice) item.Key = modelKey)
             Dim invoke As System.Func(Of System.String, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task(Of System.String)) = ReviewModelCatalog.CreateInvoker(_context, choice)
-            Dim budget As System.Int32 = If(_context.INI_TextAnalyzeMaxSourceChars >= 2048, System.Math.Min(28000, _context.INI_TextAnalyzeMaxSourceChars), 28000)
+            Dim budget = choice.CharacterBudget
             Return New ReviewContradictionEngine(
                 Function(key As System.String, systemPrompt As System.String, requestJson As System.String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
                     If key <> modelKey Then Throw New System.InvalidOperationException("The model for this operation changed. Plan the check again.")
@@ -1815,7 +2426,12 @@ Namespace Global.SharedLibrary.TabularReview
             Dim engine As ReviewContradictionEngine = ConsistencyEngine(modelKey)
             Dim language As System.String = _project.OutputLanguage
             Dim criterion As ReviewCriterion = If(TextField(request, "groupCriterionId").Length > 0, FindCriterion(TextField(request, "groupCriterionId")), Nothing)
-            Dim plan As ReviewConsistencyRun = Await System.Threading.Tasks.Task.Run(Function() engine.PlanPrompt(documents, instruction, language, modelKey, cancellation, criterion), cancellation)
+            Dim pairwise = BooleanField(request, "pairwise")
+            If pairwise AndAlso criterion IsNot Nothing Then Throw New System.IO.InvalidDataException("Use the column prompt for grouped columns.")
+            Dim plan As ReviewConsistencyRun = Await System.Threading.Tasks.Task.Run(Function() If(pairwise, engine.Plan(documents, language, modelKey, cancellation),
+                engine.PlanPrompt(documents, instruction, language, modelKey, cancellation, criterion)), cancellation)
+            If pairwise Then plan.Instruction = instruction
+            _pairwisePlan = pairwise
             Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             EnsureAvailable()
             cancellation.ThrowIfCancellationRequested()
@@ -1878,6 +2494,8 @@ Namespace Global.SharedLibrary.TabularReview
                _consistencyPlanScope <> ReviewContract.Serialize(StringList(request("documentIds"))) Then
                 Throw New System.InvalidOperationException("The prompt, selected documents, model or review changed. Preview the work again before starting.")
             End If
+            Dim pairwise = BooleanField(request, "pairwise")
+            If pairwise <> _pairwisePlan Then Throw New System.InvalidOperationException("The comparison mode changed. Preview the work again.")
             Dim plannedRevision As System.Int64 = _project.Revision
             Dim documents As System.Collections.Generic.List(Of ReviewDocument) = SelectedDocuments(request)
             Await VerifySelectedSourcesAsync(documents, cancellation)
@@ -1901,16 +2519,20 @@ Namespace Global.SharedLibrary.TabularReview
                 Dim members As System.Collections.Generic.List(Of ReviewDocument) = _project.Documents.FindAll(Function(item As ReviewDocument) Not item.Archived AndAlso item.GroupName = groupName)
                 If members.Count <> documents.Count OrElse Not documents.TrueForAll(Function(item As ReviewDocument) item.GroupName = groupName) Then Throw New System.InvalidOperationException("The group membership changed. Start the group review again.")
             End If
-            Dim run As ReviewConsistencyRun = Await System.Threading.Tasks.Task.Run(
-                Function() engine.CheckPromptAsync(documents, instruction, language, modelKey, cancellation,
+            Dim persist As System.Func(Of ReviewConsistencyRun, ReviewFinding, System.Threading.Tasks.Task) =
                     Function(progressRun As ReviewConsistencyRun, finding As ReviewFinding)
+                        If pairwise Then progressRun.Instruction = instruction
                         progressRun.GroupName = groupName
                         If criterion IsNot Nothing Then
                             progressRun.GroupCriterionId = criterion.Id
                             progressRun.GroupCriterionRevision = criterion.Revision
                         End If
                         Return PersistConsistencyAsync(progressRun, finding)
-                    End Function, Sub(message As System.String) DirectCast(progress, System.IProgress(Of System.String)).Report(message), criterion), cancellation)
+                    End Function
+            Dim reportProgress As System.Action(Of System.String) = Sub(message) DirectCast(progress, System.IProgress(Of System.String)).Report(message)
+            Dim run As ReviewConsistencyRun = Await System.Threading.Tasks.Task.Run(
+                Function() If(pairwise, engine.CheckAsync(documents, language, modelKey, cancellation, persist, reportProgress),
+                              engine.CheckPromptAsync(documents, instruction, language, modelKey, cancellation, persist, reportProgress, criterion)), cancellation)
             Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             EnsureAvailable()
             If run.PersistenceFailed Then Throw New System.InvalidOperationException("Excel could not confirm a combined-review checkpoint. Reload Excel before continuing; completed checkpoints may already be present. " & run.Error)
@@ -2018,7 +2640,13 @@ Namespace Global.SharedLibrary.TabularReview
             Dim ids As System.Collections.Generic.List(Of System.String) = ExactStringList(request("documentIds"))
             If ids.Count = 0 Then Throw New System.IO.InvalidDataException("Choose at least one document for the report.")
             Dim selected As System.Collections.Generic.List(Of ReviewDocument) = ids.ConvertAll(Function(key As System.String) FindDocument(key))
-            If selected.Exists(Function(doc As ReviewDocument) Not System.String.IsNullOrEmpty(doc.GroupName)) AndAlso Not definition.Fields.Contains("document") Then definition.Fields.Insert(0, "document")
+            If definition.Kind = "flag_memo" Then
+                Dim flagLabel = TextField(request, "flagLabel")
+                If System.String.IsNullOrWhiteSpace(flagLabel) Then Throw New System.InvalidOperationException("Select the flag to include in the memo.")
+                selected = selected.FindAll(Function(doc) doc.Flags.Contains(flagLabel) OrElse _project.Criteria.Exists(Function(column) Not column.Archived AndAlso column.AppliesTo(doc) AndAlso doc.Answers.ContainsKey(column.Id) AndAlso doc.Answers(column.Id).RiskFlag = flagLabel))
+                If selected.Count = 0 Then Throw New System.InvalidOperationException("No document in this scope contains the selected flag.")
+            End If
+            If (definition.Kind <> "flag_memo" AndAlso definition.Kind <> "question_list") AndAlso selected.Exists(Function(doc As ReviewDocument) Not System.String.IsNullOrEmpty(doc.GroupName)) AndAlso Not definition.Fields.Contains("document") Then definition.Fields.Insert(0, "document")
             For Each key As System.String In definition.Fields
                 Dim column As New ReviewReportColumn With {.Key = key, .Title = key}
                 Select Case key
@@ -2071,8 +2699,9 @@ Namespace Global.SharedLibrary.TabularReview
             For Each document As ReviewDocument In ordered
                 Dim id As System.String = document.Id
                 Dim group As System.Boolean = id.StartsWith("group:", System.StringComparison.Ordinal)
+                If group AndAlso (definition.Kind = "flag_memo" OrElse definition.Kind = "question_list") Then Continue For
                 If document.Archived Then Throw New System.IO.InvalidDataException("Restore the selected document or remove it from the report selection.")
-                data.Documents.Add(New ReviewReportDocument With {.Id = document.Id, .Number = document.Number, .FileName = document.FileName,
+                data.Documents.Add(New ReviewReportDocument With {.Id = document.Id, .Number = document.Number, .FileName = document.FileName, .Priority = document.Priority,
                     .RelativePath = document.RelativePath, .SourcePath = document.SourcePath, .SourceHash = document.SourceHash,
                     .ExtractionStatus = document.ExtractionStatus, .ExtractionMessage = document.ExtractionMessage})
                 Dim row As New ReviewReportRow With {.DocumentId = id, .Category = document.Category, .IsGroup = group}
@@ -2104,7 +2733,7 @@ Namespace Global.SharedLibrary.TabularReview
                             If Not group AndAlso parts(0) = "answerStatus" Then value = MatrixStatusLabel("pending")
                             If document.Answers.TryGetValue(parts(1), answer) Then
                                 Select Case parts(0)
-                                    Case "answer" : value = answer.Text : row.Styles(row.Styles.Count - 1) = answer.TextStyle
+                                    Case "answer" : value = If(answer.Status = "unverified", "[Unverified] ", "") & answer.Text : row.Styles(row.Styles.Count - 1) = answer.TextStyle
                                     Case "riskFlag" : value = answer.RiskFlag
                                     Case "assessment" : value = answer.Assessment : row.Styles(row.Styles.Count - 1) = answer.AssessmentStyle
                                     Case "answerStatus" : value = MatrixStatusLabel(answer.Status)
@@ -2139,6 +2768,7 @@ Namespace Global.SharedLibrary.TabularReview
                 Case "pending" : Return "Pending"
                 Case "draft" : Return "Draft"
                 Case "stale" : Return "Stale"
+                Case "unverified" : Return "Unverified — check the source"
                 Case "error" : Return "Error"
                 Case "complete" : Return "Extracted"
                 Case "partial" : Return "Partial extraction"
@@ -2151,7 +2781,7 @@ Namespace Global.SharedLibrary.TabularReview
 
         Private Function BuildReportData(request As Newtonsoft.Json.Linq.JObject) As ReviewReportData
             Dim kind As System.String = TextField(request, "kind", "issues")
-            If kind = "matrix_xlsx" OrElse kind = "matrix_docx" OrElse kind = "document_report" Then Return BuildMatrixReportData(request)
+            If kind = "matrix_xlsx" OrElse kind = "matrix_docx" OrElse kind = "document_report" OrElse kind = "flag_memo" OrElse kind = "question_list" Then Return BuildMatrixReportData(request)
             Throw New System.IO.InvalidDataException("Choose a configurable Matrix or Documents with cover report. The earlier issue, Q&A and Word reports are no longer available.")
         End Function
 
@@ -2472,7 +3102,7 @@ Namespace Global.SharedLibrary.TabularReview
             Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             EnsureAvailable()
             data = BuildReportData(request)
-            Dim extension As System.String = If(data.Kind = "report" OrElse data.Kind = "matrix_docx" OrElse data.Kind = "document_report", ".docx", ".xlsx")
+            Dim extension As System.String = If(data.Kind = "report" OrElse data.Kind = "matrix_docx" OrElse data.Kind = "document_report" OrElse data.Kind = "flag_memo" OrElse data.Kind = "question_list", ".docx", ".xlsx")
             Dim name As System.String = ReportFileStem(data.Title)
             Dim target As System.String = ""
             Using dialog As New System.Windows.Forms.SaveFileDialog With {.Title = "Save report",
@@ -2663,10 +3293,15 @@ Namespace Global.SharedLibrary.TabularReview
         Private Sub SendAck(requestId As System.String, success As System.Boolean, message As System.String,
                             Optional selectedFolder As System.String = Nothing, Optional saveResult As ReviewWorkbookSaveResult = Nothing,
                             Optional reportResult As ReviewReportExportResult = Nothing, Optional consistencyPlan As ReviewConsistencyRun = Nothing,
-                            Optional templateResult As System.Object = Nothing, Optional criteriaResult As System.Object = Nothing)
+                            Optional templateResult As System.Object = Nothing, Optional criteriaResult As System.Object = Nothing, Optional filePickerCancelled As System.Boolean = False)
             If requestId.Length = 0 Then Return
+            If Me.InvokeRequired Then
+                If Me.IsHandleCreated AndAlso Not Me.IsDisposed Then Me.BeginInvoke(New System.Action(
+                    Sub() SendAck(requestId, success, message, selectedFolder, saveResult, reportResult, consistencyPlan, templateResult, criteriaResult, filePickerCancelled)))
+                Return
+            End If
             Post(New With {.command = "ack", .request = requestId, .ok = success, .error = message, .revision = _project.Revision,
-                .folder = selectedFolder, .saveResult = saveResult, .persistence = PersistenceState(),
+                .folder = selectedFolder, .filePickerCancelled = filePickerCancelled, .saveResult = saveResult, .persistence = PersistenceState(),
                 .reportResult = reportResult, .consistencyPlan = consistencyPlan, .templateResult = templateResult, .criteriaResult = criteriaResult})
         End Sub
 
@@ -2701,9 +3336,24 @@ Namespace Global.SharedLibrary.TabularReview
                     ' Commit already persisted acknowledged edits. Flush only pending
                     ' layout changes here, on the Excel STA after a confirmed browser flush.
                     ' If the browser failed, preserve the previous acknowledged checkpoint.
+                    If uncommittedAnswers.Count > 0 Then
+                        Using Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                            If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                                "Excel has not committed one or more generated answers. Closing will release the copies kept in this window.",
+                                "Stay", "Close anyway", "Red Ink — Tabular Review") <> 2 Then Return False
+                        End Using
+                    End If
                     If confirmedFlush Then
-                        PersistPendingView()
-                        If _project.View.AutoSave Then SaveWorkbookCore(False, True)
+                        Try
+                            PersistPendingView()
+                            If _project.View.AutoSave Then SaveWorkbookCore(False, True)
+                        Catch failure As System.Exception
+                            Using Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                                If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                                    failure.Message & System.Environment.NewLine & "Close the review window anyway? Excel will keep its current workbook open. You can save it using Excel.",
+                                    "Stay", "Close review", "Red Ink — Tabular Review") <> 2 Then Return False
+                            End Using
+                        End Try
                     End If
                     _allowClose = True
                     Try
@@ -2729,6 +3379,7 @@ Namespace Global.SharedLibrary.TabularReview
             If _ready Then
                 If _flush IsNot Nothing Then Return False
                 _flush = New System.Threading.Tasks.TaskCompletionSource(Of System.Boolean)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+                _flushBlockedByDialog = False
                 _flushId = System.Guid.NewGuid().ToString("N")
                 Post(New With {.command = "flush", .request = _flushId})
                 Dim completed As System.Threading.Tasks.Task = Await System.Threading.Tasks.Task.WhenAny(_flush.Task, System.Threading.Tasks.Task.Delay(60000))
@@ -2737,6 +3388,7 @@ Namespace Global.SharedLibrary.TabularReview
                 _flush = Nothing
                 _flushId = ""
                 If Not success Then
+                    If _flushBlockedByDialog Then Return False
                     If Not Await ConfirmCloseWithoutBrowserFlushAsync("The review browser did not confirm that all pending edits were saved.") Then Return False
                 End If
             End If

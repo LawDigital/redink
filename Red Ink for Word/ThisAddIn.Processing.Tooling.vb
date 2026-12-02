@@ -280,7 +280,8 @@ Partial Public Class ThisAddIn
         Optional retainedToolResultsSink As System.Action(Of Newtonsoft.Json.Linq.JArray) = Nothing,
         Optional workflowContinuationRetentionDays As System.Int32 = 0,
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
-        Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
+        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing) As System.Threading.Tasks.Task(Of String)
 
 
         ' Capture the original host input before archive cleanup, prompt enrichment,
@@ -2743,7 +2744,8 @@ Partial Public Class ThisAddIn
                                         details:=$"host={context.HostKind}; tool={tc.ToolName}")
                                 Else
                                     If context.SequencingState IsNot Nothing Then
-                                        context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments)
+                                        context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
+                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False))
 
                                         Dim recoveredFailureSummary As System.String =
                                             SharedLibrary.Agents.ToolCallSequencing.ConsumeRecoveredFailureSummary(context.SequencingState)
@@ -4358,6 +4360,9 @@ Partial Public Class ThisAddIn
                 transportRetryScope = Nothing
             End If
 
+            If subAgentMode AndAlso childOperationsSink IsNot Nothing AndAlso context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
+                childOperationsSink(context.SequencingState.OperationRegistry)
+            End If
             If subAgentMode AndAlso context IsNot Nothing AndAlso retainedToolResultsSink IsNot Nothing Then
                 Try
                     retainedToolResultsSink(PreserveSuccessfulToolResults(context))

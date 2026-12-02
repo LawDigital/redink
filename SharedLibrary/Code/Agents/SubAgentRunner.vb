@@ -310,6 +310,13 @@ Namespace Agents
                     If Not normalized.IsError AndAlso Not hasDeclaredContractFailure Then
                         Dim resp As JObject = normalized.ToJObject()
                         resp("agent") = ag.Name
+                        Dim outstanding = SubAgentRuntimeHardening.DeclaredOpenOperations(normalized.Result)
+                        If outstanding IsNot Nothing AndAlso outstanding.Count > 0 Then
+                            resp("completion_notice") = "Requested work remains open. Preserve the usable output. Only retry explicitly retryable unresolved steps with the same task and step identities. Otherwise describe the outstanding actions in the final answer. Set footer reason to partial_result and include delegated_limitations with agent, task_id, remaining and text (the exact visible limitation sentence) for every open task."
+                            resp("delegation_scope") = New Newtonsoft.Json.Linq.JObject(
+                                New Newtonsoft.Json.Linq.JProperty("agent", ag.Name), New Newtonsoft.Json.Linq.JProperty("task_id", subAgentTaskId),
+                                New Newtonsoft.Json.Linq.JProperty("remaining", outstanding.Count))
+                        End If
                         If retainedFailedAttempts.Count > 0 Then resp("retained_failed_attempts") = retainedFailedAttempts.DeepClone()
 
                         If storeResultInMemory Then

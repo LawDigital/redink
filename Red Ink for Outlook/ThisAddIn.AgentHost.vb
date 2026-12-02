@@ -68,6 +68,7 @@ Partial Public Class ThisAddIn
                 })
         End If
 
+        Dim childOperations As Global.SharedLibrary.Agents.ExplicitOperationRegistry = Nothing
         Dim retainedToolResults As Newtonsoft.Json.Linq.JArray = Nothing
         Dim scope = CaptureModelConfigScope(_context)
         Dim modelKey As String = If(String.IsNullOrWhiteSpace(request.SpecialModelKey), "agentdefaultmodel", request.SpecialModelKey)
@@ -425,6 +426,7 @@ Partial Public Class ThisAddIn
                     finalResponseContract:=SharedLibrary.Agents.ToolingFinalResponseContract.RawCallerText,
                     subAgentExpectedArtifactsJson:=request.ExpectedArtifactsJson,
                     subAgentRequiredSuccessfulToolNames:=request.RequiredSuccessfulToolNames,
+                    childOperationsSink:=Sub(registry) childOperations = registry,
                     retainedToolResultsSink:=Sub(results As Newtonsoft.Json.Linq.JArray) retainedToolResults = results).ConfigureAwait(False)
 
             ' A lower transport/loop may return after cancellation instead of throwing.
@@ -467,9 +469,8 @@ Partial Public Class ThisAddIn
                        Not normalized.IsError AndAlso
                        Not hasDeclaredContractFailure Then
 
-                    _activeToolingContext.SequencingState.SubAgentTaskRegistry.MarkCompleted(
-                        request.AgentName,
-                        subAgentTaskId)
+                    _activeToolingContext.SequencingState.SubAgentTaskRegistry.RecordReturnedWork(
+                        request.AgentName, subAgentTaskId, normalized.Result, childOperations)
 
                 ElseIf isRetryableEmptyResult Then
 

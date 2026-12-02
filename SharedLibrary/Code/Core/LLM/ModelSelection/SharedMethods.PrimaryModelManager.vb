@@ -125,6 +125,14 @@ Namespace SharedLibrary
         ''' Returns the currently selected model number (1-based).
         ''' </summary>
         ''' <returns>The active model number.</returns>
+        Friend Shared Function ReviewModelSetting(number As System.Int32, key As System.String) As System.Int32
+            Dim config As System.Collections.Generic.Dictionary(Of System.String, System.String) = Nothing
+            Dim raw As System.String = Nothing
+            Dim value As System.Int32
+            If _availableModels.TryGetValue(number, config) AndAlso config.TryGetValue(key, raw) AndAlso System.Int32.TryParse(raw, value) Then Return System.Math.Max(0, value)
+            Return 0
+        End Function
+
         Public Shared Function GetCurrentModelNumber() As Integer
             Return _currentModelNumber
         End Function

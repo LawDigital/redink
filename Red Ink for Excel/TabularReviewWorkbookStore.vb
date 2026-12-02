@@ -26,8 +26,8 @@ Friend NotInheritable Class TabularReviewWorkbookStore
     Private Const MaximumRows As System.Int32 = 1048576
     Private Const MaximumColumns As System.Int32 = 16384
     Private Const MaximumSnapshotBytes As System.Int64 = 536870912
-    Private Const BlockRows As System.Int32 = 64
-    Private Const ManagedWorksheetNotice As System.String = "Red Ink manages this worksheet automatically. Open Analyze → Tabular Review to work with this review."
+    Private Shared ReadOnly BlockRows As System.Int32 = If(System.Environment.Is64BitProcess, 64, 8)
+    Private Const ManagedWorksheetNotice As System.String = "Red Ink manages this worksheet automatically. Open Task → Analyze Tools → Tabular Review to work with this review."
     Private Const OverflowNotice As System.String = "[Full text retained in Tabular Review]"
 
     Private ReadOnly _workbook As Microsoft.Office.Interop.Excel.Workbook
@@ -53,6 +53,12 @@ Friend NotInheritable Class TabularReviewWorkbookStore
     End Class
 
     Private NotInheritable Class StoredSnapshot
+        <Newtonsoft.Json.JsonIgnore>
+        Public Property VerifiedDigest As System.String
+        <Newtonsoft.Json.JsonIgnore>
+        Public Property QuarantineFile As System.String
+        <Newtonsoft.Json.JsonIgnore>
+        Public Property ExpandedBytes As System.Int64
         Public Property FormatVersion As System.Int32 = 1
         Public Property Project As Global.SharedLibrary.TabularReview.ReviewProject
         Public Property WorksheetName As System.String = ""
@@ -60,6 +66,172 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         Public Property ProjectionRows As System.Int32
         Public Property ProjectionColumns As System.Int32
         Public Property ProjectionFingerprint As System.String = ""
+    End Class
+
+    ' Each slot owns an independent append-only blob bank. Content keys are published
+    ' after readback. Earlier slot snapshots and their source/history blobs stay usable.
+    Private NotInheritable Class SnapshotBlocks
+        Inherits Newtonsoft.Json.JsonConverter
+        Private ReadOnly sheet As Microsoft.Office.Interop.Excel.Worksheet
+        Private ReadOnly bank As System.Int32
+        Private ReadOnly rows As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)(System.StringComparer.Ordinal)
+        Private nextRow As System.Int32
+        Private logicalBytes As System.Int64
+        Public Property SourceBytes As System.Int64
+
+        Public Sub New(owner As Microsoft.Office.Interop.Excel.Worksheet, slot As System.Int32)
+            sheet = owner
+            bank = If(slot = 1, 7, 11)
+        End Sub
+
+        Public Overrides Function CanConvert(kind As System.Type) As System.Boolean
+            If Not kind.IsGenericType OrElse kind.GetGenericTypeDefinition() IsNot GetType(System.Collections.Generic.List(Of )) Then Return False
+            Dim element = kind.GetGenericArguments()(0)
+            Return element Is GetType(Global.SharedLibrary.TabularReview.ReviewSourceSegment) OrElse
+                element Is GetType(Global.SharedLibrary.TabularReview.ReviewAnswerVersion) OrElse
+                element Is GetType(Global.SharedLibrary.TabularReview.ReviewTurn) OrElse
+                element Is GetType(Global.SharedLibrary.TabularReview.ReviewAuditEntry)
+        End Function
+
+        Public Overrides Sub WriteJson(writer As Newtonsoft.Json.JsonWriter, value As System.Object, serializer As Newtonsoft.Json.JsonSerializer)
+            Dim list = DirectCast(value, System.Collections.IList)
+            Dim source = value.GetType().GetGenericArguments()(0) Is GetType(Global.SharedLibrary.TabularReview.ReviewSourceSegment)
+            If list.Count = 0 OrElse (Not source AndAlso list.Count <= 64) Then
+                writer.WriteStartArray()
+                For Each item As System.Object In list
+                    serializer.Serialize(writer, item)
+                Next
+                writer.WriteEndArray()
+                Return
+            End If
+            writer.WriteStartObject()
+            writer.WritePropertyName("blocks")
+            writer.WriteStartArray()
+            Dim archived = If(source, list.Count, ((list.Count - 1) \ 64) * 64)
+            For first As System.Int32 = 0 To archived - 1 Step 64
+                Dim page As New System.Collections.Generic.List(Of System.Object)()
+                For index As System.Int32 = first To System.Math.Min(archived, first + 64) - 1
+                    page.Add(list(index))
+                Next
+                Dim json = Global.SharedLibrary.TabularReview.ReviewContract.Serialize(page)
+                Dim digest = Global.SharedLibrary.TabularReview.ReviewContract.Digest(json)
+                SourceBytes += System.Text.Encoding.UTF8.GetByteCount(json)
+                If SourceBytes > MaximumSnapshotBytes Then Throw New System.IO.InvalidDataException("The expanded review exceeds the supported snapshot size.")
+                Dim row = StoreBlock(digest, json)
+                writer.WriteStartArray()
+                writer.WriteValue(row)
+                writer.WriteValue(digest)
+                writer.WriteEndArray()
+            Next
+            writer.WriteEndArray()
+            writer.WritePropertyName("recent")
+            writer.WriteStartArray()
+            For index As System.Int32 = archived To list.Count - 1
+                serializer.Serialize(writer, list(index))
+            Next
+            writer.WriteEndArray()
+            writer.WriteEndObject()
+        End Sub
+
+        Private Function StoreBlock(digest As System.String, json As System.String) As System.Int32
+            Dim row As System.Int32
+            If rows.TryGetValue(digest, row) Then Return row
+            Dim indexRange = Rectangle(sheet, 1, bank, MaximumRows, bank)
+            Dim hit As Microsoft.Office.Interop.Excel.Range = Nothing
+            Try
+                hit = indexRange.Find(What:=digest, LookIn:=Microsoft.Office.Interop.Excel.XlFindLookIn.xlValues, LookAt:=Microsoft.Office.Interop.Excel.XlLookAt.xlWhole,
+                    SearchOrder:=Microsoft.Office.Interop.Excel.XlSearchOrder.xlByRows, SearchDirection:=Microsoft.Office.Interop.Excel.XlSearchDirection.xlNext, MatchCase:=True, SearchFormat:=False)
+                If hit IsNot Nothing Then row = hit.Row
+            Finally
+                ReleaseTemporary(hit)
+                ReleaseTemporary(indexRange)
+            End Try
+            If row = 0 Then
+                If nextRow = 0 Then
+                    Dim bottom = Rectangle(sheet, MaximumRows, bank + 2, MaximumRows, bank + 2)
+                    Dim last As Microsoft.Office.Interop.Excel.Range = Nothing
+                    Try
+                        last = bottom.End(Microsoft.Office.Interop.Excel.XlDirection.xlUp)
+                        nextRow = last.Row + 1
+                    Finally
+                        ReleaseTemporary(last)
+                        ReleaseTemporary(bottom)
+                    End Try
+                End If
+                row = nextRow
+                Dim bytes = System.Text.Encoding.UTF8.GetBytes(json)
+                Using stream As New System.IO.MemoryStream()
+                    Using gzip As New System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Compress, True)
+                        gzip.Write(bytes, 0, bytes.Length)
+                    End Using
+                    Dim encoded = System.Convert.ToBase64String(stream.GetBuffer(), 0, CInt(stream.Length))
+                    Dim count = CInt((CLng(encoded.Length) + PayloadChunkLength - 1) \ PayloadChunkLength)
+                    If row + CLng(count) - 1 > MaximumRows Then Throw New System.IO.IOException("The review has filled its Excel storage column. Split the review before adding more sources.")
+                    For index As System.Int32 = 0 To count - 1
+                        Dim start = index * PayloadChunkLength
+                        PutText(sheet, row + index, bank + 2, encoded.Substring(start, System.Math.Min(PayloadChunkLength, encoded.Length - start)), allowStoredPrefix:=True)
+                    Next
+                    PutText(sheet, row, bank + 1, count.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    If ReadBlock(row, digest) <> json Then Throw New System.IO.InvalidDataException("Excel could not verify the new source or history block.")
+                    PutText(sheet, row, bank, digest)
+                    nextRow += count
+                End Using
+            End If
+            rows.Add(digest, row)
+            Return row
+        End Function
+
+        Private Function ReadBlock(row As System.Int32, digest As System.String) As System.String
+            Dim count As System.Int32
+            If row < 2 OrElse row > MaximumRows OrElse Not System.Int32.TryParse(CellText(sheet, row, bank + 1), count) OrElse count < 1 OrElse row + CLng(count) - 1 > MaximumRows OrElse CLng(count) * PayloadChunkLength > MaximumSnapshotBytes * 2 Then Throw New System.IO.InvalidDataException("Invalid review block extent.")
+            Using stream As New System.IO.MemoryStream()
+                For index As System.Int32 = 0 To count - 1
+                    Dim chunk = CellText(sheet, row + index, bank + 2)
+                    If chunk.StartsWith("'", System.StringComparison.Ordinal) Then chunk = chunk.Substring(1)
+                    If chunk.Length = 0 OrElse chunk.Length > PayloadChunkLength Then Throw New System.IO.InvalidDataException("A review block is incomplete.")
+                    Dim data = System.Convert.FromBase64String(chunk)
+                    stream.Write(data, 0, data.Length)
+                Next
+                logicalBytes += InspectCompressed(stream, MaximumSnapshotBytes - logicalBytes, digest)
+                stream.Position = 0
+                Using gzip As New System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress)
+                    Using reader As New System.IO.StreamReader(gzip, New System.Text.UTF8Encoding(False, True))
+                        Return reader.ReadToEnd()
+                    End Using
+                End Using
+            End Using
+        End Function
+
+        Public Overrides Function ReadJson(reader As Newtonsoft.Json.JsonReader, kind As System.Type, existingValue As System.Object, serializer As Newtonsoft.Json.JsonSerializer) As System.Object
+            Dim result = DirectCast(System.Activator.CreateInstance(kind), System.Collections.IList)
+            Dim token = Newtonsoft.Json.Linq.JToken.Load(reader)
+            Dim pending = TryCast(token, Newtonsoft.Json.Linq.JArray)
+            Dim element = kind.GetGenericArguments()(0)
+            If pending Is Nothing Then
+                Dim container = TryCast(token, Newtonsoft.Json.Linq.JObject)
+                If container Is Nothing Then Throw New System.IO.InvalidDataException("Missing review block list.")
+                Dim blocks = TryCast(container("blocks"), Newtonsoft.Json.Linq.JArray)
+                pending = TryCast(container("recent"), Newtonsoft.Json.Linq.JArray)
+                If blocks Is Nothing OrElse pending Is Nothing Then Throw New System.IO.InvalidDataException("Incomplete review block list.")
+                For Each reference In blocks
+                    Dim entry = TryCast(reference, Newtonsoft.Json.Linq.JArray)
+                    Dim row As System.Int32
+                    If entry Is Nothing OrElse entry.Count <> 2 OrElse Not System.Int32.TryParse(entry(0).ToString(), row) OrElse row < 2 OrElse row > MaximumRows Then Throw New System.IO.InvalidDataException("Invalid review block address.")
+                    Dim digest = entry(1).ToString()
+                    If digest.Length <> 64 OrElse CellText(sheet, row, bank) <> digest Then Throw New System.IO.InvalidDataException("The source or history block identity has changed.")
+                    Using blockReader As New Newtonsoft.Json.JsonTextReader(New System.IO.StringReader(ReadBlock(row, digest)))
+                        blockReader.DateParseHandling = Newtonsoft.Json.DateParseHandling.None
+                        For Each item In Newtonsoft.Json.Linq.JArray.Load(blockReader)
+                            result.Add(item.ToObject(element, serializer))
+                        Next
+                    End Using
+                Next
+            End If
+            For Each item In pending
+                result.Add(item.ToObject(element, serializer))
+            Next
+            Return result
+        End Function
     End Class
 
     Private NotInheritable Class ProjectionColumn
@@ -82,6 +254,12 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         _uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
         EnsureAvailable()
     End Sub
+
+    Friend ReadOnly Property BoundWorkbook As Microsoft.Office.Interop.Excel.Workbook
+        Get
+            Return _workbook
+        End Get
+    End Property
 
     Public ReadOnly Property Workbook As Microsoft.Office.Interop.Excel.Workbook
         Get
@@ -199,6 +377,14 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             Catch ex As System.Exception
                 loadFailure = ex
             End Try
+            If restored Is Nothing AndAlso Not initialRecovery AndAlso TypeOf loadFailure Is System.IO.InvalidDataException Then
+                Try
+                    restored = ReadSnapshot(store, committedSlot, allowRepair:=True, archiveOriginal:=True)
+                    If restored.QuarantineFile IsNot Nothing Then _lastNotice = "Review the quarantined answers and citations in Activity. The original project JSON is available at " & restored.QuarantineFile
+                Catch repairError As System.Exception
+                    System.Diagnostics.Trace.WriteLine("[TabularReview:quarantine_unavailable] " & repairError.GetType().Name)
+                End Try
+            End If
             If initialRecovery AndAlso restored Is Nothing Then
                 System.Diagnostics.Trace.WriteLine("[TabularReview:first_snapshot_validation_failed] " & loadFailure.ToString())
                 Throw New InvalidInitialSnapshotException("The interrupted first review snapshot failed validation (" & loadFailure.Message & "). Keep this workbook and its visible results; Tabular Review will not replace the stored data.", loadFailure)
@@ -237,6 +423,9 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             Finally
                 ReleaseTemporary(projection)
             End Try
+            If Not System.Environment.Is64BitProcess AndAlso ReadSizeWarning(store, committedSlot) Then
+                _lastNotice &= If(_lastNotice.Length > 0, System.Environment.NewLine, "") & "This review exceeds 20 MiB of uncompressed data. Use 64-bit Excel or split the review if memory is limited."
+            End If
             If _lastNotice.Length > 0 Then
                 Global.SharedLibrary.TabularReview.ReviewContract.AddAudit(_loaded, "workbook_load_notice", _lastNotice)
             End If
@@ -327,6 +516,9 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         Dim nextRows As System.Int32 = documents.Count + 4
         Dim nextColumns As System.Int32 = columns.Count
         Dim committed As System.Boolean = False
+        Dim createdProjection As System.Boolean
+        Dim createdStore As System.Boolean
+        Dim verifiedFirstWrite As System.Boolean
         Dim saveStage As System.String = "checking existing review"
         Try
             store = FindStoreSheet()
@@ -334,8 +526,8 @@ Friend NotInheritable Class TabularReviewWorkbookStore
                 If store Is Nothing OrElse CellText(store, 2, 2) <> _committedSlotObserved.ToString(System.Globalization.CultureInfo.InvariantCulture) Then
                     Throw New System.InvalidOperationException("The workbook review database changed since this view loaded. Close and reopen Tabular Review before saving.")
                 End If
-                Dim currentSnapshot As StoredSnapshot = ReadSnapshot(store, _activeSlot)
-                If Global.SharedLibrary.TabularReview.ReviewContract.Serialize(currentSnapshot) <> Global.SharedLibrary.TabularReview.ReviewContract.Serialize(_snapshot) Then
+                Dim currentSnapshot As StoredSnapshot = ReadSnapshot(store, _activeSlot, allowRepair:=Not System.String.IsNullOrEmpty(_snapshot.QuarantineFile))
+                If currentSnapshot.VerifiedDigest <> _snapshot.VerifiedDigest Then
                     Throw New System.InvalidOperationException("Another change updated the workbook review database. Close and reopen Tabular Review before saving.")
                 End If
                 projection = FindProjectionSheet(_snapshot)
@@ -348,14 +540,19 @@ Friend NotInheritable Class TabularReviewWorkbookStore
                 previousColumns = _expectedColumns
                 backup = CaptureProjection(projection, previousRows, previousColumns)
             End If
+            If Not application.Ready Then Throw New System.InvalidOperationException("Finish the current Excel cell edit and retry.")
             saveStage = "preparing Excel worksheets"
             application.EnableEvents = False
             application.ScreenUpdating = False
             Dim newProjection As System.Boolean = (projection Is Nothing)
-            If newProjection Then projection = AddWorksheet("Tabular Review")
+            If newProjection Then
+                projection = AddWorksheet("Tabular Review")
+                createdProjection = True
+            End If
             _visibleSheetName = projection.Name
             If store Is Nothing Then
                 store = AddWorksheet("_RI_TabularReview")
+                createdStore = True
                 PutText(store, 1, 1, StoreMarker)
                 PutText(store, 1, 2, "1")
                 PutText(store, 2, 1, "Committed snapshot")
@@ -372,6 +569,7 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             FormatProjection(projection, nextRows, nextColumns, If(newProjection, 0, previousColumns))
             ApplyQuestionFlagColors(projection, candidate, columns, documents, System.Math.Max(nextRows, previousRows), System.Math.Max(nextColumns, previousColumns))
             Dim prepared As New StoredSnapshot With {
+                .FormatVersion = 2,
                 .Project = candidate,
                 .WorksheetName = projection.Name,
                 .WorksheetCodeName = SafeWorksheetCodeName(projection),
@@ -384,7 +582,7 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             WriteSnapshot(store, inactiveSlot, prepared)
             saveStage = "checking the saved review data"
             Dim verified As StoredSnapshot = ReadSnapshot(store, inactiveSlot, True)
-            If Global.SharedLibrary.TabularReview.ReviewContract.Serialize(verified) <> Global.SharedLibrary.TabularReview.ReviewContract.Serialize(prepared) Then
+            If verified.VerifiedDigest <> prepared.VerifiedDigest Then
                 Throw New System.IO.InvalidDataException("Excel did not preserve the complete review snapshot. Tabular Review kept the preceding snapshot.")
             End If
             ' The JSON/checksum alone are insufficient. Verify the identity
@@ -398,11 +596,11 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             If Not ProjectionMatches(projection, verified.ProjectionRows, verified.ProjectionColumns, verified.ProjectionFingerprint) Then
                 Throw New System.IO.InvalidDataException("The review worksheet changed before its snapshot could be committed.")
             End If
+            verifiedFirstWrite = True
             saveStage = "activating the verified review snapshot"
             PutText(store, 5, inactiveSlot + 3, "complete")
-            Dim activated As StoredSnapshot = ReadSnapshot(store, inactiveSlot)
-            If Global.SharedLibrary.TabularReview.ReviewContract.Serialize(activated) <> Global.SharedLibrary.TabularReview.ReviewContract.Serialize(prepared) Then
-                Throw New System.IO.InvalidDataException("The review snapshot could not be verified after activation. The preceding snapshot is unchanged.")
+            If CellText(store, 5, inactiveSlot + 3) <> "complete" OrElse CellText(store, 2, inactiveSlot + 3) <> verified.VerifiedDigest Then
+                Throw New System.IO.InvalidDataException("Excel did not activate the verified snapshot.")
             End If
             saveStage = "committing the verified review snapshot"
             PutText(store, 2, 2, inactiveSlot.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -418,12 +616,36 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             _expectedColumns = nextColumns
             _expectedFingerprint = prepared.ProjectionFingerprint
             _lastNotice = ""
+            If Not System.Environment.Is64BitProcess AndAlso ReadSizeWarning(store, inactiveSlot) Then _lastNotice = "The review now exceeds 20 MiB uncompressed. Use 64-bit Excel or split the review if memory is limited."
             project.SchemaVersion = candidate.SchemaVersion
             project.Revision = candidate.Revision
             project.UpdatedUtc = candidate.UpdatedUtc
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("[TabularReview:save_failure] stage=" & saveStage & " | " & ex.ToString())
-            If Not committed AndAlso _snapshot Is Nothing AndAlso store IsNot Nothing Then
+            ' Only sheets allocated during this failed first attempt are disposable.
+            ' Retain previously saved, recovered and fully verified sheets.
+            If Not committed AndAlso _snapshot Is Nothing AndAlso createdProjection AndAlso Not verifiedFirstWrite AndAlso
+                (createdStore OrElse store Is Nothing) Then
+                Dim alerts = application.DisplayAlerts
+                Try
+                    application.DisplayAlerts = False
+                    projection.Delete()
+                    _visibleSheetName = ""
+                    ReleaseTemporary(projection)
+                    projection = Nothing
+                    If createdStore Then
+                        store.Delete()
+                        _storeSheetName = ""
+                        ReleaseTemporary(store)
+                        store = Nothing
+                    End If
+                Catch cleanupFailure As System.Exception
+                    System.Diagnostics.Trace.WriteLine("[TabularReview:first_save_cleanup] " & cleanupFailure.ToString())
+                Finally
+                    application.DisplayAlerts = alerts
+                End Try
+            End If
+            If Not committed AndAlso Not verifiedFirstWrite AndAlso _snapshot Is Nothing AndAlso store IsNot Nothing Then
                 ' Never let a failed FIRST write permanently poison subsequent folder
                 ' imports. Preserve the entire unfinished hidden store by renaming only
                 ' its identifying marker. Do not delete its payload or visible results.
@@ -442,13 +664,14 @@ Friend NotInheritable Class TabularReviewWorkbookStore
             If Not committed AndAlso projection IsNot Nothing AndAlso backup IsNot Nothing Then
                 Try
                     RestoreProjection(projection, backup, previousRows, previousColumns, nextRows, nextColumns)
+                    FormatProjection(projection, previousRows, previousColumns, nextColumns)
                     ApplyQuestionFlagColors(projection, _loaded, BuildColumns(_loaded), ActiveDocuments(_loaded), System.Math.Max(nextRows, previousRows), System.Math.Max(nextColumns, previousColumns))
                 Catch rollbackFailure As System.Exception
                     System.Diagnostics.Debug.WriteLine("Tabular Review projection recovery failed: " & rollbackFailure.ToString())
                     Throw New System.InvalidOperationException("Excel could not finish the review save or restore its visible projection. The preceding complete review snapshot remains in the workbook. Keep this workbook and reopen Tabular Review before continuing.", New System.AggregateException(ex, rollbackFailure))
                 End Try
             End If
-            Throw New System.InvalidOperationException("Could not save the review (" & saveStage & "): " & ex.Message & ". Details were recorded in the diagnostic trace; existing review data was preserved.", ex)
+            Throw New System.InvalidOperationException("Could not save the review (" & saveStage & ", 0x" & ex.HResult.ToString("X8") & "): " & ex.Message.TrimEnd("."c) & ". Check the review worksheet before retrying. Use Reload Excel if you edited its cells.", ex)
         Finally
             ReleaseTemporary(store)
             ReleaseTemporary(projection)
@@ -1153,8 +1376,9 @@ Friend NotInheritable Class TabularReviewWorkbookStore
                                         previousRows As System.Int32, previousColumns As System.Int32)
         Dim rows As System.Int32 = documents.Count + 4
         ClearRectangle(sheet, System.Math.Max(rows, previousRows), System.Math.Max(columns.Count, previousColumns))
-        For firstRow As System.Int32 = 1 To rows Step BlockRows
-            Dim count As System.Int32 = System.Math.Min(BlockRows, rows - firstRow + 1)
+        Dim writeRows As System.Int32 = If(System.Environment.Is64BitProcess, BlockRows, 8)
+        For firstRow As System.Int32 = 1 To rows Step writeRows
+            Dim count As System.Int32 = System.Math.Min(writeRows, rows - firstRow + 1)
             Dim data(count - 1, columns.Count - 1) As System.Object
             Dim expected(count - 1, columns.Count - 1) As System.String
             For row As System.Int32 = 0 To count - 1
@@ -1421,56 +1645,99 @@ Friend NotInheritable Class TabularReviewWorkbookStore
     End Sub
 
     Private Sub WriteSnapshot(sheet As Microsoft.Office.Interop.Excel.Worksheet, slot As System.Int32, snapshot As StoredSnapshot)
-        Dim json As System.String = Global.SharedLibrary.TabularReview.ReviewContract.Serialize(snapshot)
-        Dim bytes As System.Byte() = System.Text.Encoding.UTF8.GetBytes(json)
-        If bytes.LongLength > MaximumSnapshotBytes Then Throw New System.InvalidOperationException("The complete review state exceeds the supported snapshot size. Split the review into workbooks; no text has been discarded.")
-        Dim payload As System.String
-        Using output As New System.IO.MemoryStream()
-            Using compressor As New System.IO.Compression.GZipStream(output, System.IO.Compression.CompressionLevel.Optimal, True)
-                compressor.Write(bytes, 0, bytes.Length)
-            End Using
-            payload = System.Convert.ToBase64String(output.ToArray())
-        End Using
-        Dim chunks As System.Int32 = CInt((CLng(payload.Length) + PayloadChunkLength - 1L) \ PayloadChunkLength)
-        If chunks <= 0 OrElse chunks > MaximumRows - PayloadFirstRow + 1 Then Throw New System.InvalidOperationException("The complete review snapshot exceeds Excel's capacity.")
-        Dim column As System.Int32 = slot + 3
-        PutText(sheet, 5, column, "writing")
-        For first As System.Int32 = 0 To chunks - 1 Step BlockRows
-            Dim count As System.Int32 = System.Math.Min(BlockRows, chunks - first)
-            Dim data(count - 1, 0) As System.Object
-            For index As System.Int32 = 0 To count - 1
-                Dim offset As System.Int32 = (first + index) * PayloadChunkLength
-                data(index, 0) = payload.Substring(offset, System.Math.Min(PayloadChunkLength, payload.Length - offset))
-            Next
-            Dim target As Microsoft.Office.Interop.Excel.Range = Rectangle(sheet, PayloadFirstRow + first, column, PayloadFirstRow + first + count - 1, column)
+        Dim previousChunks As System.Int32
+        System.Int32.TryParse(CellText(sheet, 3, slot + 3), previousChunks)
+        PutText(sheet, 5, slot + 3, "writing")
+        ' A delete-on-close compressed spool avoids keeping JSON, UTF8 and Base64 copies in Excel's address space.
+        If Not System.String.IsNullOrEmpty(snapshot.Project.HistoryArchiveId) AndAlso CellText(sheet, 7, slot + 3) <> snapshot.Project.HistoryArchiveId Then
+            ' Recycle only the inactive bank. The complete active bank stays intact if this write fails.
+            Dim bank = If(slot = 1, 7, 11)
+            Dim previousBank = Rectangle(sheet, 1, bank, MaximumRows, bank + 2)
             Try
-                target.NumberFormat = "@"
-                ' Excel interop can return a scalar for a one-cell Range. Write a
-                ' scalar in that case; multi-cell transfers retain the block path.
-                If count = 1 Then
-                    target.Value2 = data(0, 0)
-                Else
-                    target.Value2 = data
-                End If
-                Dim readback As System.Object = target.Value2
-                For index As System.Int32 = 0 To count - 1
-                    If ScalarText(ArrayItem(readback, index, 0)) <> CStr(data(index, 0)) Then
-                        Throw New System.IO.InvalidDataException("Excel did not retain a review payload chunk. The uncommitted snapshot was not activated.")
-                    End If
-                Next
+                previousBank.ClearContents()
             Finally
-                ReleaseTemporary(target)
+                ReleaseTemporary(previousBank)
             End Try
-        Next
-        PutText(sheet, 1, column, snapshot.Project.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture))
-        PutText(sheet, 2, column, Global.SharedLibrary.TabularReview.ReviewContract.Digest(json))
-        PutText(sheet, 3, column, chunks.ToString(System.Globalization.CultureInfo.InvariantCulture))
-        PutText(sheet, 4, column, bytes.LongLength.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            PutText(sheet, 7, slot + 3, snapshot.Project.HistoryArchiveId)
+        End If
+        Using compressed = OpenSnapshotSpool()
+            Using hash = System.Security.Cryptography.SHA256.Create()
+                Using gzip As New System.IO.Compression.GZipStream(compressed, System.IO.Compression.CompressionLevel.Optimal, True)
+                    Using hashed As New System.Security.Cryptography.CryptoStream(gzip, hash, System.Security.Cryptography.CryptoStreamMode.Write)
+                        Using writer As New System.IO.StreamWriter(hashed, New System.Text.UTF8Encoding(False, True), 8192, True)
+                            Dim serializer = Newtonsoft.Json.JsonSerializer.Create(Global.SharedLibrary.TabularReview.ReviewContract.JsonSettings)
+                            Dim blocks As New SnapshotBlocks(sheet, slot)
+                            serializer.Converters.Add(blocks)
+                            serializer.Serialize(writer, snapshot)
+                            snapshot.ExpandedBytes = blocks.SourceBytes
+                        End Using
+                        hashed.FlushFinalBlock()
+                    End Using
+                End Using
+                snapshot.VerifiedDigest = System.BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant()
+            End Using
+            ' Verify the actual decompressed size with a bounded buffer, including the 512 MiB limit.
+            Dim byteCount = InspectCompressed(compressed, MaximumSnapshotBytes - snapshot.ExpandedBytes, snapshot.VerifiedDigest)
+            PutText(sheet, 6, slot + 3, (byteCount + snapshot.ExpandedBytes).ToString(System.Globalization.CultureInfo.InvariantCulture))
+            Const bytesPerChunk As System.Int32 = PayloadChunkLength \ 4 * 3
+            Dim chunks = CInt((compressed.Length + bytesPerChunk - 1L) \ bytesPerChunk)
+            If chunks <= 0 OrElse chunks > MaximumRows - PayloadFirstRow + 1 Then Throw New System.InvalidOperationException("The complete review snapshot exceeds Excel's capacity.")
+            compressed.Position = 0
+            Dim buffer(bytesPerChunk - 1) As System.Byte
+            Dim column As System.Int32 = slot + 3
+            For first As System.Int32 = 0 To chunks - 1 Step BlockRows
+                Dim count As System.Int32 = System.Math.Min(BlockRows, chunks - first)
+                Dim data(count - 1, 0) As System.Object
+                For index As System.Int32 = 0 To count - 1
+                    Dim length = CInt(System.Math.Min(bytesPerChunk, compressed.Length - compressed.Position))
+                    Dim used As System.Int32 = 0
+                    While used < length
+                        Dim received = compressed.Read(buffer, used, length - used)
+                        If received = 0 Then Throw New System.IO.EndOfStreamException()
+                        used += received
+                    End While
+                    data(index, 0) = LiteralValue(System.Convert.ToBase64String(buffer, 0, length))
+                Next
+                Dim target As Microsoft.Office.Interop.Excel.Range = Rectangle(sheet, PayloadFirstRow + first, column, PayloadFirstRow + first + count - 1, column)
+                Try
+                    target.NumberFormat = "@"
+                    ' Excel interop can return a scalar for a one-cell Range. Write a
+                    ' scalar in that case; multi-cell transfers retain the block path.
+                    If count = 1 Then
+                        target.Value2 = data(0, 0)
+                    Else
+                        target.Value2 = data
+                    End If
+                    Dim readback As System.Object = target.Value2
+                    For index As System.Int32 = 0 To count - 1
+                        Dim chunk = ScalarText(ArrayItem(readback, index, 0))
+                        If chunk.StartsWith("'", System.StringComparison.Ordinal) Then chunk = chunk.Substring(1)
+                        If Not System.String.Equals(chunk, CStr(data(index, 0)).Substring(1), System.StringComparison.Ordinal) Then
+                            Throw New System.IO.InvalidDataException("Excel did not retain a review payload chunk. The uncommitted snapshot was not activated.")
+                        End If
+                    Next
+                Finally
+                    ReleaseTemporary(target)
+                End Try
+            Next
+            If previousChunks > chunks AndAlso previousChunks <= MaximumRows - PayloadFirstRow + 1 Then
+                Dim tail = Rectangle(sheet, PayloadFirstRow + chunks, column, PayloadFirstRow + previousChunks - 1, column)
+                Try
+                    tail.ClearContents()
+                Finally
+                    ReleaseTemporary(tail)
+                End Try
+            End If
+            PutText(sheet, 1, column, snapshot.Project.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            PutText(sheet, 2, column, snapshot.VerifiedDigest)
+            PutText(sheet, 3, column, chunks.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            PutText(sheet, 4, column, byteCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        End Using
         ' Status remains "writing" until Save has read back and verified every field.
     End Sub
 
     Private Shared Function ReadSnapshot(sheet As Microsoft.Office.Interop.Excel.Worksheet, slot As System.Int32,
-                                         Optional allowPreparing As System.Boolean = False) As StoredSnapshot
+                                         Optional allowPreparing As System.Boolean = False, Optional allowRepair As System.Boolean = False, Optional archiveOriginal As System.Boolean = False) As StoredSnapshot
         Dim column As System.Int32 = slot + 3
         Dim state As System.String = CellText(sheet, 5, column)
         If state <> "complete" AndAlso Not (allowPreparing AndAlso state = "writing") Then Throw New System.IO.InvalidDataException("The review snapshot is incomplete.")
@@ -1481,45 +1748,62 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         If Not System.Int64.TryParse(CellText(sheet, 4, column), byteCount) OrElse byteCount < 1 OrElse byteCount > MaximumSnapshotBytes Then Throw New System.IO.InvalidDataException("Invalid review snapshot size.")
         If Not System.Int64.TryParse(CellText(sheet, 1, column), revision) OrElse revision < 1 Then Throw New System.IO.InvalidDataException("Invalid review revision.")
         If CLng(chunks) * PayloadChunkLength > MaximumSnapshotBytes * 2L Then Throw New System.IO.InvalidDataException("The encoded review snapshot exceeds its safe read limit.")
-        Dim payload As New System.Text.StringBuilder()
-        For first As System.Int32 = 0 To chunks - 1 Step BlockRows
-            Dim count As System.Int32 = System.Math.Min(BlockRows, chunks - first)
-            Dim target As Microsoft.Office.Interop.Excel.Range = Rectangle(sheet, PayloadFirstRow + first, column, PayloadFirstRow + first + count - 1, column)
-            Try
-                Dim values As System.Object = target.Value2
-                For index As System.Int32 = 0 To count - 1
-                    Dim chunk As System.String = ScalarText(ArrayItem(values, index, 0))
-                    ' Older builds prefixed base64 with an Excel apostrophe. If a
-                    ' text-formatted cell retained it literally, allow that legacy
-                    ' representation; the SHA-256 and data validation still apply.
-                    If chunk.StartsWith("'", System.StringComparison.Ordinal) Then chunk = chunk.Substring(1)
-                    If chunk.Length < 1 OrElse chunk.Length > PayloadChunkLength Then Throw New System.IO.InvalidDataException("A review snapshot chunk is missing or invalid.")
-                    payload.Append(chunk)
-                Next
-            Finally
-                ReleaseTemporary(target)
-            End Try
-        Next
-        Dim json As System.String
-        Using source As New System.IO.MemoryStream(System.Convert.FromBase64String(payload.ToString()))
-            Using decompressor As New System.IO.Compression.GZipStream(source, System.IO.Compression.CompressionMode.Decompress)
-                Using output As New System.IO.MemoryStream()
-                    Dim buffer(8191) As System.Byte
-                    Do
-                        Dim read As System.Int32 = decompressor.Read(buffer, 0, buffer.Length)
-                        If read = 0 Then Exit Do
-                        If output.Length + read > byteCount Then Throw New System.IO.InvalidDataException("The review snapshot expanded beyond its declared size.")
-                        output.Write(buffer, 0, read)
-                    Loop
-                    If output.Length <> byteCount Then Throw New System.IO.InvalidDataException("The review snapshot is truncated.")
-                    json = New System.Text.UTF8Encoding(False, True).GetString(output.ToArray())
+        Dim digest = CellText(sheet, 2, column)
+        Dim snapshot As StoredSnapshot
+        Using compressed = OpenSnapshotSpool()
+            Using decoder As New System.Security.Cryptography.FromBase64Transform()
+                Using decoded As New System.Security.Cryptography.CryptoStream(compressed, decoder, System.Security.Cryptography.CryptoStreamMode.Write, True)
+                    For first As System.Int32 = 0 To chunks - 1 Step BlockRows
+                        Dim count As System.Int32 = System.Math.Min(BlockRows, chunks - first)
+                        Dim target As Microsoft.Office.Interop.Excel.Range = Rectangle(sheet, PayloadFirstRow + first, column, PayloadFirstRow + first + count - 1, column)
+                        Try
+                            Dim values As System.Object = target.Value2
+                            For index As System.Int32 = 0 To count - 1
+                                Dim chunk As System.String = ScalarText(ArrayItem(values, index, 0))
+                                ' Older builds prefixed base64 with an Excel apostrophe. If a
+                                ' text-formatted cell retained it literally, allow that legacy
+                                ' representation; the SHA-256 and data validation still apply.
+                                If chunk.StartsWith("'", System.StringComparison.Ordinal) Then chunk = chunk.Substring(1)
+                                If chunk.Length < 1 OrElse chunk.Length > PayloadChunkLength Then Throw New System.IO.InvalidDataException("A review snapshot chunk is missing or invalid.")
+                                Dim buffer = System.Text.Encoding.ASCII.GetBytes(chunk)
+                                decoded.Write(buffer, 0, buffer.Length)
+                            Next
+                        Finally
+                            ReleaseTemporary(target)
+                        End Try
+                    Next
+                    decoded.FlushFinalBlock()
+                End Using
+            End Using
+            If InspectCompressed(compressed, byteCount, digest) <> byteCount Then Throw New System.IO.InvalidDataException("The review snapshot is truncated.")
+            compressed.Position = 0
+            Using gzip As New System.IO.Compression.GZipStream(compressed, System.IO.Compression.CompressionMode.Decompress, True)
+                Using reader As New System.IO.StreamReader(gzip, New System.Text.UTF8Encoding(False, True), False, 8192)
+                    Using json As New Newtonsoft.Json.JsonTextReader(reader)
+                        Dim serializer = Newtonsoft.Json.JsonSerializer.Create(Global.SharedLibrary.TabularReview.ReviewContract.JsonSettings)
+                        serializer.Converters.Add(New SnapshotBlocks(sheet, slot))
+                        snapshot = serializer.Deserialize(Of StoredSnapshot)(json)
+                        If json.Read() Then Throw New System.IO.InvalidDataException("The review snapshot contains trailing data.")
+                    End Using
                 End Using
             End Using
         End Using
-        If Not System.String.Equals(Global.SharedLibrary.TabularReview.ReviewContract.Digest(json), CellText(sheet, 2, column), System.StringComparison.Ordinal) Then Throw New System.IO.InvalidDataException("The review snapshot checksum does not match.")
-        Dim snapshot As StoredSnapshot = Newtonsoft.Json.JsonConvert.DeserializeObject(Of StoredSnapshot)(json, Global.SharedLibrary.TabularReview.ReviewContract.JsonSettings)
-        If snapshot Is Nothing OrElse snapshot.FormatVersion <> 1 OrElse snapshot.Project Is Nothing Then Throw New System.IO.InvalidDataException("Unsupported review snapshot format.")
-        Global.SharedLibrary.TabularReview.ReviewContract.Validate(snapshot.Project)
+        If snapshot Is Nothing OrElse (snapshot.FormatVersion <> 1 AndAlso snapshot.FormatVersion <> 2) OrElse snapshot.Project Is Nothing Then Throw New System.IO.InvalidDataException("Unsupported review snapshot format.")
+        Try
+            Global.SharedLibrary.TabularReview.ReviewContract.Validate(snapshot.Project)
+        Catch invalid As System.IO.InvalidDataException When allowRepair
+            Dim raw = Global.SharedLibrary.TabularReview.ReviewContract.Serialize(snapshot.Project)
+            If Not QuarantineInvalidRecords(snapshot.Project) Then Throw
+            Global.SharedLibrary.TabularReview.ReviewContract.Validate(snapshot.Project)
+            If archiveOriginal Then
+                Dim folder = System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "Red Ink", "TabularReview", "Quarantine")
+                System.IO.Directory.CreateDirectory(folder)
+                Dim path = System.IO.Path.Combine(folder, System.Guid.NewGuid().ToString("N") & ".json")
+                System.IO.File.WriteAllText(path, raw, New System.Text.UTF8Encoding(False, True))
+                If System.IO.File.ReadAllText(path) <> raw Then Throw New System.IO.IOException("Excel could not preserve the original records for inspection.")
+                snapshot.QuarantineFile = path
+            End If
+        End Try
         If snapshot.Project.Revision <> revision OrElse snapshot.ProjectionRows < 4 OrElse snapshot.ProjectionRows > MaximumRows OrElse snapshot.ProjectionColumns < 11 OrElse snapshot.ProjectionColumns > MaximumColumns Then Throw New System.IO.InvalidDataException("Invalid review projection metadata.")
         If ActiveDocuments(snapshot.Project).Count + 4 <> snapshot.ProjectionRows OrElse BuildColumns(snapshot.Project).Count <> snapshot.ProjectionColumns Then Throw New System.IO.InvalidDataException("The review snapshot's rows and columns do not match its complete project.")
         ' CodeName is not a guaranteed Excel contract (notably for newly added
@@ -1532,7 +1816,88 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         If System.String.IsNullOrWhiteSpace(snapshot.ProjectionFingerprint) Then
             Throw New System.IO.InvalidDataException("The review snapshot has no worksheet fingerprint.")
         End If
+        snapshot.VerifiedDigest = digest
         Return snapshot
+    End Function
+
+    Private Shared Function QuarantineInvalidRecords(project As Global.SharedLibrary.TabularReview.ReviewProject) As System.Boolean
+        Dim count As System.Int32 = 0
+        If project.Documents Is Nothing OrElse project.Criteria Is Nothing Then Return False
+        For Each document In project.Documents
+            If document Is Nothing OrElse document.Answers Is Nothing OrElse document.Segments Is Nothing Then Return False
+            For Each key In New System.Collections.Generic.List(Of System.String)(document.Answers.Keys)
+                Dim answer = document.Answers(key)
+                If answer Is Nothing OrElse Not project.Criteria.Exists(Function(column) column IsNot Nothing AndAlso column.Id = key) Then
+                    document.Answers.Remove(key)
+                    count += 1
+                    Continue For
+                End If
+                Dim issue As System.Boolean = False
+                Select Case answer.Status
+                    Case "pending", "draft", "reviewed", "stale", "imported", "error", "unverified"
+                    Case Else
+                        issue = True
+                End Select
+                If answer.Evidence Is Nothing Then
+                    issue = True
+                    answer.Evidence = New System.Collections.Generic.List(Of Global.SharedLibrary.TabularReview.ReviewEvidence)()
+                End If
+                If answer.Evidence.RemoveAll(Function(anchor) anchor Is Nothing) > 0 Then issue = True
+                For Each anchor In answer.Evidence
+                    Dim id As System.Guid
+                    If Not System.Guid.TryParseExact(anchor.Id, "N", id) Then
+                        anchor.Id = System.Guid.NewGuid().ToString("N")
+                        issue = True
+                    End If
+                    If anchor.MatchStatus = "unverified" Then Continue For
+                    Dim segment = document.Segments.Find(Function(item) item IsNot Nothing AndAlso item.Id = anchor.SegmentId)
+                    If (anchor.MatchStatus <> "exact" AndAlso anchor.MatchStatus <> "whitespace") OrElse segment Is Nothing OrElse segment.Text Is Nothing OrElse anchor.Length <= 0 OrElse anchor.Start < 0 OrElse CLng(anchor.Start) + anchor.Length > segment.Text.Length OrElse
+                        segment.Text.Substring(anchor.Start, anchor.Length) <> anchor.Quote Then
+                        anchor.MatchStatus = "unverified"
+                        issue = True
+                    End If
+                Next
+                If issue Then
+                    answer.Status = "unverified"
+                    answer.Error = "Review this quarantined answer and its citations against the source."
+                    document.ReviewStatus = "in_review"
+                    count += 1
+                End If
+            Next
+        Next
+        If count > 0 Then Global.SharedLibrary.TabularReview.ReviewContract.AddAudit(project, "quarantine", count.ToString() & " answer record(s) require manual inspection. The original project is available separately.")
+        Return count > 0
+    End Function
+
+    Private Shared Function ReadSizeWarning(sheet As Microsoft.Office.Interop.Excel.Worksheet, slot As System.Int32) As System.Boolean
+        Dim size As System.Int64
+        If Not System.Int64.TryParse(CellText(sheet, 6, slot + 3), size) Then System.Int64.TryParse(CellText(sheet, 4, slot + 3), size)
+        Return size >= 20L * 1024 * 1024
+    End Function
+
+    Private Shared Function OpenSnapshotSpool() As System.IO.FileStream
+        Dim path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & ".tmp")
+        Return New System.IO.FileStream(path, System.IO.FileMode.CreateNew, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None, 65536, System.IO.FileOptions.DeleteOnClose)
+    End Function
+
+    Private Shared Function InspectCompressed(stream As System.IO.Stream, limit As System.Int64, expectedDigest As System.String) As System.Int64
+        stream.Position = 0
+        Dim total As System.Int64 = 0
+        Using gzip As New System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress, True)
+            Using algorithm = System.Security.Cryptography.SHA256.Create()
+                Dim buffer(32767) As System.Byte
+                Do
+                    Dim received = gzip.Read(buffer, 0, buffer.Length)
+                    If received = 0 Then Exit Do
+                    total += received
+                    If total > limit Then Throw New System.IO.InvalidDataException("The review snapshot exceeds its size limit.")
+                    algorithm.TransformBlock(buffer, 0, received, buffer, 0)
+                Loop
+                algorithm.TransformFinalBlock(System.Array.Empty(Of System.Byte)(), 0, 0)
+                If System.BitConverter.ToString(algorithm.Hash).Replace("-", "").ToLowerInvariant() <> expectedDigest Then Throw New System.IO.InvalidDataException("The review snapshot checksum does not match.")
+            End Using
+        End Using
+        Return total
     End Function
 
     Private Shared Function ComputeFingerprint(sheet As Microsoft.Office.Interop.Excel.Worksheet, rows As System.Int32, columns As System.Int32) As System.String
@@ -1727,16 +2092,20 @@ Friend NotInheritable Class TabularReviewWorkbookStore
         End Try
     End Function
 
-    Private Shared Sub PutText(sheet As Microsoft.Office.Interop.Excel.Worksheet, row As System.Int32, column As System.Int32, value As System.String)
+    Private Shared Sub PutText(sheet As Microsoft.Office.Interop.Excel.Worksheet, row As System.Int32, column As System.Int32, value As System.String, Optional allowStoredPrefix As System.Boolean = False)
         If value IsNot Nothing AndAlso value.Length > MaximumCellLength Then Throw New System.ArgumentException("A review metadata cell exceeds Excel's text capacity.", NameOf(value))
         Dim cell As Microsoft.Office.Interop.Excel.Range = Rectangle(sheet, row, column, row, column)
         Try
             cell.NumberFormat = "@"
             Dim expected As System.String = If(value, "")
             cell.Value2 = LiteralValue(expected)
+            If allowStoredPrefix AndAlso Not CBool(cell.HasFormula) AndAlso ScalarText(cell.Value2) = "'" & expected Then Return
             If ScalarText(cell.Value2) <> expected Then
                 ' Excel versions differ in how a leading quote is treated in
                 ' text-formatted cells. Retry the literal string, then verify.
+                If expected.Length > 0 AndAlso "+-=@".Contains(expected.Substring(0, 1)) Then
+                    Throw New System.IO.InvalidDataException("Excel did not preserve the metadata as literal text.")
+                End If
                 cell.Value2 = expected
                 System.Diagnostics.Trace.WriteLine("[TabularReview:metadata_literal_retry] " & row.ToString() & ":" & column.ToString())
             End If
