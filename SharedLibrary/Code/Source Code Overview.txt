@@ -41,12 +41,12 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Paths and project memberships were checked on 2026-12-01.
+'   described separately. Paths and project memberships were checked on 2026-12-02.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    508 hand-maintained VB source files and the embedded Markdown editor.
+' Scope:    509 hand-maintained VB source files and the embedded Markdown editor.
 '           The 22 generated or designer-maintained VB files are listed separately.
 ' Headers:  Start each new or revised hand-maintained .vb file with the product,
 '           copyright and license notice, then a delimited block containing the
@@ -59,7 +59,7 @@
 ' Project inventory (explicit Compile entries in the current .vbproj files):
 '   SharedLibrary                  - 298 hand-maintained + 5 generated = 303 Compile entries.
 '   Red Ink for Word               - 87 hand-maintained + 6 generated = 93 Compile entries.
-'   Red Ink for Outlook            - 95 hand-maintained + 5 generated = 100 Compile entries.
+'   Red Ink for Outlook            - 96 hand-maintained + 5 generated = 101 Compile entries.
 '   Red Ink for Excel              - 29 hand-maintained + 6 generated = 35 Compile entries.
 '   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
 '   Word and Excel each compile the same linked file-conversion adapter from
@@ -91,7 +91,7 @@
 '   ContextCompactTool.vb                       - Internal context-compaction tool that trims older tool results by workflow.
 '   ContextExpandTool.vb                        - Shared `context_expand` tool definition for retrieving stored large tool results.
 '   ExplicitOperationRegistry.vb                - Explicit operation/step lifecycle, validated tool/argument binding, original-result replay and durable terminal-state records.
-'   ExplicitSubAgentTaskRegistry.vb             - Tracks explicit sub-agent task identities to prevent duplicate isolated executions.
+'   ExplicitSubAgentTaskRegistry.vb             - Tracks delegated task identity, retry budgets, outstanding actions and final disclosure across Word and Outlook.
 '   FileTools.vb                                - Binary-safe file and directory tools governed by `PathPolicy`.
 '   HostToolRegistration.vb                     - Canonical host-tool naming, allowlist, and classification helpers.
 '   InkyPromptBuilder.vb                        - Builds prompt addenda from `Inky.md` and active skill/agent resources.
@@ -261,15 +261,19 @@
 '   SharedMethods.SemanticArchive.Navigation.vb - Writes validated archive navigation indexes and references to generated/source artifacts.
 '
 ' [CommonFeatures\TabularReview]
-'   TabularReviewAnalysis.vb                    - Generates criterion-level Tabular Review entries from source documents.
+'   Tabular Review uses existing .NET Framework compression, Newtonsoft.Json, WinForms,
+'   Windows OCR and the existing Word report writer. No additional deployment dependency.
+'   The Excel host binds review windows to workbook COM identities. Local recovery, model
+'   batch planning, import reports, checkpointing and review actions run through TabularReviewForm.
+'   TabularReviewAnalysis.vb                    - Generates criterion-level entries and verifies quoted evidence against original source offsets.
 '   TabularReviewContradictionService.vb        - Checks documents for contradictions within the selected review criteria.
-'   TabularReviewForm.vb                        - Hosts the Tabular Review interface and coordinates the review workflow.
+'   TabularReviewForm.vb                        - Hosts review commands, file import, verified relinking, retained cell retries and safe-point autosave.
 '   TabularReviewModels.vb                      - Defines the persisted data model for Tabular Review projects.
 '   TabularReviewModelsCatalog.vb               - Makes configured models available to Tabular Review operations.
 '   TabularReviewPreviewService.vb              - Prepares source previews for Tabular Review evidence.
 '   TabularReviewPromptService.vb               - Runs instruction-based cross-document checks for Tabular Review.
 '   TabularReviewReportService.vb               - Exports Tabular Review data to a report.
-'   TabularReviewSourceService.vb               - Discovers and extracts documents for Tabular Review.
+'   TabularReviewSourceService.vb               - Checks folder, selected and dropped documents against the same import rules and reports skipped paths.
 '   TabularReviewTemplateService.vb             - Loads and saves reusable Tabular Review column templates.
 '
 ' [CommonFeatures\Transcription]
@@ -376,7 +380,7 @@
 '   MCPOAuthBrowserForm.vb                      - Browser form used for MCP OAuth and interactive auth flows.
 '   ProgressBarModule.vb                        - Module-level progress state, marshaling, and cancellation helpers.
 '   ProgressForm.vb                             - Standard shared progress indicator window.
-'   SharedMethods.DialogOwner.vb                - Inspects and resolves same-thread dialog owners, foreground handling and cross-host window safeguards.
+'   SharedMethods.DialogOwner.vb                - Captures the Office UI dispatcher and resolves same-thread dialog owners, foreground handling and cross-host window safeguards.
 '   SharedMethods.Infobox.vb                    - Shared message-box and user-notification helpers.
 '   SharedMethods.Pane.vb                       - Shared task-pane display and update logic.
 '   SharedMethods.SelectionFormSmall.vb         - Lightweight shared selection dialog.
@@ -406,7 +410,7 @@
 '   SharedMethods.WindowsOcr.vb                 - Flags weak readings for optional page-level model recovery, retries weak content OCR at quarter turns, returns reading orientation and restores crop word coordinates. Reads configured PDF regions at original and enhanced contrast, selects Windows OCR routes and returns recognized scan lines with coordinates and a shared lossless copy of the OCR bitmap.
 '
 ' [HostAdapters]
-'   ThisAddIn.StartupAvailability.vb             - Shared Office startup validation, ribbon availability, branded modeless status and notices, and revalidation after user-initiated repairs.
+'   ThisAddIn.StartupAvailability.vb             - Office-thread handoff after background startup validation, ribbon availability, branded modeless status and notices, and revalidation after user-initiated repairs.
 '   ThisAddIn.PdfSplit.vb                      - Linked by Word and Excel. Explains when to select Standard or Large file and dispatches the chosen workflow.
 '   ThisAddIn.FileConversion.vb                 - Word and Excel file and folder conversion with one minimizable batch window, early extract reuse and atomic publication. A single durable per-run report inventories every input, including skipped and interrupted work. Full reruns compare the rendered and original page counts, require page-level OCR coverage, and report incomplete results separately. Offers configured, Windows-only, model-only, page-count and Windows-first recovery routes per run. PDFs using Windows OCR produce TXT even when Markdown is requested.
 '
@@ -541,7 +545,7 @@
 '
 '   ThisAddIn.CollectionAnalyzer.vb                 - Excel Collection Analyzer UI adapter, independent of the existing extraction workflow.
 '   My Project\AssemblyInfo.vb                  - Declares Excel add-in assembly identity and metadata.
-'   TabularReviewWorkbookStore.vb               - Persists Tabular Review projects in Excel workbooks.
+'   TabularReviewWorkbookStore.vb               - Streams SHA-256-verified workbook snapshots, owns separate content-addressed source/history banks per slot, and recovers projections and damaged answers.
 '   ThisAddIn.FileConversion.vb                 - Loads the native PDFium dependency for Excel file conversion.
 '   ThisAddIn.TabularReview.vb                  - Connects the shared Tabular Review interface to Excel workbooks.
 ' [Red Ink for Outlook]
@@ -566,14 +570,14 @@
 '   Ribbon1.vb                                  - Outlook ribbon callbacks, command visibility and configuration notifications for open read windows.
 '   ThisAddIn.AgentHost.vb                      - Outlook implementation of `ISubAgentHost`.
 '   ThisAddIn.AutoPilot.AudioBook.vb            - AutoPilot tool for generating audiobook/podcast audio from mail or attachments.
-'   ThisAddIn.AutoPilot.Cleanup.vb              - Cleanup and retention helpers for AutoPilot-processed mail threads.
+'   ThisAddIn.AutoPilot.Cleanup.vb              - Cleanup and retention helpers with elapsed-time diagnostics for group eligibility checks.
 '   ThisAddIn.AutoPilot.CommentProcessor.vb     - Adds Word comment bubbles to DOCX via OpenXML.
 '   ThisAddIn.Autopilot.CompleteTables.vb       - AutoPilot helpers for table-completion and structured attachment output.
-'   ThisAddIn.AutoPilot.Config.vb               - AutoPilot configuration data class and startup dialog logic.
+'   ThisAddIn.AutoPilot.Config.vb               - AutoPilot configuration and Office-thread startup countdown, choices and form lifetime.
 '   ThisAddIn.AutoPilot.DocProcessor.vb         - OpenXML attachment processor for DOCX, PPTX, and XLSX files.
 '   ThisAddIn.AutoPilot.HostNotices.vb          - Immutable host-owned notices for AutoPilot replies, approval previews and deterministic HTML assembly.
 '   ThisAddIn.AutoPilot.LogDiagnostics.vb       - Idle-time AutoPilot log analysis with bounded queues, normalized findings and privacy-redacted reports.
-'   ThisAddIn.AutoPilot.OutgoingDelivery.vb     - Size-aware AutoPilot delivery planning and attachment follow-up mail batching.
+'   ThisAddIn.AutoPilot.OutgoingDelivery.vb     - Single submission with sent-copy routing, size-aware delivery planning and attachment follow-up batching.
 '   ThisAddIn.AutoPilot.PDFCommentProcessor.vb  - Adds PDF highlight/comment annotations using PdfPig/PDFsharp.
 '   ThisAddIn.AutoPilot.PdfRedactor.vb          - Headless AutoPilot PDF-redaction workflow.
 '   ThisAddIn.AutoPilot.RegistryBackup.vb       - Backup and restore helpers for AutoPilot persisted state.
@@ -590,7 +594,7 @@
 '   ThisAddIn.AutoPIlot.Tools.vb                - Top-level AutoPilot tool surface and dispatch entry points.
 '   ThisAddIn.AutoPilot.UserStorage.vb          - Per-user AutoPilot storage layout and persistence helpers.
 '   ThisAddIn.AutoPilot.UserStorageDashboard.vb - Admin dashboard for per-user AutoPilot files and memory.
-'   ThisAddIn.Autopilot.vb                      - Inky AutoPilot mail watcher, unattended job interaction scope and top-level orchestration.
+'   ThisAddIn.Autopilot.vb                      - Inky AutoPilot mail watcher, bounded queue notices, native sent-copy folder selection, unattended job interaction scope and orchestration.
 '   ThisAddIn.ChatAgentScope.vb                 - Scoped token for temporary chat-agent elevation during tooling runs.
 '   ReadMailRibbon.vb                           - Read Inspector Message tab; routes actions using the clicked window and mirrors Explorer visibility.
 '   UnattendedExcel.vb                          - Private Excel COM lifetime, native modal detection and staged workbook saves. Uses the existing Excel PIA and Windows APIs, with IDispatch for the Office-version-dependent macro policy.
@@ -599,6 +603,7 @@
 '   ThisAddIn.Commands.MailMover.vb             - AI-assisted mail sorting with review UI, confidence coloring, and undo.
 '   ThisAddIn.Commands.PSTConverter.vb          - Exports Outlook/PST mail and attachments to UTF-8 text with local-cache and server-coverage integration.
 '   ThisAddIn.Commands.PSTServerExport.vb       - Complements Outlook/PST text export with server mail inventory, cache synchronization and missing-message retrieval.
+'   ThisAddIn.CalendarFromMail.vb               - Reads the originating Explorer or read/edit Inspector, validates dated quotes and opens same-language calendar drafts with event-specific summaries.
 '   ThisAddIn.Commands.vb                       - Mail-processing command handlers and shared compose/reply helpers.
 '   ThisAddIn.Helpers.vb                        - Shared Outlook helper routines for text diff, HTML/Markdown, and dialogs.
 '   ThisAddIn.KnowledgeStoreWiring.vb           - Outlook lifecycle wiring for Knowledge Store services.

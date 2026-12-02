@@ -92,6 +92,16 @@ Namespace Agents
             End Function
         End Class
 
+        Public Shared Function DeclaredOpenOperations(result As Newtonsoft.Json.Linq.JToken) As Newtonsoft.Json.Linq.JArray
+            Dim outcome = TryCast(result, Newtonsoft.Json.Linq.JObject)
+            If outcome Is Nothing Then Return Nothing
+            Dim statusToken = outcome("status")
+            If statusToken Is Nothing OrElse statusToken.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Return Nothing
+            Dim status = statusToken.ToString().Trim().ToLowerInvariant()
+            If status <> "partial" AndAlso status <> "done" Then Return Nothing
+            Return TryCast(outcome("unresolved_operations"), Newtonsoft.Json.Linq.JArray)
+        End Function
+
         Public Shared Function NormalizeFinalOutput(text As String,
                                                     Optional jsonRequired As Boolean = False) As NormalizedEnvelope
             Dim rawText As String = If(text, "")

@@ -865,7 +865,8 @@ Partial Public Class ThisAddIn
         MainMenu(RI_Command, Nothing)
     End Sub
 
-    Friend Sub MainMenu(RI_Command As String, readInspector As Microsoft.Office.Interop.Outlook.Inspector)
+    Friend Sub MainMenu(RI_Command As String, readInspector As Microsoft.Office.Interop.Outlook.Inspector,
+                        Optional sourceExplorer As Microsoft.Office.Interop.Outlook.Explorer = Nothing)
         If Not StartupCommandsAvailable Then Return
 
         ' Acquire single-entry guard; if already in MainMenu, bail out
@@ -905,6 +906,29 @@ Partial Public Class ThisAddIn
 
             If GPTSetupError OrElse INIValuesMissing() Or Not INIloaded Then Return
 
+            If RI_Command = "CalendarFromMail" Then
+                If readInspector IsNot Nothing Then
+                    CreateCalendarDrafts(readMail, GetOutlookWindowOwner(readInspector), readInspector)
+                Else
+                    If sourceExplorer Is Nothing Then sourceExplorer = Application.ActiveExplorer()
+                    Dim selected As Microsoft.Office.Interop.Outlook.Selection = Nothing
+                    Dim item As System.Object = Nothing
+                    Try
+                        If sourceExplorer IsNot Nothing Then selected = sourceExplorer.Selection
+                        If selected IsNot Nothing AndAlso selected.Count = 1 Then item = selected.Item(1)
+                        Dim source = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+                        If source Is Nothing Then
+                            SLib.ShowCustomMessageBox("Select one mail message to create a calendar item.")
+                            Return
+                        End If
+                        CreateCalendarDrafts(source, GetOutlookWindowOwner(sourceExplorer))
+                    Finally
+                        ReleaseCalendarReference(item)
+                        ReleaseCalendarReference(selected)
+                    End Try
+                End If
+                Return
+            End If
             If readMail IsNot Nothing Then
                 RunReadMailCommand(RI_Command, readMail, readInspector)
                 Return

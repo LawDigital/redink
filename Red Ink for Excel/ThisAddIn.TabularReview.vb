@@ -17,20 +17,28 @@ Option Explicit On
 Option Strict On
 
 Partial Public Class ThisAddIn
-    Private _tabularReview As Global.SharedLibrary.TabularReview.TabularReviewForm
-    Private _tabularReviewStore As TabularReviewWorkbookStore
-    Private _tabularCloseInProgress As System.Boolean
+    Private ReadOnly reviewWindows As New System.Collections.Generic.Dictionary(Of TabularReviewWorkbookStore, Global.SharedLibrary.TabularReview.TabularReviewForm)()
+    Private ReadOnly closingReviews As New System.Collections.Generic.HashSet(Of Global.SharedLibrary.TabularReview.TabularReviewForm)()
+
+    Private Function WindowForWorkbook(book As Microsoft.Office.Interop.Excel.Workbook) As Global.SharedLibrary.TabularReview.TabularReviewForm
+        If book Is Nothing Then Return Nothing
+        For Each pair In reviewWindows
+            If Not pair.Value.IsDisposed AndAlso TabularReviewSameWorkbook(book, pair.Key.BoundWorkbook) Then Return pair.Value
+        Next
+        Return Nothing
+    End Function
 
     Public Sub OpenTabularReview()
         Try
             Global.SharedLibrary.SharedLibrary.SharedMethods.RequireInteractiveExecution("tabular_review")
-            If _tabularReview IsNot Nothing AndAlso Not _tabularReview.IsDisposed Then
-                _tabularReview.WindowState = System.Windows.Forms.FormWindowState.Normal
-                _tabularReview.BringToFront()
-                _tabularReview.Activate()
+            Dim workbook As Microsoft.Office.Interop.Excel.Workbook = Me.Application.ActiveWorkbook
+            Dim existing = WindowForWorkbook(workbook)
+            If existing IsNot Nothing Then
+                existing.WindowState = System.Windows.Forms.FormWindowState.Normal
+                existing.BringToFront()
+                existing.Activate()
                 Return
             End If
-            Dim workbook As Microsoft.Office.Interop.Excel.Workbook = Me.Application.ActiveWorkbook
             If workbook Is Nothing Then workbook = Me.Application.Workbooks.Add()
             If workbook.ReadOnly Then Throw New System.InvalidOperationException("Save a writable copy of this workbook, then open Tabular Review again.")
             If workbook.ProtectStructure Then Throw New System.InvalidOperationException("Unprotect the workbook structure before opening Tabular Review.")
@@ -56,6 +64,7 @@ Partial Public Class ThisAddIn
             If project Is Nothing Then project = New Global.SharedLibrary.TabularReview.ReviewProject()
             Dim callbacks As New Global.SharedLibrary.TabularReview.ReviewHostCallbacks With {
                 .EnsureAvailable = Sub() store.EnsureAvailable(),
+                .StorageNotice = Function() store.LastNotice,
                 .SaveProject = Sub(value As Global.SharedLibrary.TabularReview.ReviewProject) store.Save(value),
                 .ReloadProject = Function() store.RefreshFromWorksheet(),
                 .ImportSelection = Function() ImportTabularReviewSelection(store),
@@ -67,18 +76,20 @@ Partial Public Class ThisAddIn
                 .WorkbookPath = Function() If(System.String.IsNullOrEmpty(workbook.Path), "", workbook.FullName)
             }
             Dim form As New Global.SharedLibrary.TabularReview.TabularReviewForm(_context, project, callbacks, Me.HostWindowLifetimeToken)
-            _tabularReviewStore = store
-            _tabularReview = form
-            AddHandler Me.Application.WorkbookBeforeClose, AddressOf TabularReviewWorkbookBeforeClose
-            AddHandler form.FormClosed,
-                Sub(sender As System.Object, args As System.Windows.Forms.FormClosedEventArgs)
-                    RemoveHandler Me.Application.WorkbookBeforeClose, AddressOf TabularReviewWorkbookBeforeClose
-                    If System.Object.ReferenceEquals(_tabularReview, form) Then
-                        _tabularReview = Nothing
-                        _tabularReviewStore = Nothing
-                    End If
+            If reviewWindows.Count = 0 Then AddHandler Me.Application.WorkbookBeforeClose, AddressOf TabularReviewWorkbookBeforeClose
+            reviewWindows.Add(store, form)
+            Dim unregister As System.Action =
+                Sub()
+                    If reviewWindows.Remove(store) AndAlso reviewWindows.Count = 0 Then RemoveHandler Me.Application.WorkbookBeforeClose, AddressOf TabularReviewWorkbookBeforeClose
                 End Sub
-            Me.ShowHostModelessForm(form)
+            AddHandler form.FormClosed, Sub(sender As System.Object, args As System.Windows.Forms.FormClosedEventArgs) unregister()
+            Try
+                Me.ShowHostModelessForm(form)
+            Catch
+                unregister()
+                form.Dispose()
+                Throw
+            End Try
             If Not recoveredFirstWrite AndAlso Not System.String.IsNullOrWhiteSpace(store.LastNotice) Then
                 Using Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(form)
                     Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(store.LastNotice, "Red Ink — Tabular Review")
@@ -91,7 +102,7 @@ Partial Public Class ThisAddIn
 
     Private Function ImportTabularReviewSelection(store As TabularReviewWorkbookStore) As Global.SharedLibrary.TabularReview.ReviewProject
         store.EnsureAvailable()
-        Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = _tabularReview
+        Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = WindowForWorkbook(store.Workbook)
         Dim selected As Microsoft.Office.Interop.Excel.Range = Nothing
         ' Excel's native range selector remains on its owning STA. Hide only our
         ' own modeless form while the user selects the source header and data.
@@ -132,7 +143,7 @@ Partial Public Class ThisAddIn
             Return New Global.SharedLibrary.TabularReview.ReviewWorkbookSaveResult With {.Status = "skipped", .Message = state.Message}
         End If
         Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = Nothing
-        If System.Object.ReferenceEquals(_tabularReviewStore, store) Then form = _tabularReview
+        reviewWindows.TryGetValue(store, form)
         If Not saveAs AndAlso workbook.ReadOnly Then
             Return New Global.SharedLibrary.TabularReview.ReviewWorkbookSaveResult With {
                 .Status = "failed", .Message = "This workbook is read-only. Use Save As to keep a writable copy."}
@@ -216,8 +227,8 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Sub PrepareTabularReviewSavePath(store As TabularReviewWorkbookStore, targetPath As System.String)
-        Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = _tabularReview
-        If System.Object.ReferenceEquals(_tabularReviewStore, store) AndAlso form IsNot Nothing AndAlso Not form.IsDisposed Then
+        Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = WindowForWorkbook(store.Workbook)
+        If form IsNot Nothing AndAlso Not form.IsDisposed Then
             form.PrepareWorkbookSavePath(targetPath)
         End If
     End Sub
@@ -227,8 +238,8 @@ Partial Public Class ThisAddIn
         Try
             If Me.HostWindowLifetimeToken.IsCancellationRequested Then Throw New System.OperationCanceledException(Me.HostWindowLifetimeToken)
             store.EnsureAvailable()
-            Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = _tabularReview
-            If Not System.Object.ReferenceEquals(_tabularReviewStore, store) OrElse form Is Nothing OrElse form.IsDisposed Then
+            Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = WindowForWorkbook(store.Workbook)
+            If form Is Nothing OrElse form.IsDisposed Then
                 Throw New System.InvalidOperationException("The workbook's review window is no longer available.")
             End If
             Dim workbook As Microsoft.Office.Interop.Excel.Workbook = store.Workbook
@@ -355,12 +366,11 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Sub TabularReviewWorkbookBeforeClose(workbook As Microsoft.Office.Interop.Excel.Workbook, ByRef cancel As System.Boolean)
-        If _tabularReview Is Nothing OrElse _tabularReview.IsDisposed OrElse _tabularReviewStore Is Nothing OrElse Me.HostWindowLifetimeToken.IsCancellationRequested Then Return
-        If Not TabularReviewSameWorkbook(workbook, _tabularReviewStore.Workbook) Then Return
+        If Me.HostWindowLifetimeToken.IsCancellationRequested Then Return
+        Dim form = WindowForWorkbook(workbook)
+        If form Is Nothing Then Return
         cancel = True
-        If _tabularCloseInProgress Then Return
-        _tabularCloseInProgress = True
-        Dim form As Global.SharedLibrary.TabularReview.TabularReviewForm = _tabularReview
+        If Not closingReviews.Add(form) Then Return
         ' Do not capture Excel's ByRef cancel parameter in an async continuation.
         form.BeginInvoke(New System.Action(Sub() CloseTabularReviewWorkbookAsync(form, workbook)))
     End Sub
@@ -377,7 +387,7 @@ Partial Public Class ThisAddIn
                 Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Excel has kept the workbook open: " & ex.Message, "Red Ink — Tabular Review")
             End If
         Finally
-            _tabularCloseInProgress = False
+            closingReviews.Remove(form)
         End Try
     End Sub
 

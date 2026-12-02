@@ -110,11 +110,11 @@ Namespace Global.SharedLibrary.TabularReview
         End Sub
 
         Private Shared Function IsWordReport(kind As System.String) As System.Boolean
-            Return kind = "report" OrElse kind = "matrix_docx" OrElse kind = "document_report"
+            Return kind = "report" OrElse kind = "matrix_docx" OrElse kind = "document_report" OrElse kind = "flag_memo" OrElse kind = "question_list"
         End Function
 
         Private Shared Function IsMatrixReport(kind As System.String) As System.Boolean
-            Return kind = "matrix_xlsx" OrElse kind = "matrix_docx" OrElse kind = "document_report"
+            Return kind = "matrix_xlsx" OrElse kind = "matrix_docx" OrElse kind = "document_report" OrElse kind = "flag_memo" OrElse kind = "question_list"
         End Function
 
         Private Shared Sub ValidateData(data As ReviewReportData, cancellationToken As System.Threading.CancellationToken)
@@ -1084,12 +1084,25 @@ Namespace Global.SharedLibrary.TabularReview
                                               cancellationToken As System.Threading.CancellationToken)
             WriteWordParagraph(writer, "Title", data.Title, digest)
             WriteWordParagraph(writer, "Subtitle", ReportMetadata(data), digest)
-            If data.Kind = "document_report" Then
-                WriteWordParagraph(writer, "Heading1", "Document review", digest)
+            If data.Kind = "document_report" OrElse data.Kind = "flag_memo" OrElse data.Kind = "question_list" Then
+                WriteWordParagraph(writer, "Heading1", If(data.Kind = "flag_memo", "Flagged issues", If(data.Kind = "question_list", "Questions and answers", "Document review")), digest)
+                If data.Kind = "flag_memo" Then
+                    data.Rows.Sort(Function(left, right)
+                        Dim leftDoc = data.Documents.Find(Function(item) item.Id = left.DocumentId)
+                        Dim rightDoc = data.Documents.Find(Function(item) item.Id = right.DocumentId)
+                        Dim comparison = System.StringComparer.CurrentCultureIgnoreCase.Compare(leftDoc.Priority, rightDoc.Priority)
+                        Return If(comparison <> 0, comparison, System.StringComparer.CurrentCultureIgnoreCase.Compare(leftDoc.FileName, rightDoc.FileName))
+                    End Function)
+                End If
+                Dim lastPriority As System.String = Nothing
                 For index As System.Int32 = 0 To data.Rows.Count - 1
                     cancellationToken.ThrowIfCancellationRequested()
                     Dim row As ReviewReportRow = data.Rows(index)
                     Dim document As ReviewReportDocument = data.Documents.Find(Function(item As ReviewReportDocument) item.Id = row.DocumentId)
+                    If data.Kind = "flag_memo" AndAlso Not System.String.Equals(lastPriority, document.Priority, System.StringComparison.Ordinal) Then
+                        lastPriority = document.Priority
+                        WriteWordParagraph(writer, "Heading2", If(System.String.IsNullOrEmpty(lastPriority), "Priority unspecified", lastPriority), digest)
+                    End If
                     Dim heading As System.String = document.FileName
                     Dim nameColumn As System.Int32 = data.Columns.FindIndex(Function(column As ReviewReportColumn) column.Key = "document")
                     If Not row.IsGroup AndAlso nameColumn >= 0 Then heading = row.Values(nameColumn)

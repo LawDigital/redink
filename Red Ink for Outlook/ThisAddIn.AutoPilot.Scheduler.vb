@@ -2097,29 +2097,12 @@ Partial Public Class ThisAddIn
             ' Outlook may move/invalidate the MailItem COM object immediately after Send().
             ' Therefore, capture every property that is required after Send() BEFORE calling Send().
             Dim sentSubject As String = newMail.Subject
-            Dim sentTo As String = newMail.To
             Try
                 scheduledSendAccount = newMail.SendUsingAccount
             Catch
             End Try
 
-            SubmitAutoPilotMailOnce(newMail)
-
-            ' Do not access newMail properties after Send().
-            ' The Outlook MailItem may already have been moved from Drafts/Outbox,
-            ' which can cause: "The item has been moved or deleted."
-            Try
-                MoveLastSentToInkyReplies(
-        cleanupGroupId,
-        cleanupIsEligible,
-        cleanupAnsweredUtc,
-        cleanupDeleteAfterUtc,
-        sentSubject,
-        sentTo)
-            Catch ex As System.Exception
-                Debug.WriteLine(
-        $"[AutoPilot] Failed to move scheduled task result to Inky Replies: {ex.Message}")
-            End Try
+            SubmitAutoPilotMailOnce(newMail, fileInInkyReplies:=True)
 
             SendAutoPilotAttachmentFollowUps(
                 safeRecipients,

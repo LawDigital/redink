@@ -34,7 +34,58 @@ Namespace Global.SharedLibrary.TabularReview
         Private Shared ReadOnly Extensions As New System.Collections.Generic.HashSet(Of System.String)(
             New System.String() {".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
                 ".txt", ".rtf", ".ini", ".csv", ".tsv", ".log", ".json", ".xml", ".html", ".htm",
-                ".md", ".yaml", ".yml", ".eml", ".msg"}, System.StringComparer.OrdinalIgnoreCase)
+                ".md", ".yaml", ".yml", ".eml", ".msg", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}, System.StringComparer.OrdinalIgnoreCase)
+
+        Public Shared Function UnpackSelectedArchive(archivePath As System.String, directory As System.String, token As System.Threading.CancellationToken) As System.Collections.Generic.List(Of System.String)
+            Dim stage = System.IO.Path.Combine(directory, ".redink-unpack-" & System.Guid.NewGuid().ToString("N"))
+            Dim published = System.IO.Path.Combine(directory, System.IO.Path.GetFileNameWithoutExtension(archivePath) & "-" & System.Guid.NewGuid().ToString("N").Substring(0, 8))
+            Dim relativePaths As New System.Collections.Generic.List(Of System.String)()
+            System.IO.Directory.CreateDirectory(stage)
+            Try
+                Dim total As System.Int64 = 0
+                Using source = System.IO.File.OpenRead(archivePath)
+                    Using archive As New System.IO.Compression.ZipArchive(source, System.IO.Compression.ZipArchiveMode.Read)
+                        If archive.Entries.Count > 10000 Then Throw New System.IO.InvalidDataException("Split this archive into fewer than 10,001 entries.")
+                        For Each entry In archive.Entries
+                            token.ThrowIfCancellationRequested()
+                            Dim name = entry.FullName.Replace("\"c, "/"c)
+                            If name.EndsWith("/", System.StringComparison.Ordinal) Then Continue For
+                            Dim parts = name.Split("/"c)
+                            If System.Array.Exists(parts, Function(part) part.Length = 0 OrElse part.EndsWith(".", System.StringComparison.Ordinal) OrElse part.EndsWith(" ", System.StringComparison.Ordinal) OrElse
+                                part.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 OrElse System.Text.RegularExpressions.Regex.IsMatch(part, "^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) Then Throw New System.IO.InvalidDataException("The archive contains an invalid Windows path.")
+                            Dim output = System.IO.Path.GetFullPath(System.IO.Path.Combine(stage, name))
+                            If Not output.StartsWith(stage & System.IO.Path.DirectorySeparatorChar, System.StringComparison.OrdinalIgnoreCase) Then Throw New System.IO.InvalidDataException("The archive contains a path outside its source folder.")
+                            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(output))
+                            Using reader = entry.Open(), writer As New System.IO.FileStream(output, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                                Dim buffer(65535) As System.Byte
+                                Do
+                                    token.ThrowIfCancellationRequested()
+                                    Dim n = reader.Read(buffer, 0, buffer.Length)
+                                    If n = 0 Then Exit Do
+                                    total += n
+                                    If total > 1073741824L Then Throw New System.IO.InvalidDataException("Split this archive into parts of at most 1 GiB of extracted data.")
+                                    writer.Write(buffer, 0, n)
+                                Loop
+                            End Using
+                            relativePaths.Add(name)
+                        Next
+                    End Using
+                End Using
+                token.ThrowIfCancellationRequested()
+                If relativePaths.Count > 0 Then System.IO.Directory.Move(stage, published)
+                Return relativePaths.ConvertAll(Function(name) System.IO.Path.Combine(published, name))
+            Finally
+                If System.IO.Directory.Exists(stage) Then System.IO.Directory.Delete(stage, True)
+            End Try
+        End Function
+
+        Public Shared Function IsImagePath(path As System.String) As System.Boolean
+            Select Case System.IO.Path.GetExtension(path).ToLowerInvariant()
+                Case ".jpg", ".jpeg", ".png", ".tif", ".tiff"
+                    Return True
+            End Select
+            Return False
+        End Function
 
         Public Shared Function IsSupportedFile(path As System.String,
                                                Optional allowLegacyDoc As System.Boolean = False) As System.Boolean
@@ -43,59 +94,76 @@ Namespace Global.SharedLibrary.TabularReview
                 (allowLegacyDoc AndAlso System.String.Equals(extension, ".doc", System.StringComparison.OrdinalIgnoreCase))
         End Function
 
-        ''' <summary>Returns a stable file order. Access failures abort the enumeration:
-        ''' a missing subtree must not silently look like a complete document population.</summary>
+        ''' <summary>Uses the same source checks for folder scans and selected files and reports omissions.</summary>
         Public Shared Function EnumerateFiles(root As System.String, recursive As System.Boolean,
                                              Optional allowLegacyDoc As System.Boolean = False,
                                              Optional excludedPaths As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
-                                             Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Collections.Generic.List(Of System.String)
-            Dim normalizedRoot As System.String = System.IO.Path.GetFullPath(root)
-            If Not System.IO.Directory.Exists(normalizedRoot) Then Throw New System.IO.DirectoryNotFoundException("The source folder is unavailable: " & normalizedRoot)
+                                             Optional cancellationToken As System.Threading.CancellationToken = Nothing,
+                                             Optional selectedFiles As System.String() = Nothing,
+                                             Optional skipped As System.Collections.Generic.List(Of System.String) = Nothing) As System.Collections.Generic.List(Of System.String)
             Dim excluded As New System.Collections.Generic.List(Of System.String)()
             If excludedPaths IsNot Nothing Then
-                For Each path As System.String In excludedPaths
+                For Each path In excludedPaths
                     If Not System.String.IsNullOrWhiteSpace(path) AndAlso System.IO.Path.IsPathRooted(path) AndAlso path.IndexOf("://", System.StringComparison.Ordinal) < 0 Then excluded.Add(System.IO.Path.GetFullPath(path))
                 Next
             End If
-            Dim result As New System.Collections.Generic.List(Of System.String)()
-            Dim pending As New System.Collections.Generic.Stack(Of System.String)()
-            pending.Push(normalizedRoot)
-            While pending.Count > 0
-                cancellationToken.ThrowIfCancellationRequested()
-                Dim directory As System.String = pending.Pop()
-                Try
-                    For Each file As System.String In System.IO.Directory.GetFiles(directory)
-                        If System.IO.Path.GetFileName(file).StartsWith("~$", System.StringComparison.Ordinal) Then Continue For
-                        If (System.IO.File.GetAttributes(file) And System.IO.FileAttributes.ReparsePoint) <> 0 Then Continue For
-                        If Not IsSupportedFile(file, allowLegacyDoc) Then Continue For
-                        cancellationToken.ThrowIfCancellationRequested()
-                        Dim generated As System.Boolean = False
-                        For Each protectedPath As System.String In excluded
-                            If System.String.Equals(System.IO.Path.GetFullPath(file), protectedPath, System.StringComparison.OrdinalIgnoreCase) OrElse
-                               (System.IO.File.Exists(protectedPath) AndAlso Global.SharedLibrary.SharedLibrary.GeneratedOutputRegistry.IsPhysicalPathAtOrBelow(protectedPath, file)) Then
-                                generated = True
-                                Exit For
-                            End If
-                        Next
-                        If generated OrElse ReviewArtifactReason(file, cancellationToken).Length > 0 Then
-                            System.Diagnostics.Trace.WriteLine("[TabularReview:source_excluded] " & System.IO.Path.GetFileName(file))
-                            Continue For
+            Dim result As New System.Collections.Generic.SortedSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Dim check As System.Action(Of System.String) =
+                Sub(path)
+                    cancellationToken.ThrowIfCancellationRequested()
+                    Dim reason As System.String = ""
+                    Try
+                        path = System.IO.Path.GetFullPath(path)
+                        If System.IO.Path.GetFileName(path).StartsWith("~$", System.StringComparison.Ordinal) Then Return
+                        If Not IsSupportedFile(path, allowLegacyDoc) Then
+                            reason = "unsupported file type"
+                        ElseIf (System.IO.File.GetAttributes(path) And System.IO.FileAttributes.ReparsePoint) <> 0 Then
+                            reason = "linked file"
+                        ElseIf excluded.Exists(Function(protectedPath) System.String.Equals(protectedPath, path, System.StringComparison.OrdinalIgnoreCase) OrElse
+                                   (System.IO.File.Exists(protectedPath) AndAlso Global.SharedLibrary.SharedLibrary.GeneratedOutputRegistry.IsPhysicalPathAtOrBelow(protectedPath, path))) Then
+                            reason = "review workbook or output"
+                        Else
+                            reason = ReviewArtifactReason(path, cancellationToken)
                         End If
-                        result.Add(file)
-                    Next
-                    If recursive Then
-                        For Each child As System.String In System.IO.Directory.GetDirectories(directory)
-                            If (System.IO.File.GetAttributes(child) And System.IO.FileAttributes.ReparsePoint) = 0 Then pending.Push(child)
-                        Next
+                    Catch ex As System.OperationCanceledException
+                        Throw
+                    Catch ex As System.Exception
+                        reason = ex.Message
+                    End Try
+                    If reason.Length = 0 Then
+                        result.Add(path)
+                    ElseIf skipped IsNot Nothing Then
+                        skipped.Add(path & " — " & reason)
                     End If
-                Catch ex As System.OperationCanceledException
-                    Throw
-                Catch ex As System.Exception
-                    Throw New System.IO.IOException("Cannot enumerate source folder '" & directory & "'. The folder import was stopped so that documents are not silently omitted. " & ex.Message, ex)
-                End Try
-            End While
-            result.Sort(System.StringComparer.OrdinalIgnoreCase)
-            Return result
+                End Sub
+            If selectedFiles IsNot Nothing Then
+                For Each path In selectedFiles
+                    check(path)
+                Next
+            Else
+                Dim directories As New System.Collections.Generic.Stack(Of System.String)()
+                directories.Push(System.IO.Path.GetFullPath(root))
+                While directories.Count > 0
+                    cancellationToken.ThrowIfCancellationRequested()
+                    Dim directory = directories.Pop()
+                    Try
+                        For Each path In System.IO.Directory.GetFiles(directory)
+                            check(path)
+                        Next
+                        If recursive Then
+                            For Each child In System.IO.Directory.GetDirectories(directory)
+                                If (System.IO.File.GetAttributes(child) And System.IO.FileAttributes.ReparsePoint) = 0 Then directories.Push(child)
+                            Next
+                        End If
+                    Catch ex As System.OperationCanceledException
+                        Throw
+                    Catch ex As System.Exception
+                        If skipped Is Nothing Then Throw
+                        skipped.Add(directory & " — " & ex.Message)
+                    End Try
+                End While
+            End If
+            Return New System.Collections.Generic.List(Of System.String)(result)
         End Function
 
         ' Exact internal tags and the persisted store marker identify artifacts;
@@ -307,6 +375,24 @@ Namespace Global.SharedLibrary.TabularReview
                         End If
                     End If
                     warnings.Add("Extraction basis: " & If(pdf.ExtractionCoverageBasis, "unverified") & ".")
+                ElseIf IsImagePath(fullPath) Then
+                    If Not doOcr Then Throw New System.InvalidOperationException("This image requires OCR. Choose Refresh with OCR to read its text.")
+                    Using bitmap As New System.Drawing.Bitmap(snapshot)
+                        Dim dimension As New System.Drawing.Imaging.FrameDimension(bitmap.FrameDimensionsList(0))
+                        Dim frames = bitmap.GetFrameCount(dimension)
+                        For frameIndex As System.Int32 = 0 To frames - 1
+                            cancellationToken.ThrowIfCancellationRequested()
+                            bitmap.SelectActiveFrame(dimension, frameIndex)
+                            Using frame As New System.Drawing.Bitmap(bitmap)
+                                Dim lines = Await Global.SharedLibrary.SharedLibrary.SharedMethods.ReadTranslationCropAsync(frame, cancellationToken).ConfigureAwait(False)
+                                Dim words = System.String.Join(System.Environment.NewLine, lines.ConvertAll(Function(line) line.Text))
+                                If System.String.IsNullOrWhiteSpace(words) Then warnings.Add("OCR found no text on image " & (frameIndex + 1).ToString() & ".")
+                                AppendSegments(document, words, "Image " & (frameIndex + 1).ToString(), "image", frameIndex + 1)
+                            End Using
+                        Next
+                    End Using
+                    complete = False
+                    warnings.Add("Check the recognized text against the original image.")
                 ElseIf extension = ".doc" Then
                     If Not Global.SharedLibrary.SharedLibrary.SharedMethods.HasHostUiDispatcher Then Throw New System.InvalidOperationException("Legacy Word text extraction requires the Office UI dispatcher.")
                     text = Await Global.SharedLibrary.SharedLibrary.SharedMethods.PostToHostUiAsync(Of System.String)(
@@ -332,8 +418,7 @@ Namespace Global.SharedLibrary.TabularReview
                         AppendStructuredSegments(document, text, "powerpoint")
                         warnings.Add("The presentation reader supplies slide text and notes. Images, charts and embedded objects require source review.")
                     Else
-                        AppendSegments(document, text, If(extension = ".docx" OrElse extension = ".docm", "Word text", "Text"),
-                            If(extension = ".docx" OrElse extension = ".docm", "word", "text"), 0)
+                        AppendParagraphs(document, text, If(extension = ".docx" OrElse extension = ".docm", "word", "text"))
                     End If
                 End If
                 cancellationToken.ThrowIfCancellationRequested()
@@ -477,6 +562,16 @@ Namespace Global.SharedLibrary.TabularReview
                 AddSegment(document, source.Substring(offset, length), locator & If(source.Length > targetLength, " / part " & part.ToString(System.Globalization.CultureInfo.InvariantCulture), System.String.Empty), kind, page)
                 offset += length
             End While
+        End Sub
+
+        Private Shared Sub AppendParagraphs(document As ReviewDocument, value As System.String, kind As System.String)
+            Dim source = If(value, "")
+            Dim number As System.Int32 = 0
+            For Each paragraph As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(source, "[^\r\n]*(?:\r\n|\r|\n|$)")
+                If paragraph.Length = 0 Then Continue For
+                number += 1
+                AppendSegments(document, paragraph.Value, "Extract paragraph " & number.ToString(), kind, 0)
+            Next
         End Sub
 
         Private Shared Sub AddSegment(document As ReviewDocument, text As System.String,

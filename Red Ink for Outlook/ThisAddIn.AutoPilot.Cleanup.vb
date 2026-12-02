@@ -650,6 +650,8 @@ Partial Public Class ThisAddIn
 
         Dim session As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
 
+        Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
+        ApDashboardLog("Checking existing AutoPilot mail for retention eligibility.", "step")
         Try
             session = Application.GetNamespace("MAPI")
 
@@ -682,6 +684,7 @@ Partial Public Class ThisAddIn
             Debug.WriteLine($"[AutoPilot] ApplyEligibilityToGroupInAllStores error: {ex.Message}")
         Finally
             If session IsNot Nothing Then Try : Marshal.ReleaseComObject(session) : Catch : End Try
+            ApDashboardLog($"Retention eligibility check finished after {elapsed.ElapsedMilliseconds} ms ({stampedCount} marked).", "step")
         End Try
     End Sub
 
