@@ -293,6 +293,28 @@ Namespace Agents
             Unknown
         End Enum
 
+        ' A native reader binds its request to the resolved input revision. A second
+        ' producer supplies the actual returned data, never a model-authored success flag.
+        <Newtonsoft.Json.JsonObjectAttribute(Newtonsoft.Json.MemberSerialization.OptIn)>
+        Public NotInheritable Class InputReadRequirement
+            Public ReadOnly SourcePath As System.String
+            Public ReadOnly SourceLength As System.Int64
+            Public ReadOnly SelectionIdentity As System.String
+            Public ReadOnly SourceSha256 As System.String
+            Public ReadOnly Covers As System.Func(Of Newtonsoft.Json.Linq.JObject, System.Boolean)
+            Public ReadOnly RecoveryHint As System.String
+
+            Public Sub New(sourcePath As System.String, sourceSha256 As System.String, sourceLength As System.Int64, selectionIdentity As System.String,
+                           covers As System.Func(Of Newtonsoft.Json.Linq.JObject, System.Boolean), recoveryHint As System.String)
+                Me.SourcePath = sourcePath
+                Me.SourceSha256 = sourceSha256
+                Me.SourceLength = sourceLength
+                Me.SelectionIdentity = selectionIdentity
+                Me.Covers = covers
+                Me.RecoveryHint = recoveryHint
+            End Sub
+        End Class
+
         Public NotInheritable Class ToolFailureRecord
             Public Property Sequence As Long
             Public Property RepairReferenceEnabled As System.Boolean
@@ -314,6 +336,11 @@ Namespace Agents
             Public Property LogicalOperationKey As String = String.Empty
             Public Property StepKey As String = String.Empty
             Public Property FirstAttemptSequence As Long
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property InputRead As InputReadRequirement
+            Public Property InputReadIdentity As System.String
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property VerifiedInputRead As System.Boolean
             Public Property LastAttemptSequence As Long
             Public Property AttemptCount As Integer
             Public Property RecoveryEvidenceStepKey As String = String.Empty
@@ -2508,6 +2535,7 @@ Namespace Agents
                         System.String.Equals(item.RecoveryScopeKey, scopeKey, System.StringComparison.Ordinal)).
                     OrderByDescending(Function(item) item.Sequence).FirstOrDefault()
                 If failed IsNot Nothing AndAlso failed.ErrorCode = UnappliedTaskCode Then Return System.String.Empty
+                If CanReplaceInputRead(failed) Then Return " " & failed.InputRead.RecoveryHint
                 If failed Is Nothing OrElse failed.Terminal OrElse Not failed.RepairReferenceEnabled OrElse
                    Not System.String.Equals(failed.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) OrElse
                    Not System.String.Equals(failed.RecoveryScopeKey, scopeKey, System.StringComparison.Ordinal) OrElse
@@ -2567,6 +2595,29 @@ Namespace Agents
                                Optional retryCorrelationRequiredArgumentNames As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
                                Optional retryCorrelationDisallowsAdditionalArguments As System.Boolean = True,
                                Optional boundOutputTarget As OptionalToolArtifactMetadata = Nothing)
+                NoteToolFailureWithInputRead(toolName, errorCode, errorMessage, skippedByPolicy, returnedToParent,
+                    toolErrorHandling, terminal, recoveryScopeKey, allowRetryScopeRebinding, retryCorrelationArguments,
+                    retryCorrelationAllowedArgumentNames, rejectedBeforeExecution, serviceErrorDetails,
+                    retryCorrelationRequiredArgumentNames, retryCorrelationDisallowsAdditionalArguments, boundOutputTarget, Nothing)
+            End Sub
+
+            Public Sub NoteToolFailureWithInputRead(toolName As String,
+                               Optional errorCode As String = "",
+                               Optional errorMessage As String = "",
+                               Optional skippedByPolicy As Boolean = False,
+                               Optional returnedToParent As Boolean = False,
+                               Optional toolErrorHandling As String = "retry",
+                               Optional terminal As Boolean = False,
+                               Optional recoveryScopeKey As String = "",
+                               Optional allowRetryScopeRebinding As System.Boolean = False,
+                               Optional retryCorrelationArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object) = Nothing,
+                               Optional retryCorrelationAllowedArgumentNames As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
+                               Optional rejectedBeforeExecution As System.Boolean = False,
+                               Optional serviceErrorDetails As ToolServiceErrorInfo = Nothing,
+                               Optional retryCorrelationRequiredArgumentNames As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
+                               Optional retryCorrelationDisallowsAdditionalArguments As System.Boolean = True,
+                               Optional boundOutputTarget As OptionalToolArtifactMetadata = Nothing,
+                               Optional inputRead As InputReadRequirement = Nothing)
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedHandling As String = If(toolErrorHandling, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
@@ -2646,6 +2697,8 @@ Namespace Agents
                     If candidate Is Nothing Then Continue For
                     If Not System.String.Equals(If(candidate.StepKey, ""), stepKey, System.StringComparison.Ordinal) Then Continue For
 
+                    If Not System.String.Equals(If(candidate.InputReadIdentity, ""), If(inputRead?.SelectionIdentity, ""), System.StringComparison.Ordinal) Then Continue For
+
                     Dim candidateHasCorrelation As System.Boolean =
                         Not System.String.IsNullOrWhiteSpace(candidate.RetryCorrelationSignature)
 
@@ -2689,6 +2742,9 @@ Namespace Agents
                 record.RecoveryScopeKey = normalizedRecoveryScopeKey
                 record.LogicalOperationKey = logicalOperationKey
                 record.StepKey = stepKey
+                record.InputRead = inputRead
+                record.InputReadIdentity = inputRead?.SelectionIdentity
+                record.VerifiedInputRead = False
                 record.LastAttemptSequence = _attemptSequence
                 record.AttemptCount += 1
                 record.RecoveryPolicy = failurePolicy
@@ -2873,6 +2929,65 @@ Namespace Agents
             ''' final turn. Multiple successful executions of distinct step_ids inside the same
             ''' operation therefore remain valid continuations rather than accidental retries.
             ''' </summary>
+            Friend Function CanReplaceInputRead(failure As ToolFailureRecord) As System.Boolean
+                If failure Is Nothing OrElse failure.InputRead Is Nothing OrElse failure.Terminal OrElse
+                   failure.RejectedBeforeExecution OrElse failure.DeclaredOutputIntent OrElse
+                   failure.Category = ToolFailureCategory.ArtifactContract OrElse failure.ErrorCode = UnappliedTaskCode OrElse
+                   Not System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) Then Return False
+                Return (failure.RecoveryPolicy = ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed OrElse
+                        failure.RecoveryPolicy = ToolFailureRecoveryPolicy.DifferentAlternativeSuccessOnly) AndAlso
+                    (RequiredSuccessfulTools Is Nothing OrElse Not RequiredSuccessfulTools.Contains(failure.ToolName)) AndAlso
+                    (RequiredSuccessfulToolsBeforeFinalMutation Is Nothing OrElse Not RequiredSuccessfulToolsBeforeFinalMutation.Contains(failure.ToolName))
+            End Function
+
+            Public Shared Function VerifyReturnedRead(pending As System.Collections.Generic.List(Of InputReadRequirement),
+                                                     sourcePath As System.String, sourceVersion As System.String,
+                                                     returnedData As Newtonsoft.Json.Linq.JObject) As System.Collections.Generic.List(Of InputReadRequirement)
+                If pending Is Nothing OrElse pending.Count = 0 OrElse returnedData Is Nothing OrElse System.String.IsNullOrEmpty(sourceVersion) Then Return Nothing
+                Return pending.Where(Function(item) System.String.Equals(item.SourcePath, sourcePath, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                    System.String.Equals(item.SourceSha256, sourceVersion, System.StringComparison.Ordinal) AndAlso item.Covers(returnedData)).ToList()
+            End Function
+
+            Private ReadOnly diagnosticKey As System.Byte() = System.Guid.NewGuid().ToByteArray()
+
+            Public Shared Function ExceptionDiagnostic(ex As System.Exception) As System.String
+                If ex Is Nothing Then Return ""
+                Dim name = ex.GetType().FullName
+                If Not System.Text.RegularExpressions.Regex.IsMatch(name, "\A[A-Za-z_][A-Za-z0-9_.]{0,191}\z") Then Return ""
+                Return "; exceptionType=" & name & "; hresult=0x" & ex.HResult.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+            End Function
+
+            Public Function DescribeFailureIncident(callSignature As System.String, detail As System.String,
+                                                    diagnosticCode As System.String, exceptionFields As System.String) As System.String
+                Dim failure = GetLatestUnresolvedFailure()
+                If failure Is Nothing Then Return System.String.Empty
+                Dim first = failure.FirstAttemptSequence.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                Dim material = Newtonsoft.Json.JsonConvert.SerializeObject(New System.String() {first, callSignature, failure.ErrorCode, detail})
+                Dim id As System.String
+                Using mac As New System.Security.Cryptography.HMACSHA256(diagnosticKey)
+                    id = System.BitConverter.ToString(mac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(material)), 0, 16).Replace("-", "").ToLowerInvariant()
+                End Using
+                Dim code = If(System.String.IsNullOrEmpty(diagnosticCode), If(failure.ErrorCode, ""), diagnosticCode)
+                If Not System.Text.RegularExpressions.Regex.IsMatch(code, "\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z") Then code = "unspecified"
+                Dim tool = If(failure.ToolName, "")
+                If Not System.Text.RegularExpressions.Regex.IsMatch(tool, "\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z") Then tool = "unspecified"
+                Return "Host tool failure; incident=" & id & "; operation=" & tool & "; errorCode=" & code &
+                    "; attempt=" & failure.AttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture) & If(exceptionFields, "")
+            End Function
+
+            Public Function PendingInputReads(sourcePath As System.String, scope As System.String) As System.Collections.Generic.List(Of InputReadRequirement)
+                Dim reads As New System.Collections.Generic.List(Of InputReadRequirement)()
+                If UnresolvedToolFailures Is Nothing Then Return reads
+                For Each failure In UnresolvedToolFailures
+                    If Not CanReplaceInputRead(failure) OrElse failure.VerifiedInputRead OrElse
+                       Not System.String.Equals(failure.RecoveryScopeKey, If(scope, System.String.Empty), System.StringComparison.Ordinal) Then Continue For
+                    If sourcePath Is Nothing OrElse System.String.Equals(failure.InputRead.SourcePath, sourcePath, System.StringComparison.OrdinalIgnoreCase) Then
+                        reads.Add(failure.InputRead)
+                    End If
+                Next
+                Return reads
+            End Function
+
             Public Sub NoteSuccessfulProgress(Optional toolName As String = "",
                                               Optional recoveryScopeKey As String = "",
                                               Optional successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object) = Nothing)
@@ -2882,12 +2997,32 @@ Namespace Agents
             Public Sub NoteSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
                                               successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
                                               reportLinkedRepair As System.Action(Of System.String))
+                NoteSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, reportLinkedRepair, Nothing, Nothing)
+            End Sub
+
+            Public Sub NoteSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
+                                              successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                              reportLinkedRepair As System.Action(Of System.String),
+                                              verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
+                                              completedReadIdentity As System.String)
                 Dim raw As System.Object = Nothing
                 Dim linked As System.Boolean = successfulArguments IsNot Nothing AndAlso successfulArguments.TryGetValue("repair_of_failure", raw)
                 Dim sequence As System.Int64 = 0
                 Dim validSequence = linked AndAlso TryReadRepairSequence(raw, sequence)
                 Dim decision As System.String = If(validSequence, "sequence_not_open", "sequence_invalid")
-                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision)
+                If verifiedReads IsNot Nothing AndAlso verifiedReads.Count > 0 AndAlso UnresolvedToolFailures IsNot Nothing Then
+                    For Each failure In UnresolvedToolFailures
+                        If Not CanReplaceInputRead(failure) OrElse Not verifiedReads.Contains(failure.InputRead) OrElse
+                           System.String.Equals(toolName, failure.ToolName, System.StringComparison.OrdinalIgnoreCase) OrElse
+                           Not System.String.Equals(If(recoveryScopeKey, System.String.Empty), failure.RecoveryScopeKey, System.StringComparison.Ordinal) Then Continue For
+                        failure.VerifiedInputRead = True
+                        failure.RecoveryEvidenceObserved = True
+                        failure.RecoveryEvidenceToolName = toolName
+                        If reportLinkedRepair IsNot Nothing Then reportLinkedRepair("phase=read_recovery; reason=verified_input_read; failureSequence=" &
+                            failure.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    Next
+                End If
+                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads)
                 If linked AndAlso reportLinkedRepair IsNot Nothing Then
                     reportLinkedRepair("phase=linked_repair; failureSequence=" & sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) & "; reason=" & decision)
                 End If
@@ -2895,7 +3030,8 @@ Namespace Agents
 
             Private Sub RecordSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
                                                  successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
-                                                 sequence As System.Int64, ByRef decision As System.String)
+                                                 sequence As System.Int64, ByRef decision As System.String, completedReadIdentity As System.String,
+                                                 verifiedReads As System.Collections.Generic.List(Of InputReadRequirement))
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
 
@@ -2925,6 +3061,9 @@ Namespace Agents
                 For i As Integer = UnresolvedToolFailures.Count - 1 To 0 Step -1
                     Dim candidate As ToolFailureRecord = UnresolvedToolFailures(i)
                     If candidate Is Nothing Then Continue For
+                    If Not System.String.IsNullOrEmpty(candidate.InputReadIdentity) AndAlso System.String.Equals(candidate.ToolName, normalizedToolName, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                       Not System.String.Equals(candidate.InputReadIdentity, completedReadIdentity, System.StringComparison.Ordinal) AndAlso
+                       (verifiedReads Is Nothing OrElse Not verifiedReads.Contains(candidate.InputRead)) Then Continue For
                     Dim reporting = sequence > 0 AndAlso candidate.Sequence = sequence
                     If reporting Then decision = "task_evidence_required"
                     If candidate.ErrorCode = UnappliedTaskCode Then Continue For
@@ -3024,7 +3163,7 @@ Namespace Agents
                 ' commits it only after the final turn is actually accepted.
                 For i As Integer = UnresolvedToolFailures.Count - 1 To 0 Step -1
                     Dim candidate As ToolFailureRecord = UnresolvedToolFailures(i)
-                    If candidate Is Nothing Then Continue For
+                    If candidate Is Nothing OrElse candidate.VerifiedInputRead Then Continue For
 
                     If System.String.IsNullOrWhiteSpace(candidate.RecoveryScopeKey) AndAlso
                        candidate.ProgressEpoch <> currentProgressEpoch AndAlso
@@ -7935,6 +8074,10 @@ Namespace Agents
             If failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed AndAlso
                failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.DifferentAlternativeSuccessOnly Then
                 Return RecordOutcomeReconciliationDiagnostic(failure, False, "alternative_disallowed_by_recovery_policy")
+            End If
+            If Not System.String.IsNullOrEmpty(failure.InputReadIdentity) Then
+                Dim covered = failure.VerifiedInputRead AndAlso runState.CanReplaceInputRead(failure)
+                Return RecordOutcomeReconciliationDiagnostic(failure, covered, If(covered, "verified_input_read", "equivalent_input_read_missing"))
             End If
             If failure.RecoveryEvidenceObserved AndAlso
                Not System.String.IsNullOrWhiteSpace(failure.RecoveryEvidenceToolName) AndAlso

@@ -2426,17 +2426,14 @@ Namespace SharedLibrary
                 If fontSize <= 0 OrElse fontSize > 1000 Then fontSize = 11.0F
                 If fontName Is Nothing OrElse fontName = "" Then fontName = "Calibri"
 
-                Dim applyFontColor As System.Boolean =
-                    Not UseHostDefaultFontColor AndAlso
-                    fontColor <> CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined)
-
-                If applyFontColor Then
-                    ' Convert Word BGR color to RGB hex string.
-                    Dim bgr As Integer = fontColor And &HFFFFFF
-                    Dim r As Integer = (bgr And &HFF)
-                    Dim g As Integer = ((bgr >> 8) And &HFF)
-                    Dim b As Integer = ((bgr >> 16) And &HFF)
-                    hexColor = System.String.Format("#{0:X2}{1:X2}{2:X2}", r, g, b)
+                If Not UseHostDefaultFontColor AndAlso
+                    fontColor <> CInt(Microsoft.Office.Interop.Word.WdColor.wdColorAutomatic) AndAlso
+                    fontColor <> CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined) Then
+                    If fontColor >= 0 AndAlso fontColor <= &HFFFFFF Then
+                        hexColor = System.String.Format("#{0:X2}{1:X2}{2:X2}", fontColor And &HFF, (fontColor >> 8) And &HFF, (fontColor >> 16) And &HFF)
+                    Else
+                        hexColor = ResolveFontColorHex(fontSourceRange.Font, range.Document)
+                    End If
                 End If
 
                 Dim para As Microsoft.Office.Interop.Word.ParagraphFormat = fontSourceRange.ParagraphFormat
@@ -2464,7 +2461,7 @@ Namespace SharedLibrary
 
                 ' --- 3) Build CSS strings ---
                 Dim cssBody As String = $"font-family:'{fontName}'; line-height:{lineHeightCss};"
-                If applyFontColor Then
+                If hexColor.Length > 0 Then
                     cssBody &= $" color:{hexColor};"
                 End If
                 Dim cssPara As String = cssBody & $" font-size:{fontSize}pt; margin-top:{spaceBefore}pt; margin-bottom:{spaceAfter}pt;"
@@ -2740,7 +2737,7 @@ Namespace SharedLibrary
                         tailRange.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
                         tailRange.Font.Name = fontName
                         tailRange.Font.Size = fontSize
-                        If Not UseHostDefaultFontColor Then
+                        If Not UseHostDefaultFontColor AndAlso fontColor <> CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined) Then
                             tailRange.Font.Color = CType(fontColor, Microsoft.Office.Interop.Word.WdColor)
                         End If
                     Catch exTail As System.Exception
@@ -2901,7 +2898,7 @@ Namespace SharedLibrary
                 If themeColor = Microsoft.Office.Interop.Word.WdThemeColorIndex.wdNotThemeColor Then
                     ' Direct (non-theme) color: TextColor.RGB already holds the concrete RGB.
                     Dim rgb As Integer = font.TextColor.RGB
-                    If rgb = CInt(Microsoft.Office.Interop.Word.WdColor.wdColorAutomatic) OrElse
+                    If rgb > &HFFFFFF OrElse rgb = CInt(Microsoft.Office.Interop.Word.WdColor.wdColorAutomatic) OrElse
                        rgb = CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined) OrElse
                        rgb < 0 Then
                         Return System.String.Empty

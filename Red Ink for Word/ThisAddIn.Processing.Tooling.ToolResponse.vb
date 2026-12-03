@@ -75,6 +75,16 @@ Partial Public Class ThisAddIn
 
         Public Property ResultKind As String
         <Newtonsoft.Json.JsonIgnore>
+        Public Property InputRead As Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property DiagnosticCode As System.String
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property DiagnosticException As System.String
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property CompletedReadIdentity As System.String
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property VerifiedReads As System.Collections.Generic.List(Of Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement)
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
         Public Property MutationTaskStatus As System.String
         <Newtonsoft.Json.JsonIgnore>
         Public ReadOnly Property SucceededInFull As System.Boolean

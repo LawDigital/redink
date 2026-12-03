@@ -76,6 +76,9 @@ Namespace Agents
             "When delegating source-dependent work, pass the relevant inspected content or an accessible source reference using the existing source contract. Identify uncovered topics in the result. If the sole required source remains unavailable, report the dependent part as blocked. " &
             "Enabling OCR only permits it and does not prove it ran. Use the existing ocr_attempted and ocr_used observations when present, retain their unknown state when absent, and do not treat either observation as proof of complete or accurate recognition."
 
+        Public Const PartialOutcomeInstruction As System.String =
+            "For an incomplete request, lead with the usable result and where the user can use it. Name the unfinished action and requested file or format. Explain the specific missing capability in everyday language when the evidence identifies one. Distinguish unavailable editing, saving and sending. Include usable findings directly in the reply when possible. If the cause is unknown, say so."
+
         Public Const ExistingArtifactTransformationInstruction As System.String =
             "EXISTING ARTIFACT RULE: Distinguish each artifact the user wants changed from a source used only as input to a separate new output. Editing, shortening, translating or revising the existing artifact itself is a transformation. " &
             "Use an available editing or transformation path that preserves native styles, layouts, masters, placeholders and structure except for the requested changes. Reading its text does not authorize rebuilding it from Markdown or plain text, or applying an implicit default design. " &
@@ -106,6 +109,7 @@ Namespace Agents
     "For requests naming several topics or source categories, check actual evidence for each before declaring complete. One result may cover several categories. Continue if required coverage is missing. If it remains unavailable despite reasonable attempts, report the gap and use blocked. " &
     "When a new or modified file is the requested output, use the relevant producer and declare its output through the available artifact contract. Inline text alone cannot complete an explicitly requested file change. Distinguish that from drafting text in the reply or editing a live host document in place. " &
     "Claim that an external action was performed or scheduled only for the effect confirmed by the responsible tool or host. For a batch with mixed outcomes, reconcile individual failed actions before claiming full completion. " &
+    PartialOutcomeInstruction & " " &
     "(6) If the task is not yet complete and more tool work is required or possible, emit the next required tool call instead of final prose. " &
     "(7) If required Memory grounding is active and the final answer relies only on a retrieved subset of listed Memory entries, include ""memoryGroundingScope"":""subset"" inside the TASK_STATUS JSON footer. " &
     "(8) NEVER pair 'blocked' with prose that announces a future fallback action (""I will try to..."", ""instead I'll...""). Either invoke the fallback now via a tool call, or declare blocked WITHOUT announcing further work. " &

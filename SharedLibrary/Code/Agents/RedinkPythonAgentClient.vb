@@ -96,6 +96,9 @@ Namespace Agents
             Me.SourcePath = sourcePath
             Me.RelativePath = relativePath
         End Sub
+        Friend Property CaptureReadVersion As System.Boolean
+        Friend Property ReadSourceLength As System.Int64
+        Friend Property StagedReadVersion As System.String
         Public ReadOnly Property SourcePath As System.String
         Public ReadOnly Property RelativePath As System.String
     End Class
@@ -580,6 +583,15 @@ Namespace Agents
                 Dim destination As System.String = System.IO.Path.Combine(requestDirectory, "input", relative)
                 System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination))
                 Using source As New System.IO.FileStream(System.IO.Path.GetFullPath(item.SourcePath), System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
+                    If item.CaptureReadVersion AndAlso source.Length <= item.ReadSourceLength Then
+                        Try
+                            item.StagedReadVersion = ComputeSha256(source)
+                        Catch ex As System.IO.IOException
+                            item.StagedReadVersion = Nothing
+                        Finally
+                            source.Position = 0
+                        End Try
+                    End If
                     Using target As New System.IO.FileStream(destination, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
                         Dim buffer(1048575) As System.Byte
                         Do

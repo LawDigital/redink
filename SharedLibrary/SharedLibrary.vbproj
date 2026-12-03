@@ -599,6 +599,7 @@
     <Compile Include="Code\Agents\TextExtractionResourceRegistry.vb" />
     <Compile Include="Code\Agents\TextTools.vb" />
     <Compile Include="Code\Agents\ToolCallSequencing.vb" />
+    <Compile Include="Code\Agents\WorkbookReadEvidence.vb" />
     <Compile Include="Code\Agents\PdfWordLayoutAdapters.vb" />
     <Compile Include="Code\Agents\ToolingPhaseTelemetry.vb" />
     <Compile Include="Code\Agents\ToolDescribeTool.vb" />

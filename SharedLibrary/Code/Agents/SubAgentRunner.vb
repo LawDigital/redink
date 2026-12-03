@@ -41,7 +41,7 @@ Namespace Agents
         End Sub
 
         Private Const FinalJsonInstruction As System.String =
-            "Return one JSON object or array following the delegated task's output schema. Put requested prose or Markdown inside JSON string values. If the task cannot be completed, return a structured error object."
+            "Return one JSON object or array following the delegated task's output schema. Put requested prose or Markdown inside JSON string values. If the task cannot be completed, return resultKind=error, summary, a result containing the usable work, and an error object with code and message. Explain the specific action you could not perform. If a capability is unavailable in this run, include error.missing_capability as a short English action phrase for translation without tool identifiers, paths or diagnostic text. Set error.retryable=false only when repeating this same delegated task cannot help."
 
         Private Const RetryReminderText As String =
             "Your preceding response could not be accepted. " & FinalJsonInstruction

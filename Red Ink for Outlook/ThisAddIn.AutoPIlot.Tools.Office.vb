@@ -13417,6 +13417,9 @@ Partial Public Class ThisAddIn
             .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = DateTime.UtcNow
         }
 
+        Dim inputPath As System.String = Nothing
+        Dim inputVersion As System.String = Nothing
+        Dim sheetFilter As System.String = Nothing
         Try
             Dim fileName = GetArgString(toolCall.Arguments, "attachment_name")
             If String.IsNullOrWhiteSpace(fileName) Then
@@ -13429,37 +13432,44 @@ Partial Public Class ThisAddIn
             If att Is Nothing Then response.Success = False : response.Response = $"Attachment '{fileName}' not found." : Return response
             If att.IsOverSizeLimit Then response.Success = False : response.Response = $"Attachment '{fileName}' exceeds the size limit." : Return response
 
-            Dim sheetFilter = GetArgString(toolCall.Arguments, "sheet_name")
+            sheetFilter = GetArgString(toolCall.Arguments, "sheet_name")
+            If System.String.IsNullOrWhiteSpace(sheetFilter) Then sheetFilter = Nothing
+            inputPath = System.IO.Path.GetFullPath(att.TempFilePath)
+            inputVersion = Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(inputPath)
+            Dim scope = Global.SharedLibrary.Agents.ToolCallSequencing.ResolveExplicitRecoveryScopeKey(toolCall.Arguments)
+            Dim pending = context.SequencingState?.PendingInputReads(inputPath, scope)
+            Dim observed As Newtonsoft.Json.Linq.JObject = Nothing
+            If pending IsNot Nothing AndAlso pending.Count > 0 Then observed = New Newtonsoft.Json.Linq.JObject()
 
             context.Log($"Extracting Excel data: {fileName}")
             ApDashboardLog($"📊 Extracting Excel data: {fileName}", "step")
 
             ' Use the existing ExtractExcelText which handles interop
-            Dim text = Await SharedMethods.PostToHostUiAsync(Of String)(Function() ExtractExcelText(att.TempFilePath)).ConfigureAwait(False)
+            Dim text = Await SharedMethods.PostToHostUiAsync(Of String)(Function() ExtractExcelText(inputPath, sheetFilter, observed)).ConfigureAwait(False)
 
             If String.IsNullOrWhiteSpace(text) OrElse text.StartsWith("Error") Then
                 response.Success = False
+                response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(inputPath, inputVersion, sheetFilter)
                 response.Response = $"Could not extract data from '{fileName}'."
                 Return response
             End If
 
-            ' Filter by sheet name if specified
-            If Not String.IsNullOrWhiteSpace(sheetFilter) Then
-                Dim sheetMarker = $"[Sheet: {sheetFilter}]"
-                Dim idx = text.IndexOf(sheetMarker, StringComparison.OrdinalIgnoreCase)
-                If idx >= 0 Then
-                    ' Find the next sheet marker or end
-                    Dim nextSheet = text.IndexOf("[Sheet: ", idx + sheetMarker.Length, StringComparison.OrdinalIgnoreCase)
-                    text = If(nextSheet >= 0, text.Substring(idx, nextSheet - idx).TrimEnd(), text.Substring(idx).TrimEnd())
+            If inputVersion IsNot Nothing AndAlso
+               System.String.Equals(inputVersion, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(inputPath), System.StringComparison.Ordinal) Then
+                response.CompletedReadIdentity = Global.SharedLibrary.Agents.WorkbookReadEvidence.RequestIdentity(inputPath, inputVersion, sheetFilter, Nothing)
+                If observed IsNot Nothing Then
+                    response.VerifiedReads = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.VerifyReturnedRead(
+                        pending, inputPath, inputVersion, New Newtonsoft.Json.Linq.JObject From {{"sheets", observed}})
                 End If
             End If
-
             response.Success = True
             response.Response = text
             ApDashboardLog($"✓ Excel data extracted: {fileName} ({text.Length:N0} chars)", "info")
 
         Catch ex As System.Exception
             response.Success = False
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+            response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(inputPath, inputVersion, sheetFilter)
             response.ErrorMessage = ex.Message
             response.Response = $"Error extracting Excel data: {ex.Message}"
         End Try

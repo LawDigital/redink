@@ -82,7 +82,7 @@
     <DefineConstants>$(DefineConstants),HAS_WINRT</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.8.35.700</ApplicationVersion>
+    <ApplicationVersion>1.8.36.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\outlook\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/outlook/</InstallUrl>
     <ProductName>Red Ink for Outlook %28Develop%29</ProductName>
@@ -560,6 +560,7 @@
     <Compile Include="ThisAddIn.Commands.PSTConverter.vb" />
     <Compile Include="ThisAddIn.Commands.PSTServerExport.vb" />
     <Compile Include="ThisAddIn.Commands.vb" />
+    <Compile Include="ThisAddIn.Commands.Correction.vb" />
     <Compile Include="ThisAddIn.KnowledgeStoreWiring.vb" />
     <Compile Include="ThisAddIn.M365SearchForm.vb">
       <SubType>Form</SubType>

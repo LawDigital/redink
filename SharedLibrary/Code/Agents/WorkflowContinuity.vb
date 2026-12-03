@@ -568,9 +568,37 @@ Namespace Agents
             Dim sb As New System.Text.StringBuilder()
             sb.AppendLine("# Work status").AppendLine()
             sb.AppendLine("**Status: {{OUTCOME_STATUS}}**").AppendLine()
-            sb.AppendLine(If(readOnlyRetrieval,
-                "I retrieved the saved outcome without rerunning the work. This does not change the original task's completion status. The agent answer alone does not prove completion.",
-                "The task remains incomplete. The agent answer alone does not prove completion.")).AppendLine()
+            If readOnlyRetrieval Then sb.AppendLine("I retrieved the saved outcome. The original task status still applies.").AppendLine()
+            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).Select(Function(name) System.IO.Path.GetFileName(name)).ToList()
+            If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing AndAlso
+               runState.ExpectedDeliverableSlots.Count > 0 Then
+                Dim formats = runState.ExpectedDeliverableSlots.Where(Function(slot) slot IsNot Nothing).
+                    Select(Function(slot) slot.RequiredFileExtension).
+                    Where(Function(ext) ext IsNot Nothing AndAlso System.Text.RegularExpressions.Regex.IsMatch(ext, "\A\.[a-z0-9]+(?:\.[a-z0-9]+)*\z")).
+                    Distinct(System.StringComparer.OrdinalIgnoreCase).
+                    Where(Function(ext) Not names.Any(Function(name) If(name, "").EndsWith(ext, System.StringComparison.OrdinalIgnoreCase))).ToList()
+                If formats.Count > 0 Then
+                    sb.AppendLine("I have no finished file to include in the requested format ({{OUTCOME_FORMATS}}).").AppendLine()
+                    result.Literals.Add("{{OUTCOME_FORMATS}}", System.String.Join(", ", formats))
+                End If
+                If (names.Count = 0 OrElse formats.Count > 0) AndAlso Not System.String.IsNullOrWhiteSpace(userResponse) Then
+                    sb.AppendLine("You can copy any findings in the answer below as text.").AppendLine()
+                End If
+            End If
+            If runState IsNot Nothing AndAlso runState.HasUnresolvedToolFailure AndAlso runState.UnresolvedToolFailures IsNot Nothing Then
+                Dim capabilities = runState.UnresolvedToolFailures.Where(
+                    Function(item) item IsNot Nothing AndAlso Not item.RecoveryEvidenceObserved AndAlso
+                        If(item.ToolName, System.String.Empty).StartsWith(AgentToolRouter.AgentToolPrefix, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                        Not System.String.IsNullOrWhiteSpace(item.ServiceErrorDetails?.MissingCapability)).
+                    Select(Function(item) item.ServiceErrorDetails.MissingCapability).Distinct(System.StringComparer.OrdinalIgnoreCase)
+                For Each capability In capabilities
+                    sb.AppendLine("For this task I lacked the following capability: " & capability & ".").AppendLine()
+                Next
+            End If
+            If Not System.String.IsNullOrWhiteSpace(userResponse) Then
+                sb.AppendLine("## Answer").AppendLine().AppendLine("{{OUTCOME_ANSWER}}").AppendLine()
+                result.Literals.Add("{{OUTCOME_ANSWER}}", userResponse)
+            End If
             sb.AppendLine("UTC: {{OUTCOME_TIME}}").AppendLine()
             result.Literals.Add("{{OUTCOME_STATUS}}", If(readOnlyRetrieval, "RETAINED_OUTCOME", "INCOMPLETE"))
             result.Literals.Add("{{OUTCOME_TIME}}", System.DateTime.UtcNow.ToString("o"))
@@ -584,7 +612,6 @@ Namespace Agents
                 result.Literals.Add("{{OUTCOME_ERROR_CODE}}", OutcomeLabel(runState.LastErrorCode))
             End If
             sb.AppendLine("## Files in this reply").AppendLine()
-            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).Select(Function(name) System.IO.Path.GetFileName(name)).ToList()
             If names.Count = 0 Then
                 sb.AppendLine("This reply contains no result files.")
             Else
@@ -602,10 +629,6 @@ Namespace Agents
                     sb.AppendLine("{{OUTCOME_WORKING_FILES}}").AppendLine()
                     result.Literals.Add("{{OUTCOME_WORKING_FILES}}", System.String.Join(System.Environment.NewLine, withheld.Select(Function(artifact) "- " & OutcomeLabel(System.IO.Path.GetFileName(If(artifact.SessionPath, ""))))))
                 End If
-            End If
-            If Not System.String.IsNullOrWhiteSpace(userResponse) Then
-                sb.AppendLine("## Agent answer").AppendLine().AppendLine("{{OUTCOME_ANSWER}}")
-                result.Literals.Add("{{OUTCOME_ANSWER}}", userResponse)
             End If
             result.Template = sb.ToString()
             Return result

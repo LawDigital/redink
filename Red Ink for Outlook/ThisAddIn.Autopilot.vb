@@ -3997,6 +3997,10 @@ Partial Public Class ThisAddIn
                 Try
                     resultAttachments = CollectResultAttachments(tempDir, attachmentPaths)
                     AddSemanticArchiveEvidenceAttachments(resultAttachments, archiveScope, tempDir)
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    incompleteOutcome = True
+                    resultAttachments.Clear()
+                    ApDashboardLog(incomplete.Message, "warn")
                 Catch deliveryEx As System.Exception
                     incompleteOutcome = True
                     resultAttachments.Clear()
@@ -7848,6 +7852,9 @@ Partial Public Class ThisAddIn
                     Next
                 Catch ex As System.OperationCanceledException
                     Throw
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    paths.Clear()
+                    ApDashboardLog(incomplete.Message, "warn")
                 Catch ex As System.Exception
                     paths.Clear()
                     ApDashboardLog("Read-only outcome delivery retained the strict artifact checks: " & ex.ToString(), "warn")

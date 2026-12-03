@@ -2664,7 +2664,7 @@ Partial Public Class ThisAddIn
                                 If context.SequencingState IsNot Nothing Then
                                     Dim recoverableSubAgentTaskFailure As Boolean =
                                         IsRecoverableSubAgentTaskFailure(tc, toolResponse, context)
-                                    context.SequencingState.NoteToolFailure(tc.ToolName,
+                                    context.SequencingState.NoteToolFailureWithInputRead(tc.ToolName,
                                                     If(toolResponse.ErrorCode, ""),
                                                     If(toolResponse.ErrorMessage, "Tool failed."),
                                                     skippedByPolicy:=If(recoverableSubAgentTaskFailure, False, skippedStructuredAgentFailure),
@@ -2677,7 +2677,13 @@ Partial Public Class ThisAddIn
                                                     retryCorrelationArguments:=tc.Arguments,
                                                     rejectedBeforeExecution:=toolResponse.RejectedBeforeExecution,
                                                     serviceErrorDetails:=toolResponse.ServiceErrorDetails,
-                                                    boundOutputTarget:=toolResponse.BoundOutputTarget)
+                                                    boundOutputTarget:=toolResponse.BoundOutputTarget,
+                                                    inputRead:=toolResponse.InputRead)
+                                    If ToolingFileLogger.IsEnabled Then
+                                        ToolingFileLogger.LogDiag(context.SequencingState.DescribeFailureIncident(
+                                            normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
+                                            toolResponse.DiagnosticCode, toolResponse.DiagnosticException))
+                                    End If
 
                                     Dim repairHint As System.String = context.SequencingState.BuildRepairReferenceHint(tc.ToolName, recoveryScopeKey)
                                     If repairHint.Length > 0 Then
@@ -2745,7 +2751,7 @@ Partial Public Class ThisAddIn
                                 Else
                                     If context.SequencingState IsNot Nothing Then
                                         context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
-                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False))
+                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
 
                                         Dim recoveredFailureSummary As System.String =
                                             SharedLibrary.Agents.ToolCallSequencing.ConsumeRecoveredFailureSummary(context.SequencingState)
@@ -3215,18 +3221,8 @@ Partial Public Class ThisAddIn
                             Not context.SequencingState.HasAllExpectedDeliverableSlots
 
                         If nestedExpectedContractIncomplete Then
-                            Dim nestedReturnedStructuredError As Boolean = False
-                            Try
-                                Dim nestedObj As Newtonsoft.Json.Linq.JObject =
-                                    Newtonsoft.Json.Linq.JObject.Parse(currentResponse)
-                                nestedReturnedStructuredError =
-                                    String.Equals(If(CStr(nestedObj("resultKind")), ""), "error", StringComparison.OrdinalIgnoreCase) OrElse
-                                    nestedObj("error") IsNot Nothing
-                            Catch ex As System.Exception
-                                nestedReturnedStructuredError = False
-                            End Try
-
-                            If Not nestedReturnedStructuredError Then
+                            Dim declaredFailure As System.String = System.String.Empty
+                            If Not Global.SharedLibrary.Agents.SubAgentRuntimeHardening.TryNormalizeIncompleteArtifactFailure(currentResponse, declaredFailure) Then
                                 If context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
                                     context.PrematureTextRetryCount += 1
                                     context.PendingContinuationGuardPrompt =
@@ -3250,6 +3246,9 @@ Partial Public Class ThisAddIn
                                     context.SequencingState.HasOpenToolWorkflow = False
                                 End If
                             Else
+                                currentResponse = declaredFailure
+                                context.FinalizationBlocked = True
+                                context.FinalizationBlockedReason = Global.SharedLibrary.Agents.ToolCallSequencing.RequestedDeliverableSlotsIncompleteCode
                                 acceptedFinalStatus = "blocked"
                             End If
                         End If
@@ -4424,6 +4423,9 @@ Partial Public Class ThisAddIn
             If Not subAgentMode Then
                 Try
                     WordCollectAndCopyOutputs()
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    wordDeliveryFailure = incomplete
+                    ToolingFileLogger.LogWarn(incomplete.Message)
                 Catch ex As System.Exception
                     wordDeliveryFailure = ex
                     ToolingFileLogger.LogError(
@@ -4443,10 +4445,12 @@ Partial Public Class ThisAddIn
                     Dim preservedWordStaging As String = If(_wordAgentTempDir, "")
                     _wordAgentTempDir = Nothing
                     SharedLibrary.Agents.PathPolicy.SetSessionStagingRoot(parentStagingRoot)
-                    context.LogError(
-                        "Word deliverable transport failed; staging was preserved for recovery.",
-                        details:=$"staging={preservedWordStaging}",
-                        ex:=wordDeliveryFailure)
+                    If Not TypeOf wordDeliveryFailure Is Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException Then
+                        context.LogError(
+                            "Word deliverable transport failed; staging was preserved for recovery.",
+                            details:=$"staging={preservedWordStaging}",
+                            ex:=wordDeliveryFailure)
+                    End If
                 End If
             End If
 
@@ -4482,7 +4486,11 @@ Partial Public Class ThisAddIn
                 End If
             End If
 
-            If wordDeliveryFailure IsNot Nothing Then
+            If TypeOf wordDeliveryFailure Is Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException Then
+                If Not (context.FinalizationBlocked OrElse System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase)) Then
+                    Throw New Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException()
+                End If
+            ElseIf wordDeliveryFailure IsNot Nothing Then
                 Throw New System.IO.IOException(
                     "Word deliverable transport failed. Source deliverables remain at their original staging/workspace locations; session staging was preserved when applicable.",
                     wordDeliveryFailure)
@@ -5923,7 +5931,7 @@ Partial Public Class ThisAddIn
 
         Dim systemPrompt As String =
             "Write a short end-user office-assistant status message in the requested language. " &
-            "Briefly say what was already completed or prepared, and then what could not be completed or may still be incomplete. " &
+            Global.SharedLibrary.Agents.ToolingOrchestrator.PartialOutcomeInstruction & " " &
             "Keep it short, non-technical, task-specific, and easy to understand. " &
             "Do not mention tools, validators, workflows, JSON, retries, memory grounding, checkpoints, or internal state. " &
             "Do not use bullet points. Do not add a TASK_STATUS footer. Do not invent details. " &
