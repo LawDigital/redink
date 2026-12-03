@@ -577,7 +577,7 @@
 '   ThisAddIn.AutoPilot.DocProcessor.vb         - OpenXML attachment processor for DOCX, PPTX, and XLSX files.
 '   ThisAddIn.AutoPilot.HostNotices.vb          - Immutable host-owned notices for AutoPilot replies, approval previews and deterministic HTML assembly.
 '   ThisAddIn.AutoPilot.LogDiagnostics.vb       - Idle-time AutoPilot log analysis with bounded queues, normalized findings and privacy-redacted reports.
-'   ThisAddIn.AutoPilot.OutgoingDelivery.vb     - Single submission with sent-copy routing, size-aware delivery planning and attachment follow-up batching.
+'   ThisAddIn.AutoPilot.OutgoingDelivery.vb     - Single submission with standard account Sent Items filing, size-aware delivery planning and attachment follow-up batching.
 '   ThisAddIn.AutoPilot.PDFCommentProcessor.vb  - Adds PDF highlight/comment annotations using PdfPig/PDFsharp.
 '   ThisAddIn.AutoPilot.PdfRedactor.vb          - Headless AutoPilot PDF-redaction workflow.
 '   ThisAddIn.AutoPilot.RegistryBackup.vb       - Backup and restore helpers for AutoPilot persisted state.

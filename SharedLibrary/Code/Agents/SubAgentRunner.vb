@@ -40,8 +40,11 @@ Namespace Agents
         Private Sub New()
         End Sub
 
+        Private Const FinalJsonInstruction As System.String =
+            "Return one JSON object or array following the delegated task's output schema. Put requested prose or Markdown inside JSON string values. If the task cannot be completed, return a structured error object."
+
         Private Const RetryReminderText As String =
-            "Your previous response was empty or unusable. Return one usable final answer in the requested format. If you cannot complete the task, return a structured error object."
+            "Your preceding response could not be accepted. " & FinalJsonInstruction
 
         Public Shared Async Function InvokeAsync(host As ISubAgentHost,
                                          agentName As String,
@@ -176,7 +179,7 @@ Namespace Agents
                 sys.AppendLine()
             End If
 
-            sys.AppendLine("Output contract: your FINAL message MUST be one usable final answer in the requested format. If you cannot complete the task, return a structured error object.")
+            sys.AppendLine(FinalJsonInstruction)
             sys.AppendLine(Global.SharedLibrary.Agents.ToolingOrchestrator.SourceEvidenceInstruction)
             sys.AppendLine(Global.SharedLibrary.Agents.ToolingOrchestrator.ExistingArtifactTransformationInstruction)
 

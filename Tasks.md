@@ -1,5 +1,10 @@
 # Tasks
 
+## 2026-12-02 — Annotated large-document reviews and standard Sent Items
+
+- Allow the document-review skill to delegate a bounded edit or comment plan after analysis when the user asks for a modified Word copy. State the existing structured return contract in the shared sub-agent's initial and retry instructions.
+- File primary AutoPilot replies, follow-ups and scheduled responses in the sending account's normal Sent Items folder. Retain submission markers, duplicate protection and the configured Outlook fallback.
+
 ## 2026-12-02 — Delegated steps and linked repair diagnostics
 
 - Preserve multi-action step identities in the shared document editor. Track outstanding delegated actions through Word and Outlook checkpoints and require a visible limitation or matching host proof. Record the linked retry decision at execution using bounded technical fields.
