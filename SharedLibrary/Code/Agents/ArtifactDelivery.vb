@@ -249,6 +249,14 @@ Namespace Agents
 
     Public NotInheritable Class ArtifactDelivery
 
+        Public NotInheritable Class IncompleteExpectedOutputsException
+            Inherits System.InvalidOperationException
+
+            Public Sub New()
+                MyBase.New("At least one requested result file is missing a verified final version. The output set is incomplete.")
+            End Sub
+        End Class
+
         ''' <summary>
         ''' Returns True when a caller supplied any explicit artifact-identity field.
         ''' This is intentionally broader than a complete identity check: a partial identity
@@ -1365,7 +1373,7 @@ Namespace Agents
                     }
                     Try
                         independentPaths.AddRange(ResolvePathsForDelivery(groupState))
-                    Catch ex As System.IO.IOException
+                    Catch ex As System.Exception When TypeOf ex Is IncompleteExpectedOutputsException OrElse TypeOf ex Is System.IO.IOException
                         System.Diagnostics.Trace.TraceWarning("Delivery group '" & group.Key & "' retained but not deliverable: " & ex.Message)
                     End Try
                 Next
@@ -1402,8 +1410,7 @@ Namespace Agents
                runState.ExpectedDeliverableSlots.Count > 0 AndAlso
                Not runState.HasAllExpectedDeliverableSlots Then
 
-                Throw New System.IO.IOException(
-                    "The requested expected-artifact contract is incomplete; automatic delivery of a partial sibling set is blocked.")
+                Throw New IncompleteExpectedOutputsException()
             End If
 
             If runState.RegisteredDeliverableArtifacts Is Nothing Then

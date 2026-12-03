@@ -2102,7 +2102,7 @@ Partial Public Class ThisAddIn
             Catch
             End Try
 
-            SubmitAutoPilotMailOnce(newMail, fileInInkyReplies:=True)
+            SubmitAutoPilotMailOnce(newMail, useAccountSentItems:=True)
 
             SendAutoPilotAttachmentFollowUps(
                 safeRecipients,

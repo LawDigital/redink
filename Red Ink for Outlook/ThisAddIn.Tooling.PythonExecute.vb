@@ -374,7 +374,8 @@ Partial Public Class ThisAddIn
                 hostServiceHandler,
                 allowedOperations,
                 artifactPublisher,
-                0)
+                0, context.SequencingState?.PendingInputReads(Nothing,
+                    Global.SharedLibrary.Agents.ToolCallSequencing.ResolveExplicitRecoveryScopeKey(toolCall.Arguments)))
         Catch ex As OperationCanceledException
             cancelled = True
         Catch ex As Exception
@@ -403,6 +404,7 @@ Partial Public Class ThisAddIn
         Else
             response.Response = result.Payload
             response.Success = result.Success
+            response.VerifiedReads = result.VerifiedReads
             response.ErrorCode = If(result.Success, String.Empty, result.ErrorCode)
             response.ErrorMessage = If(result.Success, System.String.Empty, result.ErrorMessage)
 

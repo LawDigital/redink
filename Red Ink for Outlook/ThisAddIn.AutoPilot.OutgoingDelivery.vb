@@ -75,7 +75,7 @@ Partial Public Class ThisAddIn
     Private Shared ReadOnly AP_SubmittedMailObjects As New System.Runtime.CompilerServices.ConditionalWeakTable(Of Microsoft.Office.Interop.Outlook.MailItem, System.Object)()
 
     ' Persist intent BEFORE Send where supported. A transport exception never authorizes resubmission.
-    Private Sub SubmitAutoPilotMailOnce(mail As Microsoft.Office.Interop.Outlook.MailItem, Optional fileInInkyReplies As System.Boolean = False)
+    Private Sub SubmitAutoPilotMailOnce(mail As Microsoft.Office.Interop.Outlook.MailItem, Optional useAccountSentItems As System.Boolean = False)
         If mail Is Nothing Then Throw New System.ArgumentNullException(NameOf(mail))
         Dim previous As System.Object = Nothing
         If AP_SubmittedMailObjects.TryGetValue(mail, previous) Then Throw New System.InvalidOperationException("This mail object already has a submission attempt.")
@@ -85,7 +85,7 @@ Partial Public Class ThisAddIn
             ' All callers pass a newly created reply/message. Do not treat inherited source
             ' properties as this new message's send state; the marker is an audit reference.
             AP_SubmittedMailObjects.Add(mail, New System.Object())
-            If fileInInkyReplies Then SetAutoPilotSentFolder(mail)
+            If useAccountSentItems Then UseAutoPilotAccountSentItems(mail)
             Try
                 accessor = mail.PropertyAccessor
                 accessor.SetProperty(AP_SubmissionProperty, submissionId)
@@ -331,7 +331,7 @@ Partial Public Class ThisAddIn
 
                 If sendAccount IsNot Nothing Then followUp.SendUsingAccount = sendAccount
 
-                SubmitAutoPilotMailOnce(followUp, fileInInkyReplies:=True)
+                SubmitAutoPilotMailOnce(followUp, useAccountSentItems:=True)
 
                 ApDashboardLog(
                     $"✓ SENT attachment follow-up {partNumber}/{partCount} ({plan.FollowUpBatches(batchIndex).Count} attachment(s)).",

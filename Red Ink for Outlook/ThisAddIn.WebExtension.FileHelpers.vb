@@ -211,7 +211,8 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="path">Absolute workbook file path.</param>
     ''' <returns>Trimmed textual representation of workbook data.</returns>
-    Private Function ExtractExcelText(ByVal path As System.String) As System.String
+    Private Function ExtractExcelText(ByVal path As System.String, Optional selectedSheet As System.String = Nothing,
+                                      Optional observedSheets As Newtonsoft.Json.Linq.JObject = Nothing) As System.String
         If Not SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
             Throw New System.InvalidOperationException("Office text extraction requires the captured host UI thread.")
         End If
@@ -219,6 +220,8 @@ Partial Public Class ThisAddIn
         Dim sb As New System.Text.StringBuilder(4096)
         Dim session As UnattendedExcel = Nothing
 
+        Dim observedCount As System.Int32 = 0
+        Dim matchedSheet As System.Boolean = False
         Try
             session = New UnattendedExcel()
             wb = session.OpenWorkbook(path, True)
@@ -227,6 +230,8 @@ Partial Public Class ThisAddIn
                 Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
                 Try
                     ws = CType(shObj, Microsoft.Office.Interop.Excel.Worksheet)
+                    If Not System.String.IsNullOrEmpty(selectedSheet) AndAlso Not System.String.Equals(ws.Name, selectedSheet, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                    matchedSheet = True
                     Dim used As Microsoft.Office.Interop.Excel.Range = ws.UsedRange
                     If used Is Nothing Then Continue For
 
@@ -234,6 +239,17 @@ Partial Public Class ThisAddIn
 
                     Dim rows As System.Int32 = used.Rows.Count
                     Dim cols As System.Int32 = used.Columns.Count
+                    Dim observedCells As Newtonsoft.Json.Linq.JObject = Nothing
+                    If observedSheets IsNot Nothing AndAlso observedCount >= 0 Then
+                        If CLng(rows) * cols > Global.SharedLibrary.Agents.WorkbookReadEvidence.MaxCells - observedCount Then
+                            observedSheets.RemoveAll()
+                            observedCount = -1
+                        Else
+                            observedCount += rows * cols
+                            observedCells = New Newtonsoft.Json.Linq.JObject()
+                            observedSheets.Add(ws.Name, observedCells)
+                        End If
+                    End If
                     Dim rowOffset As System.Int32 = used.Row      ' 1-based
                     Dim colOffset As System.Int32 = used.Column   ' 1-based
 
@@ -272,6 +288,13 @@ Partial Public Class ThisAddIn
                                     ' If the formula appears identical to the value (often empty), leave blank.
                                 End If
 
+                                If observedCells IsNot Nothing Then
+                                    If fStr.StartsWith("=", System.StringComparison.Ordinal) Then
+                                        observedCells(addr) = New Newtonsoft.Json.Linq.JObject From {{"formula", fStr}, {"value", vStr}}
+                                    Else
+                                        observedCells(addr) = vStr
+                                    End If
+                                End If
                                 sb.Append(addr)
                                 sb.Append(vbTab)
                                 sb.Append("FORMULA:")
@@ -298,12 +321,33 @@ Partial Public Class ThisAddIn
 
                                     Dim vObj As System.Object = Nothing
                                     Dim fObj As System.Object = Nothing
-                                    Try : vObj = cell.Value2 : Catch : vObj = Nothing : End Try
-                                    Try : fObj = cell.Formula : Catch : fObj = Nothing : End Try
+                                    Try
+                                        vObj = cell.Value2
+                                    Catch ex As System.Exception
+                                        vObj = Nothing
+                                        If observedSheets IsNot Nothing Then observedSheets.RemoveAll()
+                                        observedCells = Nothing
+                                        observedCount = -1
+                                    End Try
+                                    Try
+                                        fObj = cell.Formula
+                                    Catch ex As System.Exception
+                                        fObj = Nothing
+                                        If observedSheets IsNot Nothing Then observedSheets.RemoveAll()
+                                        observedCells = Nothing
+                                        observedCount = -1
+                                    End Try
 
                                     Dim vStr As System.String = System.Convert.ToString(vObj, System.Globalization.CultureInfo.InvariantCulture)
                                     Dim fStr As System.String = System.Convert.ToString(fObj, System.Globalization.CultureInfo.InvariantCulture)
 
+                                    If observedCells IsNot Nothing Then
+                                        If fStr.StartsWith("=", System.StringComparison.Ordinal) Then
+                                            observedCells(addr) = New Newtonsoft.Json.Linq.JObject From {{"formula", fStr}, {"value", vStr}}
+                                        Else
+                                            observedCells(addr) = vStr
+                                        End If
+                                    End If
                                     sb.Append(addr)
                                     sb.Append(vbTab)
                                     sb.Append("FORMULA:")
@@ -328,6 +372,7 @@ Partial Public Class ThisAddIn
                 End Try
             Next
 
+            If Not matchedSheet AndAlso Not System.String.IsNullOrEmpty(selectedSheet) Then Throw New System.IO.InvalidDataException("The requested worksheet was not found.")
             Return sb.ToString().Trim()
         Catch ex As System.Exception
             Throw

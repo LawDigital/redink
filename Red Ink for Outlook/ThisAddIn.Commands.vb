@@ -995,7 +995,7 @@ Partial Public Class ThisAddIn
                     If dictionarySelectionCancelled Then Return
                     Command_InsertAfter(translatePrompt, False, INI_KeepFormat1, INI_ReplaceText1)
                 Case "Correct"
-                    Command_InsertAfter(InterpolateAtRuntime(SP_Correct), INI_DoMarkupOutlook, INI_KeepFormat2, Override(INI_ReplaceText2, INI_ReplaceText2Override), Override(INI_MarkupMethodOutlook, INI_MarkupMethodOutlookOverride))
+                    Command_InsertAfter(InterpolateAtRuntime(SP_Correct), INI_DoMarkupOutlook, INI_KeepFormat2, Override(INI_ReplaceText2, INI_ReplaceText2Override), Override(INI_MarkupMethodOutlook, INI_MarkupMethodOutlookOverride), NativeCorrection:=True)
                 Case "Summarize"
                     Textlength = GetSelectedTextLength()
 
@@ -2045,7 +2045,7 @@ Partial Public Class ThisAddIn
     ''' Processes selected text (or markup) after selection using SysCommand prompt. Handles formatting preservation, in-place replacement,
     ''' optional markup generation via configured method, and insertion strategy.
     ''' </summary>
-    Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3)
+    Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3, Optional NativeCorrection As System.Boolean = False)
         Try
             Await EnsureUIThread()
             Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
@@ -2092,39 +2092,36 @@ Partial Public Class ThisAddIn
 
             ' Get the selected text and range
             Dim selection As Microsoft.Office.Interop.Word.Selection = wordEditor.Application.Selection
-            NormalizeOutlookSelectionTerminalBoundary(selection)
+            If Not NativeCorrection OrElse selection.Range.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                NormalizeOutlookSelectionTerminalBoundary(selection)
+            End If
             Dim range As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate ' Duplicate to preserve original
 
             ' Capture both authorities BEFORE ConvertRangeToMarkdown or any review/selection
             ' operation can move/reshape the live Word Selection. InsertAfter must never derive
             ' its font from the later mutable selection.
             Dim originalInsertAfterFormattingSource As Microsoft.Office.Interop.Word.Range = Nothing
-            If Not Inplace Then
-                originalInsertAfterFormattingSource = ResolveInsertionFormattingSourceBeforePosition(range)
-            End If
-
-            Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot =
-                CaptureReplacementBoundaryFormatting(range)
-            Dim SelectedText As String
+            Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot = Nothing
             Dim sourceParagraphFormatting As System.Collections.Generic.List(Of ParagraphFormattingSnapshot) = Nothing
-
-            'Try
-            'Using New WordUndoScope(wordEditor, $"{AN} Changes")
-
-            If Not KeepFormat Then
-                EncodeHyperlinksAsMarkdown(selection.Range)
-            End If
-
-            If INI_KeepFormatCap > 0 Then If Len(selection.Text) > INI_KeepFormatCap Then KeepFormat = False
-
-            If Not KeepFormat AndAlso INI_MarkdownConvert Then
-                sourceParagraphFormatting = CaptureParagraphFormatting(range)
-            End If
-
-            If KeepFormat Then
-                SelectedText = SLib.GetRangeHtml(selection.Range)
+            Dim SelectedText As String
+            Dim originalCorrection As System.String = Nothing
+            Dim correctionSuffix As System.String = ""
+            If NativeCorrection Then
+                ' Proofreading changes wording only. Native formatting stays in the mail.
+                originalCorrection = range.Text
+                Dim visible = CorrectionModelText(originalCorrection)
+                SelectedText = visible.TrimEnd()
+                correctionSuffix = visible.Substring(SelectedText.Length)
+                KeepFormat = False
             Else
-                If INI_MarkdownConvert Then
+                If Not Inplace Then originalInsertAfterFormattingSource = ResolveInsertionFormattingSourceBeforePosition(range)
+                sourceBoundaryFormatting = CaptureReplacementBoundaryFormatting(range)
+                If Not KeepFormat Then EncodeHyperlinksAsMarkdown(selection.Range)
+                If INI_KeepFormatCap > 0 AndAlso Len(selection.Text) > INI_KeepFormatCap Then KeepFormat = False
+                If Not KeepFormat AndAlso INI_MarkdownConvert Then sourceParagraphFormatting = CaptureParagraphFormatting(range)
+                If KeepFormat Then
+                    SelectedText = SLib.GetRangeHtml(selection.Range)
+                ElseIf INI_MarkdownConvert Then
                     ConvertRangeToMarkdown(selection.Range)
                     SelectedText = CleanMarkdownTextForLlm(selection.Text)
                 Else
@@ -2156,7 +2153,7 @@ Partial Public Class ThisAddIn
             Dim reviewTrailingSpaces As String = ""
             Dim restoreReviewTrailingSpaces As Boolean = False
 
-            If Not KeepFormat Then
+            If Not NativeCorrection AndAlso Not KeepFormat Then
                 StripTrailingSpaces(SelectedText, selectedTextForProcessing, ignoredSelectedSpaces)
             End If
 
@@ -2164,7 +2161,16 @@ Partial Public Class ThisAddIn
             Dim LLMResult As String = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
             Await EnsureUIThread()
 
-            LLMResult = LLMResult.Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "")
+            If NativeCorrection Then
+                If LLMResult Is Nothing Then LLMResult = ""
+                If LLMResult.StartsWith("<TEXTTOPROCESS>", System.StringComparison.Ordinal) AndAlso
+                    LLMResult.EndsWith("</TEXTTOPROCESS>", System.StringComparison.Ordinal) AndAlso
+                    Not SelectedText.StartsWith("<TEXTTOPROCESS>", System.StringComparison.Ordinal) Then
+                    LLMResult = LLMResult.Substring("<TEXTTOPROCESS>".Length, LLMResult.Length - "<TEXTTOPROCESS></TEXTTOPROCESS>".Length)
+                End If
+            Else
+                LLMResult = LLMResult.Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "")
+            End If
 
             If INI_PostCorrection <> "" Then
                 LLMResult = Await AwaitOutlookModelRequestAsync(Function() PostCorrection(LLMResult))
@@ -2172,7 +2178,7 @@ Partial Public Class ThisAddIn
             End If
 
             ' Remove horizontal whitespace (incl. NBSP) between real newline tokens (CRLF/CR/LF)
-            LLMResult = System.Text.RegularExpressions.Regex.Replace(LLMResult, "(\r\n|\r|\n)[^\S\r\n]+(\r\n|\r|\n)", "$1$2")
+            If Not NativeCorrection Then LLMResult = System.Text.RegularExpressions.Regex.Replace(LLMResult, "(\r\n|\r|\n)[^\S\r\n]+(\r\n|\r|\n)", "$1$2")
 
             ' Replace the selected text with the processed result
             If Not String.IsNullOrWhiteSpace(LLMResult) Then
@@ -2212,7 +2218,10 @@ Partial Public Class ThisAddIn
                     Inplace = True
                 End If
 
-                If KeepFormat Then
+                If NativeCorrection Then
+                    ApplyMailCorrection(inspector, range, originalCorrection, CorrectionModelText(LLMResult).TrimEnd() & correctionSuffix,
+                                        Inplace, DoMarkup, MarkupMethod)
+                ElseIf KeepFormat Then
 
                     Dim Plaintext As String = ""
 
@@ -2349,14 +2358,8 @@ Partial Public Class ThisAddIn
                 ShowCustomMessageBox("The LLM did not return any content to insert.")
             End If
 
-            ' End Using
-
-            'Catch ex As System.Exception
-            '   Debug.WriteLine("Error in Undo: " & ex.Message)
-            'End Try
-
             ' Refresh the inspector to show updated content
-            inspector.Display()
+            If Not NativeCorrection Then inspector.Display()
 
             ' Release COM objects in reverse order of creation
             If range IsNot Nothing Then Marshal.ReleaseComObject(range) : range = Nothing

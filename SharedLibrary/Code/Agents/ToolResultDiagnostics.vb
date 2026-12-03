@@ -26,6 +26,7 @@ Namespace Agents
         Public Property Message As System.String = System.String.Empty
         Public Property Origin As System.String = System.String.Empty
         Public Property SourcePath As System.String = System.String.Empty
+        Public Property MissingCapability As System.String = System.String.Empty
         Public Property ReportedCategory As System.String = System.String.Empty
         Public Property RetryAfterSeconds As System.Nullable(Of System.Double)
         Public Property DeclaredRetryable As System.Nullable(Of System.Boolean)
@@ -198,7 +199,19 @@ Namespace Agents
                 End If
                 details = New ToolServiceErrorInfo With {.Code = errorCode, .Message = errorMessage, .Origin = "structured_tool_envelope", .SourcePath = "$"}
                 Try
-                    EnrichErrorDetails(ParseObject(rawResponse), "$", details)
+                    Dim envelope = ParseObject(rawResponse)
+                    Dim declaredError = TryCast(envelope("error"), Newtonsoft.Json.Linq.JObject)
+                    If declaredError IsNot Nothing AndAlso envelope("agent") IsNot Nothing AndAlso
+                       System.String.Equals(resultKind, "error", System.StringComparison.OrdinalIgnoreCase) Then
+                        Dim phrase = declaredError("missing_capability")
+                        If phrase IsNot Nothing AndAlso phrase.Type = Newtonsoft.Json.Linq.JTokenType.String Then
+                            Dim label = phrase.Value(Of System.String)().Trim()
+                            If System.Text.RegularExpressions.Regex.IsMatch(label, "\A[\p{L}][\p{L}\p{M}\p{Nd} ’'(),-]{0,159}\z") Then
+                                details.MissingCapability = label
+                            End If
+                        End If
+                    End If
+                    EnrichErrorDetails(envelope, "$", details)
                 Catch ex As Newtonsoft.Json.JsonException
                     ' Existing recognition remains authoritative; do not erase it.
                     System.Diagnostics.Trace.TraceWarning("Structured error diagnostics could not be projected.")

@@ -160,13 +160,29 @@ Partial Public Class ThisAddIn
             context.Log($"Reading live Excel range: {fileName}")
             ApDashboardLog($"📊 Reading live Excel range: {fileName}", "step")
 
+            ' Only a literal, unformatted data request can have a portable read witness.
+            Dim dataOnly = Not GetArgBool(toolCall.Arguments, "include_color", True) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_formulas", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_font_properties", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_formatting", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_structure", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_protection_details", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
+            Dim inputVersion = If(dataOnly, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), Nothing)
             response = Await SwitchToUi(Function()
                                             Return APExcelReadLiveRangeCore(toolCall, att)
                                         End Function)
 
             If response.Success Then
+                If inputVersion IsNot Nothing AndAlso System.String.Equals(inputVersion,
+                    Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), System.StringComparison.Ordinal) Then
+                    response.CompletedReadIdentity = Global.SharedLibrary.Agents.WorkbookReadEvidence.RequestIdentity(att.TempFilePath, inputVersion,
+                        GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
+                End If
                 ApDashboardLog($"✓ Live Excel range read: {fileName}", "info")
             Else
+                response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(att.TempFilePath, inputVersion,
+                    GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
                 ApDashboardLog($"⚠ Could not read live Excel range: {fileName}", "warn")
             End If
         Catch ex As OperationCanceledException
@@ -176,6 +192,7 @@ Partial Public Class ThisAddIn
         Catch ex As Exception
             response.Success = False
             response.ErrorMessage = ex.Message
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         End Try
 
@@ -445,6 +462,7 @@ Partial Public Class ThisAddIn
         Catch ex As Exception
             response.Success = False
             response.ErrorMessage = ex.Message
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         Finally
             APExcelReleaseComObject(targetRange)

@@ -32,20 +32,32 @@ Partial Public Class ThisAddIn
         Private ReadOnly _app As Microsoft.Office.Interop.Word.Application
         Private ReadOnly _undo As Microsoft.Office.Interop.Word.UndoRecord
         Private ReadOnly _iStarted As System.Boolean
+        Private ReadOnly _requireOwnRecord As System.Boolean
+        Public ReadOnly Property EndedOwnedRecord As System.Boolean
+            Get
+                Return _ended
+            End Get
+        End Property
+        Private _ended As System.Boolean
 
         ''' <summary>
         ''' Initializes the scope; if Word major version < 15 no custom record is started.
         ''' </summary>
         ''' <param name="app">Word application instance.</param>
         ''' <param name="name">Optional custom record name.</param>
-        Public Sub New(app As Microsoft.Office.Interop.Word.Application, Optional name As System.String = Nothing)
+        Public Sub New(app As Microsoft.Office.Interop.Word.Application, Optional name As System.String = Nothing, Optional requireOwnRecord As System.Boolean = False)
             _app = app
-            _undo = _app.UndoRecord
+            _requireOwnRecord = requireOwnRecord
 
             ' Word versions earlier than 2013 (version < 15.0) have no UndoRecord.
             Dim ver As System.Version = New System.Version(_app.Version)
             If ver.Major < 15 Then
+                If requireOwnRecord Then Throw New System.InvalidOperationException("This Word editor does not support a single undo record.")
                 Return
+            End If
+            _undo = _app.UndoRecord
+            If requireOwnRecord AndAlso _undo.IsRecordingCustomRecord Then
+                Throw New System.InvalidOperationException("Another edit is using the Word editor's undo record.")
             End If
 
             ' Start only if no other custom record is currently running.
@@ -54,6 +66,9 @@ Partial Public Class ThisAddIn
                     _undo.StartCustomRecord(name)
                 Else
                     _undo.StartCustomRecord("VSTO-Aktion")
+                End If
+                If requireOwnRecord AndAlso Not _undo.IsRecordingCustomRecord Then
+                    Throw New System.InvalidOperationException("Outlook could not start a single undo record.")
                 End If
                 _iStarted = True
             End If
@@ -66,9 +81,12 @@ Partial Public Class ThisAddIn
             Try
                 If _iStarted AndAlso _undo.IsRecordingCustomRecord Then
                     _undo.EndCustomRecord()
+                    _ended = Not _undo.IsRecordingCustomRecord
                 End If
+                If _requireOwnRecord AndAlso Not _ended Then Throw New System.InvalidOperationException("Outlook could not close the correction undo record.")
             Catch ex As System.Exception
-                ' Do not throw – inside Dispose.
+                If _requireOwnRecord Then Throw
+                ' Preserve best-effort behaviour for existing optional scopes.
             End Try
         End Sub
     End Class
