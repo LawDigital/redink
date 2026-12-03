@@ -43,7 +43,7 @@
 '      * Sends HTML replies with optional generated attachments.
 '      * Oversized attachment sets are delivered by the central outgoing-delivery pipeline as attachment-only follow-up mails under a conservative 30 MB target.
 '      * Optional approval dialog and "Sources used" footer.
-'      * Moves AutoPilot replies to Sent Items\Inky Replies.
+'      * Files AutoPilot replies in the sending account's standard Sent Items folder.
 '  - Web grounding:
 '      * When `EnableWebGrounding` is active, the system prompt informs the model
 '        about its native web-search capability.
@@ -113,7 +113,6 @@ Partial Public Class ThisAddIn
     Private Const AP_LoopHeaderValueHolding As String = "holding"
 
     Private Const AP_CategoryName As String = "Inky AutoPilot"
-    Private Const AP_SentSubfolder As String = "Inky Replies"
     Private Const AP_MaxThreadDepth As Integer = 20
     Private Const AP_DefaultCooldownSeconds As Integer = 45
     Private Const AP_DefaultMaxRepliesPerSession As Integer = 200
@@ -3998,6 +3997,10 @@ Partial Public Class ThisAddIn
                 Try
                     resultAttachments = CollectResultAttachments(tempDir, attachmentPaths)
                     AddSemanticArchiveEvidenceAttachments(resultAttachments, archiveScope, tempDir)
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    incompleteOutcome = True
+                    resultAttachments.Clear()
+                    ApDashboardLog(incomplete.Message, "warn")
                 Catch deliveryEx As System.Exception
                     incompleteOutcome = True
                     resultAttachments.Clear()
@@ -6895,7 +6898,7 @@ Partial Public Class ThisAddIn
 
             Dim sentPrimarySubject As String = reply.Subject
             Dim scanFollowUpCc = ScanReplyCcAddresses(originalMail, reply)
-            SubmitAutoPilotMailOnce(reply, fileInInkyReplies:=True)
+            SubmitAutoPilotMailOnce(reply, useAccountSentItems:=True)
 
             If onPrimarySubmitted IsNot Nothing Then
                 Try
@@ -7068,13 +7071,11 @@ Partial Public Class ThisAddIn
 
     ' Let Outlook file the actual sent copy after transport completes. An immediate
     ' search of Sent Items can exhaust a large folder while the copy is still in transit.
-    Private Sub SetAutoPilotSentFolder(mail As Microsoft.Office.Interop.Outlook.MailItem)
+    Private Sub UseAutoPilotAccountSentItems(mail As Microsoft.Office.Interop.Outlook.MailItem)
         Dim account As Microsoft.Office.Interop.Outlook.Account = Nothing
         Dim store As Microsoft.Office.Interop.Outlook.Store = Nothing
         Dim session As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
         Dim sent As Microsoft.Office.Interop.Outlook.MAPIFolder = Nothing
-        Dim children As Microsoft.Office.Interop.Outlook.Folders = Nothing
-        Dim target As Microsoft.Office.Interop.Outlook.MAPIFolder = Nothing
         Try
             account = mail.SendUsingAccount
             If account Is Nothing Then
@@ -7084,17 +7085,11 @@ Partial Public Class ThisAddIn
                 store = account.DeliveryStore
                 sent = store.GetDefaultFolder(Microsoft.Office.Interop.Outlook.OlDefaultFolders.olFolderSentMail)
             End If
-            children = sent.Folders
-            Try
-                target = children(AP_SentSubfolder)
-            Catch ex As System.Runtime.InteropServices.COMException
-                target = children.Add(AP_SentSubfolder)
-            End Try
-            mail.SaveSentMessageFolder = target
+            mail.SaveSentMessageFolder = sent
         Catch ex As System.Exception
-            ApDashboardLog("Outlook will use its configured sent-copy location. Could not select Inky Replies: " & ex.Message, "warn")
+            ApDashboardLog("Outlook will use its configured sent-copy location. Could not select Sent Items for the sending account: " & ex.Message, "warn")
         Finally
-            For Each owned As System.Object In New System.Object() {target, children, sent, store, account, session}
+            For Each owned As System.Object In New System.Object() {sent, store, account, session}
                 ReleaseAutoPilotOutlookReference(owned)
             Next
         End Try
@@ -7857,6 +7852,9 @@ Partial Public Class ThisAddIn
                     Next
                 Catch ex As System.OperationCanceledException
                     Throw
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    paths.Clear()
+                    ApDashboardLog(incomplete.Message, "warn")
                 Catch ex As System.Exception
                     paths.Clear()
                     ApDashboardLog("Read-only outcome delivery retained the strict artifact checks: " & ex.ToString(), "warn")
@@ -9612,7 +9610,7 @@ Partial Public Class ThisAddIn
             End Try
 
             Dim sentPrimarySubject As String = newMail.Subject
-            SubmitAutoPilotMailOnce(newMail, fileInInkyReplies:=True)
+            SubmitAutoPilotMailOnce(newMail, useAccountSentItems:=True)
 
             SendAutoPilotAttachmentFollowUps(
                 New String() {recipientEmail},

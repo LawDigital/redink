@@ -143,7 +143,7 @@ Namespace Agents
         ''' tooling loop exposes. When omitted, the globally configured options are used unchanged,
         ''' preserving existing behavior for all current callers.
         ''' </summary>
-        Public Shared Async Function ExecuteDetailedAsync(
+        Public Shared Function ExecuteDetailedAsync(
             context As System.Object,
             arguments As System.Collections.Generic.Dictionary(Of System.String, System.Object),
             cancellationToken As System.Threading.CancellationToken,
@@ -156,13 +156,32 @@ Namespace Agents
             Optional publishOutputFile As System.Action(Of RedInkPythonAgentOutput) = Nothing,
             Optional maximumOutputFiles As System.Int32 = 0
         ) As System.Threading.Tasks.Task(Of PythonExecuteToolCoreResult)
+            Return ExecuteDetailedAsync(context, arguments, cancellationToken, logStep, logInfo, logWarn, logDiag,
+                hostServiceHandler, allowedOperations, publishOutputFile, maximumOutputFiles, Nothing)
+        End Function
+
+        Public Shared Async Function ExecuteDetailedAsync(
+            context As System.Object,
+            arguments As System.Collections.Generic.Dictionary(Of System.String, System.Object),
+            cancellationToken As System.Threading.CancellationToken,
+            logStep As System.Action(Of System.String),
+            logInfo As System.Action(Of System.String),
+            logWarn As System.Action(Of System.String),
+            logDiag As System.Action(Of System.String),
+            hostServiceHandler As IRedInkPythonAgentHostServiceHandler,
+            allowedOperations As System.Collections.Generic.IEnumerable(Of System.String),
+            publishOutputFile As System.Action(Of RedInkPythonAgentOutput),
+            maximumOutputFiles As System.Int32,
+            pendingReads As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
+        ) As System.Threading.Tasks.Task(Of PythonExecuteToolCoreResult)
             Dim options As PythonExecuteToolCoreOptions = GetConfiguredOptions()
             If hostServiceHandler IsNot Nothing OrElse
                allowedOperations IsNot Nothing OrElse
                publishOutputFile IsNot Nothing OrElse
-               maximumOutputFiles > 0 Then
+                maximumOutputFiles > 0 OrElse (pendingReads IsNot Nothing AndAlso pendingReads.Count > 0) Then
 
                 options = options.Clone()
+                options.PendingReads = pendingReads
 
                 If hostServiceHandler IsNot Nothing OrElse allowedOperations IsNot Nothing Then
                     options.HostServiceHandler = hostServiceHandler

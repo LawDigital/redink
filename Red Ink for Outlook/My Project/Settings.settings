@@ -137,6 +137,12 @@
     <Setting Name="InboxBoardLoadThreshold" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">0</Value>
     </Setting>
+    <Setting Name="InboxBoardShowUncategorized" Type="System.Boolean" Scope="User">
+      <Value Profile="(Default)">False</Value>
+    </Setting>
+    <Setting Name="InboxBoardUncategorizedMax" Type="System.Int32" Scope="User">
+      <Value Profile="(Default)">200</Value>
+    </Setting>
     <Setting Name="InboxBoardStoreId" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
     </Setting>

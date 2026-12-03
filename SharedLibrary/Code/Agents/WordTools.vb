@@ -10,7 +10,7 @@
 ' Tools:
 '  - word_extract_text: return plain text of .docx file.
 '  - word_search: substring/regex search in document; returns paragraph indices.
-'  - word_write: replace/insert/append paragraph text WITHOUT markup.
+'  - word_write: edit text and apply native highlighting to verified search hits without revision marks.
 '  - word_markup: same as word_write but produces tracked-change w:ins/w:del.
 '  - word_comment_add: add Word comment anchored to matched substring.
 '  - word_comment_list / word_comment_remove: manage comments.
@@ -145,7 +145,8 @@ Namespace Agents
                 If isInPlaceArtifactTool AndAlso artifactMetadata IsNot Nothing Then
                     Try
                         Dim resultObject As Newtonsoft.Json.Linq.JObject = TryCast(Newtonsoft.Json.Linq.JToken.Parse(If(resultJson, "")), Newtonsoft.Json.Linq.JObject)
-                        If resultObject IsNot Nothing AndAlso resultObject("error") Is Nothing Then
+                        If resultObject IsNot Nothing AndAlso resultObject("error") Is Nothing AndAlso
+                           Not ToolCallSequencing.IsZeroChangeOperationResult(resultJson) Then
                             Dim physicalPath As String = If(resultObject("path")?.ToString(), "")
                             resultJson = ArtifactDelivery.AttachOptionalSingleFileArtifactToResult(resultJson, artifactMetadata, physicalPath)
                         End If
@@ -297,6 +298,10 @@ Namespace Agents
                         "Every word_write/word_markup logical operation requires an explicit opaque operation_id. Each batched task must carry its own operation_id.")
                 End If
 
+                If task.Op <> "highlight" AndAlso Not System.String.IsNullOrEmpty(task.HighlightColor) Then
+                    Return Err_("invalid_highlight_operation", "Use word_write with op=highlight and the verified word_search coordinates to apply a highlight.")
+                End If
+
                 If (task.Op = "insert_paragraph_after" OrElse task.Op = "insert_paragraph_before") AndAlso
                    (task.HeadingLevel < 0 OrElse task.HeadingLevel > 6) Then
 
@@ -426,6 +431,18 @@ Namespace Agents
                                     "'find' spans more than one paragraph. Split into one task per paragraph; to merge two paragraphs, replace the first and use op 'delete_paragraph' on the second."
                             })
 
+                        Continue For
+                    End If
+
+                    If op = "highlight" Then
+                        Dim issue As System.String = If(asMarkup, "highlight_requires_word_write", ApplyHighlight(doc, t))
+                        Dim applied As System.Boolean = issue.Length = 0
+                        anyApplied = anyApplied OrElse applied
+                        If Not applied Then failedCount += 1
+                        results.Add(New With {
+                            Key .operation_id = t.OperationId, Key .step_id = t.StepId, Key .op = op,
+                            Key .find = t.Find, Key .paragraph_index = t.ParagraphIndex, Key .index_in_paragraph = t.IndexInParagraph,
+                            Key .applied = applied, Key .matches = If(applied, 1, 0), Key .reason = issue})
                         Continue For
                     End If
 
@@ -634,7 +651,100 @@ Namespace Agents
             Public Style As System.String
             Public HeadingLevel As System.Int32
             Public InheritNumbering As System.Boolean
+            Public HighlightColor As System.String
+            Public ParagraphIndex As System.Int32
+            Public IndexInParagraph As System.Int32
         End Structure
+
+        Private Shared ReadOnly HighlightColors As System.String() = {
+            "black", "blue", "cyan", "green", "magenta", "red", "yellow", "white",
+            "darkBlue", "darkCyan", "darkGreen", "darkMagenta", "darkRed", "darkYellow", "darkGray", "lightGray"}
+
+        Private Shared Function ParseSearchPosition(value As System.String) As System.Int32
+            Dim position As System.Int32
+            Return If(System.Int32.TryParse(value, position), position, -1)
+        End Function
+
+        ' Search coordinates bind one literal occurrence, even when adjacent cells
+        ' contain identical references. Validate the entire span before editing it.
+        Private Shared Function ApplyHighlight(doc As WordprocessingDocument, task As MarkupTask) As System.String
+            Dim color As System.String = HighlightColors.FirstOrDefault(
+                Function(value) System.String.Equals(value, task.HighlightColor, System.StringComparison.OrdinalIgnoreCase))
+            If color Is Nothing Then Return "invalid_highlight_color"
+
+            Dim paragraphs = EnumerateStoryParagraphs(doc)
+            If task.ParagraphIndex < 0 OrElse task.ParagraphIndex >= paragraphs.Count OrElse task.IndexInParagraph < 0 Then Return "invalid_search_position"
+            Dim para = paragraphs(task.ParagraphIndex).Para
+            Dim start As System.Int32 = task.IndexInParagraph
+            Dim content As System.String = GetParagraphText(para)
+            If start > content.Length - task.Find.Length OrElse
+               System.String.CompareOrdinal(content, start, task.Find, 0, task.Find.Length) <> 0 Then Return "stale_search_position"
+
+            Dim limit As System.Int32 = start + task.Find.Length
+            Dim position As System.Int32 = 0
+            Dim spans As New System.Collections.Generic.List(Of System.Tuple(Of W.Text, System.Int32, System.Int32))()
+            For Each child As OpenXmlElement In para.Descendants()
+                Dim length As System.Int32 = ParagraphTextFragment(child).Length
+                Dim fromIndex = System.Math.Max(position, start)
+                Dim toIndex = System.Math.Min(position + length, limit)
+                If fromIndex < toIndex Then
+                    Dim node = TryCast(child, W.Text)
+                    Dim run = TryCast(child.Parent, W.Run)
+                    If node Is Nothing OrElse run Is Nothing OrElse
+                       node.Ancestors(Of W.Paragraph)().FirstOrDefault() IsNot para OrElse
+                       node.Ancestors(Of W.DeletedRun)().Any() OrElse node.Ancestors(Of W.MoveFromRun)().Any() Then Return "unsupported_highlight_span"
+                    If run.RunProperties IsNot Nothing AndAlso run.RunProperties.Elements(Of W.RunPropertiesChange)().Any() Then Return "unsupported_highlight_span"
+                    spans.Add(System.Tuple.Create(node, fromIndex - position, toIndex - position))
+                End If
+                position += length
+                If position >= limit Then Exit For
+            Next
+
+            For Each span In spans
+                Dim node = span.Item1
+                Dim run = DirectCast(node.Parent, W.Run)
+                Dim properties = run.RunProperties
+                If properties IsNot Nothing AndAlso properties.Highlight IsNot Nothing AndAlso
+                   properties.Highlight.Val IsNot Nothing AndAlso properties.Highlight.Val.InnerText = color Then Continue For
+
+                If span.Item3 < node.Text.Length Then SplitHighlightText(node, span.Item3)
+                If span.Item2 > 0 Then node = SplitHighlightText(node, span.Item2)
+                SplitHighlightRunBefore(run, node)
+                Dim following = node.NextSibling()
+                If following IsNot Nothing Then
+                    ' The original run keeps the suffix; the selected text moves to its preceding sibling.
+                    SplitHighlightRunBefore(run, following)
+                    run = DirectCast(node.Parent, W.Run)
+                End If
+                If run.RunProperties Is Nothing Then run.RunProperties = New W.RunProperties()
+                run.RunProperties.Highlight = New W.Highlight With {
+                    .Val = New DocumentFormat.OpenXml.EnumValue(Of W.HighlightColorValues) With {.InnerText = color}}
+            Next
+            Return System.String.Empty
+        End Function
+
+        Private Shared Function SplitHighlightText(node As W.Text, offset As System.Int32) As W.Text
+            Dim right = DirectCast(node.CloneNode(True), W.Text)
+            right.Text = node.Text.Substring(offset)
+            node.Text = node.Text.Substring(0, offset)
+            node.Space = SpaceProcessingModeValues.Preserve
+            right.Space = SpaceProcessingModeValues.Preserve
+            node.InsertAfterSelf(right)
+            Return right
+        End Function
+
+        Private Shared Sub SplitHighlightRunBefore(run As W.Run, boundary As OpenXmlElement)
+            Dim prefix = run.ChildElements.TakeWhile(Function(child) child IsNot boundary).
+                Where(Function(child) Not TypeOf child Is W.RunProperties).ToList()
+            If prefix.Count = 0 Then Return
+            Dim left = DirectCast(run.CloneNode(False), W.Run)
+            If run.RunProperties IsNot Nothing Then left.RunProperties = CloneRPr(run.RunProperties)
+            run.InsertBeforeSelf(left)
+            For Each child In prefix
+                child.Remove()
+                left.AppendChild(child)
+            Next
+        End Sub
 
         Private Shared Function CloneRPr(rPr As W.RunProperties) As W.RunProperties
             If rPr Is Nothing Then Return Nothing
@@ -1364,6 +1474,9 @@ Namespace Agents
                         .Find = JStr(it, "find"),
                         .Text = JStr(it, "text"),
                         .OnlyFirst = JBool(it, "only_first", True),
+                        .HighlightColor = JStr(it, "highlight_color"),
+                        .ParagraphIndex = ParseSearchPosition(JStr(it, "paragraph_index")),
+                        .IndexInParagraph = ParseSearchPosition(JStr(it, "index_in_paragraph")),
                         .Style = JStr(it, "style"),
                         .HeadingLevel = JInt(it, "heading_level", 0),
                         .InheritNumbering = JBool(it, "inherit_numbering", False)
@@ -1377,6 +1490,9 @@ Namespace Agents
                     .Find = GetStr(args, "find"),
                     .Text = GetStr(args, "text"),
                     .OnlyFirst = GetBool(args, "only_first", True),
+                    .HighlightColor = GetStr(args, "highlight_color"),
+                    .ParagraphIndex = ParseSearchPosition(GetStr(args, "paragraph_index")),
+                    .IndexInParagraph = ParseSearchPosition(GetStr(args, "index_in_paragraph")),
                     .Style = GetStr(args, "style"),
                     .HeadingLevel = GetInt(args, "heading_level", 0),
                     .InheritNumbering = GetBool(args, "inherit_numbering", False)
@@ -2206,16 +2322,17 @@ Namespace Agents
             Dim sb As New StringBuilder()
 
             For Each el As OpenXmlElement In p.Descendants()
-                If TypeOf el Is W.Text Then
-                    sb.Append(DirectCast(el, W.Text).Text)
-                ElseIf TypeOf el Is W.TabChar Then
-                    sb.Append(vbTab)
-                ElseIf TypeOf el Is W.Break OrElse TypeOf el Is W.CarriageReturn Then
-                    sb.Append(vbLf)
-                End If
+                sb.Append(ParagraphTextFragment(el))
             Next
 
             Return sb.ToString()
+        End Function
+
+        Private Shared Function ParagraphTextFragment(el As OpenXmlElement) As System.String
+            If TypeOf el Is W.Text Then Return If(DirectCast(el, W.Text).Text, System.String.Empty)
+            If TypeOf el Is W.TabChar Then Return vbTab
+            If TypeOf el Is W.Break OrElse TypeOf el Is W.CarriageReturn Then Return vbLf
+            Return System.String.Empty
         End Function
 
         ' --------------------------------------------------------------- resilient matching
@@ -3059,12 +3176,15 @@ Namespace Agents
                 .CapabilityTags = "docx_edit",
                 .ToolDefinition =
                     "{""name"":""" & ToolWrite & """," &
-                    """description"":""Modify text in a .docx WITHOUT tracked changes, in the main body AND in footnotes and endnotes, preserving fields, images, comments and run formatting. Ops: replace | insert_before | insert_after | insert_paragraph_before | insert_paragraph_after | append (append targets the main body) | delete_paragraph. For insert_paragraph_before/after, every line of text becomes a sibling paragraph in the anchor story. 'find' must not span a paragraph break; to merge two paragraphs, replace the first and delete_paragraph the second. Pass multiple edits at once via 'tasks'.""," &
+                    """description"":""Modify text in a .docx WITHOUT tracked changes, in the main body AND in footnotes and endnotes, preserving fields, images, comments and run formatting. Ops: replace | insert_before | insert_after | insert_paragraph_before | insert_paragraph_after | append (append targets the main body) | delete_paragraph | highlight (native Word text highlighting at a single verified search hit). For insert_paragraph_before/after, every line of text becomes a sibling paragraph in the anchor story. 'find' must not span a paragraph break; to merge two paragraphs, replace the first and delete_paragraph the second. Pass multiple edits at once via 'tasks'.""," &
                     """parameters"":{""type"":""object"",""properties"":{" &
                     """path"":{""type"":""string""}," &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id. Reuse exactly for retries of the same logical operation.""}," &
                     """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
-                    """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
+                    """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph"",""highlight""]}," &
+                    """highlight_color"":{""type"":""string"",""enum"":" & JsonConvert.SerializeObject(HighlightColors) & "}," &
+                    """paragraph_index"":{""type"":""integer"",""minimum"":0}," &
+                    """index_in_paragraph"":{""type"":""integer"",""minimum"":0}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
                     """only_first"":{""type"":""boolean"",""description"":""Default true.""}," &
@@ -3074,7 +3194,10 @@ Namespace Agents
                     """tasks"":{""type"":""array"",""description"":""Batch of edits applied in order; each may match text produced by earlier tasks."",""items"":{""type"":""object"",""properties"":{" &
                     """operation_id"":{""type"":""string"",""description"":""Stable caller-supplied logical operation id for this task.""}," &
                     """step_id"":{""type"":""string"",""description"":""Optional concrete step within operation_id. Reuse its exact value when retrying this step.""}," &
-                    """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph""]}," &
+                    """op"":{""type"":""string"",""enum"":[""replace"",""insert_before"",""insert_after"",""insert_paragraph_before"",""insert_paragraph_after"",""append"",""delete_paragraph"",""highlight""]}," &
+                    """highlight_color"":{""type"":""string"",""enum"":" & JsonConvert.SerializeObject(HighlightColors) & "}," &
+                    """paragraph_index"":{""type"":""integer"",""minimum"":0}," &
+                    """index_in_paragraph"":{""type"":""integer"",""minimum"":0}," &
                     """find"":{""type"":""string""}," &
                     """text"":{""type"":""string""}," &
                     """only_first"":{""type"":""boolean""}," &
@@ -3084,6 +3207,7 @@ Namespace Agents
                     """required"":[""path""]}}",
                 .ToolInstructionsPrompt =
                     ToolWrite & ": Edit a .docx without revision marks. Same behavior as word_markup but without tracked changes. insert_paragraph_before/after create sibling paragraphs in the matched anchor story; each text line becomes one paragraph. append creates main-body paragraphs before a final section-properties node. " &
+                    "For op highlight, use word_search on the working copy. Send the hit match as find, its zero-based paragraph_index and index_in_paragraph, and the requested highlight_color. Use one task per intended occurrence, including repeated text. " &
                     "Batch related edits in one call via 'tasks'. Every logical operation MUST have an explicit opaque operation_id; each batched task needs its own operation_id. Preserve it unchanged, including retries. " &
                     "The result 'status' may be complete, partial, or none: partial/none is NOT a block or failure. " &
                     "Every find anchor MUST come from the CURRENT DOCX being edited. Do not use text copied only from a source PDF, OCR export, earlier document version, or external reconstruction as a find anchor unless the same text was verified in the current DOCX. " &

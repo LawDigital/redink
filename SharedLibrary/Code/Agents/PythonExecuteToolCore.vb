@@ -88,6 +88,8 @@ Namespace Agents
         Public Property HardKillWait As System.TimeSpan = System.TimeSpan.FromSeconds(5)
         Public Property LogAgentToolCall As System.Action(Of System.Object, System.Object)
         Public Property LogRawResponse As System.Action(Of System.String, System.String)
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property PendingReads As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
         Public Property PublishOutputFile As System.Action(Of RedInkPythonAgentOutput)
 
         ''' <summary>
@@ -149,6 +151,8 @@ Namespace Agents
         Public Property DurationMilliseconds As System.Int64
         Public Property DiagnosticId As System.Guid
         Public Property HumanLogAvailable As System.Boolean
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property VerifiedReads As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
         Public Property RunResult As RedInkPythonAgentRunResult
     End Class
 
@@ -643,6 +647,14 @@ Namespace Agents
             Dim stagedInputFiles As System.Collections.Generic.List(Of RedInkPythonAgentInputFile) = resolvedInputFiles
             Dim inputAliases As System.Collections.Generic.Dictionary(Of System.String, System.String) = Nothing
             PrepareCompactInputStaging(callRoot, resolvedInputFiles, stagedInputFiles, inputAliases)
+            Dim witnessInput As RedInkPythonAgentInputFile = Nothing
+            If options.PendingReads IsNot Nothing AndAlso options.PendingReads.Count > 0 AndAlso stagedInputFiles.Count = 1 AndAlso
+               options.PendingReads.Any(Function(read) System.String.Equals(read.SourcePath, stagedInputFiles(0).SourcePath, System.StringComparison.OrdinalIgnoreCase)) Then
+                witnessInput = stagedInputFiles(0)
+                witnessInput.CaptureReadVersion = True
+                witnessInput.ReadSourceLength = options.PendingReads.Where(Function(read) System.String.Equals(read.SourcePath, witnessInput.SourcePath,
+                    System.StringComparison.OrdinalIgnoreCase)).Max(Function(read) read.SourceLength)
+            End If
             If inputAliases IsNot Nothing AndAlso inputAliases.Count > 0 Then
                 code = WrapCodeForInputAliases(code, inputAliases)
                 SafeLog(logDiag, "Python input staging uses " & inputAliases.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & " compact physical alias(es); logical input names remain unchanged.")
@@ -779,6 +791,12 @@ Namespace Agents
                 End If
                 If Not result.Success Then
                     retainDiagnostics = True
+                End If
+                If result.Success AndAlso result.ExitCode = 0 AndAlso witnessInput IsNot Nothing AndAlso
+                   (runResult.Outputs Is Nothing OrElse runResult.Outputs.Count = 0) AndAlso runResult.Result IsNot Nothing Then
+                    Dim data = TryCast(runResult.Result.Value, Newtonsoft.Json.Linq.JObject)
+                    If data IsNot Nothing Then result.VerifiedReads = ToolCallSequencing.ToolingRunState.VerifyReturnedRead(
+                        options.PendingReads, witnessInput.SourcePath, witnessInput.StagedReadVersion, data)
                 End If
                 If result.Success Then
                     SafeLog(logStep, "Python script finished (exit " & result.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture) & ", " & duration.ToString(System.Globalization.CultureInfo.InvariantCulture) & " ms).")

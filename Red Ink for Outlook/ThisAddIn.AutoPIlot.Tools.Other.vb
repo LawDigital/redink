@@ -417,6 +417,20 @@ Partial Public Class ThisAddIn
     '  TOOL EXECUTION: read_attachment 
     ' ═══════════════════════════════════════════════════════════════════════════
 
+    Private Const AttachmentTextUnavailableCode As System.String = "attachment_text_unavailable"
+
+    ' This producer owns the safe public meaning of its code and its older message format.
+    ' Never return the attachment name or the error payload to the diagnostic report.
+    Private Shared Function DescribeKnownAutoPilotToolReason(code As System.String, legacyText As System.String) As System.String
+        If System.String.Equals(code, AttachmentTextUnavailableCode, System.StringComparison.Ordinal) OrElse
+           System.String.Equals(legacyText, "The file format may not be supported.", System.StringComparison.OrdinalIgnoreCase) OrElse
+           (legacyText IsNot Nothing AndAlso System.Text.RegularExpressions.Regex.IsMatch(legacyText,
+            "\ACould not extract text from '[^']*'\. The file format may not be supported\.\z")) Then
+            Return "Could not extract attachment text. The file format may not be supported."
+        End If
+        Return ""
+    End Function
+
     Private Async Function ExecuteReadAttachmentTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As Task(Of ToolResponse)
 
@@ -498,6 +512,7 @@ Partial Public Class ThisAddIn
                     anySuccess = True
                 Else
                     sb.AppendLine($"[{fileName}]")
+                    If fileNames.Count = 1 Then response.DiagnosticCode = AttachmentTextUnavailableCode
                     sb.AppendLine($"Could not extract text from '{fileName}'. The file format may not be supported.")
                     sb.AppendLine()
                 End If

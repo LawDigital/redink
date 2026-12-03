@@ -587,6 +587,28 @@ Namespace My
                 Me("InboxBoardLoadThreshold") = value
             End Set
         End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("False")>  _
+        Public Property InboxBoardShowUncategorized() As Boolean
+            Get
+                Return CType(Me("InboxBoardShowUncategorized"),Boolean)
+            End Get
+            Set
+                Me("InboxBoardShowUncategorized") = value
+            End Set
+        End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("200")>  _
+        Public Property InboxBoardUncategorizedMax() As Integer
+            Get
+                Return CType(Me("InboxBoardUncategorizedMax"),Integer)
+            End Get
+            Set
+                Me("InboxBoardUncategorizedMax") = value
+            End Set
+        End Property
         
         <Global.System.Configuration.UserScopedSettingAttribute(),  _
          Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _

@@ -811,6 +811,7 @@ Partial Public Class ThisAddIn
                 Return
             End Try
 
+            If Global.SharedLibrary.Agents.ToolCallSequencing.IsZeroChangeOperationResult(resultJson) Then Return
             Dim editedPath As String = If(obj.Value(Of String)("path"), "").Trim()
             If String.IsNullOrWhiteSpace(editedPath) OrElse Not File.Exists(editedPath) Then Return
 

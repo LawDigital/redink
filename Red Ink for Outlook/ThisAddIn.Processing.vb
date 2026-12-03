@@ -55,44 +55,36 @@ Partial Public Class ThisAddIn
     ''' Compares two text inputs using Word.CompareDocuments, applies static formatting for insertions (blue underline) and deletions (red strikethrough),
     ''' accepts revisions, and pastes the result into the active Outlook compose window.
     ''' </summary>
-    Private Sub CompareAndInsertTextCompareDocs(input1 As String, input2 As String)
+    Private Sub CompareAndInsertTextCompareDocs(input1 As String, input2 As String, Optional comparisonFile As System.String = Nothing)
 
         Dim splash As New SplashScreen("Creating markup using the Word compare functionality (ignore any flickering and press 'No' if prompted) ...")
         splash.Show()
         splash.Refresh()
+        Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
+        Dim inspector As Microsoft.Office.Interop.Outlook.Inspector = Nothing
         Try
-            ' Get the active inspector (compose mail window)
-            Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-            Dim inspector As Inspector = ComRetry(Function() outlookApp.ActiveInspector)
-
-            ' Ensure the current item is a MailItem and in compose mode (COM-safe)
-            If inspector Is Nothing Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active inspector.", "Error")
-                Return
+            Dim wordDoc As Microsoft.Office.Interop.Word.Document = Nothing
+            If comparisonFile Is Nothing Then
+                inspector = ComRetry(Function() Globals.ThisAddIn.Application.ActiveInspector())
+                If inspector Is Nothing Then
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active inspector.", "Error")
+                    Return
+                End If
+                Dim current As System.Object = Nothing
+                Try
+                    current = ComRetry(Function() inspector.CurrentItem)
+                Catch ex As System.Runtime.InteropServices.COMException
+                    System.Diagnostics.Trace.TraceWarning("Could not read the comparison inspector. {0}", ex.Message)
+                End Try
+                If Not TypeOf current Is Microsoft.Office.Interop.Outlook.MailItem Then
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active email item.", "Error")
+                    Return
+                End If
+                wordDoc = DirectCast(ComRetry(Function() inspector.WordEditor), Microsoft.Office.Interop.Word.Document)
             End If
-
-            Dim curr As Object = Nothing
-            Try
-                curr = ComRetry(Function() inspector.CurrentItem)
-            Catch
-                curr = Nothing
-            End Try
-
-            If curr Is Nothing OrElse Not TypeOf curr Is Microsoft.Office.Interop.Outlook.MailItem Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active email item.", "Error")
-                Return
-            End If
-
-            Dim mailItem As Microsoft.Office.Interop.Outlook.MailItem =
-    ComRetry(Function() CType(curr, Microsoft.Office.Interop.Outlook.MailItem))
-
-            Dim editor As Object = ComRetry(Function() inspector.WordEditor)
-
-            ' Cast the WordEditor to Word.Document
-            Dim wordDoc As Document = CType(editor, Document)
 
             ' Create a new temporary Word application for comparison
-            Dim wordApp As New Microsoft.Office.Interop.Word.Application()
+            wordApp = New Microsoft.Office.Interop.Word.Application()
             wordApp.Visible = False
 
             ' Create temporary documents for input1 and input2
@@ -124,26 +116,26 @@ Partial Public Class ThisAddIn
                 revision.Accept() ' Accept the revision to make the formatting static
             Next
 
-            ' Copy the comparison result to clipboard
-            compareResult.Content.Copy()
-
-            ' Paste the comparison result into the Outlook compose window at the current selection
-            wordDoc.Application.Selection.PasteAndFormat(WdRecoveryType.wdFormatOriginalFormatting)
-
-            ' Clean up
-            tempDoc1.Close(False)
-            tempDoc2.Close(False)
-            compareResult.Close(False)
-            wordApp.Quit(False)
-
-            ' Release COM objects in reverse order of creation
-            If inspector IsNot Nothing Then Marshal.ReleaseComObject(inspector) : inspector = Nothing
+            If comparisonFile Is Nothing Then
+                compareResult.Content.Copy()
+                wordDoc.Application.Selection.PasteAndFormat(WdRecoveryType.wdFormatOriginalFormatting)
+            Else
+                compareResult.SaveAs2(comparisonFile, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatRTF, AddToRecentFiles:=False)
+            End If
 
         Catch ex As System.Exception
+            If comparisonFile IsNot Nothing Then Throw
             Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: " & ex.Message, "Error")
 
         Finally
-            splash.Close()
+            Try
+                If wordApp IsNot Nothing Then wordApp.Quit(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Could not close the Word comparison session. {0}", ex.Message)
+            Finally
+                If inspector IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(inspector)
+                splash.Close()
+            End Try
 
         End Try
     End Sub

@@ -684,7 +684,7 @@ Partial Public Class ThisAddIn
                 Dim fingerprint As System.String = If(finding.Value(Of System.String)("fingerprint"), System.String.Empty)
                 If fingerprint.Length = 0 Then Continue For
                 If findingsByFingerprint.ContainsKey(fingerprint) Then
-                    findingsByFingerprint(fingerprint) = SelectAutoPilotLogDiagnosticRepresentative(
+                    findingsByFingerprint(fingerprint) = MergeDiagnosticEvidence(
                         New System.Collections.Generic.List(Of Newtonsoft.Json.Linq.JObject) From {findingsByFingerprint(fingerprint), finding})
                 Else
                     findingsByFingerprint(fingerprint) = finding
@@ -694,6 +694,7 @@ Partial Public Class ThisAddIn
 
         ct.ThrowIfCancellationRequested()
         If Not IsAutoPilotLogDiagnosticsMailIdle() Then Throw New System.OperationCanceledException(ct)
+        RetainIncidentAttempts(findingsByFingerprint.Values, chunks)
         Dim findingsArray As New Newtonsoft.Json.Linq.JArray()
         For Each finding As Newtonsoft.Json.Linq.JObject In findingsByFingerprint.Values
             findingsArray.Add(finding)
@@ -820,6 +821,7 @@ Partial Public Class ThisAddIn
             "Also return diagnostic_steps (up to four concise strings in execution order), missing_evidence (up to two strings), and evidence_lines (array of up to four distinct integer line numbers from this log part, in event order). " &
             "For diagnostic_steps describe the relevant tool or phase, expected versus observed technical outcome, retry count or iteration when known, and final host decision. Include only observed details that help distinguish causes. Describe identifier relationships as matching, missing, or conflicting without exposing identifier values. " &
             "Use missing_evidence only for specific technical facts absent from this log part that prevent diagnosis. Use empty arrays if there is nothing to add. For every category, select evidence_lines from host telemetry that demonstrate this specific finding. Prefer the originating event, recovery attempt and terminal decision. Exclude quoted content and payloads. Use [] when attribution is ambiguous. For prose-only events summarize the observed technical facts in diagnostic_steps. Never include payloads, argument values or source content. " &
+            "For each finding, supply origin_line as the integer line of the originating Host tool failure diagnostic or failed phase_timing event in this part. It must also appear in evidence_lines. Use null if the same event cannot be independently identified. Do not use a downstream symptom as the origin. " &
             "The evidence_summary must describe only technical events and must not quote raw log text. " &
             "Return all material findings supported by the supplied evidence. Consolidate duplicates; do not omit a distinct supported problem merely to meet an arbitrary finding count."
 
@@ -905,7 +907,9 @@ Partial Public Class ThisAddIn
 
                 Dim normalized As Newtonsoft.Json.Linq.JObject = NormalizeAutoPilotLogDiagnosticFinding(finding)
                 If normalized Is Nothing Then Continue For
-                normalized("runtime_evidence") = ReadAutoPilotDiagnosticEvidence(finding("evidence_lines"), logLines)
+                normalized("runtime_evidence") = ReadAutoPilotDiagnosticEvidence(finding("evidence_lines"), logLines, chunkNumber)
+                Dim origin As System.String = DiagnosticOrigin(finding, logLines, chunkNumber)
+                If origin.Length > 0 Then normalized("incident_origins") = New Newtonsoft.Json.Linq.JArray(origin)
                 normalized("host_events") = hostEvents.DeepClone()
                 result.Add(normalized)
             Next
@@ -920,28 +924,132 @@ Partial Public Class ThisAddIn
     ' The model selects events. Only bounded technical fields from their actual source lines
     ' may enter the report; the source line itself is never retained here.
     Private Shared Function ReadAutoPilotDiagnosticEvidence(selection As Newtonsoft.Json.Linq.JToken,
-                                                            lines As System.String()) As Newtonsoft.Json.Linq.JArray
+                                                            lines As System.String(),
+                                                            Optional chunkNumber As System.Int32 = 0) As Newtonsoft.Json.Linq.JArray
         Dim result As New Newtonsoft.Json.Linq.JArray()
         Dim indices = TryCast(selection, Newtonsoft.Json.Linq.JArray)
         If indices Is Nothing Then Return result
         Dim seen As New System.Collections.Generic.HashSet(Of System.Int32)()
-        Const pattern As System.String = "(?i)(?:^|[ ;,\[])(?:(?<key>phase|host|tool|toolName|failedTool|lastSuccessfulTool|outcomeReconciliation|failureCategory|operation|status|outcome|resultKind|errorCode|reason|invalidReason|prerequisite|recoveryPolicy)=(?<val>[a-z][a-z0-9_]{0,63})|(?<key>field)=(?<val>[a-z_]{1,32}(?:\[\]|(?:/[a-z_]{1,32}){0,2}))|(?<key>elapsedMs|queueWaitMs|iteration|attempt|failureSequence|attempts|lastAttempt|legacyOpen|producerMatched|expectedCount|satisfiedCount|retryCount|repeatCount|count|length)=(?<val>[0-9]{1,10})|(?<key>scopePresent|deliverableIdentityPresent|terminal|success|skipped|retryable|returnedToParent)=(?<val>true|false))(?=$|[ ;,\]])"
+        Const pattern As System.String = "(?i)(?:^|[ ;,\[])(?:(?<key>phase|host|tool|toolName|failedTool|lastSuccessfulTool|outcomeReconciliation|failureCategory|operation|status|outcome|resultKind|errorCode|invalidReason|prerequisite|recoveryPolicy)=(?<val>[a-z][a-z0-9_]{0,63})|(?<key>exceptionType)=(?<val>[a-z_][a-z0-9_.]{0,191})|(?<key>hresult)=(?<val>0x[0-9a-f]{8})|(?<key>field)=(?<val>[a-z_]{1,32}(?:\[\]|(?:/[a-z_]{1,32}){0,2}))|(?<key>elapsedMs|queueWaitMs|iteration|attempt|failureSequence|attempts|lastAttempt|legacyOpen|producerMatched|expectedCount|satisfiedCount|retryCount|repeatCount|count|length)=(?<val>[0-9]{1,10})|(?<key>scopePresent|deliverableIdentityPresent|terminal|success|skipped|retryable|returnedToParent)=(?<val>true|false))(?=$|[ ;,\]])"
         For Each item As Newtonsoft.Json.Linq.JToken In indices.Take(4)
             Dim index As System.Int32
             If item.Type <> Newtonsoft.Json.Linq.JTokenType.Integer OrElse Not System.Int32.TryParse(item.ToString(), index) Then Continue For
             If index < 1 OrElse index > lines.Length OrElse Not seen.Add(index) Then Continue For
             Dim line As System.String = lines(index - 1)
+            Dim trustedIncident = line.IndexOf("] [DIAG] Host tool failure; incident=", System.StringComparison.Ordinal) >= 0 AndAlso HostDiagnosticOrigin(line).Length > 0
             ' Ignore nested payloads and structured arguments which may contain user fields.
             Dim boundary = line.IndexOfAny(New System.Char() {"{"c, ChrW(34)})
             If boundary >= 0 Then line = line.Substring(0, boundary)
             Dim fields As New System.Collections.Generic.List(Of System.String)()
+            Dim reason = System.Text.RegularExpressions.Regex.Match(line, "(?i)(?:^|[ ;,\[])reason=(?<reason>[^;\]\r\n]*)")
+            If reason.Success Then
+                Dim value = reason.Groups("reason").Value.Trim()
+                Dim code = System.Text.RegularExpressions.Regex.Match(value, "\A([a-z][a-z0-9_]{0,63})(?:\z| (?=[a-zA-Z][a-zA-Z0-9_]*=))")
+                Dim publicText = DescribeKnownAutoPilotToolReason(Nothing, value)
+                If code.Success Then
+                    fields.Add("reason=" & code.Groups(1).Value)
+                ElseIf publicText.Length > 0 Then
+                    fields.Add("reason=" & publicText)
+                Else
+                    fields.Add("reason=unstructured_reason_withheld")
+                End If
+                ' Retain subsequent structured fields when compact records use spaces between them.
+                Dim removeLength = reason.Length
+                If code.Success AndAlso code.Groups(1).Length < value.Length Then
+                    removeLength = reason.Groups("reason").Index - reason.Index + code.Groups(1).Length
+                End If
+                line = line.Remove(reason.Index, removeLength)
+            End If
             For Each match As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(line, pattern)
-                fields.Add(match.Groups("key").Value & "=" & match.Groups("val").Value)
+                Dim key = match.Groups("key").Value
+                If (System.String.Equals(key, "exceptionType", System.StringComparison.OrdinalIgnoreCase) OrElse
+                    System.String.Equals(key, "hresult", System.StringComparison.OrdinalIgnoreCase)) AndAlso Not trustedIncident Then Continue For
+                fields.Add(key & "=" & match.Groups("val").Value)
                 If fields.Count >= 20 Then Exit For
             Next
-            If fields.Count > 0 Then result.Add(System.String.Join("; ", fields))
+            Dim codeField = fields.FirstOrDefault(Function(field) field.StartsWith("errorCode=", System.StringComparison.OrdinalIgnoreCase))
+            If codeField IsNot Nothing AndAlso Not fields.Any(Function(field) field.StartsWith("reason=", System.StringComparison.OrdinalIgnoreCase)) Then
+                Dim publicText = DescribeKnownAutoPilotToolReason(codeField.Substring("errorCode=".Length), Nothing)
+                If publicText.Length > 0 Then fields.Add("reason=" & publicText)
+            End If
+            If fields.Count > 0 Then
+                Dim location = If(chunkNumber > 0, $"part={chunkNumber} line={index}; ", "")
+                result.Add(location & System.String.Join("; ", fields))
+            End If
         Next
         Return result
+    End Function
+
+    Private Shared Function HostDiagnosticOrigin(line As System.String) As System.String
+        Const stamp As System.String = "\A\[\d{2}:\d{2}:\d{2}\.\d{3}\] "
+        Dim host = System.Text.RegularExpressions.Regex.Match(line, stamp &
+            "\[DIAG\] Host tool failure; incident=([0-9a-f]{32}); operation=[A-Za-z][A-Za-z0-9_]{0,63}; errorCode=[A-Za-z][A-Za-z0-9_]{0,63}; attempt=[0-9]+(?:; exceptionType=[A-Za-z_][A-Za-z0-9_.]{0,191}; hresult=0x[0-9A-F]{8})?\z")
+        Return If(host.Success, "incident-" & host.Groups(1).Value, "")
+    End Function
+
+    Private Shared Sub RetainIncidentAttempts(findings As System.Collections.Generic.IEnumerable(Of Newtonsoft.Json.Linq.JObject),
+                                              chunks As System.Collections.Generic.List(Of System.String))
+        Dim byOrigin As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of Newtonsoft.Json.Linq.JObject))(System.StringComparer.Ordinal)
+        For Each finding In findings
+            Dim origins = TryCast(finding("incident_origins"), Newtonsoft.Json.Linq.JArray)
+            If origins Is Nothing Then Continue For
+            For Each originToken As Newtonsoft.Json.Linq.JToken In origins
+                Dim origin = originToken.ToString()
+                If Not origin.StartsWith("incident-", System.StringComparison.Ordinal) Then Continue For
+                If Not byOrigin.ContainsKey(origin) Then byOrigin(origin) = New System.Collections.Generic.List(Of Newtonsoft.Json.Linq.JObject)()
+                byOrigin(origin).Add(finding)
+            Next
+        Next
+        If byOrigin.Count = 0 Then Return
+        For part As System.Int32 = 0 To chunks.Count - 1
+            Dim lines = chunks(part).Replace(vbCrLf, vbLf).Replace(vbCr, vbLf).Split(ChrW(10))
+            For i As System.Int32 = 0 To lines.Length - 1
+                If lines(i).IndexOf("] [DIAG] Host tool failure; incident=", System.StringComparison.Ordinal) < 0 Then Continue For
+                Dim related As System.Collections.Generic.List(Of Newtonsoft.Json.Linq.JObject) = Nothing
+                If Not byOrigin.TryGetValue(HostDiagnosticOrigin(lines(i)), related) Then Continue For
+                Dim evidence = ReadAutoPilotDiagnosticEvidence(New Newtonsoft.Json.Linq.JArray(i + 1), lines, part + 1)
+                If evidence.Count <> 1 Then Continue For
+                For Each finding In related
+                    Dim records = DirectCast(finding("runtime_evidence"), Newtonsoft.Json.Linq.JArray)
+                    If Not records.Any(Function(entry) Newtonsoft.Json.Linq.JToken.DeepEquals(entry, evidence(0))) Then records.Add(evidence(0).DeepClone())
+                Next
+            Next
+        Next
+    End Sub
+
+    Private Shared Function DiagnosticOrigin(finding As Newtonsoft.Json.Linq.JObject, lines As System.String(), part As System.Int32) As System.String
+        Dim token = finding("origin_line")
+        Dim selected = TryCast(finding("evidence_lines"), Newtonsoft.Json.Linq.JArray)
+        Dim index As System.Int32
+        If token Is Nothing OrElse token.Type <> Newtonsoft.Json.Linq.JTokenType.Integer OrElse
+           Not System.Int32.TryParse(token.ToString(), index) OrElse index < 1 OrElse index > lines.Length OrElse selected Is Nothing OrElse
+           Not selected.Take(4).Any(Function(item) Newtonsoft.Json.Linq.JToken.DeepEquals(item, token)) Then Return ""
+        Dim line = lines(index - 1)
+        Const stamp As System.String = "\A\[\d{2}:\d{2}:\d{2}\.\d{3}\] "
+        Dim host = HostDiagnosticOrigin(line)
+        If host.Length > 0 Then Return host
+        If System.Text.RegularExpressions.Regex.IsMatch(line, stamp &
+            "\[STEP\] \[PERF\] phase_timing; phase=[a-z_]+; host=[A-Za-z_]+; elapsedMs=[0-9]+; outcome=failed; operation=[A-Za-z][A-Za-z0-9_]{0,63}\z") Then
+            Return "part-" & part.ToString(System.Globalization.CultureInfo.InvariantCulture) & "-line-" & index.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        End If
+        Return ""
+    End Function
+
+    Private Shared Function MergeDiagnosticEvidence(findings As System.Collections.Generic.IEnumerable(Of Newtonsoft.Json.Linq.JObject)) As Newtonsoft.Json.Linq.JObject
+        Dim representative = DirectCast(SelectAutoPilotLogDiagnosticRepresentative(findings).DeepClone(), Newtonsoft.Json.Linq.JObject)
+        For Each field As System.String In New System.String() {"runtime_evidence", "host_events", "incident_origins", "diagnostic_steps", "missing_evidence", "regression_invariants", "tests_to_add", "coding_agent_steps"}
+            Dim combined As New Newtonsoft.Json.Linq.JArray()
+            Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+            For Each finding In findings
+                Dim entries = TryCast(finding(field), Newtonsoft.Json.Linq.JArray)
+                If entries Is Nothing Then Continue For
+                For Each entry In entries
+                    If entry.Type = Newtonsoft.Json.Linq.JTokenType.String AndAlso seen.Add(entry.ToString()) Then combined.Add(entry.DeepClone())
+                Next
+            Next
+            If combined.Count > 0 Then representative(field) = combined
+        Next
+        Return representative
     End Function
 
     Private Shared Function NormalizeAutoPilotLogDiagnosticFinding(source As Newtonsoft.Json.Linq.JObject) As Newtonsoft.Json.Linq.JObject
@@ -1799,12 +1907,42 @@ Partial Public Class ThisAddIn
                     findingGroups(fingerprint) = group
                     runRefsByFingerprint(fingerprint) = New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
                 End If
-                group.Add(finding)
+                Dim forReport = DirectCast(finding.DeepClone(), Newtonsoft.Json.Linq.JObject)
+                Dim evidence = TryCast(forReport("runtime_evidence"), Newtonsoft.Json.Linq.JArray)
+                If evidence IsNot Nothing AndAlso runId.Length > 0 Then
+                    For i As System.Int32 = 0 To evidence.Count - 1
+                        evidence(i) = New Newtonsoft.Json.Linq.JValue("run=" & runId & "; " & evidence(i).ToString())
+                    Next
+                End If
+                group.Add(forReport)
                 If runId.Length > 0 Then runRefsByFingerprint(fingerprint).Add(runId)
             Next
         Next
 
         If findingGroups.Count = 0 Then Return System.String.Empty
+
+        ' Project only eligible findings. Stored fingerprints continue to drive history, exclusions and notifications.
+        Dim groupKeys As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+        Dim aliases As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String))(System.StringComparer.Ordinal)
+        Dim fingerprintCount = findingGroups.Count
+        For Each fp In findingGroups.Keys.OrderBy(Function(value) value, System.StringComparer.Ordinal).ToList()
+            Dim members = findingGroups(fp)
+            Dim refs = runRefsByFingerprint(fp)
+            Dim first = members(0)
+            If refs.Count <> 1 OrElse first.Value(Of System.String)("category") = "security" Then Continue For
+            Dim origins = TryCast(first("incident_origins"), Newtonsoft.Json.Linq.JArray)
+            If origins Is Nothing OrElse origins.Count <> 1 OrElse members.Any(Function(member) Not Newtonsoft.Json.Linq.JToken.DeepEquals(member("incident_origins"), origins)) Then Continue For
+            Dim key = refs.Single() & "|" & first.Value(Of System.String)("issue_type") & "|" & origins(0).ToString()
+            Dim primary As System.String = Nothing
+            If groupKeys.TryGetValue(key, primary) Then
+                findingGroups(primary).AddRange(members)
+                aliases(primary).Add(fp)
+                findingGroups.Remove(fp)
+            Else
+                groupKeys(key) = fp
+                aliases(fp) = New System.Collections.Generic.List(Of System.String) From {fp}
+            End If
+        Next
 
         Dim orderedFingerprints As System.Collections.Generic.List(Of System.String) =
             findingGroups.Keys.
@@ -1837,17 +1975,25 @@ Partial Public Class ThisAddIn
             End Try
         End If
         sb.AppendLine("Analysed runs with reportable findings: " & contributingRunIds.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
-        sb.AppendLine("Distinct findings: " & orderedFingerprints.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        sb.AppendLine("Distinct finding fingerprints: " & fingerprintCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        sb.AppendLine("Report entries after incident grouping: " & orderedFingerprints.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
         sb.AppendLine("Raw logs and confidential source content are intentionally not included.")
         sb.AppendLine()
 
         Dim findingNumber As System.Int32 = 0
         For Each fingerprint As System.String In orderedFingerprints
             findingNumber += 1
-            Dim finding As Newtonsoft.Json.Linq.JObject = SelectAutoPilotLogDiagnosticRepresentative(findingGroups(fingerprint))
+            Dim finding As Newtonsoft.Json.Linq.JObject = MergeDiagnosticEvidence(findingGroups(fingerprint))
             Dim runRefs As System.Collections.Generic.List(Of System.String) = runRefsByFingerprint(fingerprint).OrderBy(Function(x) x, System.StringComparer.OrdinalIgnoreCase).ToList()
 
             sb.AppendLine(findingNumber.ToString(System.Globalization.CultureInfo.InvariantCulture) & ". [" & If(finding.Value(Of System.String)("severity"), "low").ToUpperInvariant() & "] [" & If(finding.Value(Of System.String)("category"), "host_runtime").ToUpperInvariant() & "] " & finding.Value(Of System.String)("title"))
+            If aliases.ContainsKey(fingerprint) AndAlso aliases(fingerprint).Count > 1 Then
+                sb.AppendLine("Related findings for this incident:")
+                For Each member In findingGroups(fingerprint)
+                    sb.AppendLine("  - [" & member.Value(Of System.String)("category") & "] " & member.Value(Of System.String)("problem_key") & " — " & member.Value(Of System.String)("title"))
+                    sb.AppendLine("    " & member.Value(Of System.String)("observation"))
+                Next
+            End If
             sb.AppendLine("Issue type: " & If(finding.Value(Of System.String)("issue_type"), "(unspecified)"))
             sb.AppendLine("Problem key: " & If(finding.Value(Of System.String)("problem_key"), "(unspecified)"))
             sb.AppendLine("Evidence level: " & If(finding.Value(Of System.String)("evidence_level"), "suggestive"))
