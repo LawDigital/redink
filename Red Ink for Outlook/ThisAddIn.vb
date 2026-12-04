@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 03.12.2026
+' 04.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -83,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.031226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.041226" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20
@@ -306,7 +306,12 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private Shared Sub EnsureConversionPdfiumLoaded()
+        APRedactEnsurePdfiumLoaded()
+    End Sub
+
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Global.SharedLibrary.Agents.TextTools.PdfPageRenderer = AddressOf FlattenPdfToImageOnly
         Try
             InitializeOfficeHost()
         Catch ex As System.Exception
@@ -919,24 +924,65 @@ Partial Public Class ThisAddIn
 
         ' Keep a reference to the filter that Outlook installed before ours,
         ' so we can forward to it and restore it later.
-        Private Shared prevFilter As IOleMessageFilter = Nothing
-        Private Shared registered As Boolean
+        <System.ThreadStatic> Private Shared current As Filter
+        <System.ThreadStatic> Private Shared timerActive As System.Boolean
+
+        Private Shared Function CurrentFilter() As Filter
+            If current Is Nothing Then
+                Dim nextFilter As New Filter()
+                Dim previous As IOleMessageFilter = Nothing
+                System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(CoRegisterMessageFilter(nextFilter, previous))
+                nextFilter.Previous = previous
+                current = nextFilter
+            End If
+            Return current
+        End Function
+
+        Private Shared Sub RestoreIfIdle()
+            If current Is Nothing OrElse current.ExcelDepth > 0 OrElse timerActive Then Return
+            Dim removed As IOleMessageFilter = Nothing
+            System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(CoRegisterMessageFilter(current.Previous, removed))
+            current = Nothing
+        End Sub
+
+        ' Excel and the Outlook UI timer may overlap on the same STA.
+        Public Shared Function BeginExcelRetry() As System.IDisposable
+            If System.Threading.Thread.CurrentThread.GetApartmentState() <> System.Threading.ApartmentState.STA Then Return Nothing
+            Return New ExcelFilterScope()
+        End Function
+
+        Private NotInheritable Class ExcelFilterScope
+            Implements System.IDisposable
+            Public Sub New()
+                Dim active = CurrentFilter()
+                active.ExcelDepth += 1
+            End Sub
+            Public Sub Dispose() Implements System.IDisposable.Dispose
+                current.ExcelDepth -= 1
+                RestoreIfIdle()
+            End Sub
+        End Class
 
         Private Class Filter
             Implements IOleMessageFilter
+            Friend Previous As IOleMessageFilter
+            Friend ExcelDepth As System.Int32
 
             Public Function HandleInComingCall(dwCallType As Integer, hTaskCaller As IntPtr, dwTickCount As Integer, lpInterfaceInfo As IntPtr) As Integer Implements IOleMessageFilter.HandleInComingCall
-                If prevFilter IsNot Nothing Then
-                    Try : Return prevFilter.HandleInComingCall(dwCallType, hTaskCaller, dwTickCount, lpInterfaceInfo) : Catch : End Try
+                If Previous IsNot Nothing Then
+                    Try : Return Previous.HandleInComingCall(dwCallType, hTaskCaller, dwTickCount, lpInterfaceInfo) : Catch : End Try
                 End If
                 Return 0 ' SERVERCALL_ISHANDLED
             End Function
 
             Public Function RetryRejectedCall(hTaskCallee As IntPtr, dwTickCount As Integer, dwRejectType As Integer) As Integer Implements IOleMessageFilter.RetryRejectedCall
+                If ExcelDepth > 0 AndAlso (dwRejectType = 1 OrElse dwRejectType = 2) Then
+                    Return If(dwTickCount >= 0 AndAlso dwTickCount < 30000, 150, -1)
+                End If
                 ' Ask Outlook’s filter first
                 Dim prevRet As Integer = -1
-                If prevFilter IsNot Nothing Then
-                    Try : prevRet = prevFilter.RetryRejectedCall(hTaskCallee, dwTickCount, dwRejectType) : Catch : prevRet = -1 : End Try
+                If Previous IsNot Nothing Then
+                    Try : prevRet = Previous.RetryRejectedCall(hTaskCallee, dwTickCount, dwRejectType) : Catch : prevRet = -1 : End Try
                 End If
 
                 ' Only adjust RETRYLATER if Outlook would cancel (-1)
@@ -950,8 +996,8 @@ Partial Public Class ThisAddIn
             End Function
 
             Public Function MessagePending(hTaskCallee As IntPtr, dwTickCount As Integer, dwPendingType As Integer) As Integer Implements IOleMessageFilter.MessagePending
-                If prevFilter IsNot Nothing Then
-                    Try : Return prevFilter.MessagePending(hTaskCallee, dwTickCount, dwPendingType) : Catch : End Try
+                If Previous IsNot Nothing Then
+                    Try : Return Previous.MessagePending(hTaskCallee, dwTickCount, dwPendingType) : Catch : End Try
                 End If
                 Return 2 ' PENDINGMSG_WAITDEFPROCESS
             End Function
@@ -961,24 +1007,16 @@ Partial Public Class ThisAddIn
         ''' Registers the custom message filter and stores any existing filter (single registration guard).
         ''' </summary>
         Public Shared Sub Register()
-            If registered Then Return
-            Dim oldF As IOleMessageFilter = Nothing
-            ' Register our filter and capture the previous (Outlook’s) filter
-            CoRegisterMessageFilter(New Filter(), oldF)
-            prevFilter = oldF
-            registered = True
+            CurrentFilter()
+            timerActive = True
         End Sub
 
         ''' <summary>
         ''' Restores the previously registered Outlook filter and clears internal references.
         ''' </summary>
         Public Shared Sub Revoke()
-            If Not registered Then Return
-            Dim oldF As IOleMessageFilter = Nothing
-            ' Restore Outlook’s original filter (do NOT set Nothing here)
-            CoRegisterMessageFilter(prevFilter, oldF)
-            prevFilter = Nothing
-            registered = False
+            timerActive = False
+            RestoreIfIdle()
         End Sub
     End Class
 

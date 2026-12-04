@@ -35,13 +35,13 @@ Partial Public Class ThisAddIn
 
 
     ''' <summary>Returns success, text and label while dispatching only legacy Office COM work.</summary>
-    Private Async Function TryExtractOfficeTextAsync(filePath As System.String) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
+    Private Async Function TryExtractOfficeTextAsync(filePath As System.String, Optional status As AttachmentReadStatus = Nothing) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
         Dim reader As System.Func(Of System.Tuple(Of System.Boolean, System.String, System.String)) =
             Function()
                 ' Outputs are local to the dispatched operation; no ByRef parameter crosses threads.
                 Dim extracted As System.String = Nothing
                 Dim label As System.String = Nothing
-                Dim succeeded As System.Boolean = TryExtractOfficeText(filePath, extracted, label)
+                Dim succeeded As System.Boolean = TryExtractOfficeText(filePath, extracted, label, status)
                 Return System.Tuple.Create(succeeded, extracted, label)
             End Function
         Dim extension As System.String = If(System.String.IsNullOrWhiteSpace(filePath), System.String.Empty,
@@ -69,7 +69,8 @@ Partial Public Class ThisAddIn
     Private Function TryExtractOfficeText(
     ByVal filePath As System.String,
     ByRef extracted As System.String,
-    ByRef label As System.String
+    ByRef label As System.String,
+    Optional status As AttachmentReadStatus = Nothing
 ) As System.Boolean
 
         extracted = Nothing
@@ -80,23 +81,24 @@ Partial Public Class ThisAddIn
 
         Dim ext As System.String = System.IO.Path.GetExtension(filePath).ToLowerInvariant()
 
+        Dim readError As System.String = Nothing
         Try
             Select Case ext
                 ' ── Sandboxed readers (no COM) ──
                 Case ".docx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadDocxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadDocxSandboxed(filePath, readError:=readError)
                     label = "Word document: " & System.IO.Path.GetFileName(filePath)
                 Case ".xlsx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadXlsxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadXlsxSandboxed(filePath, readError:=readError)
                     label = "Excel workbook: " & System.IO.Path.GetFileName(filePath)
                 Case ".pptx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadPptxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadPptxSandboxed(filePath, readError:=readError)
                     label = "PowerPoint presentation: " & System.IO.Path.GetFileName(filePath)
                 Case ".eml"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadEmlSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadEmlSandboxed(filePath, readError:=readError)
                     label = "Email message: " & System.IO.Path.GetFileName(filePath)
                 Case ".msg"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadMsgSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadMsgSandboxed(filePath, readError:=readError)
                     label = "Email message: " & System.IO.Path.GetFileName(filePath)
 
                 ' ── COM fallback for legacy binary formats ──
@@ -120,14 +122,15 @@ Partial Public Class ThisAddIn
                     Return False
             End Select
         Catch ex As System.Exception
+            If status IsNot Nothing Then status.SetException(ex)
             System.Diagnostics.Debug.WriteLine("Office extract failed: " & ex.Message)
             extracted = Nothing
             label = Nothing
             Return False
         End Try
 
-        ' Sandboxed readers return "Error:..." on failure — treat as not extracted
-        If extracted IsNot Nothing AndAlso extracted.StartsWith("Error") AndAlso extracted.Length < 200 Then
+        If Not System.String.IsNullOrEmpty(readError) Then
+            If status IsNot Nothing Then status.SetFailure("attachment_reader_failed", readError)
             extracted = Nothing
             Return False
         End If
@@ -545,13 +548,29 @@ Partial Public Class ThisAddIn
         Return System.Security.SecurityElement.Escape(s)
     End Function
 
+    Private Shared ReadOnly AttachmentTextExtensions As System.String() = {
+        ".txt", ".log", ".csv", ".tsv", ".md",
+        ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".toml",
+        ".sql",
+        ".cs", ".vb", ".vbs", ".js", ".ts", ".jsx", ".tsx",
+        ".py", ".rb", ".php", ".java", ".kt", ".kts",
+        ".c", ".h", ".hpp", ".hh", ".cpp", ".cc",
+        ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".zsh",
+        ".rtf", ".html", ".htm"
+    }
+
+    Private Shared Function HasDirectAttachmentText(extension As System.String) As System.Boolean
+        Return AttachmentTextExtensions.Contains(extension) AndAlso extension <> ".rtf" AndAlso
+               extension <> ".csv" AndAlso extension <> ".tsv"
+    End Function
+
     ''' <summary>Returns success, text and label; the existing Word-based RTF fallback runs on the host.</summary>
-    Private Async Function TryExtractTextLikeAsync(filePath As System.String) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
+    Private Async Function TryExtractTextLikeAsync(filePath As System.String, Optional status As AttachmentReadStatus = Nothing) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
         Dim reader As System.Func(Of System.Tuple(Of System.Boolean, System.String, System.String)) =
             Function()
                 Dim extracted As System.String = Nothing
                 Dim label As System.String = Nothing
-                Dim succeeded As System.Boolean = TryExtractTextLike(filePath, extracted, label)
+                Dim succeeded As System.Boolean = TryExtractTextLike(filePath, extracted, label, status)
                 Return System.Tuple.Create(succeeded, extracted, label)
             End Function
         If Not System.String.IsNullOrWhiteSpace(filePath) AndAlso
@@ -574,7 +593,8 @@ Partial Public Class ThisAddIn
     Private Function TryExtractTextLike(
     ByVal filePath As System.String,
     ByRef extracted As System.String,
-    ByRef label As System.String
+    ByRef label As System.String,
+    Optional status As AttachmentReadStatus = Nothing
 ) As System.Boolean
 
         extracted = Nothing
@@ -585,21 +605,7 @@ Partial Public Class ThisAddIn
 
         Dim ext As System.String = System.IO.Path.GetExtension(filePath).ToLowerInvariant()
 
-        ' List of common text/code extensions (extensible)
-        Dim textLike As System.String() = {
-        ".txt", ".log", ".csv", ".tsv", ".md",
-        ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".toml",
-        ".sql",
-        ".cs", ".vb", ".vbs", ".js", ".ts", ".jsx", ".tsx",
-        ".py", ".rb", ".php", ".java", ".kt", ".kts",
-        ".c", ".h", ".hpp", ".hh", ".cpp", ".cc",
-        ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".zsh",
-        ".rtf", ".html", ".htm"
-    }
-
-        If Not textLike.Contains(ext) Then
-            Return False
-        End If
+        If Not AttachmentTextExtensions.Contains(ext) Then Return False
 
         Try
             ' Optionally treat RTF as Office document (for plaintext RTF use Word Interop)
@@ -616,7 +622,7 @@ Partial Public Class ThisAddIn
                 End Try
             End If
 
-            Dim content As System.String = ReadAllTextSmart(filePath)
+            Dim content As System.String = ReadAllTextSmart(filePath, status)
             If System.String.IsNullOrWhiteSpace(content) Then Return False
 
             ' For CSV/TSV add small header
@@ -633,6 +639,7 @@ Partial Public Class ThisAddIn
 
             Return True
         Catch ex As System.Exception
+            If status IsNot Nothing Then status.SetException(ex)
             System.Diagnostics.Debug.WriteLine("Text-like extract failed: " & ex.Message)
             extracted = Nothing
             label = Nothing
@@ -646,7 +653,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="path">Absolute file path.</param>
     ''' <returns>File content or Nothing.</returns>
-    Private Function ReadAllTextSmart(ByVal path As System.String) As System.String
+    Private Function ReadAllTextSmart(ByVal path As System.String, Optional status As AttachmentReadStatus = Nothing) As System.String
         ' UTF-8 (with BOM detection), fallback: Windows-1252 -> UTF-8
         Try
             Using sr As New System.IO.StreamReader(path, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks:=True)
@@ -662,7 +669,8 @@ Partial Public Class ThisAddIn
             ' Final fallback
             Try
                 Return System.IO.File.ReadAllText(path)
-            Catch
+            Catch ex As System.Exception
+                If status IsNot Nothing Then status.SetException(ex)
                 Return Nothing
             End Try
         End Try

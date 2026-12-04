@@ -186,6 +186,11 @@ catch (Exception e) { Skip("file symlink", e.GetType().Name); }
 var jail = new PathJail(rw);
 Check("final root is canonical", jail.IsInside(jail.Resolve("a.txt")));
 
+// ---- P18 W576 (BUG-7681): a failing share check refuses, never allows ----
+var thrown = LesedienstClient.CheckShared(new JsonObject { ["viaShare"] = "s1" }, _ => throw new InvalidOperationException("x"));
+Check("share check failure refuses", thrown != null && thrown["ok"]!.GetValue<bool>() == false && thrown["code"]!.GetValue<string>() == "SHARE_CHECK_FAILED");
+Check("share check allowed stays allowed", LesedienstClient.CheckShared(new JsonObject { ["viaShare"] = "s1" }, _ => null) == null);
+
 try { Directory.Delete(linkDir); } catch { }
 try { Directory.Delete(baseDir, true); } catch { }
 Console.WriteLine($"RESULT pass={pass} fail={fail} skip={skip}");

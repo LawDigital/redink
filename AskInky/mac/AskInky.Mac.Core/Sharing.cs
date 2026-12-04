@@ -29,18 +29,26 @@ public sealed class SharingFiles
     // ---- decisions (app -> agent)
     public (HashSet<string> Approved, HashSet<string> Refused) ReadDecisions()
     {
+        TryReadDecisions(out var a, out var r);
+        return (a, r);
+    }
+
+    /// <summary>P18 W576 (BUG-7681): false when the decisions file exists but cannot be read, so the caller can keep
+    /// the last known revocations instead of replacing them with an empty list. A missing file is a valid empty state.</summary>
+    public bool TryReadDecisions(out HashSet<string> approved, out HashSet<string> refused)
+    {
         var a = new HashSet<string>(StringComparer.Ordinal);
         var r = new HashSet<string>(StringComparer.Ordinal);
+        approved = a; refused = r;
+        if (!File.Exists(DecisionsFile)) return true;
         try
         {
-            if (File.Exists(DecisionsFile) && JsonNode.Parse(File.ReadAllText(DecisionsFile)) is JsonObject o)
-            {
-                foreach (var n in o["approved"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) a.Add(s);
-                foreach (var n in o["refused"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) r.Add(s);
-            }
+            if (JsonNode.Parse(File.ReadAllText(DecisionsFile)) is not JsonObject o) return false;
+            foreach (var n in o["approved"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) a.Add(s);
+            foreach (var n in o["refused"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) r.Add(s);
+            return true;
         }
-        catch (Exception) { }
-        return (a, r);
+        catch (Exception) { a.Clear(); r.Clear(); return false; }
     }
 
     public void WriteDecisions(IEnumerable<string> approved, IEnumerable<string> refused)
@@ -116,8 +124,10 @@ public sealed class SharingHost
     {
         var stamp = File.Exists(files.DecisionsFile) ? File.GetLastWriteTimeUtc(files.DecisionsFile) : DateTime.MinValue;
         if (stamp == decisionsStamp) return;
+        // P18 W576 (BUG-7681): an unreadable file keeps the last known decisions (revocations stay in force);
+        // the stamp is not taken, so the next call reads the file again.
+        if (!files.TryReadDecisions(out var a, out var r)) return;
         decisionsStamp = stamp;
-        var (a, r) = files.ReadDecisions();
         approved = a; refused = r;
     }
 

@@ -194,11 +194,12 @@ Namespace Agents
             ' Use the rich sandboxed extractor so the returned text includes footnotes,
             ' endnotes, headers/footers, automatic paragraph/list/heading numbering,
             ' cross-references, tables, and text-box/margin text — not just body runs.
-            Dim joined As String = SharedMethods.DocxTextExtractor.ReadDocxSandboxed(p)
+            Dim readError As System.String = Nothing
+            Dim joined As String = SharedMethods.DocxTextExtractor.ReadDocxSandboxed(p, False, readError)
             If joined Is Nothing Then joined = String.Empty
 
-            If joined.StartsWith("Error:", StringComparison.Ordinal) Then
-                Return Err_("extract_failed", joined.Substring("Error:".Length).Trim())
+            If Not System.String.IsNullOrEmpty(readError) Then
+                Return Err_("extract_failed", readError)
             End If
 
             Dim maxChars As Integer = GetInt(args, "max_chars", 0)
@@ -684,6 +685,7 @@ Namespace Agents
             Dim position As System.Int32 = 0
             Dim spans As New System.Collections.Generic.List(Of System.Tuple(Of W.Text, System.Int32, System.Int32))()
             For Each child As OpenXmlElement In para.Descendants()
+                If child.Ancestors(Of W.Paragraph)().FirstOrDefault() IsNot para Then Continue For
                 Dim length As System.Int32 = ParagraphTextFragment(child).Length
                 Dim fromIndex = System.Math.Max(position, start)
                 Dim toIndex = System.Math.Min(position + length, limit)
@@ -2302,6 +2304,12 @@ Namespace Agents
             Return rows
         End Function
 
+        Friend Shared Function ReadAnchorText(path As System.String) As System.String
+            Using doc = DocumentFormat.OpenXml.Packaging.WordprocessingDocument.Open(path, False)
+                Return System.String.Join(System.Environment.NewLine, ExtractParagraphs(doc).Select(Function(row) row.Text))
+            End Using
+        End Function
+
         Private Shared Function ExtractParagraphs(doc As WordprocessingDocument) As List(Of ParagraphRow)
             Dim output As New List(Of ParagraphRow)()
             Dim i As Integer = 0
@@ -2322,6 +2330,7 @@ Namespace Agents
             Dim sb As New StringBuilder()
 
             For Each el As OpenXmlElement In p.Descendants()
+                If el.Ancestors(Of W.Paragraph)().FirstOrDefault() IsNot p Then Continue For
                 sb.Append(ParagraphTextFragment(el))
             Next
 
@@ -2352,7 +2361,7 @@ Namespace Agents
                     Return "'"c
                 Case ChrW(&H201C), ChrW(&H201D), ChrW(&H201E), ChrW(&H2033)
                     Return """"c
-                Case ChrW(&H2013), ChrW(&H2014), ChrW(&H2212)
+                Case ChrW(&H2010), ChrW(&H2011), ChrW(&H2013), ChrW(&H2014), ChrW(&H2212)
                     Return "-"c
                 Case Else
                     Return c
@@ -2371,7 +2380,20 @@ Namespace Agents
             If text Is Nothing Then Return String.Empty
 
             For i As Integer = 0 To text.Length - 1
-                Dim mapped As Char = MapCharForMatch(text(i))
+                Dim ch As System.Char = text(i)
+                If ch = ChrW(&HAD) OrElse ch = ChrW(&H200B) Then Continue For
+                If ch >= ChrW(&HFB00) AndAlso ch <= ChrW(&HFB06) Then
+                    Dim expanded = ch.ToString().Normalize(System.Text.NormalizationForm.FormKD)
+                    sb.Append(expanded)
+                    If wantMap Then
+                        For j As System.Int32 = 1 To expanded.Length
+                            map.Add(i)
+                        Next
+                    End If
+                    prevWasSpace = False
+                    Continue For
+                End If
+                Dim mapped As Char = MapCharForMatch(ch)
 
                 If mapped = " "c Then
                     If prevWasSpace Then Continue For
@@ -2406,6 +2428,12 @@ Namespace Agents
                 Dim f As Integer = normHay.IndexOf(normNeedle, pos, StringComparison.Ordinal)
                 If f < 0 Then Exit While
 
+                ' A ligature occupies one editable character. Reject matches that split it.
+                Dim after = f + normNeedle.Length
+                If (f > 0 AndAlso map(f - 1) = map(f)) OrElse (after < map.Count AndAlso map(after) = map(after - 1)) Then
+                    pos = f + 1
+                    Continue While
+                End If
                 Dim origStart As Integer = map(f)
                 Dim origEnd As Integer = map(f + normNeedle.Length - 1)
                 results.Add(New Integer() {origStart, origEnd - origStart + 1})
@@ -2758,6 +2786,7 @@ Namespace Agents
                 Key .index_in_paragraph = index,
                 Key .length = length,
                 Key .match = match,
+                Key .paragraph_text = paraText,
                 Key .context = ctx
             }
         End Function
@@ -3161,7 +3190,7 @@ Namespace Agents
                 .ToolPriority = 881,
                 .ToolErrorHandling = "skip",
                 .ModelDescription = "Word (search)",
-                .ToolDefinition = "{""name"":""" & ToolSearch & """,""description"":""Search a .docx for a substring or regex across the main body, footnotes, and endnotes. Returns W.Paragraph index, story (body|footnote|endnote), and a small context window per hit."",""parameters"":{""type"":""object"",""properties"":{""path"":{""type"":""string""},""query"":{""type"":""string""},""regex"":{""type"":""boolean""},""ignore_case"":{""type"":""boolean""},""max_hits"":{""type"":""integer""}},""required"":[""path"",""query""]}}",
+                .ToolDefinition = "{""name"":""" & ToolSearch & """,""description"":""Search a .docx for a substring or regex across the main body, footnotes, and endnotes. Returns W.Paragraph index, story (body|footnote|endnote), exact paragraph_text, original match offsets and a small context window per hit. Use these coordinates and the literal match for edits."",""parameters"":{""type"":""object"",""properties"":{""path"":{""type"":""string""},""query"":{""type"":""string""},""regex"":{""type"":""boolean""},""ignore_case"":{""type"":""boolean""},""max_hits"":{""type"":""integer""}},""required"":[""path"",""query""]}}",
                 .ToolInstructionsPrompt = ToolSearch & ": Find text inside a .docx file, including footnotes and endnotes."
             }
         End Function

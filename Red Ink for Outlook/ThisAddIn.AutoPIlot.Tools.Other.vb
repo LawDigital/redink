@@ -422,6 +422,26 @@ Partial Public Class ThisAddIn
     ' This producer owns the safe public meaning of its code and its older message format.
     ' Never return the attachment name or the error payload to the diagnostic report.
     Private Shared Function DescribeKnownAutoPilotToolReason(code As System.String, legacyText As System.String) As System.String
+        Select Case code
+            Case "attachment_not_found"
+                Return "No attachment matched the requested name."
+            Case "attachment_over_size_limit"
+                Return "The attachment exceeds the configured size limit."
+            Case "attachment_staging_unavailable"
+                Return "The attachment working copy is unavailable."
+            Case "attachment_access_denied"
+                Return "Access to the attachment working copy was denied."
+            Case "attachment_reader_failed"
+                Return "The attachment reader reported a failure."
+            Case "attachment_empty_text"
+                Return "The reader returned no non-whitespace text."
+            Case "attachment_format_disabled"
+                Return "The attachment format is disabled by configuration."
+            Case "attachment_format_unsupported"
+                Return "No text reader is available for this attachment format."
+            Case "attachment_batch_incomplete"
+                Return "One or more requested attachments could not be read."
+        End Select
         If System.String.Equals(code, AttachmentTextUnavailableCode, System.StringComparison.Ordinal) OrElse
            System.String.Equals(legacyText, "The file format may not be supported.", System.StringComparison.OrdinalIgnoreCase) OrElse
            (legacyText IsNot Nothing AndAlso System.Text.RegularExpressions.Regex.IsMatch(legacyText,
@@ -431,11 +451,34 @@ Partial Public Class ThisAddIn
         Return ""
     End Function
 
+    Private NotInheritable Class AttachmentReadStatus
+        Public Property Code As System.String
+        Public Property Detail As System.String
+        Public Property ExceptionFields As System.String
+
+        Public Sub SetFailure(value As System.String, Optional reason As System.String = Nothing)
+            ExceptionFields = Nothing
+            Code = value
+            Detail = reason
+        End Sub
+
+        Public Sub SetException(ex As System.Exception)
+            If TypeOf ex Is System.UnauthorizedAccessException Then
+                SetFailure("attachment_access_denied", ex.Message)
+            ElseIf TypeOf ex Is System.IO.FileNotFoundException OrElse TypeOf ex Is System.IO.DirectoryNotFoundException Then
+                SetFailure("attachment_staging_unavailable", ex.Message)
+            Else
+                SetFailure("attachment_reader_failed", ex.Message)
+            End If
+            ExceptionFields = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+        End Sub
+    End Class
+
     Private Async Function ExecuteReadAttachmentTool(
-            toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As Task(Of ToolResponse)
+            toolCall As ToolCall, context As ToolExecutionContext, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
 
         Dim response As New ToolResponse() With {
-            .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = DateTime.UtcNow
+            .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = System.DateTime.UtcNow
         }
 
         Try
@@ -470,62 +513,98 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
-            Dim sb As New StringBuilder()
-            Dim anySuccess As Boolean = False
+            Dim parts As New System.Collections.Generic.List(Of System.String)()
+            Dim failures As New System.Collections.Generic.List(Of System.String)()
+            Dim requestKey As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(
+                New With {.format = outputFormatRaw.ToLowerInvariant(), .names = fileNames.Select(Function(n) If(n, "").Trim().ToUpperInvariant()).ToArray()})
+            ' A full native retry may repair this exact request. A different reader needs an independently verified file version.
+            Dim requirement As New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                Nothing, Nothing, 0, requestKey, Function(actual) False, "Retry the complete attachment request.")
+            response.CompletedReadIdentity = requestKey
+            For Each fileName As System.String In fileNames
+                ct.ThrowIfCancellationRequested()
+                Dim status As New AttachmentReadStatus()
+                Dim body As System.String = Nothing
+                Try
+                    Dim att = FindAttachment(fileName)
+                    If att Is Nothing Then
+                        status.SetFailure("attachment_not_found")
+                    ElseIf att.IsOverSizeLimit Then
+                        status.SetFailure("attachment_over_size_limit")
+                    ElseIf System.String.IsNullOrWhiteSpace(att.TempFilePath) Then
+                        status.SetFailure("attachment_staging_unavailable")
+                    Else
+                        ' File.Exists hides the distinction between missing files and access failures.
+                        System.IO.File.GetAttributes(att.TempFilePath)
+                        Dim source = System.IO.Path.GetFullPath(att.TempFilePath)
+                        Dim ext = System.IO.Path.GetExtension(source).ToLowerInvariant()
+                        Dim version As System.String = Nothing
+                        If fileNames.Count = 1 AndAlso HasDirectAttachmentText(ext) Then
+                            Try
+                                version = Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(source)
+                            Catch ex As System.Exception
+                                ' An unavailable identity only disables cross-reader recovery.
+                                context.Log("Attachment version unavailable. " & Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex), "diag")
+                            End Try
+                        End If
+                        If Not System.String.IsNullOrEmpty(version) Then
+                            Dim identity = Newtonsoft.Json.JsonConvert.SerializeObject(New System.String() {requestKey, source.ToUpperInvariant(), version})
+                            requirement = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                                source, version, New System.IO.FileInfo(source).Length, identity,
+                                Function(actual) Global.SharedLibrary.Agents.TextFileSnapshot.CoversWholeText(source, version, actual),
+                                "Read the entire working file with text_read, path=" & Newtonsoft.Json.JsonConvert.SerializeObject(source) & " and expected_snapshot_sha256=" & version & ". Return all text from offset zero.")
+                        End If
 
-            For Each fileName In fileNames
-                Dim att = FindAttachment(fileName)
+                        context.Log($"Reading attachment: {fileName}")
+                        body = Await ReadSingleAttachmentText(att, context, readAsMarkdown, status)
+                        If Not System.String.IsNullOrWhiteSpace(body) Then
+                            ' Determine exact-retry identity only for a pending versioned failure.
+                            If version IsNot Nothing AndAlso context.SequencingState IsNot Nothing AndAlso
+                               context.SequencingState.UnresolvedToolFailures IsNot Nothing AndAlso
+                               context.SequencingState.UnresolvedToolFailures.Any(Function(item) item IsNot Nothing AndAlso
+                                   System.String.Equals(item.InputReadIdentity, requirement.SelectionIdentity, System.StringComparison.Ordinal)) Then
+                                Dim actual As New Newtonsoft.Json.Linq.JObject(New Newtonsoft.Json.Linq.JProperty("text", body))
+                                If requirement.Covers(actual) Then response.CompletedReadIdentity = requirement.SelectionIdentity
+                            End If
+                            Dim hint = GetDocxMetadataHint(att)
+                            If Not System.String.IsNullOrWhiteSpace(hint) Then body &= System.Environment.NewLine & hint
+                        End If
+                    End If
+                Catch ex As System.OperationCanceledException
+                    Throw
+                Catch ex As System.Exception
+                    body = Nothing
+                    status.SetException(ex)
+                End Try
 
-                If att Is Nothing Then
-                    sb.AppendLine($"[{fileName}]")
-                    sb.AppendLine($"Attachment '{fileName}' not found.")
-                    sb.AppendLine()
-                    Continue For
+                If System.String.IsNullOrWhiteSpace(body) Then
+                    Dim code As System.String = If(status.Code, AttachmentTextUnavailableCode)
+                    Dim reason = DescribeKnownAutoPilotToolReason(code, Nothing)
+                    If Not System.String.IsNullOrWhiteSpace(status.Detail) Then reason &= " " & status.Detail
+                    body = "[" & code & "] " & reason
+                    failures.Add("[" & fileName & "] " & body)
+                    If failures.Count = 1 Then
+                        response.DiagnosticCode = code
+                        response.DiagnosticException = status.ExceptionFields
+                    Else
+                        response.DiagnosticCode = "attachment_batch_incomplete"
+                        response.DiagnosticException = Nothing
+                    End If
                 End If
-
-                If att.IsOverSizeLimit Then
-                    sb.AppendLine($"[{fileName}]")
-                    sb.AppendLine($"Attachment '{fileName}' exceeds the size limit and cannot be processed.")
-                    sb.AppendLine()
-                    Continue For
-                End If
-
-                If att.TempFilePath Is Nothing OrElse Not File.Exists(att.TempFilePath) Then
-                    sb.AppendLine($"[{fileName}]")
-                    sb.AppendLine($"Attachment '{fileName}' could not be read.")
-                    sb.AppendLine()
-                    Continue For
-                End If
-
-                context.Log($"Reading attachment: {fileName}")
-                Dim text = Await ReadSingleAttachmentText(att, context, readAsMarkdown)
-
-                If Not String.IsNullOrWhiteSpace(text) Then
-                    If fileNames.Count > 1 Then sb.AppendLine($"[{fileName}]")
-                    sb.AppendLine(text)
-
-                    ' Append docx metadata hint if applicable
-                    Dim hint = GetDocxMetadataHint(att)
-                    If Not String.IsNullOrWhiteSpace(hint) Then sb.AppendLine(hint)
-
-                    sb.AppendLine()
-                    anySuccess = True
-                Else
-                    sb.AppendLine($"[{fileName}]")
-                    If fileNames.Count = 1 Then response.DiagnosticCode = AttachmentTextUnavailableCode
-                    sb.AppendLine($"Could not extract text from '{fileName}'. The file format may not be supported.")
-                    sb.AppendLine()
-                End If
+                If fileNames.Count > 1 OrElse failures.Count > 0 Then body = "[" & fileName & "]" & System.Environment.NewLine & body
+                parts.Add(body)
             Next
 
-            response.Success = anySuccess
-            response.Response = sb.ToString().TrimEnd()
-            If Not anySuccess Then
-                response.Response = If(fileNames.Count = 1,
-                    $"Could not extract text from '{fileNames(0)}'. The file format may not be supported.",
-                    response.Response)
+            response.Response = System.String.Join(System.Environment.NewLine & System.Environment.NewLine, parts)
+            response.Success = failures.Count = 0
+            If Not response.Success Then
+                response.InputRead = requirement
+                response.CompletedReadIdentity = Nothing
+                response.ErrorMessage = System.String.Join(System.Environment.NewLine, failures)
             End If
 
+        Catch ex As System.OperationCanceledException
+            Throw
         Catch ex As System.Exception
             response.Success = False
             response.ErrorMessage = ex.Message

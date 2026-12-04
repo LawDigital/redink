@@ -330,6 +330,24 @@ bool Sharing()
     return ok1 && pendingRefused && viewOk && stateOk && s1Refused && pruned && s2Ok && off && line;
 }
 
+// P18 W576 (BUG-7681): an unreadable decisions file keeps the last known revocations
+Check("sharing: unreadable decisions keep revocations", SharingKeep());
+bool SharingKeep()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir);
+    var host = new SharingHost(files, () => true);
+    host.OnShares(new JsonArray(new JsonObject { ["id"] = "s1", ["name"] = "Anna Muster", ["kind"] = "person", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s1", approve: false);
+    var before = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null;
+    File.WriteAllText(files.DecisionsFile, "{ broken");
+    File.SetLastWriteTimeUtc(files.DecisionsFile, DateTime.UtcNow.AddMinutes(1));
+    var after = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null && host.State()["refused"]!.AsArray().Count == 1;
+    File.Delete(files.DecisionsFile);
+    var cleared = host.Guard(new JsonObject { ["viaShare"] = "s1" }) == null;
+    return before && after && cleared;
+}
+
 // ---------------------------------------------------------------------- answer as plain text (window, copy, replace)
 Check("plain: markdown removed, content kept", PlainText.FromMarkdown("## Titel\n\n**Frist:** 30 Tage, *nicht* 60.\n- Punkt A\n- [Link](https://redink.ai)\n\n```\ncode_x = 1\n```")
     == "Titel\n\nFrist: 30 Tage, nicht 60.\n• Punkt A\n• Link (https://redink.ai)\n\ncode_x = 1");

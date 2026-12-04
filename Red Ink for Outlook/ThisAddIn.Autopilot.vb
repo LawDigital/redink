@@ -3181,6 +3181,10 @@ Partial Public Class ThisAddIn
         Dim retainedOutcomeAvailable As System.Boolean = False
         Dim incompleteOutcome As System.Boolean = False
         Dim failureReportDirectory As System.String = ""
+        Dim preparedDeliverablesPresent As System.Boolean = False
+        Dim outcomeDiagnosticPath As System.String = ""
+        Dim outcomeStage As System.String = "processing"
+        Dim outcomeException As System.Exception = Nothing
         Dim workflowContinuationRetentionDays As System.Int32 =
             SharedLibrary.Agents.WorkflowContinuity.DefaultContinuationRetentionDays
 
@@ -3489,7 +3493,6 @@ Partial Public Class ThisAddIn
             Dim tempDir As String = Path.Combine(Global.SharedLibrary.Agents.FilePathBudget.TemporaryWorkingRoot(AP_TempPrefix), AP_TempPrefix & Guid.NewGuid().ToString("N"))
             Directory.CreateDirectory(tempDir)
             Dim attachmentPaths As New List(Of AutoPilotAttachmentInfo)()
-            Dim preparedDeliverablesPresent As Boolean = False
             Dim deliverableHandoffCompletedOrDiscarded As Boolean = False
 
             ' Store references for abort handler
@@ -3856,19 +3859,6 @@ Partial Public Class ThisAddIn
                     ClearAttachmentCaches()
                 End Try
 
-                If Not jobAborted AndAlso
-                   _lastCompletedToolingWasBlocked AndAlso
-                   Not System.String.IsNullOrWhiteSpace(_lastCompletedToolingWorkflowId) AndAlso
-                   SharedLibrary.Agents.WorkflowContinuity.CanOfferContinuationRetry(_lastCompletedToolingWorkflowId) Then
-                    Dim retryInstructionLanguage As System.String = continuationInstructionLanguage
-                    If _lastCompletedToolingRunState IsNot Nothing AndAlso
-                       Not System.String.IsNullOrWhiteSpace(_lastCompletedToolingRunState.UserLanguage) Then
-                        retryInstructionLanguage = _lastCompletedToolingRunState.UserLanguage
-                    End If
-                    failureNoticeLanguage = retryInstructionLanguage
-                    response = AppendAutoPilotContinuationRetryHint(response, retryInstructionLanguage)
-                End If
-
                 ' ── Detect swallowed cancellation ──
                 ' ExecuteToolingLoop catches OperationCanceledException internally and returns
                 ' a string like "Operation was canceled by the user." instead of re-throwing.
@@ -3939,26 +3929,11 @@ Partial Public Class ThisAddIn
                     Return
                 End If
 
-                If String.IsNullOrWhiteSpace(response) Then
-                    ApDashboardLog("WARNING: LLM returned empty response for: " & mailInfo.Subject, "warn")
-                    ' With mixed attachments, the host already owns the exact skipped-file
-                    ' notice. Do not generate a second, potentially contradictory LLM warning.
-                    Dim errorMessage As System.String
-                    If mandatoryHostNotices.Count > 0 Then
-                        errorMessage = Await LocalizeAutoPilotRequiredMessageAsync(
-                            BuildAutoPilotProcessingFailureNotice(), hostNoticeLanguage, ct)
-                    Else
-                        errorMessage = Await GenerateHelpfulFailureResponseAsync(
-                            mailInfo, attachmentPaths, "The AI model returned an empty response.", ct)
-                    End If
-                    Await SwitchToUi(Sub() SendReplyToSender(mi, errorMessage, Nothing, tagAsAutoReply:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True, hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage))
-                    RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForOutcome, True,
-                        New System.String() {"new_request", "review_with_operator"}, errorMessage)
-                    outcomeHandoffEstablished = True
-                    Interlocked.Increment(_apSessionReplyCount)
-                    RecordSenderCooldown(mailInfo.SenderEmail, mailSentUtc)
-                    ApDashboardLog("Sent helpful error response to: " & mailInfo.SenderEmail, "warn")
-                    Return
+                Dim emptyAnswer As System.Boolean = System.String.IsNullOrWhiteSpace(response)
+                If emptyAnswer Then
+                    outcomeStage = "empty_answer"
+                    response = System.String.Empty
+                    ApDashboardLog("No usable reply text was returned.", "warn")
                 End If
 
                 ApDashboardLog($"AI response received ({response.Length} chars).", "info")
@@ -3993,16 +3968,25 @@ Partial Public Class ThisAddIn
                 ' A delivery-validation error must not erase the user answer. Keep the
                 ' strict registry contract; return a host report instead of guessing paths.
                 Dim resultAttachments As New System.Collections.Generic.List(Of System.String)()
-                incompleteOutcome = _lastCompletedToolingWasBlocked AndAlso retainedRunState IsNot Nothing
+                incompleteOutcome = emptyAnswer OrElse (_lastCompletedToolingWasBlocked AndAlso retainedRunState IsNot Nothing)
+                If Not emptyAnswer AndAlso incompleteOutcome Then outcomeStage = "unfinished_work"
                 Try
-                    resultAttachments = CollectResultAttachments(tempDir, attachmentPaths)
-                    AddSemanticArchiveEvidenceAttachments(resultAttachments, archiveScope, tempDir)
+                    If Not emptyAnswer OrElse retainedRunState IsNot Nothing Then
+                        resultAttachments = CollectResultAttachments(tempDir, attachmentPaths)
+                        AddSemanticArchiveEvidenceAttachments(resultAttachments, archiveScope, tempDir)
+                    End If
+                Catch ex As System.OperationCanceledException
+                    Throw
                 Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
                     incompleteOutcome = True
+                    outcomeStage = "missing_output"
+                    outcomeException = incomplete
                     resultAttachments.Clear()
                     ApDashboardLog(incomplete.Message, "warn")
                 Catch deliveryEx As System.Exception
                     incompleteOutcome = True
+                    outcomeStage = "delivery_validation"
+                    outcomeException = deliveryEx
                     resultAttachments.Clear()
                     ApDashboardLog("Result delivery validation failed: " & deliveryEx.ToString(), "error")
                     RecordAutoPilotError("Result delivery validation failed: " & deliveryEx.Message)
@@ -4016,9 +4000,10 @@ Partial Public Class ThisAddIn
                                              If(hostNoticeLanguage <> "", hostNoticeLanguage, If(failureNoticeLanguage <> "", failureNoticeLanguage, continuationInstructionLanguage)))
                     response = Await BuildAutoPilotOutcomeReportAsync(retainedRunState, retainedUserResponse,
                         resultAttachments.Select(Function(path) System.IO.Path.GetFileName(path)), retainedOutcomeAvailable,
-                        currentRequestWorkflowId, outcomeLanguage, ct)
-                    Dim statusAttachment = TryWriteAutoPilotOutcomeReport(tempDir, response)
-                    If Not System.String.IsNullOrWhiteSpace(statusAttachment) Then resultAttachments.Add(statusAttachment)
+                        currentRequestWorkflowId, outcomeLanguage, ct, requestText:=originalMailRequestText,
+                        additionalNotice:=If(emptyAnswer, "I could not produce a written answer to your request.", ""))
+                    outcomeDiagnosticPath = TryWriteAutoPilotDiagnostics(failureReportDirectory, retainedRunState,
+                        currentRequestWorkflowId, outcomeStage, resultAttachments.Count, outcomeException)
                 End If
 
                 If resultAttachments.Count > 0 Then
@@ -4029,7 +4014,7 @@ Partial Public Class ThisAddIn
                 End If
 
                 ' Build "Sources used:" footer
-                Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"))
+                Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"), linksOnly:=incompleteOutcome)
 
                 ' ── Approval or auto-send ──
                 If requiresApproval AndAlso Not _apConfig.IsUnattended Then
@@ -4093,7 +4078,7 @@ Partial Public Class ThisAddIn
                                              deferredHostNotices, deferredHostNoticeLanguage,
                                              deferredRejectionMessage, coachingArchivePathForOutcome,
                                              incompleteOutcome, retainedOutcomeAvailable,
-                                             currentRequestWorkflowId)
+                                             currentRequestWorkflowId, StageAutoPilotDiagnostic(outcomeDiagnosticPath))
 
                         ' The per-mail originals can now be cleaned: every prepared deliverable
                         ' has been copied into the deferred-approval staging directory, whose own
@@ -4107,7 +4092,7 @@ Partial Public Class ThisAddIn
                         If requiresApproval AndAlso _apConfig.IsUnattended Then
                             ApDashboardLog($"⚡ Unattended mode — auto-approving reply for non-whitelisted sender: {mailInfo.SenderEmail}", "info")
                         End If
-                        Await SwitchToUi(Sub() SendReplyToSender(mi, response, resultAttachments, tagAsAutoReply:=True, sourcesHtml:=sourcesHtml, onPrimarySubmitted:=Sub() primaryReplySubmitted = True, hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage))
+                        Await SwitchToUi(Sub() SendReplyToSender(mi, response, resultAttachments, tagAsAutoReply:=True, sourcesHtml:=sourcesHtml, onPrimarySubmitted:=Sub() primaryReplySubmitted = True, hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage, diagnosticPath:=outcomeDiagnosticPath))
                         RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForOutcome, incompleteOutcome,
                             If(incompleteOutcome,
                                If(retainedOutcomeAvailable,
@@ -4207,19 +4192,15 @@ Partial Public Class ThisAddIn
                     Dim failureNotice = Await BuildAutoPilotOutcomeReportAsync(retainedRunState, retainedUserResponse,
                         System.Array.Empty(Of System.String)(), retainedOutcomeAvailable, currentRequestWorkflowId,
                         recoveryLanguage, System.Threading.CancellationToken.None,
-                        If(primaryReplySubmitted, BuildAutoPilotPostSendFailureNotice(), BuildAutoPilotProcessingFailureNotice()))
-                    failureReportDirectory = System.IO.Path.Combine(Global.SharedLibrary.Agents.FilePathBudget.TemporaryWorkingRoot(AP_TempPrefix), AP_TempPrefix & System.Guid.NewGuid().ToString("N"))
-                    Dim failureReport = TryWriteAutoPilotOutcomeReport(failureReportDirectory, failureNotice)
-                    Dim failureAttachments As New System.Collections.Generic.List(Of System.String)()
-                    If Not System.String.IsNullOrWhiteSpace(failureReport) Then failureAttachments.Add(failureReport)
+                        BuildAutoPilotDeliveryFailureNotice(primaryReplySubmitted),
+                        requestText:=mailInfo.Body, previouslyPreparedFiles:=preparedDeliverablesPresent)
+                    Dim failureReport = TryWriteAutoPilotDiagnostics(failureReportDirectory, retainedRunState, currentRequestWorkflowId,
+                        If(primaryReplySubmitted, "after_submission", "processing"), 0, processingException)
                     Await SwitchToUi(
                         Sub() SendReplyToSender(
-                            mi,
-                            failureNotice,
-                            failureAttachments,
-                            tagAsAutoReply:=True,
+                            mi, failureNotice, Nothing, tagAsAutoReply:=True,
                             onPrimarySubmitted:=Sub() primaryReplySubmitted = True,
-                            hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage))
+                            hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage, diagnosticPath:=failureReport))
                     RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForOutcome, True,
                         If(retainedOutcomeAvailable,
                            If(Global.SharedLibrary.Agents.WorkflowContinuity.CanOfferContinuationRetry(currentRequestWorkflowId),
@@ -4404,7 +4385,8 @@ Partial Public Class ThisAddIn
                                                     coachingArchivePath As System.String,
                                                     outcomeIncomplete As System.Boolean,
                                                     retainedAvailable As System.Boolean,
-                                                    workflowId As System.String) As System.Threading.Tasks.Task
+                                                    workflowId As System.String,
+                                                    diagnosticPath As System.String) As System.Threading.Tasks.Task
         Dim stagingDir As String = Nothing
         If resultAttachments IsNot Nothing AndAlso resultAttachments.Count > 0 Then
             Try : stagingDir = Path.GetDirectoryName(resultAttachments(0)) : Catch : End Try
@@ -4415,8 +4397,10 @@ Partial Public Class ThisAddIn
         Dim cleanupDeferredStaging As Boolean = String.IsNullOrWhiteSpace(stagingDir)
 
         Try
+            Dim preview As New System.Collections.Generic.List(Of System.String)(resultAttachments)
+            If diagnosticPath <> "" Then preview.Add(diagnosticPath)
             Dim approved As Boolean = Await SwitchToUi(Function() ShowApprovalDialog(
-                mailInfo, AppendAutoPilotHostNoticesToPreview(response, hostNotices, hostNoticeLanguage), resultAttachments))
+                mailInfo, AppendAutoPilotHostNoticesToPreview(response, hostNotices, hostNoticeLanguage), preview))
 
             If Not approved Then
                 cleanupDeferredStaging = True
@@ -4486,7 +4470,7 @@ Partial Public Class ThisAddIn
             End If
 
             Try
-                Await SwitchToUi(Sub() SendReplyToSender(mi, response, resultAttachments, tagAsAutoReply:=True, sourcesHtml:=sourcesHtml, hostNotices:=hostNotices, hostNoticeLanguage:=hostNoticeLanguage))
+                Await SwitchToUi(Sub() SendReplyToSender(mi, response, resultAttachments, tagAsAutoReply:=True, sourcesHtml:=sourcesHtml, hostNotices:=hostNotices, hostNoticeLanguage:=hostNoticeLanguage, diagnosticPath:=diagnosticPath))
                 RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePath, outcomeIncomplete,
                     If(outcomeIncomplete,
                        If(retainedAvailable,
@@ -4515,6 +4499,13 @@ Partial Public Class ThisAddIn
             RecordAutoPilotError("Deferred approval error: " & ex.Message)
             ApDashboardLog("Deferred approval error: " & ex.Message, "warn")
         Finally
+            If diagnosticPath <> "" Then
+                Try
+                    System.IO.Directory.Delete(System.IO.Path.GetDirectoryName(diagnosticPath), recursive:=True)
+                Catch ex As System.Exception
+                    ApDashboardLog("Optional diagnostics staging cleanup: " & ex.Message, "warn")
+                End Try
+            End If
             If Not cleanupDeferredStaging AndAlso
                Not String.IsNullOrWhiteSpace(stagingDir) AndAlso
                Directory.Exists(stagingDir) Then
@@ -6646,7 +6637,8 @@ Partial Public Class ThisAddIn
                               Optional isHoldingOnly As Boolean = False,
                               Optional onPrimarySubmitted As System.Action = Nothing,
                               Optional hostNotices As System.Collections.Generic.IReadOnlyList(Of AutoPilotHostNotice) = Nothing,
-                              Optional hostNoticeLanguage As System.String = "")
+                              Optional hostNoticeLanguage As System.String = "",
+                              Optional diagnosticPath As System.String = "")
 
         Dim reply As MailItem = Nothing
         Dim sendAccount As Microsoft.Office.Interop.Outlook.Account = Nothing
@@ -6758,6 +6750,7 @@ Partial Public Class ThisAddIn
                     Path.GetFileName(attachPath))
             Next
 
+            If diagnosticPath <> "" Then TryAttachAutoPilotDiagnostics(reply, diagnosticPath, deliveryPlan.PrimaryAttachments)
             If tagAsAutoReply Then
                 StampAutoPilotReplyHeaders(reply, If(isHoldingOnly, AP_LoopHeaderValueHolding, AP_LoopHeaderValue))
             End If
@@ -7652,7 +7645,8 @@ Partial Public Class ThisAddIn
     ''' memory/text/workspace/js tools, and other non-source internals.
     ''' </summary>
     Private Shared Function BuildSourcesUsedHtml(toolCallLog As List(Of AutoPilotToolCallEntry),
-                                                  Optional sourcesFooterMode As String = "external") As String
+                                                  Optional sourcesFooterMode As String = "external",
+                                                  Optional linksOnly As System.Boolean = False) As String
         If String.Equals(If(sourcesFooterMode, "external").Trim(), "off", StringComparison.OrdinalIgnoreCase) Then Return ""
         If toolCallLog Is Nothing OrElse toolCallLog.Count = 0 Then Return ""
 
@@ -7665,6 +7659,7 @@ Partial Public Class ThisAddIn
         sb.AppendLine("<b style='color:#888888;'>Sources used:</b><br/>")
 
         For Each entry In sourceCalls
+            If linksOnly AndAlso Not entry.WasSuccessful Then Continue For
             Dim toolLabel As String = If(Not String.IsNullOrEmpty(entry.ToolDisplayName), entry.ToolDisplayName, entry.ToolName)
             Dim safeToolLabel As String = SanitizeSourceFooterParamSummary(toolLabel)
             If String.IsNullOrWhiteSpace(safeToolLabel) Then safeToolLabel = If(entry.ToolName, "source")
@@ -7686,7 +7681,7 @@ Partial Public Class ThisAddIn
                     Dim encodedUrl = System.Net.WebUtility.HtmlEncode(url)
                     sb.AppendLine($"&bull; {icon} <a href='{encodedUrl}' style='color:#4A90D9;text-decoration:underline;'>{encodedUrl}</a><br/>")
                 Next
-            Else
+            ElseIf Not linksOnly Then
                 Dim paramInfo = ""
                 Dim safeParamSummary As String = SanitizeSourceFooterParamSummary(entry.ParamSummary)
                 If Not String.IsNullOrEmpty(safeParamSummary) Then
@@ -7700,6 +7695,7 @@ Partial Public Class ThisAddIn
             End If
         Next
 
+        If emittedSourceKeys.Count = 0 Then Return ""
         sb.AppendLine("</div>")
         Return sb.ToString()
     End Function
@@ -7748,26 +7744,34 @@ Partial Public Class ThisAddIn
         Return False
     End Function
 
-    Private Function BuildAutoPilotResultAccessHint(available As System.Boolean) As System.String
-        Return If(available,
-            "Reply in this conversation with `{{OUTCOME_RESULTS_COMMAND}}` as the first line. I will send the saved status report and any results that pass the delivery checks, without rerunning the agent work. Save the reply and attachments before the retention period ends.",
-            "Save this reply and any attachments as your current record. I have no accessible checkpoint for this run. For new processing, send a new request with the source files and identify the unfinished steps. You may explicitly request the answer in the message body.")
-    End Function
-
     Private Async Function BuildAutoPilotOutcomeReportAsync(
         state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState, answer As System.String,
         names As System.Collections.Generic.IEnumerable(Of System.String), available As System.Boolean,
         workflowId As System.String, targetLanguage As System.String, ct As System.Threading.CancellationToken,
-        Optional additionalNotice As System.String = "", Optional readOnlyRetrieval As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
-        Dim nextAction = BuildAutoPilotResultAccessHint(available)
+        Optional additionalNotice As System.String = "", Optional readOnlyRetrieval As System.Boolean = False,
+        Optional requestText As System.String = "", Optional previouslyPreparedFiles As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
         Dim canRetry = available AndAlso Global.SharedLibrary.Agents.WorkflowContinuity.CanOfferContinuationRetry(workflowId)
-        If canRetry Then nextAction &= System.Environment.NewLine & System.Environment.NewLine &
-            "To continue the unfinished agent work instead, reply with `{{OUTCOME_RETRY_COMMAND}}` as the first line. I will resume from the checkpoint and reuse suitable verified results."
-        Dim report = Global.SharedLibrary.Agents.WorkflowContinuity.BuildOutcomeReport(state, answer, names, nextAction, additionalNotice, readOnlyRetrieval)
-        If available Then report.Literals.Add("{{OUTCOME_RESULTS_COMMAND}}", "results")
+        Dim files = names.ToList()
+        Dim canRetrieve = available AndAlso Not readOnlyRetrieval AndAlso (files.Count > 0 OrElse previouslyPreparedFiles)
+        Dim nextAction As System.String
+        If canRetry Then
+            nextAction = "To continue where I stopped, reply to this message with `{{OUTCOME_RETRY_COMMAND}}` on the first line."
+        ElseIf Not available AndAlso readOnlyRetrieval Then
+            nextAction = "To start again, send a new request and include any files you want me to use."
+        Else
+            nextAction = "If you need help completing the request, please forward this reply to your support contact."
+        End If
+        If canRetrieve Then nextAction &= System.Environment.NewLine & System.Environment.NewLine &
+            "To check which saved files I can send again, reply with `{{OUTCOME_RESULTS_COMMAND}}` on the first line."
+        Dim report = Global.SharedLibrary.Agents.WorkflowContinuity.BuildOutcomeReport(state, answer, files, nextAction, additionalNotice, readOnlyRetrieval AndAlso available)
+        If canRetrieve Then report.Literals.Add("{{OUTCOME_RESULTS_COMMAND}}", "results")
         If canRetry Then report.Literals.Add("{{OUTCOME_RETRY_COMMAND}}", "retry")
         Try
-            If System.String.IsNullOrWhiteSpace(targetLanguage) Then Throw New System.IO.InvalidDataException("The run has no explicit response-language contract.")
+            If System.String.IsNullOrWhiteSpace(targetLanguage) AndAlso Not System.String.IsNullOrWhiteSpace(requestText) Then
+                targetLanguage = Await ResolveToolingUserLanguageAsync(requestText, "", "", _apUseSecondApi, True, ct)
+            End If
+            ct.ThrowIfCancellationRequested()
+            If System.String.IsNullOrWhiteSpace(targetLanguage) Then Throw New System.IO.InvalidDataException("No reply language was available.")
             Dim localized = Await LocalizeHostMessageIfNeededAsync(report.Template, targetLanguage, _apUseSecondApi, True, ct, strictTranslation:=True)
             Return report.Render(localized)
         Catch ex As System.OperationCanceledException
@@ -7776,23 +7780,139 @@ Partial Public Class ThisAddIn
             ' Disclosure belongs in the response as well as the detail log. Keep every
             ' literal and the original agent answer; never pretend translation succeeded.
             ApDashboardLog("Outcome-report translation failed; explicit English fallback: " & ex.ToString(), "warn")
-            Return "The host could not translate this status report. The host text below uses English; the agent answer keeps its original language." &
+            Return "I could not translate this notice." &
                 System.Environment.NewLine & System.Environment.NewLine & report.Render(report.Template)
         End Try
     End Function
 
-    Private Function TryWriteAutoPilotOutcomeReport(directory As System.String, report As System.String) As System.String
+    Private Const AP_DiagnosticByteLimit As System.Int32 = 64 * 1024
+    Private Const AP_DiagnosticToken As System.String = "[A-Za-z][A-Za-z0-9_]{0,63}"
+    Private Const AP_IncidentFields As System.String =
+        "Host tool failure; incident=[0-9a-f]{32}; operation=" & AP_DiagnosticToken & "; errorCode=" & AP_DiagnosticToken &
+        "; attempt=[0-9]{1,10}(?:; exceptionType=[A-Za-z_][A-Za-z0-9_.]{0,191}; hresult=0x[0-9A-F]{8})?"
+    Private Const AP_IncidentLine As System.String =
+        "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z (?:main|delegated)(?: run=[0-9a-f]{32})? " & AP_IncidentFields
+
+    Private Shared Sub RecordAutoPilotOutcomeIncident(context As ToolExecutionContext, incident As System.String)
+        If context Is Nothing OrElse System.String.IsNullOrEmpty(incident) OrElse
+           Not System.Text.RegularExpressions.Regex.IsMatch(incident, "\A" & AP_IncidentFields & "\z") Then Return
+        Dim root = context
+        While root.ParentToolingContext IsNot Nothing
+            root = root.ParentToolingContext
+        End While
+        Dim state = root.SequencingState
+        If state Is Nothing Then Return
+        Dim runId = If(context.RunId, "")
+        Dim line = System.DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture) &
+            If(context.IsSubAgentRun, " delegated", " main") &
+            If(System.Text.RegularExpressions.Regex.IsMatch(runId, "\A[0-9a-f]{32}\z"), " run=" & runId, "") & " " & incident
+        SyncLock state
+            If state.OutcomeTraceTooLarge Then Return
+            ' Every accepted character is ASCII. A later byte check includes the header.
+            If If(state.OutcomeIncidentTrace, "").Length + line.Length + 1 > AP_DiagnosticByteLimit Then
+                state.OutcomeTraceTooLarge = True
+                state.OutcomeIncidentTrace = System.String.Empty
+            Else
+                state.OutcomeIncidentTrace &= line & Microsoft.VisualBasic.vbLf
+            End If
+        End SyncLock
+    End Sub
+
+    Private Function AutoPilotDiagnosticLimit() As System.Int64
+        Return System.Math.Min(CLng(AP_DiagnosticByteLimit), If(_apConfig?.MaxAttachmentBytes, CLng(AP_DiagnosticByteLimit)))
+    End Function
+
+    Private Function TryWriteAutoPilotDiagnostics(ByRef directory As System.String,
+            state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState, workflowId As System.String,
+            stage As System.String, resultCount As System.Int32, Optional failure As System.Exception = Nothing) As System.String
         Try
-            Dim reportDirectory = System.IO.Path.Combine(directory, "host-status-" & System.Guid.NewGuid().ToString("N"))
-            System.IO.Directory.CreateDirectory(reportDirectory)
-            Dim path = System.IO.Path.Combine(reportDirectory, "Status.md")
-            System.IO.File.WriteAllText(path, report, New System.Text.UTF8Encoding(False))
+            Dim limit = AutoPilotDiagnosticLimit()
+            If limit <= 0 Then Return ""
+            Dim report As New System.Text.StringBuilder()
+            report.AppendLine("Inky AutoPilot / Outlook")
+            report.AppendLine("Use the workflow and incident identifiers to locate the matching host log entries.")
+            report.AppendLine("Report UTC: " & System.DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture))
+            report.AppendLine("Add-in: " & ThisAddIn.Version)
+            If System.Text.RegularExpressions.Regex.IsMatch(If(workflowId, ""), "\Awf_[0-9a-f]{32}\z") Then
+                report.AppendLine("Workflow: " & workflowId)
+                Dim runtime = Global.SharedLibrary.Agents.WorkflowContinuity.GetState(workflowId)
+                If runtime IsNot Nothing AndAlso System.String.Equals(runtime.HostPipeline, "Outlook", System.StringComparison.OrdinalIgnoreCase) Then
+                    If System.Text.RegularExpressions.Regex.IsMatch(If(runtime.ActiveSkillName, ""), "\A[A-Za-z0-9_-]{1,64}\z") Then report.AppendLine("Skill: " & runtime.ActiveSkillName)
+                    If System.Text.RegularExpressions.Regex.IsMatch(If(runtime.CurrentPhase, ""), "\A" & AP_DiagnosticToken & "\z") Then report.AppendLine("Phase: " & runtime.CurrentPhase)
+                    report.AppendLine("Successful operations: " & runtime.ToolCallSuccessCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    report.AppendLine("Failed operations: " & runtime.ToolCallFailureCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                End If
+            End If
+            report.AppendLine("Stage: " & stage)
+            report.AppendLine("Qualified result files: " & resultCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            If failure IsNot Nothing Then report.AppendLine("Host failure" & Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(failure))
+            If state IsNot Nothing Then
+                Dim trace As System.String
+                SyncLock state
+                    If state.OutcomeTraceTooLarge Then
+                        ApDashboardLog("Optional diagnostics exceeded the size limit.", "info")
+                        Return ""
+                    End If
+                    trace = If(state.OutcomeIncidentTrace, "")
+                End SyncLock
+                If trace.Length > limit Then Return ""
+                report.AppendLine("Expected result files: " & If(state.ExpectedDeliverableSlots?.Count, 0).ToString(System.Globalization.CultureInfo.InvariantCulture))
+                Dim blocking = Global.SharedLibrary.Agents.ToolCallSequencing.OutcomeBlockingFailure(state)
+                If blocking IsNot Nothing Then
+                    report.AppendLine("Blocking category: " & blocking.Category.ToString())
+                    If System.Text.RegularExpressions.Regex.IsMatch(If(blocking.ToolName, ""), "\A" & AP_DiagnosticToken & "\z") Then report.AppendLine("Operation: " & blocking.ToolName)
+                    If System.Text.RegularExpressions.Regex.IsMatch(If(blocking.ErrorCode, ""), "\A" & AP_DiagnosticToken & "\z") Then report.AppendLine("Error code: " & blocking.ErrorCode)
+                    report.AppendLine("Attempts: " & blocking.AttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                End If
+                For Each line As System.String In trace.Split(Microsoft.VisualBasic.ControlChars.Lf)
+                    If line = "" Then Continue For
+                    ' Validate again on export, including restored checkpoints written by older hosts.
+                    If Not System.Text.RegularExpressions.Regex.IsMatch(line, "\A" & AP_IncidentLine & "\z") Then Return ""
+                    report.AppendLine(line)
+                Next
+            End If
+            Dim data = New System.Text.UTF8Encoding(False).GetBytes(report.ToString())
+            If data.LongLength > limit Then
+                ApDashboardLog("Optional diagnostics exceeded the size limit.", "info")
+                Return ""
+            End If
+            If System.String.IsNullOrEmpty(directory) Then directory = System.IO.Path.Combine(
+                Global.SharedLibrary.Agents.FilePathBudget.TemporaryWorkingRoot(AP_TempPrefix), AP_TempPrefix & System.Guid.NewGuid().ToString("N"))
+            System.IO.Directory.CreateDirectory(directory)
+            Dim path = System.IO.Path.Combine(directory, "Inky-Diagnostics.txt")
+            System.IO.File.WriteAllBytes(path, data)
             Return path
         Catch ex As System.Exception
-            ApDashboardLog("Cannot save the Markdown status attachment; the reply body still contains the report: " & ex.ToString(), "warn")
+            ApDashboardLog("Optional diagnostics could not be written: " & ex.Message, "warn")
             Return ""
         End Try
     End Function
+
+    Private Function StageAutoPilotDiagnostic(path As System.String) As System.String
+        If System.String.IsNullOrEmpty(path) Then Return ""
+        Try
+            Return CopyAttachmentsForDeferredApproval(New System.Collections.Generic.List(Of System.String) From {path}).Single()
+        Catch ex As System.Exception
+            ApDashboardLog("Optional diagnostics could not be staged: " & ex.Message, "warn")
+            Return ""
+        End Try
+    End Function
+
+    Private Sub TryAttachAutoPilotDiagnostics(reply As Microsoft.Office.Interop.Outlook.MailItem, path As System.String,
+                                              primaryPaths As System.Collections.Generic.IEnumerable(Of System.String))
+        Try
+            Dim info As New System.IO.FileInfo(path)
+            If Not info.Exists OrElse info.Length > AutoPilotDiagnosticLimit() Then Return
+            Dim estimated = EstimateAutoPilotOutgoingMessageBytes(reply.HTMLBody, primaryPaths) + EstimateAutoPilotMimeAttachmentBytes(path)
+            If estimated > AP_MaxSafeOutgoingMessageBytes Then
+                ApDashboardLog("Optional diagnostics omitted to keep the primary reply within its size limit.", "info")
+                Return
+            End If
+            reply.Attachments.Add(path, Microsoft.Office.Interop.Outlook.OlAttachmentType.olByValue, , info.Name)
+        Catch ex As System.Exception
+            ApDashboardLog("Optional diagnostics could not be attached: " & ex.Message, "warn")
+        End Try
+    End Sub
 
     Private Async Function SendAutoPilotRetainedOutcomeAsync(
         mail As Microsoft.Office.Interop.Outlook.MailItem, info As AutoPilotMailInfo,
@@ -7861,11 +7981,16 @@ Partial Public Class ThisAddIn
                 End Try
             End If
             Dim report = Await BuildAutoPilotOutcomeReportAsync(state, answer,
-                paths.Select(Function(path) System.IO.Path.GetFileName(path)), hasSnapshot, workflowId, language, ct, readOnlyRetrieval:=hasSnapshot)
-            Dim attachment = TryWriteAutoPilotOutcomeReport(temp, report)
-            If attachment <> "" Then paths.Add(attachment)
+                paths.Select(Function(path) System.IO.Path.GetFileName(path)), hasSnapshot, workflowId, language, ct,
+                additionalNotice:=If(hasSnapshot, "", "I could not find any saved results for this conversation."),
+                readOnlyRetrieval:=True, requestText:=info.Body)
+            Dim diagnosticPath As System.String = ""
+            If hasSnapshot Then
+                Dim directory = System.IO.Path.Combine(temp, "host-diagnostics")
+                diagnosticPath = TryWriteAutoPilotDiagnostics(directory, state, workflowId, "retained_outcome", paths.Count)
+            End If
             ct.ThrowIfCancellationRequested()
-            Await SwitchToUi(Sub() SendReplyToSender(mail, report, paths, tagAsAutoReply:=True, onPrimarySubmitted:=onSubmitted))
+            Await SwitchToUi(Sub() SendReplyToSender(mail, report, paths, tagAsAutoReply:=True, onPrimarySubmitted:=onSubmitted, diagnosticPath:=diagnosticPath))
             ApDashboardLog("Submitted retained outcome without agent execution or business-tool calls to " & info.SenderEmail, "info")
         Finally
             Try
@@ -7914,16 +8039,6 @@ Partial Public Class ThisAddIn
             Return _apConfig.ThreadRetentionDays
         End If
         Return SharedLibrary.Agents.WorkflowContinuity.DefaultContinuationRetentionDays
-    End Function
-
-    Private Function AppendAutoPilotContinuationRetryHint(responseText As System.String,
-                                                           userLanguage As System.String) As System.String
-        Dim text As System.String = If(responseText, System.String.Empty).TrimEnd()
-        Dim hint As System.String =
-            SharedLibrary.Agents.WorkflowContinuity.BuildContinuationRetryHint(userLanguage)
-        If text = System.String.Empty Then Return hint
-        If text.IndexOf(hint, System.StringComparison.Ordinal) >= 0 Then Return text
-        Return SharedLibrary.Agents.WorkflowContinuity.PrependContinuationNotice(text, hint)
     End Function
 
     ''' <summary>
@@ -8483,20 +8598,10 @@ Partial Public Class ThisAddIn
         Return localized
     End Function
 
-    Private Function BuildAutoPilotProcessingFailureNotice(Optional userLanguage As System.String = "") As System.String
-        Return BuildAutoPilotDeliveryFailureNotice(userLanguage, False)
-    End Function
-
-    Private Function BuildAutoPilotPostSendFailureNotice(Optional userLanguage As System.String = "") As System.String
-        Return BuildAutoPilotDeliveryFailureNotice(userLanguage, True)
-    End Function
-
-    Private Function BuildAutoPilotDeliveryFailureNotice(userLanguage As System.String, submitted As System.Boolean) As System.String
-        Dim first = If(submitted,
-            "I submitted a reply to Outlook. An error interrupted the remaining delivery steps, so files may be missing.",
-            "A technical error stopped me from completing your request.")
-        Return first & System.Environment.NewLine & System.Environment.NewLine & "I do not send unchecked working files as finished results." &
-            System.Environment.NewLine & System.Environment.NewLine & "— " & AN6
+    Private Shared Function BuildAutoPilotDeliveryFailureNotice(submitted As System.Boolean) As System.String
+        Return If(submitted,
+            "I submitted the earlier reply to Outlook, but delivery was interrupted. Some files may be missing.",
+            "I could not finish preparing the reply to your request.")
     End Function
 
     ''' <summary>
@@ -9036,6 +9141,9 @@ Partial Public Class ThisAddIn
         Dim voicemailAttachmentsForRecovery As List(Of AutoPilotAttachmentInfo) = Nothing
         Dim voicemailPreparedDeliverablesPresent As Boolean = False
         Dim voicemailDeliverableHandoffCompleted As Boolean = False
+        Dim voicemailWorkflowId As System.String = ""
+        Dim voicemailDiagnosticDirectory As System.String = ""
+        Dim voicemailDiagnostic As System.String = ""
 
         Try
             Dim audioTempPath As String = Nothing
@@ -9272,6 +9380,7 @@ Partial Public Class ThisAddIn
                     ' (the caller-ID-mapped address), not the voicemail system sender.
                     Dim senderTools As List(Of ModelConfig) = ResolveToolsForSender(recipientEmail, _apSelectedTools)
                     Dim toolingWorkflowId As System.String = SharedLibrary.Agents.WorkflowContinuity.CreateWorkflowId()
+                    voicemailWorkflowId = toolingWorkflowId
                     Dim originalRequest As New Global.SharedLibrary.Agents.ToolingOriginalRequestLog.Record(
                         requestText:=originalVoicemailRequestText, subject:=voicemailMailInfo.Subject,
                         senderEmail:=recipientEmail, source:="autopilot_voicemail", messageId:=entryId,
@@ -9319,50 +9428,9 @@ Partial Public Class ThisAddIn
                 ClearAttachmentCaches()
             End Try
 
-            If String.IsNullOrWhiteSpace(response) Then
-                ApDashboardLog("WARNING: LLM/tooling returned empty response for voicemail", "warn")
-                Dim errorMessage As String = Nothing
-                Try
-                    errorMessage = Await GenerateHelpfulFailureResponseAsync(
-                        voicemailMailInfo,
-                        savedAttachments,
-                        "The voicemail was transcribed, but the subsequent AI processing returned no usable response.",
-                        ct)
-                Catch ex As System.Exception
-                    ApDashboardLog("Voicemail processing failure-response generation error: " & ex.Message, "warn")
-                End Try
-                If String.IsNullOrWhiteSpace(errorMessage) Then
-                    errorMessage =
-                        $"I'm sorry, but I could not complete the processing of your voicemail. " &
-                        $"Please try again or contact the operator for assistance. — {AN6}"
-                End If
-                Await SwitchToUi(
-                    Sub()
-                        SendVoicemailReply(
-                            mi,
-                            recipientEmail,
-                            recipientName,
-                            voicemailMailInfo.Subject,
-                            errorMessage,
-                            Nothing,
-                            "",
-                            $"This notice relates to a voicemail received on {mailInfo.ReceivedTime:yyyy-MM-dd HH:mm} from caller {rawCallerId}.")
-                    End Sub)
-                RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForVoicemail, True,
-                    New System.String() {"new_request", "review_with_operator"}, errorMessage)
-                MarkAutoPilotQueueDeliveryCommitted(entryId)
-                Dim voicemailProcessingFailureSourceFinalized As Boolean = Await SwitchToUi(Function() TryTagOriginalMailAsProcessed(mi))
-                If voicemailProcessingFailureSourceFinalized Then
-                    CompleteAutoPilotQueueSourceFinalization(entryId, persistImmediately:=False)
-                Else
-                    ApDashboardLog("⚠ Voicemail processing-failure notice was submitted, but source-mail finalization failed; delivery checkpoint retained.", "warn")
-                End If
-                Interlocked.Increment(_apSessionReplyCount)
-                RecordLastProcessedTime()
-                ApDashboardLog($"✓ SENT voicemail processing-failure notice to: {recipientEmail} (caller: {rawCallerId})", "warn")
-                Return
-            End If
-
+            ct.ThrowIfCancellationRequested()
+            Dim emptyAnswer As System.Boolean = System.String.IsNullOrWhiteSpace(response)
+            If emptyAnswer Then response = System.String.Empty
             ApDashboardLog($"AI response received ({response.Length} chars).", "info")
 
             ' ── Process automatic memory learning from LLM response (keyed on recipientEmail) ──
@@ -9385,13 +9453,38 @@ Partial Public Class ThisAddIn
             End If
 
             ' Collect any result attachments (use saved reference, not cleared field)
-            Dim resultAttachments = CollectResultAttachments(tempDir, savedAttachments)
-            AddSemanticArchiveEvidenceAttachments(resultAttachments, voicemailArchiveScope, tempDir)
-            voicemailPreparedDeliverablesPresent =
-                resultAttachments IsNot Nothing AndAlso resultAttachments.Count > 0
-
-            ' Build "Sources used:" footer
-            Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"))
+            Dim state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState = Nothing
+            If voicemailWorkflowId <> "" AndAlso System.String.Equals(voicemailWorkflowId, _lastCompletedToolingWorkflowId, System.StringComparison.Ordinal) Then
+                state = _lastCompletedToolingRunState
+            End If
+            Dim incomplete As System.Boolean = emptyAnswer OrElse (state IsNot Nothing AndAlso _lastCompletedToolingWasBlocked)
+            Dim stage As System.String = If(emptyAnswer, "empty_answer", "unfinished_work")
+            Dim validationFailure As System.Exception = Nothing
+            Dim resultAttachments As New System.Collections.Generic.List(Of System.String)()
+            Try
+                If Not emptyAnswer OrElse state IsNot Nothing Then
+                    resultAttachments = CollectResultAttachments(tempDir, savedAttachments)
+                    AddSemanticArchiveEvidenceAttachments(resultAttachments, voicemailArchiveScope, tempDir)
+                End If
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                validationFailure = ex
+                incomplete = True
+                stage = "delivery_validation"
+                resultAttachments.Clear()
+                ApDashboardLog("Voicemail delivery validation failed: " & ex.ToString(), "warn")
+            End Try
+            voicemailPreparedDeliverablesPresent = resultAttachments.Count > 0
+            If incomplete Then
+                response = Await BuildAutoPilotOutcomeReportAsync(state, response,
+                    resultAttachments.Select(Function(path) System.IO.Path.GetFileName(path)), False, voicemailWorkflowId,
+                    state?.UserLanguage, ct, additionalNotice:=If(emptyAnswer, "I received your voice message but could not produce a written answer.", ""),
+                    requestText:=originalVoicemailRequestText)
+                voicemailDiagnostic = TryWriteAutoPilotDiagnostics(voicemailDiagnosticDirectory, state, voicemailWorkflowId,
+                    stage, resultAttachments.Count, validationFailure)
+            End If
+            Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"), linksOnly:=incomplete)
 
             ' ── Build voicemail footer note ──
             Dim voicemailNote = $"This reply was generated from a voicemail received on " &
@@ -9402,15 +9495,15 @@ Partial Public Class ThisAddIn
                                  SendVoicemailReply(mi, recipientEmail, recipientName,
                                                     voicemailMailInfo.Subject,
                                                     response, resultAttachments,
-                                                    sourcesHtml, voicemailNote)
+                                                    sourcesHtml, voicemailNote, diagnosticPath:=voicemailDiagnostic)
                              End Sub)
-            voicemailDeliverableHandoffCompleted = True
+            voicemailDeliverableHandoffCompleted = Not incomplete
             ' Preserve a host-observed tooling block even when the LLM supplied
             ' nonempty prose. This is an incomplete outcome, not a user wording flaw.
             ' The second review still checks whether the mailed text already covered
             ' the proposed action before any follow-up can be submitted.
             RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForVoicemail,
-                _lastCompletedToolingWasBlocked,
+                incomplete,
                 System.Array.Empty(Of System.String)(), response)
             MarkAutoPilotQueueDeliveryCommitted(entryId)
 
@@ -9425,6 +9518,13 @@ Partial Public Class ThisAddIn
             ApDashboardLog($"✓ SENT voicemail reply to: {recipientEmail} (caller: {rawCallerId})", "info")
 
         Finally
+            If voicemailDiagnosticDirectory <> "" Then
+                Try
+                    System.IO.Directory.Delete(voicemailDiagnosticDirectory, recursive:=True)
+                Catch ex As System.Exception
+                    ApDashboardLog("Optional voicemail diagnostics cleanup: " & ex.Message, "warn")
+                End Try
+            End If
             Dim preserveVoicemailTempForRecovery As Boolean =
                 Not voicemailDeliverableHandoffCompleted AndAlso
                 (voicemailPreparedDeliverablesPresent OrElse
@@ -9456,7 +9556,8 @@ Partial Public Class ThisAddIn
                                    responseText As String,
                                    resultAttachments As List(Of String),
                                    sourcesHtml As String,
-                                   voicemailNote As String)
+                                   voicemailNote As String,
+                                   Optional diagnosticPath As System.String = "")
         Dim newMail As MailItem = Nothing
         Dim sendAccount As Microsoft.Office.Interop.Outlook.Account = Nothing
         Dim accounts As Microsoft.Office.Interop.Outlook.Accounts = Nothing
@@ -9528,6 +9629,7 @@ Partial Public Class ThisAddIn
                     IO.Path.GetFileName(attachPath))
             Next
 
+            If diagnosticPath <> "" Then TryAttachAutoPilotDiagnostics(newMail, diagnosticPath, deliveryPlan.PrimaryAttachments)
             StampAutoPilotReplyHeaders(newMail, AP_LoopHeaderValue)
 
             Try

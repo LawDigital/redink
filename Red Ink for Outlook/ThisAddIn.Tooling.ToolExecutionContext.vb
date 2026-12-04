@@ -94,6 +94,9 @@ Partial Public Class ThisAddIn
         ''' <summary>Parent tooling context for an isolated sub-agent run.</summary>
         Public Property ParentToolingContext As ToolExecutionContext
 
+        ' Set by the mail/voicemail entry point and inherited only by its own delegated calls.
+        Public Property CaptureOutcomeIncidents As System.Boolean
+
         ''' <summary>Requests cooperative cancellation through both the legacy flag and the live run token.</summary>
         Public Sub RequestCancellation()
             IsCancelled = True

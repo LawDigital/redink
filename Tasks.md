@@ -1,5 +1,25 @@
 # Tasks
 
+## 2026-12-04 — Recipient-facing AutoPilot failure replies
+
+- Mail and transcribed voicemail requests report available findings, prepared files and unfinished work in the recipient's language. Recovery commands depend on the conversation's retained outcome. Shared Outlook and Word partial-answer handling filters workflow control references before presentation.
+- A bounded optional Inky-Diagnostics.txt records the host version, workflow, stage, operation, error code, attempts and available exception type/HRESULT. Delegated incidents belong to their originating mail run. UTF-8 payloads must fit 64 KiB, the configured attachment cap and the remaining primary-message transport budget. The optional file follows the approval path separately from business outputs.
+- The December 4 example mail supplies a regression case. The change covers output presentation across skills. The native Windows Outlook/VSTO send and build require separate verification.
+
+## 2026-12-04 — Bounded delegated replay and attachment read recovery
+
+- Built on RI_Gen2_261204_SkillHost_Cumulative. Word and Outlook measure the serialized tool context before the single delegated empty-response retry. Durable references preserve complete source results. Protected contexts that cannot fit return a structured blocked result with the preserved work.
+- Outlook retains the identified attachment failure for each item and returns successful items in a partially failed batch. A complete native retry is bound to its request. For a versioned single plain-text attachment a matching whole-source read can supply recovery evidence under the existing sequencing policy.
+- The available diagnostics and host source do not contain the current DPA facts agent. Its two Excel inspection tools and worksheet verification remain pending. The Windows/VSTO build and a full DPA run require native verification.
+
+## 2026-12-04 — Excel session recovery, PDF flattening and editable Word anchors
+
+- Input checkpoint RI_Gen2_261204_1823 and the December 4 host report v2. Review used two run summaries, source inspection and the supplied examples. The exact COM failure of the 33-cell write remains unconfirmed.
+- Workbook reads borrow their parents through the formatter and validation lookup. Excel retains private worker ownership, staged saves, protection semantics and in-place updates. Cleanup evidence stays separate. The STA filter bounds busy retries and readiness checks. Three identical initial busy failures discard the private session before one fresh attempt. Failed writes report grouped reasons, HRESULTs and attempted counts.
+- PDF reflow measures native body text before export labels, checks the reader status and compares with the source text layer when available. Rich Word extraction selects one compatibility branch and reads math and drawing text. The opt-in editable paragraph export uses the Word search view. Search returns original offsets and the literal paragraph. Normalized matches cannot split a ligature.
+- Word, Outlook and AutoPilot expose flatten_pdf through shared registration. The Office add-ins share their existing rasterizer. The tool checks page count and publishes a fresh destination. Forced PDF OCR uses the full physical page set and a separate extraction signature, bypasses earlier session results, and rejects incomplete OCR. Existing selective OCR, Markdown rules, and overwrite permissions remain in force.
+- Verification uses the 33 real updates, negative address variants, six synthetic DOCX fixtures, seven supplied PDFs, a mixed-size rotated multipage PDF, and independent raster/OCR checks. Delivery includes an overlay, cumulative sources with .inky, reproducible external QA and a reversible diff. Native VSTO, COM watchdog timing and the complete DPA skill run still need Windows runtime evidence.
+
 ## 2026-12-03 — Source-bound alternative reads and incident reporting
 
 - Input checkpoint RI_Gen2_261203_2006.zip. The supplied digest showed five finalization rejections after alternative Excel reads, several findings about the same event, and a truncated technical reason. Runtime telemetry in the digest did not contain the cell results or complete read arguments.

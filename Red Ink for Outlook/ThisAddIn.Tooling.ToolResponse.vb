@@ -73,7 +73,8 @@ Partial Public Class ThisAddIn
                                            Optional staleCompactionPreviewChars As Integer = -1,
                                            Optional currentIteration As Integer = -1,
                                            Optional allowCurrentTurnStructuredCompaction As System.Boolean = False,
-                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False) As String
+                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False,
+                                           Optional recoveryReferenceThreshold As System.Int32 = -1) As String
         If toolingModel Is Nothing Then
             ToolingFileLogger.LogWarn("BuildToolResponsesForModel: toolingModel is Nothing.")
             Return ""
@@ -193,7 +194,7 @@ Partial Public Class ThisAddIn
                 effStalePreviewChars,
                 replayRetention,
                 allowCurrentTurnStructuredCompaction,
-                allowCurrentTurnReferenceCompaction)
+                allowCurrentTurnReferenceCompaction, recoveryReferenceThreshold)
 
             ' Model-agnostic handling:
             ' - If the response placeholder is quoted, emit an escaped string.
@@ -484,7 +485,8 @@ Partial Public Class ThisAddIn
                                                   Optional overridePreviewChars As Integer = -1,
                                                   Optional replayRetention As SharedLibrary.Agents.ToolReplayRetentionKind = SharedLibrary.Agents.ToolReplayRetentionKind.NormalHistorical,
                                                   Optional allowCurrentTurnStructuredCompaction As System.Boolean = False,
-                                                  Optional allowCurrentTurnReferenceCompaction As System.Boolean = False) As String
+                                                  Optional allowCurrentTurnReferenceCompaction As System.Boolean = False,
+                                           Optional recoveryReferenceThreshold As System.Int32 = -1) As String
         If resp Is Nothing Then Return ""
 
         Dim rawContent As String
@@ -519,6 +521,16 @@ Partial Public Class ThisAddIn
             resp.ModelReplaySummary = BuildToolReplaySummary(resp)
             resp.WasCompactedForModelReplay = False
             Return rawContent
+        End If
+
+        If recoveryReferenceThreshold >= 0 AndAlso replayRetention <> SharedLibrary.Agents.ToolReplayRetentionKind.ControlPlanePinned Then
+            ' Keep small results inline. A reference must cost less than the complete result.
+            Dim compact As System.String = Nothing
+            If rawContent.Length > recoveryReferenceThreshold Then compact = TryBuildLargeResultReferenceReplay(resp, rawContent, omitPreview:=True)
+            resp.WasCompactedForModelReplay = compact IsNot Nothing
+            resp.ModelReplayContent = If(compact, rawContent)
+            resp.ModelReplaySummary = BuildToolReplaySummary(resp)
+            Return resp.ModelReplayContent
         End If
 
         If replayRetention = SharedLibrary.Agents.ToolReplayRetentionKind.NormalHistorical AndAlso
@@ -777,7 +789,8 @@ Partial Public Class ThisAddIn
                    compactedToken.Value(Of Boolean)() AndAlso
                    Not String.IsNullOrWhiteSpace(existing.Value(Of String)("result_ref")) Then
                     Dim reusable As SharedLibrary.Agents.ToolResultStore.StoredResult = Nothing
-                    If TryResolveReusableReplayStoredResult(resp, raw, reusable) AndAlso reusable.IsDurable Then
+                    If Global.SharedLibrary.Agents.ToolResultStore.TryReuseReference(existing.Value(Of System.String)("result_ref"),
+                        Global.SharedLibrary.Agents.WorkflowContinuity.CurrentWorkflowId, resp.ToolName, raw, reusable) AndAlso reusable.IsDurable Then
                         Return SharedLibrary.Agents.ToolResultStore.AnnotateReferenceEnvelope(existing).ToString(Formatting.None)
                     End If
                 End If
@@ -987,7 +1000,8 @@ Partial Public Class ThisAddIn
             stored)
     End Function
 
-    Private Function TryBuildLargeResultReferenceReplay(resp As ToolResponse, rawContent As System.String) As System.String
+    Private Function TryBuildLargeResultReferenceReplay(resp As ToolResponse, rawContent As System.String,
+                                                        Optional omitPreview As System.Boolean = False) As System.String
         If MustPreserveFullResponseForReplay(resp, rawContent) Then
             Dim safeEnvelope As System.String = TryBuildDeliverableSafeReplayEnvelope(resp, rawContent)
             Return If(safeEnvelope IsNot Nothing AndAlso safeEnvelope.Length < rawContent.Length, safeEnvelope, Nothing)
@@ -999,7 +1013,7 @@ Partial Public Class ThisAddIn
         End If
         resp.PreservedResultRef = stored.Ref
         If Not stored.IsDurable Then Return Nothing
-        Dim previewLength As System.Int32 = SharedLibrary.Agents.ToolResultStore.GetUnicodeSafePrefixLength(rawContent, INI_ToolResultReferencePreviewChars)
+        Dim previewLength As System.Int32 = SharedLibrary.Agents.ToolResultStore.GetUnicodeSafePrefixLength(rawContent, If(omitPreview, 0, INI_ToolResultReferencePreviewChars))
         Dim envelope As Newtonsoft.Json.Linq.JObject = SharedLibrary.Agents.ToolResultStore.DescribeReference(stored)
         envelope("tool") = resp.ToolName
         envelope("execution_succeeded") = resp.Success

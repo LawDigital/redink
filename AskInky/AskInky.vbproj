@@ -8,8 +8,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <!-- P18 W367: UI Automation (System.Windows.Automation) for selection capture. -->
     <UseWPF>true</UseWPF>
-    <Version>2.1.5</Version>
-    <FileVersion>2.1.5.0</FileVersion>
+    <Version>2.1.6</Version>
+    <FileVersion>2.1.6.0</FileVersion>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky (Red Ink)</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
