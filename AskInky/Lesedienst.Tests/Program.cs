@@ -186,6 +186,57 @@ catch (Exception e) { Skip("file symlink", e.GetType().Name); }
 var jail = new PathJail(rw);
 Check("final root is canonical", jail.IsInside(jail.Resolve("a.txt")));
 
+// ---- P18 W576 (BUG-7681): a failing share check refuses, never allows ----
+var thrown = LesedienstClient.CheckShared(new JsonObject { ["viaShare"] = "s1" }, _ => throw new InvalidOperationException("x"));
+Check("share check failure refuses", thrown != null && thrown["ok"]!.GetValue<bool>() == false && thrown["code"]!.GetValue<string>() == "SHARE_CHECK_FAILED");
+Check("share check allowed stays allowed", LesedienstClient.CheckShared(new JsonObject { ["viaShare"] = "s1" }, _ => null) == null);
+
+// ---- P18 W600 (BUG-8083): safe write of large files (temporary file + commit after length/SHA-256 check) ----
+{
+    string Hex(byte[] b) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(b)).ToLowerInvariant();
+    Check("operations announce commit and discard", FileService.Operations.Contains("commit") && FileService.Operations.Contains("discard"));
+    var part1 = Encoding.UTF8.GetBytes(new string('A', 3000));
+    var part2 = Encoding.UTF8.GetBytes(new string('B', 2000));
+    var all = part1.Concat(part2).ToArray();
+    var tmp = ".~redink-0123456789abcdef.part";
+    var w1 = Run(Op("write", tmp, ("data", Convert.ToBase64String(part1)), ("mode", "create")));
+    var w2 = Run(Op("write", tmp, ("data", Convert.ToBase64String(part2)), ("mode", "append")));
+    Check("temp parts written", Ok(w1) && Ok(w2), w1.ToJsonString() + w2.ToJsonString());
+    Check("final name not visible before commit", !File.Exists(Path.Combine(rootDir, "gross.txt")));
+    var c1 = Run(Op("commit", tmp, ("to", "gross.txt"), ("mode", "create"), ("size", all.Length), ("sha256", Hex(all))));
+    Check("commit renames after check", Ok(c1) && File.Exists(Path.Combine(rootDir, "gross.txt")) && !File.Exists(Path.Combine(rootDir, tmp))
+          && File.ReadAllBytes(Path.Combine(rootDir, "gross.txt")).SequenceEqual(all), c1.ToJsonString());
+    // broken transfer: only the first part arrived -> nothing under the final name, temp removed
+    var tmp2 = ".~redink-fedcba9876543210.part";
+    Run(Op("write", tmp2, ("data", Convert.ToBase64String(part1)), ("mode", "create")));
+    var c2 = Run(Op("commit", tmp2, ("to", "neu.txt"), ("mode", "create"), ("size", all.Length), ("sha256", Hex(all))));
+    Check("incomplete transfer refused", !Ok(c2) && Code(c2) == "TRANSFER_INCOMPLETE" && !File.Exists(Path.Combine(rootDir, "neu.txt"))
+          && !File.Exists(Path.Combine(rootDir, tmp2)), c2.ToJsonString());
+    // create on an existing file is refused, overwrite replaces it
+    var tmp3 = ".~redink-aaaaaaaaaaaaaaaa.part";
+    Run(Op("write", tmp3, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    var c3 = Run(Op("commit", tmp3, ("to", "gross.txt"), ("mode", "create"), ("size", part2.Length), ("sha256", Hex(part2))));
+    Check("commit create keeps existing file", !Ok(c3) && Code(c3) == "TARGET_EXISTS"
+          && File.ReadAllBytes(Path.Combine(rootDir, "gross.txt")).SequenceEqual(all) && !File.Exists(Path.Combine(rootDir, tmp3)), c3.ToJsonString());
+    Run(Op("write", tmp3, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    var c4 = Run(Op("commit", tmp3, ("to", "gross.txt"), ("mode", "overwrite"), ("size", part2.Length), ("sha256", Hex(part2))));
+    Check("commit overwrite replaces", Ok(c4) && File.ReadAllBytes(Path.Combine(rootDir, "gross.txt")).SequenceEqual(part2), c4.ToJsonString());
+    // commit and discard never touch normal files or other folders
+    var c5 = Run(Op("commit", "a.txt", ("to", "b.txt"), ("mode", "create"), ("size", 10), ("sha256", new string('0', 64))));
+    Check("commit refuses non-temp source", !Ok(c5) && Code(c5) == "TEMP_NAME_INVALID" && File.Exists(Path.Combine(rootDir, "a.txt")), c5.ToJsonString());
+    var d1 = Run(Op("discard", "a.txt"));
+    Check("discard refuses normal file", !Ok(d1) && Code(d1) == "TEMP_NAME_INVALID" && File.Exists(Path.Combine(rootDir, "a.txt")), d1.ToJsonString());
+    Run(Op("write", tmp3, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    var c6 = Run(Op("commit", tmp3, ("to", "Unterordner/x.txt"), ("mode", "create"), ("size", part2.Length), ("sha256", Hex(part2))));
+    Check("commit refuses other folder", !Ok(c6) && Code(c6) == "TEMP_FOLDER_MISMATCH", c6.ToJsonString());
+    var d2 = Run(Op("discard", tmp3));
+    Check("discard removes temp file", Ok(d2) && !File.Exists(Path.Combine(rootDir, tmp3)), d2.ToJsonString());
+    var c7 = Run(Op("commit", "../Geheim/.~redink-0123456789abcdef.part", ("to", "../Geheim/x.txt"), ("size", 1), ("sha256", new string('0', 64))));
+    Check("commit cannot leave the jail", !Ok(c7) && !File.Exists(Path.Combine(secretDir, "x.txt")), c7.ToJsonString());
+    var roDiscard = Run(new JsonObject { ["op"] = "discard", ["root"] = ro.Id, ["path"] = tmp3 });
+    Check("discard refused on read-only folder", !Ok(roDiscard), roDiscard.ToJsonString());
+}
+
 try { Directory.Delete(linkDir); } catch { }
 try { Directory.Delete(baseDir, true); } catch { }
 Console.WriteLine($"RESULT pass={pass} fail={fail} skip={skip}");

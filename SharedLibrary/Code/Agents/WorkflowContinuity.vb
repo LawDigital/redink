@@ -566,70 +566,80 @@ Namespace Agents
             Optional readOnlyRetrieval As System.Boolean = False) As OutcomeReport
             Dim result As New OutcomeReport()
             Dim sb As New System.Text.StringBuilder()
-            sb.AppendLine("# Work status").AppendLine()
-            sb.AppendLine("**Status: {{OUTCOME_STATUS}}**").AppendLine()
-            If readOnlyRetrieval Then sb.AppendLine("I retrieved the saved outcome. The original task status still applies.").AppendLine()
-            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).Select(Function(name) System.IO.Path.GetFileName(name)).ToList()
-            If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing AndAlso
-               runState.ExpectedDeliverableSlots.Count > 0 Then
-                Dim formats = runState.ExpectedDeliverableSlots.Where(Function(slot) slot IsNot Nothing).
-                    Select(Function(slot) slot.RequiredFileExtension).
-                    Where(Function(ext) ext IsNot Nothing AndAlso System.Text.RegularExpressions.Regex.IsMatch(ext, "\A\.[a-z0-9]+(?:\.[a-z0-9]+)*\z")).
-                    Distinct(System.StringComparer.OrdinalIgnoreCase).
-                    Where(Function(ext) Not names.Any(Function(name) If(name, "").EndsWith(ext, System.StringComparison.OrdinalIgnoreCase))).ToList()
-                If formats.Count > 0 Then
-                    sb.AppendLine("I have no finished file to include in the requested format ({{OUTCOME_FORMATS}}).").AppendLine()
-                    result.Literals.Add("{{OUTCOME_FORMATS}}", System.String.Join(", ", formats))
+            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).
+                Where(Function(name) Not System.String.IsNullOrWhiteSpace(name)).
+                Select(Function(name) System.IO.Path.GetFileName(name)).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+            Dim opening As System.String = additionalNotice
+            If System.String.IsNullOrWhiteSpace(opening) Then opening = "I could not complete your request."
+            If readOnlyRetrieval Then opening = "Here is what I could recover from your earlier request."
+            Dim blocking = ToolCallSequencing.OutcomeBlockingFailure(runState)
+            If blocking IsNot Nothing AndAlso Not readOnlyRetrieval AndAlso System.String.IsNullOrWhiteSpace(additionalNotice) Then
+                Select Case blocking.Category
+                    Case ToolCallSequencing.ToolFailureCategory.DocumentProcessing
+                        opening = "I stopped while processing a document needed for your request."
+                    Case ToolCallSequencing.ToolFailureCategory.ArtifactContract
+                        opening = "I could not confirm that the requested file was ready to use."
+                    Case ToolCallSequencing.ToolFailureCategory.Transport
+                        opening = "A service I needed could not complete the request."
+                    Case ToolCallSequencing.ToolFailureCategory.Model
+                        opening = "I could not finish one part of your request because I received no usable answer."
+                End Select
+            End If
+            sb.AppendLine(opening).AppendLine()
+            If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then
+                Dim missing As New System.Collections.Generic.List(Of System.String)()
+                Dim otherFormats As New System.Collections.Generic.List(Of System.String)()
+                Dim availableFiles As New System.Collections.Generic.List(Of System.String)(names)
+                ' A delivered file covers at most one expected file of that type.
+                For Each slot In runState.ExpectedDeliverableSlots
+                    Dim ext As System.String = If(slot?.RequiredFileExtension, "").Trim().ToLowerInvariant()
+                    If Not System.Text.RegularExpressions.Regex.IsMatch(ext, "\A\.[a-z0-9]+(?:\.[a-z0-9]+)*\z") Then Continue For
+                    Dim found As System.Int32 = availableFiles.FindIndex(Function(name) name.EndsWith(ext, System.StringComparison.OrdinalIgnoreCase))
+                    If found >= 0 Then
+                        availableFiles.RemoveAt(found)
+                    Else
+                        Dim label As System.String
+                        Select Case ext
+                            Case ".xlsx", ".xlsm", ".xls"
+                                label = "Excel workbook"
+                            Case ".docx", ".docm", ".doc"
+                                label = "Word document"
+                            Case ".pptx", ".pptm"
+                                label = "PowerPoint presentation"
+                            Case ".pdf"
+                                label = "PDF"
+                            Case Else
+                                If Not otherFormats.Contains(ext) Then otherFormats.Add(ext)
+                                Continue For
+                        End Select
+                        If Not missing.Contains(label) Then missing.Add(label)
+                    End If
+                Next
+                If otherFormats.Count > 0 Then
+                    result.Literals.Add("{{OUTCOME_FORMATS}}", System.String.Join(", ", otherFormats))
+                    missing.Add("{{OUTCOME_FORMATS}}")
                 End If
-                If (names.Count = 0 OrElse formats.Count > 0) AndAlso Not System.String.IsNullOrWhiteSpace(userResponse) Then
-                    sb.AppendLine("You can copy any findings in the answer below as text.").AppendLine()
-                End If
+                If missing.Count > 0 Then sb.AppendLine("Requested files I could not deliver: " & System.String.Join(", ", missing) & ".").AppendLine()
+            End If
+            If names.Count > 0 Then
+                sb.AppendLine("Files prepared for delivery: {{OUTCOME_FILES}}.").AppendLine()
+                result.Literals.Add("{{OUTCOME_FILES}}", System.String.Join(", ", names.Select(Function(name) OutcomeLabel(name))))
             End If
             If runState IsNot Nothing AndAlso runState.HasUnresolvedToolFailure AndAlso runState.UnresolvedToolFailures IsNot Nothing Then
-                Dim capabilities = runState.UnresolvedToolFailures.Where(
+                For Each capability In runState.UnresolvedToolFailures.Where(
                     Function(item) item IsNot Nothing AndAlso Not item.RecoveryEvidenceObserved AndAlso
-                        If(item.ToolName, System.String.Empty).StartsWith(AgentToolRouter.AgentToolPrefix, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                        If(item.ToolName, "").StartsWith(AgentToolRouter.AgentToolPrefix, System.StringComparison.OrdinalIgnoreCase) AndAlso
                         Not System.String.IsNullOrWhiteSpace(item.ServiceErrorDetails?.MissingCapability)).
                     Select(Function(item) item.ServiceErrorDetails.MissingCapability).Distinct(System.StringComparer.OrdinalIgnoreCase)
-                For Each capability In capabilities
-                    sb.AppendLine("For this task I lacked the following capability: " & capability & ".").AppendLine()
+                    sb.AppendLine("I could not complete a step that requires " & capability & ".").AppendLine()
                 Next
             End If
-            If Not System.String.IsNullOrWhiteSpace(userResponse) Then
-                sb.AppendLine("## Answer").AppendLine().AppendLine("{{OUTCOME_ANSWER}}").AppendLine()
-                result.Literals.Add("{{OUTCOME_ANSWER}}", userResponse)
+            Dim answer As System.String = ToolCallSequencing.UserFacingOutcomeText(userResponse, runState)
+            If answer.Length > 0 Then
+                sb.AppendLine("{{OUTCOME_ANSWER}}").AppendLine()
+                result.Literals.Add("{{OUTCOME_ANSWER}}", answer)
             End If
-            sb.AppendLine("UTC: {{OUTCOME_TIME}}").AppendLine()
-            result.Literals.Add("{{OUTCOME_STATUS}}", If(readOnlyRetrieval, "RETAINED_OUTCOME", "INCOMPLETE"))
-            result.Literals.Add("{{OUTCOME_TIME}}", System.DateTime.UtcNow.ToString("o"))
-            If additionalNotice <> "" Then sb.AppendLine(additionalNotice).AppendLine()
-            If runState IsNot Nothing AndAlso runState.HasExpectedDeliverableContract AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then
-                sb.AppendLine("Expected output slots: {{OUTCOME_EXPECTED_COUNT}}").AppendLine()
-                result.Literals.Add("{{OUTCOME_EXPECTED_COUNT}}", runState.ExpectedDeliverableSlots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
-            End If
-            If runState IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(runState.LastErrorCode) Then
-                sb.AppendLine("Last technical issue: {{OUTCOME_ERROR_CODE}}").AppendLine()
-                result.Literals.Add("{{OUTCOME_ERROR_CODE}}", OutcomeLabel(runState.LastErrorCode))
-            End If
-            sb.AppendLine("## Files in this reply").AppendLine()
-            If names.Count = 0 Then
-                sb.AppendLine("This reply contains no result files.")
-            Else
-                sb.AppendLine("{{OUTCOME_FILES}}")
-                result.Literals.Add("{{OUTCOME_FILES}}", System.String.Join(System.Environment.NewLine, names.Select(Function(name) "- " & OutcomeLabel(name))))
-            End If
-            sb.AppendLine().AppendLine("## Next step").AppendLine().AppendLine(If(nextAction, "")).AppendLine()
-            If runState IsNot Nothing AndAlso runState.RegisteredDeliverableArtifacts IsNot Nothing Then
-                Dim withheld = runState.RegisteredDeliverableArtifacts.Where(Function(artifact) artifact IsNot Nothing AndAlso
-                    artifact.LifecycleState <> ArtifactLifecycleState.Superseded AndAlso
-                    Not names.Contains(System.IO.Path.GetFileName(If(artifact.SessionPath, "")), System.StringComparer.OrdinalIgnoreCase)).ToList()
-                If withheld.Count > 0 Then
-                    sb.AppendLine("## Working files not ready for delivery").AppendLine()
-                    sb.AppendLine("I do not present these working files as finished results.").AppendLine()
-                    sb.AppendLine("{{OUTCOME_WORKING_FILES}}").AppendLine()
-                    result.Literals.Add("{{OUTCOME_WORKING_FILES}}", System.String.Join(System.Environment.NewLine, withheld.Select(Function(artifact) "- " & OutcomeLabel(System.IO.Path.GetFileName(If(artifact.SessionPath, ""))))))
-                End If
-            End If
+            sb.AppendLine(nextAction)
             result.Template = sb.ToString()
             Return result
         End Function

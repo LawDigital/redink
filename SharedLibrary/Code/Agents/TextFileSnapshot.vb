@@ -101,6 +101,42 @@ Namespace Agents
             Return New TextFileSnapshot(path, text, bytes.LongLength, hash)
         End Function
 
+        ''' <summary>Only an exact, nonempty decoding of the version identified by the failed read can replace it.</summary>
+        Public Shared Function CoversWholeText(source As System.String, sourceHash As System.String,
+                                               actual As Newtonsoft.Json.Linq.JObject) As System.Boolean
+            If actual Is Nothing OrElse System.String.IsNullOrEmpty(sourceHash) Then Return False
+            Dim token = actual("text")
+            If token Is Nothing OrElse token.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Return False
+            Dim returned As System.String = token.ToString()
+            If System.String.IsNullOrWhiteSpace(returned) Then Return False
+            Try
+                Dim snapshot = Read(source, strictDecoding:=True, expectedSha256:=sourceHash)
+                Return System.String.Equals(returned, snapshot.Content, System.StringComparison.Ordinal)
+            Catch ex As System.Exception
+                Return False
+            End Try
+        End Function
+
+        Public Shared Function VerifyCompleteTextRead(toolName As System.String, state As ToolCallSequencing.ToolingRunState, scope As System.String,
+                                                      json As System.String) As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
+            If state Is Nothing OrElse Not System.String.Equals(toolName, TextTools.ToolRead, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
+            Dim pending = state.PendingInputReads(Nothing, scope)
+            If pending.Count = 0 Then Return Nothing
+            Try
+                Dim data = Newtonsoft.Json.Linq.JObject.Parse(json)
+                Dim body = data("text")
+                If body Is Nothing OrElse body.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse
+                   Not data.Value(Of System.Boolean)("content_complete") OrElse data.Value(Of System.Boolean)("truncated") OrElse
+                   data.Value(Of System.Int32)("start_char") <> 0 OrElse
+                   data.Value(Of System.Int32)("returned_chars") <> body.ToString().Length OrElse
+                   data.Value(Of System.Int32)("total_chars") <> body.ToString().Length Then Return Nothing
+                Return ToolCallSequencing.ToolingRunState.VerifyReturnedRead(pending, data.Value(Of System.String)("path"),
+                    data.Value(Of System.String)("snapshot_sha256"), data)
+            Catch ex As System.Exception
+                Return Nothing
+            End Try
+        End Function
+
         Private Shared Function DecodeStrictUnicode(bytes As System.Byte()) As System.String
             Dim encoding As System.Text.Encoding = New System.Text.UTF8Encoding(False, True)
             Dim skip As System.Int32 = 0

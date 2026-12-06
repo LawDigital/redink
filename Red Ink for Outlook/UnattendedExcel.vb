@@ -38,6 +38,12 @@ Friend NotInheritable Class UnattendedExcel
     Private Shared Function IsHungAppWindow(window As System.IntPtr) As Boolean
     End Function
 
+    <System.Runtime.InteropServices.DllImport("user32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
+    Private Shared Function GetWindowText(window As System.IntPtr, title As System.Text.StringBuilder, capacity As Integer) As Integer
+    End Function
+
+    Private ReadOnly filterLease As System.IDisposable
+    Private cleanupDetail As System.String
     Private ReadOnly gate As New Object()
     Private ReadOnly elapsed As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
     Private ReadOnly worker As System.Diagnostics.Process
@@ -53,8 +59,9 @@ Friend NotInheritable Class UnattendedExcel
 
     Public Sub New(Optional useAutomaticCalculation As Boolean = False)
         Dim beforeActivation = System.DateTime.UtcNow
-        App = New Microsoft.Office.Interop.Excel.Application()
+        filterLease = ThisAddIn.OleMessageFilter.BeginExcelRetry()
         Try
+            App = New Microsoft.Office.Interop.Excel.Application()
             mainWindow = New System.IntPtr(App.Hwnd)
             Dim pid As UInteger
             If mainWindow = System.IntPtr.Zero OrElse GetWindowThreadProcessId(mainWindow, pid) = 0 Then
@@ -75,7 +82,6 @@ Friend NotInheritable Class UnattendedExcel
             ' Set the documented enumeration value through Excel's IDispatch property.
             Dim macroPolicy As Integer = CInt(Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable)
             Microsoft.VisualBasic.Interaction.CallByName(App, "AutomationSecurity", Microsoft.VisualBasic.CallType.Let, macroPolicy)
-            App.IgnoreRemoteRequests = True
             App.Interactive = False
             App.Visible = False
             App.ScreenUpdating = False
@@ -92,27 +98,32 @@ Friend NotInheritable Class UnattendedExcel
         End Try
     End Sub
 
-    Private Function HasDialog() As Boolean
+    Private Function HasDialog(ByRef detail As System.String) As Boolean
         Dim found As Boolean
+        Dim description As System.String = Nothing
         EnumWindows(Function(window, unused)
                         Dim pid As UInteger
                         GetWindowThreadProcessId(window, pid)
                         If window = mainWindow Then Return True
                         Dim owner = GetWindow(window, 4UI) ' GW_OWNER
-                        If Not IsWindowVisible(window) AndAlso (owner = System.IntPtr.Zero OrElse IsWindowEnabled(owner)) Then Return True
-                        If pid <> workerId Then
-                            Dim ownerPid As UInteger
-                            If owner <> System.IntPtr.Zero Then GetWindowThreadProcessId(owner, ownerPid)
-                            found = ownerPid = workerId AndAlso Not IsWindowEnabled(owner)
-                            Return Not found
-                        End If
-                        Dim name As New System.Text.StringBuilder(64)
+                        Dim visible = IsWindowVisible(window)
+                        Dim ownerPid As UInteger
+                        If owner <> System.IntPtr.Zero Then GetWindowThreadProcessId(owner, ownerPid)
+                        Dim blockedOwner = ownerPid = workerId AndAlso Not IsWindowEnabled(owner)
+                        If pid <> workerId AndAlso Not blockedOwner Then Return True
+                        Dim name As New System.Text.StringBuilder(128)
                         GetClassName(window, name, name.Capacity)
-                        found = name.ToString() = "#32770" OrElse
-                                (owner <> System.IntPtr.Zero AndAlso Not IsWindowEnabled(owner)) OrElse
-                                Not IsWindowEnabled(mainWindow)
+                        ' A disabled Excel main window can also own hidden non-modal helpers.
+                        found = (name.ToString() = "#32770" AndAlso (visible OrElse blockedOwner)) OrElse
+                                (blockedOwner AndAlso visible AndAlso IsWindowEnabled(window))
+                        If found Then
+                            Dim title As New System.Text.StringBuilder(256)
+                            GetWindowText(window, title, title.Capacity)
+                            description = "class=" & name.ToString() & ", title=" & title.ToString().Replace(vbCr, " ").Replace(vbLf, " ")
+                        End If
                         Return Not found
                     End Function, System.IntPtr.Zero)
+        detail = description
         Return found
     End Function
 
@@ -123,7 +134,8 @@ Friend NotInheritable Class UnattendedExcel
                 If worker.HasExited Then Return
                 Dim now = elapsed.ElapsedMilliseconds
                 Dim reason As String = Nothing
-                If HasDialog() Then
+                Dim windowDetail As System.String = Nothing
+                If HasDialog(windowDetail) Then
                     If dialogSince < 0 Then dialogSince = now
                     If now - dialogSince >= 3000 Then reason = "Excel requested input in an unattended operation."
                 Else
@@ -135,9 +147,9 @@ Friend NotInheritable Class UnattendedExcel
                 Else
                     hungSince = -1
                 End If
-                If reason IsNot Nothing AndAlso TerminateProcess(handle, 1UI) Then
-                    stoppedReason = reason
-                    System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] " & reason)
+                If reason IsNot Nothing Then
+                    System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] " & reason & " " & windowDetail)
+                    If TerminateProcess(handle, 1UI) Then stoppedReason = reason
                 End If
             Catch ex As System.Exception
                 System.Diagnostics.Debug.WriteLine("[AutoPilot Excel] " & ex.Message)
@@ -146,9 +158,21 @@ Friend NotInheritable Class UnattendedExcel
     End Sub
 
     Public Function OpenWorkbook(path As String, isReadOnly As Boolean) As Microsoft.Office.Interop.Excel.Workbook
-        Return App.Workbooks.Open(Filename:=path, UpdateLinks:=0, ReadOnly:=isReadOnly,
+        Dim book = App.Workbooks.Open(Filename:=path, UpdateLinks:=0, ReadOnly:=isReadOnly,
                                   Password:="", WriteResPassword:="", Notify:=False,
                                   IgnoreReadOnlyRecommended:=True, AddToMru:=False)
+        Try
+            Dim wait = System.Diagnostics.Stopwatch.StartNew()
+            Do
+                If App.Ready AndAlso (App.CalculationState = Microsoft.Office.Interop.Excel.XlCalculationState.xlDone OrElse
+                                      App.Calculation = Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationManual) Then Return book
+                If wait.ElapsedMilliseconds >= 30000 Then Throw New System.TimeoutException("The private Excel workbook did not become ready within 30 seconds.")
+                System.Threading.Thread.Sleep(100)
+            Loop
+        Catch
+            CloseWorkbook(book)
+            Throw
+        End Try
     End Function
 
     Public Sub SaveWorkbook(ByRef book As Microsoft.Office.Interop.Excel.Workbook, destination As String, format As Microsoft.Office.Interop.Excel.XlFileFormat,
@@ -158,52 +182,77 @@ Friend NotInheritable Class UnattendedExcel
         Try
             book.SaveAs(temporary, format)
             book.Close(SaveChanges:=False)
-            System.Runtime.InteropServices.Marshal.FinalReleaseComObject(book)
+            System.Runtime.InteropServices.Marshal.ReleaseComObject(book)
             book = Nothing
             ' Complete guarded shutdown before making the file available to other callers.
             Dispose()
+            If stoppedReason IsNot Nothing Then Throw New System.InvalidOperationException(stoppedReason)
             If replaceExisting Then
                 System.IO.File.Replace(temporary, destination, Nothing)
             Else
                 System.IO.File.Move(temporary, destination)
             End If
         Finally
-            If System.IO.File.Exists(temporary) Then System.IO.File.Delete(temporary)
+            Try
+                System.IO.File.Delete(temporary)
+            Catch ex As System.Exception
+                RecordCleanup("Remove temporary workbook", ex)
+            End Try
         End Try
     End Sub
 
-    Public Sub CloseWorkbook(book As Microsoft.Office.Interop.Excel.Workbook)
+    Public Function CloseWorkbook(book As Microsoft.Office.Interop.Excel.Workbook) As System.String
         Try
             If book IsNot Nothing Then
                 Try
                     book.Close(SaveChanges:=False)
                 Finally
-                    System.Runtime.InteropServices.Marshal.FinalReleaseComObject(book)
+                    ReleaseOwned(book)
                 End Try
             End If
+        Catch ex As System.Exception
+            RecordCleanup("Close", ex)
         Finally
             Dispose()
+        End Try
+        Return cleanupDetail
+    End Function
+
+    Private Sub RecordCleanup(operation As System.String, ex As System.Exception)
+        Dim detail = operation & ": " & ex.GetType().Name & " (0x" & ex.HResult.ToString("X8") & ") " & ex.Message
+        cleanupDetail = If(System.String.IsNullOrEmpty(cleanupDetail), detail, cleanupDetail & " | " & detail)
+        System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] " & detail)
+    End Sub
+
+    Private Sub ReleaseOwned(value As System.Object)
+        Try
+            If value IsNot Nothing AndAlso System.Runtime.InteropServices.Marshal.IsComObject(value) Then
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(value)
+            End If
+        Catch ex As System.Exception
+            RecordCleanup("Release", ex)
         End Try
     End Sub
 
     Public Sub Dispose() Implements System.IDisposable.Dispose
         If disposed Then Return
         Try
-            If handle <> System.IntPtr.Zero Then
-                Try
-                    App.Quit()
-                Catch ex As System.Runtime.InteropServices.COMException
-                    System.Diagnostics.Debug.WriteLine("[AutoPilot Excel] " & ex.Message)
-                End Try
-            End If
+            If handle <> System.IntPtr.Zero Then App.Quit()
+        Catch ex As System.Exception
+            RecordCleanup("Quit", ex)
         Finally
             SyncLock gate
                 disposed = True
                 If timer IsNot Nothing Then timer.Dispose()
                 If worker IsNot Nothing Then worker.Dispose()
+                If stoppedReason IsNot Nothing Then RecordCleanup("Watchdog", New System.InvalidOperationException(stoppedReason))
             End SyncLock
-            System.Runtime.InteropServices.Marshal.FinalReleaseComObject(App)
-            If stoppedReason IsNot Nothing Then Throw New System.InvalidOperationException(stoppedReason)
+            ReleaseOwned(App)
+            Try
+                If filterLease IsNot Nothing Then filterLease.Dispose()
+            Catch ex As System.Exception
+                RecordCleanup("Restore OLE filter", ex)
+            End Try
         End Try
     End Sub
 End Class

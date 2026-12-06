@@ -66,6 +66,15 @@ public sealed class PairingStart
     public int ExpiresIn { get; set; } = 900;
 }
 
+public sealed class SetupPreview
+{
+    public string Helper { get; set; } = "";
+    public string Account { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public string SignIn { get; set; } = "link";
+    public string Problem { get; set; } = "";
+}
+
 public sealed class SignInOffer
 {
     public bool MailPairing { get; set; }
@@ -74,7 +83,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.1";
+    public const string ClientVersion = "2.2.4";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -108,10 +117,33 @@ public sealed class HelperApi
 
     public static string Origin(string value) => new Uri(NormalizeHelperUrl(value)).GetLeftPart(UriPartial.Authority);
 
-    HttpRequestMessage Request(AskInkyConfig config, HttpMethod method, string path)
+    HttpRequestMessage Request(AskInkyConfig config, HttpMethod method, string path) =>
+        RequestTo(config, method, new Uri(new Uri(NormalizeHelperUrl(config.HelperUrl) + "/"), path));
+
+    /// <summary>P18 W628: GET of a JSON document on the signed-in Helper; returns status and body (no throw on 4xx).</summary>
+    public async Task<(int Status, string Body)> GetJsonAsync(AskInkyConfig config, string path, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var req = Request(config, HttpMethod.Get, path);
+        using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+        var body = await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+        return ((int)res.StatusCode, body.Length > 65536 ? body[..65536] : body);
+    }
+
+    /// <summary>P18 W628: a download from the signed-in Helper (same origin only, with the device sign-in).</summary>
+    public Task<HttpResponseMessage> GetStreamAsync(AskInkyConfig config, Uri uri, CancellationToken ct)
+    {
+        if (!string.Equals(uri.GetLeftPart(UriPartial.Authority), Origin(config.HelperUrl), StringComparison.OrdinalIgnoreCase))
+            throw new HelperFailure("update.invalidOffer");
+        var req = RequestTo(config, HttpMethod.Get, uri);
+        return http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
+    HttpRequestMessage RequestTo(AskInkyConfig config, HttpMethod method, Uri target)
     {
         var root = NormalizeHelperUrl(config.HelperUrl);
-        var req = new HttpRequestMessage(method, new Uri(new Uri(root + "/"), path));
+        var req = new HttpRequestMessage(method, target);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         req.Headers.Add("X-RedInk-Session", session);
         if (!string.IsNullOrWhiteSpace(config.LicenseUser)) req.Headers.Add("X-License-User", config.LicenseUser.Trim());
@@ -571,6 +603,86 @@ public sealed class HelperApi
         result.DeviceToken = token;
         if (result.LicenseUser.Length == 0) result.LicenseUser = user;
         return result;
+    }
+
+    // ------------------------------------------------------------------ personal set-up link (P18 W626c, same routes as Windows W625)
+
+    /// <summary>redink-askinky://setup?helper=https://server&amp;setup_token=T -> (helper root, token), or null.
+    /// https only; token 1..200 characters; nothing else is accepted.</summary>
+    public static (string Helper, string Token)? ParseSetupLink(string? link)
+    {
+        var raw = (link ?? "").Trim();
+        if (raw.Length == 0 || raw.Length > 2048 || !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, "redink-askinky", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Host, "setup", StringComparison.OrdinalIgnoreCase)) return null;
+        string helper = "", token = "";
+        foreach (var item in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = item.Split('=', 2);
+            if (kv.Length != 2) continue;
+            try
+            {
+                if (kv[0] == "helper") helper = NormalizeHelperUrl(Uri.UnescapeDataString(kv[1]));
+                if (kv[0] == "setup_token") token = Uri.UnescapeDataString(kv[1]).Trim();
+            }
+            catch (Exception e) when (e is HelperFailure or UriFormatException) { return null; }
+        }
+        if (!helper.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || token.Length == 0 || token.Length > 200) return null;
+        return (helper, token);
+    }
+
+    /// <summary>Read-only preview: server and account the token belongs to. Problem "" = usable; else
+    /// used | expired | revoked | forbidden | invalid | unreachable | mismatch (server named another address).</summary>
+    public async Task<SetupPreview> GetSetupPreviewAsync(string helperUrl, string token, CancellationToken ct)
+    {
+        var root = NormalizeHelperUrl(helperUrl);
+        var result = new SetupPreview { Helper = root };
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, root + "/askinky/setup/preview?setup_token=" + Uri.EscapeDataString(token));
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+            var status = (int)res.StatusCode;
+            var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (status == 200 && body.Length <= 65536)
+            {
+                using var doc = JsonDocument.Parse(body);
+                var p = doc.RootElement;
+                result.Account = Str(p, "account").Trim();
+                result.DisplayName = Str(p, "displayName").Trim();
+                result.SignIn = Str(p, "signIn") == "microsoft" ? "microsoft" : "link";
+                var named = Str(p, "helper").Trim();
+                if (result.Account.Length == 0) result.Problem = "invalid";
+                else if (named.Length > 0 && !string.Equals(Origin(named), Origin(root), StringComparison.OrdinalIgnoreCase)) result.Problem = "mismatch";
+                return result;
+            }
+            result.Problem = status switch
+            {
+                409 => "used",
+                410 => body.Contains("REVOKED", StringComparison.Ordinal) ? "revoked" : "expired",
+                403 => "forbidden",
+                429 or >= 500 => "unreachable",
+                _ => "invalid",
+            };
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            result.Problem = e is JsonException or HelperFailure ? "invalid" : "unreachable";
+        }
+        return result;
+    }
+
+    /// <summary>One POST; the token is single use on the server.</summary>
+    public async Task<AskInkyConfig> RedeemSetupAsync(string helperUrl, string token, string deviceName, AskInkyConfig current, CancellationToken ct)
+    {
+        var root = NormalizeHelperUrl(helperUrl);
+        var (status, body) = await PostJsonAsync(root + "/auth/askinky/setup-redeem", new { setupToken = token, deviceName }, ct).ConfigureAwait(false);
+        if (status == 402) throw new HelperFailure("licenseRequired", 402);
+        if (status == 409) throw new HelperFailure(body.Contains("MICROSOFT", StringComparison.Ordinal) ? "setup.microsoft" : "setup.used", 409);
+        if (status == 410) throw new HelperFailure(body.Contains("REVOKED", StringComparison.Ordinal) ? "setup.revoked" : "setup.expired", 410);
+        if (status == 403) throw new HelperFailure("setup.forbidden", 403);
+        if (status != 200) throw new HelperFailure("setup.failed", status);
+        return ApplyIssuedDevice(body, root, current);
     }
 
     /// <summary>Microsoft sign-in (RFC 8252): system browser, one-time code on a loopback port, PKCE exchange.</summary>

@@ -2,6 +2,7 @@
 // Usage: askinky-core <command>   (request as JSON on stdin where needed, answer as one JSON object on stdout)
 //   status | caps | ask | transform | file-text | ocr | save-choice | setup | autostart
 //   signin | signout | folders | sharing | settings            (interactive, with the system's own dialogs)
+//   update-check | update-later | update-install | update-apply | update-confirm   (P18 W628: in-app update, Updater.cs)
 //   --agent                                                     (Lesedienst background agent, LaunchAgent)
 // Answers: {"ok":true,...} or {"ok":false,"code":"<key>","message":"<text in the person's language>"}.
 // The device token never leaves this program: the shell only gets texts and choices.
@@ -28,7 +29,7 @@ public static class Program
         JsonObject answer;
         try
         {
-            var input = command is "ask" or "transform" or "file-text" or "save-choice" or "setup" or "autostart" ? ReadInput() : new JsonObject();
+            var input = CoreCommands.TakesInput(command) ? ReadInput() : new JsonObject();
             answer = await app.ExecuteAsync(command, input, cts.Token);
         }
         catch (Exception e)
@@ -53,16 +54,23 @@ public sealed class CoreCommands
     readonly ConfigStore store;
     readonly HelperApi api;
     readonly Action<string> openBrowser;
+    readonly Updater updater;
     public string Language { get; private set; }
 
-    public CoreCommands(ConfigStore store, HelperApi api, Action<string> openBrowser)
+    public CoreCommands(ConfigStore store, HelperApi api, Action<string> openBrowser, Updater? updater = null)
     {
         this.store = store;
         this.api = api;
         this.openBrowser = openBrowser;
+        this.updater = updater ?? new Updater(store, api);
         var c = store.Load();
         Language = Texts.Lang(c.UiLanguage.Length > 0 ? c.UiLanguage : Environment.GetEnvironmentVariable("ASKINKY_LANG") ?? Environment.GetEnvironmentVariable("LANG"));
     }
+
+    /// <summary>Commands that read a JSON request from stdin. P18 W628 (BUG-8480): "setup-link" was missing here in
+    /// 2.2.3, so the set-up link from the shell never reached the core (always "setup.invalid").</summary>
+    public static bool TakesInput(string command) => command is "ask" or "transform" or "file-text" or "save-choice" or "setup"
+        or "autostart" or "setup-link" or "update-check" or "update-later" or "update-install" or "update-apply" or "update-confirm";
 
     public static JsonObject Failure(Exception e, string lang)
     {
@@ -76,13 +84,16 @@ public sealed class CoreCommands
             _ => "error.generic",
         };
         var message = e is JailException j ? j.Message : Texts.Get(key, lang);
-        if (e is HelperFailure hf && hf.Status > 0 && hf.Key is "httpError" or "pairingFailed" or "registrationFailed" or "microsoftFailed")
+        if (e is HelperFailure hf && hf.Status > 0 && hf.Key is "httpError" or "update.download" or "pairingFailed" or "registrationFailed" or "microsoftFailed")
             message += " (HTTP " + hf.Status + ")";
         return new JsonObject { ["ok"] = false, ["code"] = key.Length > 0 ? key : "folder", ["message"] = message };
     }
 
     static string S(JsonObject o, string k) { try { return o[k]?.GetValue<string>() ?? ""; } catch { return o[k]?.ToString() ?? ""; } }
     static bool B(JsonObject o, string k) { try { return o[k]?.GetValue<bool>() ?? false; } catch { return false; } }
+    static int I(JsonObject o, string k) { try { return o[k]?.GetValue<int>() ?? 0; } catch { return 0; } }
+    /// <summary>The app bundle: given by the shell, else the bundle this core lives in.</summary>
+    static string AppPath(JsonObject o) => S(o, "appPath") is { Length: > 0 } p ? p : Updater.OwnBundle();
 
     AskInkyConfig SignedInConfig()
     {
@@ -105,10 +116,18 @@ public sealed class CoreCommands
             case "setup": return Setup(input);
             case "autostart": return Autostart(input);
             case "signin": return await SignInAsync(ct);
+            case "setup-link": return await SetupLinkAsync(input, ct);
             case "signout": return await SignOutAsync(ct);
             case "folders": return Folders();
             case "sharing": return SharingDialog();
             case "settings": return SettingsDialog();
+            // P18 W628: in-app update (the shell shows the dialog; checks and the swap are done here).
+            case "update-check": return await updater.CheckAsync(AppPath(input), B(input, "force"), B(input, "manual"), Language, ct);
+            case "update-later": return updater.Later(S(input, "version"));
+            case "update-install": return await updater.InstallAsync(S(input, "version"), AppPath(input), ct);
+            case "update-apply":
+                return updater.Apply(S(input, "version"), AppPath(input), I(input, "pid"), I(input, "confirmSeconds"), !input.ContainsKey("relaunch") || B(input, "relaunch"));
+            case "update-confirm": return updater.Confirm(AppPath(input));
             default: return new JsonObject { ["ok"] = false, ["code"] = "unknownCommand", ["message"] = "unknown command" };
         }
     }
@@ -328,6 +347,35 @@ public sealed class CoreCommands
         return new JsonObject { ["ok"] = true, ["signedIn"] = true };
     }
 
+    /// <summary>P18 W626c: redink-askinky://setup?helper=..&amp;setup_token=.. (same routes as Windows W625). Read-only
+    /// preview first; the person confirms server and account; then exactly one redeem of the one-time token.</summary>
+    public async Task<JsonObject> SetupLinkAsync(JsonObject input, CancellationToken ct)
+    {
+        var title = Texts.Get("app", Language);
+        var parsed = HelperApi.ParseSetupLink(S(input, "url"));
+        if (parsed is null) return Problem("setup.invalid");
+        var (helper, token) = parsed.Value;
+        var preview = await api.GetSetupPreviewAsync(helper, token, ct);
+        if (preview.Problem.Length > 0)
+            return Problem(preview.Problem == "mismatch" ? "setup.invalid" : "setup." + preview.Problem);
+        if (preview.SignIn == "microsoft") return Problem("setup.microsoft");
+        var host = new Uri(helper).Host;
+        var account = preview.DisplayName.Length > 0 ? $"{preview.DisplayName} ({preview.Account})" : preview.Account;
+        var question = Texts.Get("setup.confirm", Language, host, account);
+        var current = store.Load();
+        if (current.SignedIn && current.HelperUrl.Length > 0 &&
+            !string.Equals(HelperApi.Origin(current.HelperUrl), HelperApi.Origin(helper), StringComparison.OrdinalIgnoreCase))
+            question += "\n\n" + Texts.Get("setup.replace", Language, new Uri(HelperApi.NormalizeHelperUrl(current.HelperUrl)).Host);
+        var connect = Texts.Get("setup.connect", Language);
+        var choice = Dialog.Buttons(title, question, new[] { Texts.Get("cancel", Language), connect });
+        if (choice != connect) return Cancelled();
+        var issued = await api.RedeemSetupAsync(helper, token, "Ask Inky (Mac " + Environment.MachineName + ")", current, ct);
+        store.Save(issued);
+        Dialog.Alert(title, Texts.Get("signedIn", Language));
+        return new JsonObject { ["ok"] = true, ["signedIn"] = true };
+    }
+
+    JsonObject Problem(string key) => new() { ["ok"] = false, ["code"] = key, ["message"] = Texts.Get(key, Language) };
     JsonObject Cancelled() => new() { ["ok"] = false, ["code"] = "cancelled", ["message"] = Texts.Get("cancelled", Language) };
 
     public async Task<JsonObject> SignOutAsync(CancellationToken ct)

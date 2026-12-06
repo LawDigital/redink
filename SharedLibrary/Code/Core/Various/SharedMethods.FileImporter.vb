@@ -566,7 +566,28 @@ Namespace SharedLibrary
         ''' <param name="context">Shared context used for OCR-capable model configuration and LLM invocation.</param>
         ''' <param name="ocrAdditionalInstruction">Additional instructions for OCR processing when reading PDF files.</param>
         ''' <returns>A PdfReadResult containing the extracted text and whether OCR was skipped despite being suggested.</returns>
-        Public Shared Async Function ReadPdfAsTextEx(ByVal pdfPath As String,
+        Public Shared Function ReadPdfAsTextEx(ByVal pdfPath As String,
+                                                     Optional ByVal ReturnErrorInsteadOfEmpty As Boolean = True,
+                                                     Optional ByVal DoOCR As Boolean = False,
+                                                     Optional ByVal AskUser As Boolean = True,
+                                                     Optional ByVal context As ISharedContext = Nothing,
+                                                     Optional ByVal ocrAdditionalInstruction As String = Nothing,
+                                                     Optional ByVal ShowOcrProgressWindow As Boolean = False,
+                                                     Optional ByVal ReturnMarkdown As Boolean = False,
+                                                     Optional ByVal OcrBatchPages As System.Int32 = -1,
+                                                     Optional ByVal CancellationToken As System.Threading.CancellationToken = Nothing,
+                                                     Optional ByVal OcrCleanupMode As OcrMarkdownCleanupMode = OcrMarkdownCleanupMode.None,
+                                                     Optional ByVal MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing,
+                                                     Optional ByVal AllowOcrEngineChoice As System.Boolean = False,
+                                                     Optional ByVal selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
+                                                     Optional ByVal agentPolicy As AgentPdfOcrPolicy = Nothing,
+                                                     Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+            Return ReadPdfWithPagePolicyAsync(pdfPath, False, ReturnErrorInsteadOfEmpty, DoOCR, AskUser, context,
+                ocrAdditionalInstruction, ShowOcrProgressWindow, ReturnMarkdown, OcrBatchPages, CancellationToken,
+                OcrCleanupMode, MarkdownPreparation, AllowOcrEngineChoice, selectedRoute, agentPolicy, windowsOcrLanguageTag)
+        End Function
+
+        Friend Shared Async Function ReadPdfWithPagePolicyAsync(ByVal pdfPath As String, forceOcr As System.Boolean,
                                                      Optional ByVal ReturnErrorInsteadOfEmpty As Boolean = True,
                                                      Optional ByVal DoOCR As Boolean = False,
                                                      Optional ByVal AskUser As Boolean = True,
@@ -702,7 +723,7 @@ Namespace SharedLibrary
                             End If
                         End If
 
-                        If pageNeedsOcr Then ocrCandidatePages.Add(pageNumber)
+                        If forceOcr OrElse pageNeedsOcr Then ocrCandidatePages.Add(pageNumber)
                     Next
                 End Using
 

@@ -18,7 +18,17 @@ public sealed class FileService
 
     public FileService(Func<IReadOnlyList<GrantedRoot>> roots) { this.roots = roots; }
 
-    public static readonly string[] Operations = { "roots", "list", "stat", "read", "write", "mkdir", "move", "copy", "delete", "hash" };
+    // P18 W600 (BUG-8083, audit P32-085): "commit" and "discard" are the safe write of large files. The helper writes the
+    // parts to a temporary file in the same folder (name ".~redink-<hex>.part"), then "commit" checks length and SHA-256
+    // and renames it to the final name; "discard" removes such a temporary file. Announcing both tells the helper that
+    // this device supports it (older devices keep the direct write).
+    public static readonly string[] Operations = { "roots", "list", "stat", "read", "write", "mkdir", "move", "copy", "delete", "hash", "commit", "discard" };
+
+    static readonly System.Text.RegularExpressions.Regex TempName =
+        new(@"^\.~redink-[0-9a-f]{16,32}\.part$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>True for the helper's temporary write files only (".~redink-&lt;hex&gt;.part").</summary>
+    public static bool IsTempName(string fileName) => TempName.IsMatch(fileName ?? "");
 
     PathJail Jail(string? rootId)
     {
@@ -58,6 +68,8 @@ public sealed class FileService
                 "copy" => MoveOrCopy(op, move: false),
                 "delete" => Delete(op),
                 "hash" => Hash(op),
+                "commit" => Commit(op),
+                "discard" => Discard(op),
                 _ => Fail("OP_UNKNOWN", "Unknown operation."),
             };
         }
@@ -186,6 +198,73 @@ public sealed class FileService
             fs.Flush(true);
         }
         var o = Ok(); o["written"] = data.Length; return o;
+    }
+
+    // P18 W600 (BUG-8083): finish a safe write. "path" = the temporary file, "to" = the final name in the SAME folder,
+    // "mode" = create|overwrite, "size" and "sha256" = what the helper sent. Only when both match is the temporary
+    // file renamed; otherwise it is removed and nothing appears under the final name.
+    JsonObject Commit(JsonObject op)
+    {
+        var jail = Jail(S(op, "root"));
+        jail.RequireWritable();
+        var tempRel = S(op, "path");
+        var temp = jail.Resolve(tempRel);
+        var target = jail.Resolve(S(op, "to"));
+        if (!IsTempName(Path.GetFileName(temp))) throw new JailException("TEMP_NAME_INVALID", "Only a temporary write file can be committed.");
+        if (!string.Equals(Path.GetDirectoryName(temp), Path.GetDirectoryName(target), StringComparison.Ordinal))
+            throw new JailException("TEMP_FOLDER_MISMATCH", "The temporary file must be in the folder of the target.");
+        if (IsTempName(Path.GetFileName(target))) throw new JailException("TARGET_INVALID", "The target name is not allowed.");
+        var mode = S(op, "mode"); if (mode.Length == 0) mode = "create";
+        if (mode is not ("create" or "overwrite")) throw new JailException("MODE_INVALID", "mode must be create or overwrite.");
+        var wantSize = L(op, "size", -1);
+        var wantHash = S(op, "sha256").ToLowerInvariant();
+        if (wantSize < 0 || wantHash.Length != 64) throw new JailException("COMMIT_INVALID", "Size and SHA-256 are required.");
+        using var hold = jail.HoldParents(target); // P18 W443 (BUG-5060): the folder cannot change meanwhile
+        long size = 0;
+        string hash;
+        using (var fs = jail.OpenRead(tempRel))
+        using (var sha = SHA256.Create())
+        {
+            var buf = new byte[4 * 1024 * 1024];
+            int n;
+            while ((n = fs.Read(buf, 0, buf.Length)) > 0) { sha.TransformBlock(buf, 0, n, null, 0); size += n; }
+            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            hash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+        }
+        if (size != wantSize || !string.Equals(hash, wantHash, StringComparison.Ordinal))
+        {
+            TryDelete(temp);
+            return Fail("TRANSFER_INCOMPLETE", "The file did not arrive completely; nothing was saved under the final name.");
+        }
+        if (Directory.Exists(target)) { TryDelete(temp); throw new JailException("IS_DIRECTORY", "The target is a folder."); }
+        if (File.Exists(target))
+        {
+            if (mode == "create") { TryDelete(temp); throw new JailException("TARGET_EXISTS", "The target already exists."); }
+            using (var h = jail.OpenRead(S(op, "to"))) { } // an existing target must not be a link
+        }
+        File.Move(temp, target, overwrite: mode == "overwrite");
+        var o = Ok(); o["written"] = size; return o;
+    }
+
+    // P18 W600 (BUG-8083): removes one temporary write file (after a broken transfer). Never touches other files.
+    JsonObject Discard(JsonObject op)
+    {
+        var jail = Jail(S(op, "root"));
+        jail.RequireWritable();
+        var full = jail.Resolve(S(op, "path"));
+        if (!IsTempName(Path.GetFileName(full))) throw new JailException("TEMP_NAME_INVALID", "Only a temporary write file can be discarded.");
+        using var hold = jail.HoldParents(full);
+        if (File.Exists(full))
+        {
+            using (var h = jail.OpenRead(S(op, "path"))) { } // verifies the handle (no link)
+            File.Delete(full);
+        }
+        return Ok();
+    }
+
+    static void TryDelete(string full)
+    {
+        try { if (File.Exists(full)) File.Delete(full); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
     static void EnsureDirs(PathJail jail, string relative, bool parentOnly)

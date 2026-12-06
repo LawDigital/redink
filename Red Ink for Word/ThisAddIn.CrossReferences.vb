@@ -100,22 +100,40 @@ Partial Public Class ThisAddIn
             RemoveConflictingReferences(edits, notes)
             If edits.Count > 0 Then
                 Dim proposed = edits.Count
-                If Not ReviewCrossReferences(edits, notes, whole) Then Return
+                Dim alreadyTracking As System.Boolean = doc.TrackRevisions
+                Dim trackConversions As System.Boolean = alreadyTracking
+                If Not ReviewCrossReferences(edits, notes, whole, alreadyTracking, trackConversions) Then Return
                 skipped = proposed - edits.Count
                 lifetime.ThrowIfCancellationRequested()
                 If Application.ActiveDocument IsNot doc Then Throw New System.InvalidOperationException("Return to the original document and run the command again.")
                 If edits.Count > 0 Then
-                    Using scope As New WordUndoScope(Application, "Dynamic cross-references")
-                        ' Each live range stays attached to its story. Process later offsets first.
-                        For Each edit In edits.OrderByDescending(Function(item) item.Area.Start)
-                            Dim reason = ApplyReferenceEdit(doc, edit)
-                            If reason Is Nothing Then
-                                converted += 1
-                            Else
-                                notes.Add(edit.Context & " — " & reason)
-                            End If
-                        Next
-                    End Using
+                    Dim enableTracking As System.Boolean = trackConversions AndAlso Not doc.TrackRevisions
+                    Try
+                        If enableTracking Then
+                            doc.TrackRevisions = True
+                            If Not doc.TrackRevisions Then Throw New System.InvalidOperationException("Word could not enable Track Changes.")
+                        End If
+                        Using scope As New WordUndoScope(Application, "Dynamic cross-references")
+                            ' Each live range stays attached to its story. Process later offsets first.
+                            For Each edit In edits.OrderByDescending(Function(item) item.Area.Start)
+                                Dim reason = ApplyReferenceEdit(doc, edit)
+                                If reason Is Nothing Then
+                                    converted += 1
+                                Else
+                                    notes.Add(edit.Context & " — " & reason)
+                                End If
+                            Next
+                        End Using
+                    Finally
+                        If enableTracking Then
+                            Try
+                                doc.TrackRevisions = False
+                                If doc.TrackRevisions Then Throw New System.InvalidOperationException()
+                            Catch restoreError As System.Exception
+                                Throw New System.InvalidOperationException("Check Track Changes on the Review tab. Word could not restore its previous setting.", restoreError)
+                            End Try
+                        End If
+                    End Try
                 End If
             End If
             Dim summary = $"Converted {converted} cross-references."
@@ -135,7 +153,8 @@ Partial Public Class ThisAddIn
 
     Private Shared Function ReviewCrossReferences(edits As System.Collections.Generic.List(Of ReferenceEdit),
                                                    notes As System.Collections.Generic.List(Of String),
-                                                   whole As Boolean) As Boolean
+                                                   whole As Boolean, alreadyTracking As System.Boolean,
+                                                   ByRef trackConversions As System.Boolean) As Boolean
         Using dialog As New System.Windows.Forms.Form With {
             .Text = ReferenceCaption, .StartPosition = System.Windows.Forms.FormStartPosition.CenterParent,
             .Size = New System.Drawing.Size(900, 560), .MinimumSize = New System.Drawing.Size(560, 360),
@@ -143,11 +162,12 @@ Partial Public Class ThisAddIn
             .Font = System.Drawing.SystemFonts.MessageBoxFont}
             Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(dialog)
             Dim layout As New System.Windows.Forms.TableLayoutPanel With {
-                .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 4,
+                .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 5,
                 .Padding = New System.Windows.Forms.Padding(14)}
             layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+            layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             dialog.Controls.Add(layout)
@@ -208,10 +228,16 @@ Partial Public Class ThisAddIn
                     .ScrollBars = System.Windows.Forms.ScrollBars.Vertical,
                     .Text = "For manual review:" & vbCrLf & System.String.Join(vbCrLf, notes)}, 0, 2)
             End If
-            layout.Controls.Add(buttons, 0, 3)
+            Dim tracking As New System.Windows.Forms.CheckBox With {
+                .AutoSize = True, .Checked = alreadyTracking, .Enabled = Not alreadyTracking,
+                .Text = If(alreadyTracking, "Track Changes is on for this document", "Track these conversions in Word"),
+                .Margin = New System.Windows.Forms.Padding(0, 8, 0, 0)}
+            layout.Controls.Add(tracking, 0, 3)
+            layout.Controls.Add(buttons, 0, 4)
             Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
             If dialog.ShowDialog(owner) <> System.Windows.Forms.DialogResult.OK Then Return False
             If Not grid.EndEdit() Then Throw New System.InvalidOperationException("Word could not read the reviewed choices.")
+            trackConversions = tracking.Checked
             edits.Clear()
             For Each row As System.Windows.Forms.DataGridViewRow In grid.Rows
                 If System.Convert.ToBoolean(row.Cells(0).Value) Then edits.Add(DirectCast(row.Tag, ReferenceEdit))

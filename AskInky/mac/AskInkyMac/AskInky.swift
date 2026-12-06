@@ -1,16 +1,23 @@
-// P18 W424 Ask Inky for macOS 2.2.0 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.4 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
+//  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
+//  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
+//  in-app update: "Neue Version verfügbar" -> download, check, swap with rollback, all done by askinky-core.)
 //
 // This file only draws: the menu-bar item, the Services entries ("Ask Inky: Verbessern" ...), the global shortcut
 // Ctrl+Option+K and the question window. Everything that talks to the Red Ink Helper (sign-in, questions, files,
 // Lesedienst) runs in "askinky-core" next to this program (Contents/MacOS/askinky-core), called with JSON on
 // stdin/stdout. No network code and no credential in this file.
 //
-// Built by build-mac.sh with: swiftc -O -swift-version 5 -parse-as-library -framework AppKit -framework Carbon -framework ApplicationServices AskInky.swift
+// Built by build-mac.sh with: swiftc -O -swift-version 5 -parse-as-library -framework AppKit -framework Carbon -framework ApplicationServices -framework Vision -weak_framework ScreenCaptureKit AskInky.swift
+// (ScreenCaptureKit is weak-linked: it exists from macOS 12.3 and is used only from macOS 14 on.)
 // (Xcode Command Line Tools; no Xcode project, no Developer ID).
 
 import AppKit
 import ApplicationServices
 import Carbon
+import Vision
+import ScreenCaptureKit
 
 // MARK: - Texts of the shell (German, English, French, Italian)
 
@@ -23,6 +30,14 @@ enum L {
 
     private static let table: [String: [String]] = [
         "ask": ["Fragen …", "Ask …", "Demander …", "Chiedi …"],
+        "screenPermission": ["Bitte Ask Inky unter Datenschutz & Sicherheit → Bildschirmaufnahme erlauben. Falls macOS es verlangt, Ask Inky danach neu öffnen.", "Allow Ask Inky in Privacy & Security → Screen Recording. Reopen it if macOS requests it.", "Autorisez Ask Inky dans Confidentialité et sécurité → Enregistrement de l’écran. Relancez si macOS le demande.", "Consenti Ask Inky in Privacy e sicurezza → Registrazione schermo. Riapri se richiesto da macOS."],
+        "captureEmpty": ["Kein Bildschirmausschnitt aufgenommen.", "No screen area captured.", "Aucune zone capturée.", "Nessuna area acquisita."],
+        "ocrEmpty": ["Im Ausschnitt wurde kein Text erkannt.", "No text recognised in the selection.", "Aucun texte reconnu.", "Nessun testo riconosciuto."],
+        "hotKeyUnavailable": ["Tastenkürzel nicht verfügbar", "Shortcut unavailable", "Raccourci indisponible", "Scorciatoia non disponibile"],
+        "setupAX": ["Für Ctrl+Option+K in „Datenschutz & Sicherheit“ → „Bedienungshilfen“ den Schalter bei „Ask Inky“ einschalten. Danach hierher zurückkehren.", "For Ctrl+Option+K, open Privacy & Security → Accessibility and turn on Ask Inky. Then return here.", "Pour Ctrl+Option+K, activez Ask Inky dans Confidentialité et sécurité → Accessibilité, puis revenez ici.", "Per Ctrl+Option+K attiva Ask Inky in Privacy e sicurezza → Accessibilità, poi torna qui."],
+        "setupScreen": ["Für Ctrl+Option+O die Bildschirmaufnahme für „Ask Inky“ erlauben. Falls macOS fragt, „Beenden und erneut öffnen“ wählen. Für eine Aufnahme beide Tasten loslassen und den Rahmen ziehen.", "Allow screen recording for Ask Inky. If prompted, choose Quit & Reopen. Press Ctrl+Option+O, release the keys, then drag a rectangle.", "Autorisez l’enregistrement de l’écran pour Ask Inky. Si demandé, quittez et rouvrez l’app. Appuyez sur Ctrl+Option+O, relâchez les touches et tracez un rectangle.", "Consenti la registrazione dello schermo per Ask Inky. Se richiesto, chiudi e riapri. Premi Ctrl+Option+O, rilascia i tasti e trascina un rettangolo."],
+        "showPrivacy": ["Einstellungen öffnen", "Open Settings", "Ouvrir les réglages", "Apri impostazioni"],
+        "later": ["Später", "Later", "Plus tard", "Più tardi"],
         "ocr": ["Text vom Bildschirm erkennen …", "Recognise text on screen …", "Reconnaître du texte à l'écran …", "Riconosci testo sullo schermo …"],
         "folders": ["Ordner für den Lesedienst …", "Folders for the Lesedienst …", "Dossiers du Lesedienst …", "Cartelle del Lesedienst …"],
         "sharing": ["Zugriff für andere Personen …", "Access for other people …", "Accès pour d'autres personnes …", "Accesso per altre persone …"],
@@ -30,7 +45,7 @@ enum L {
         "signout": ["Abmelden", "Sign out", "Se déconnecter", "Esci"],
         "settings": ["Einstellungen …", "Settings …", "Paramètres …", "Impostazioni …"],
         "login": ["Beim Anmelden am Mac starten", "Start when logging in to the Mac", "Démarrer à l'ouverture de session", "Avvia all'accesso al Mac"],
-        "access": ["Ersetzen direkt im Programm erlauben …", "Allow replacing directly in the app …", "Autoriser le remplacement direct …", "Consenti sostituzione diretta …"],
+        "access": ["Textauswahl und Ersetzen erlauben …", "Allow selection and replacement …", "Autoriser la sélection et le remplacement …", "Consenti selezione e sostituzione …"],
         "servicesHelp": ["So nutzen Sie die Dienste …", "How to use the Services …", "Comment utiliser les Services …", "Come usare i Servizi …"],
         "quit": ["Ask Inky beenden", "Quit Ask Inky", "Quitter Ask Inky", "Esci da Ask Inky"],
         "notSignedIn": ["Nicht angemeldet", "Not signed in", "Non connecté", "Non connesso"],
@@ -49,14 +64,24 @@ enum L {
         "modelDefault": ["Standardmodell", "Default model", "Modèle par défaut", "Modello predefinito"],
         "thinkingDefault": ["Denkstufe: Standard", "Thinking: default", "Réflexion : standard", "Ragionamento: standard"],
         "thinking": ["Denkstufe: %@", "Thinking: %@", "Réflexion : %@", "Ragionamento: %@"],
+        "serviceWorking": ["Inky bearbeitet den Text …", "Inky is processing the text …", "Inky traite le texte …", "Inky sta elaborando il testo …"],
         "working": ["Inky arbeitet … %d s", "Inky is working … %d s", "Inky travaille … %d s", "Inky sta lavorando … %d s"],
         "copied": ["In die Zwischenablage kopiert.", "Copied to the clipboard.", "Copié dans le presse-papiers.", "Copiato negli appunti."],
         "pasteHint": ["In die Zwischenablage kopiert. Im Programm mit Cmd+V einfügen. (Für direktes Ersetzen im Menü «Ersetzen direkt im Programm erlauben» wählen.)", "Copied. Paste with Cmd+V in the app. (For direct replacing choose «Allow replacing directly in the app» in the menu.)", "Copié. Collez avec Cmd+V. (Pour remplacer directement, choisissez « Autoriser le remplacement direct » dans le menu.)", "Copiato. Incollare con Cmd+V. (Per sostituire direttamente scegliere «Consenti sostituzione diretta» nel menu.)"],
         "replaced": ["Ersetzt. Rückgängig mit Cmd+Z im Programm.", "Replaced. Undo with Cmd+Z in the app.", "Remplacé. Annuler avec Cmd+Z.", "Sostituito. Annullare con Cmd+Z."],
+        "shortcutNoSelection": ["Die aktive App hat keinen markierten Text übergeben. Kopieren Sie den Text und fügen Sie ihn hier ein.", "The active app supplied no selection. Copy the text and paste it here.", "L’application active n’a fourni aucune sélection. Copiez le texte et collez-le ici.", "L’app attiva non ha fornito alcuna selezione. Copia il testo e incollalo qui."],
+        "shortcutNeedsAccess": ["Für Ctrl+Option+K bitte im Ask-Inky-Menü „Textauswahl und Ersetzen erlauben …“ wählen. Alternativ Text mit ⌘V einsetzen.", "For Ctrl+Option+K, choose “Allow selection and replacement …” in the Ask Inky menu. Or paste with ⌘V.", "Pour Ctrl+Option+K, choisissez « Autoriser la sélection et le remplacement … » dans le menu Ask Inky. Ou collez avec ⌘V.", "Per Ctrl+Option+K scegli «Consenti selezione e sostituzione …» nel menu Ask Inky. Oppure incolla con ⌘V."],
         "noSelectionHint": ["Tipp: Markieren Sie Text und wählen Sie im Kontextmenü «Dienste» > «Ask Inky: Fragen …», dann ist er hier schon eingesetzt.", "Tip: select text and choose «Services» > «Ask Inky: Ask …» in the context menu; it then appears here.", "Astuce : sélectionnez du texte puis « Services » > « Ask Inky : Demander … ».", "Suggerimento: selezionare il testo e scegliere «Servizi» > «Ask Inky: Chiedi …»."],
         "servicesText": ["Markieren Sie Text in einem beliebigen Programm (Mail, Pages, Word, Safari-Formular …), klicken Sie mit der rechten Maustaste darauf und wählen Sie «Dienste» > «Ask Inky: Verbessern», «Korrigieren» oder «Übersetzen». Der markierte Text wird durch das Ergebnis ersetzt (rückgängig mit Cmd+Z). «Ask Inky: Fragen …» öffnet das Fragefenster mit dem markierten Text.\n\nTastenkürzel: Ctrl+Option+K öffnet das Fragefenster. Eigene Tastenkürzel für die Dienste legen Sie in Systemeinstellungen > Tastatur > Tastaturkurzbefehle > Dienste > Text fest.\n\nFehlen die Einträge, einmal ab- und wieder anmelden oder den Mac neu starten.", "Select text in any app, right-click it and choose «Services» > «Ask Inky: Improve», «Correct» or «Translate». The selection is replaced by the result (undo with Cmd+Z). «Ask Inky: Ask …» opens the question window with the selected text.\n\nShortcut: Ctrl+Option+K opens the question window. Own shortcuts for the Services: System Settings > Keyboard > Keyboard Shortcuts > Services > Text.\n\nIf the entries are missing, log out and in again or restart the Mac.", "Sélectionnez du texte, clic droit, « Services » > « Ask Inky : Améliorer », « Corriger » ou « Traduire ». La sélection est remplacée (annuler avec Cmd+Z).\n\nRaccourci : Ctrl+Option+K ouvre la fenêtre de question. Raccourcis propres : Réglages Système > Clavier > Raccourcis > Services > Texte.", "Selezionare il testo, clic destro, «Servizi» > «Ask Inky: Migliora», «Correggi» o «Traduci». La selezione viene sostituita (annullare con Cmd+Z).\n\nScorciatoia: Ctrl+Opzione+K apre la finestra delle domande. Scorciatoie proprie: Impostazioni di Sistema > Tastiera > Abbreviazioni > Servizi > Testo."],
         "accessText": ["Für «Ersetzen» im Fragefenster und für den markierten Text beim Tastenkürzel braucht Ask Inky die Erlaubnis «Bedienungshilfen». macOS öffnet jetzt die Einstellung: dort «Ask Inky» einschalten. Ohne diese Erlaubnis funktionieren die Dienste trotzdem, und «Ersetzen» legt die Antwort in die Zwischenablage.", "For «Replace» in the question window and for the selected text with the shortcut, Ask Inky needs the «Accessibility» permission. macOS opens the setting now: switch on «Ask Inky» there. Without it the Services still work and «Replace» puts the answer on the clipboard.", "Pour « Remplacer » et pour le texte sélectionné avec le raccourci, Ask Inky a besoin de l'autorisation « Accessibilité ». Activez « Ask Inky » dans le réglage qui s'ouvre.", "Per «Sostituisci» e per il testo selezionato con la scorciatoia, Ask Inky ha bisogno dell'autorizzazione «Accessibilità». Attivare «Ask Inky» nell'impostazione che si apre."],
-        "coreMissing": ["Ask Inky ist unvollständig installiert (askinky-core fehlt). Bitte neu bauen.", "Ask Inky is installed incompletely (askinky-core missing). Please build it again.", "Ask Inky est incomplet (askinky-core manque).", "Ask Inky è incompleto (manca askinky-core)."],
+        "updateCheck": ["Nach Updates suchen …", "Check for updates …", "Rechercher des mises à jour …", "Cerca aggiornamenti …"],
+        "updateTitle": ["Neue Version verfügbar", "New version available", "Nouvelle version disponible", "Nuova versione disponibile"],
+        "updateText": ["Ask Inky %@ ist verfügbar (installiert: %@).\n\nAsk Inky lädt die Version von redink.ai, prüft sie und startet danach neu. Die bisherige Version bleibt erhalten, bis die neue läuft.\n\nHinweis: Diese Version ist ohne Apple-Entwicklerzertifikat signiert. macOS kann danach die Erlaubnis für Bedienungshilfen und Bildschirmaufnahme noch einmal verlangen; Ask Inky führt Sie dann durch die Einstellungen.", "Ask Inky %@ is available (installed: %@).\n\nAsk Inky downloads it from redink.ai, checks it and restarts. The current version is kept until the new one runs.\n\nNote: this version is signed without an Apple developer certificate. macOS may ask once more for Accessibility and Screen Recording afterwards; Ask Inky then guides you through the settings.", "Ask Inky %@ est disponible (installé : %@).\n\nAsk Inky la télécharge depuis redink.ai, la vérifie puis redémarre. La version actuelle est conservée jusqu'à ce que la nouvelle fonctionne.\n\nRemarque : cette version est signée sans certificat de développeur Apple. macOS peut redemander ensuite les autorisations Accessibilité et Enregistrement de l'écran ; Ask Inky vous guide alors dans les réglages.", "Ask Inky %@ è disponibile (installato: %@).\n\nAsk Inky la scarica da redink.ai, la verifica e si riavvia. La versione attuale resta finché la nuova funziona.\n\nNota: questa versione è firmata senza certificato sviluppatore Apple. In seguito macOS può chiedere di nuovo i permessi Accessibilità e Registrazione schermo; Ask Inky la guida nelle impostazioni."],
+        "updateNow": ["Jetzt aktualisieren", "Update now", "Mettre à jour", "Aggiorna ora"],
+        "updateDownloading": ["Neue Version wird geladen …", "Downloading the new version …", "Téléchargement de la nouvelle version …", "Download della nuova versione …"],
+        "updateBusy": ["Ask Inky aktualisiert sich, sobald keine Anfrage mehr läuft.", "Ask Inky updates as soon as no request is running.", "Ask Inky se mettra à jour dès qu'aucune demande n'est en cours.", "Ask Inky si aggiornerà appena nessuna richiesta è in corso."],
+        "updateDone": ["Ask Inky wurde auf Version %@ aktualisiert.", "Ask Inky was updated to version %@.", "Ask Inky a été mis à jour vers la version %@.", "Ask Inky è stato aggiornato alla versione %@."],
+        "updateRolledBack": ["Das Update auf Version %@ hat nicht geklappt. Ask Inky läuft weiter mit Version %@. Ask Inky versucht es später wieder; Sie können auch im Menü «Nach Updates suchen …» wählen.", "The update to version %@ did not work. Ask Inky keeps running with version %@ and tries again later; you can also choose «Check for updates …» in the menu.", "La mise à jour vers la version %@ a échoué. Ask Inky continue avec la version %@ et réessaiera plus tard ; vous pouvez aussi choisir « Rechercher des mises à jour … » dans le menu.", "L'aggiornamento alla versione %@ non è riuscito. Ask Inky continua con la versione %@ e riproverà più tardi; può anche scegliere «Cerca aggiornamenti …» nel menu."],        "coreMissing": ["Ask Inky ist unvollständig installiert (askinky-core fehlt). Bitte neu bauen.", "Ask Inky is installed incompletely (askinky-core missing). Please build it again.", "Ask Inky est incomplet (askinky-core manque).", "Ask Inky è incompleto (manca askinky-core)."],
         "error": ["Ask Inky: Fehler", "Ask Inky: error", "Ask Inky : erreur", "Ask Inky: errore"],
     ]
 
@@ -143,6 +168,28 @@ enum Core {
     }
 }
 
+// P18 W626 (2.2.3): screen text is recognised ON THIS MAC with Apple Vision (no network, no Helper call).
+// The language is read on the main thread by the caller (L.lang may change there) and passed in (W628: kept for
+// both paths of the Mac agent's version, the rectangle and the window picker).
+enum ScreenText {
+    static func recognize(_ url: URL, lang: String) throws -> String {
+        try recognize(VNImageRequestHandler(url: url, options: [:]), lang: lang)
+    }
+
+    static func recognize(_ handler: VNImageRequestHandler, lang: String) throws -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let supported = try request.supportedRecognitionLanguages()
+        let preferred = [lang] + ["de", "en", "fr", "it"].filter { $0 != lang }
+        let languages = preferred.compactMap { code in
+            supported.first { $0 == code || $0.hasPrefix(code + "-") }
+        }
+        if !languages.isEmpty { request.recognitionLanguages = languages }
+        try handler.perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+}
+
 // MARK: - Selection and pasting (Accessibility)
 
 enum Selection {
@@ -165,6 +212,81 @@ enum Selection {
         guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSelectedTextAttribute as CFString, &value) == .success else { return nil }
         let text = value as? String
         return (text?.isEmpty ?? true) ? nil : text
+    }
+
+    /// Invoke the native Edit > Copy command, including in Chromium-based text views.
+    static func pressCopyMenuItem(pid: pid_t) -> Bool {
+        func attribute(_ element: AXUIElement, _ key: CFString) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, key, &value) == .success else { return nil }
+            return value
+        }
+        func children(_ element: AXUIElement) -> [AXUIElement] {
+            attribute(element, kAXChildrenAttribute as CFString) as? [AXUIElement] ?? []
+        }
+        let application = AXUIElementCreateApplication(pid)
+        guard let bar = attribute(application, kAXMenuBarAttribute as CFString),
+              CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+        for top in children(bar as! AXUIElement) {
+            for menu in children(top) {
+                for item in children(menu) {
+                    guard (attribute(item, kAXMenuItemCmdCharAttribute as CFString) as? String)?.lowercased() == "c",
+                          (attribute(item, kAXMenuItemCmdModifiersAttribute as CFString) as? NSNumber)?.intValue == 0,
+                          (attribute(item, kAXEnabledAttribute as CFString) as? Bool) == true else { continue }
+                    return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+                }
+            }
+        }
+        return false
+    }
+
+    /// Some apps support Copy but omit AXSelectedText for their focused element.
+    @MainActor
+    static func copySelectedText(from app: NSRunningApplication) async -> String? {
+        let pid = app.processIdentifier
+        guard trusted, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) else { return nil }
+
+        // Let the user release the global shortcut before delivering another command.
+        for _ in 0..<80 {
+            let flags = CGEventSource.flagsState(.combinedSessionState)
+            if flags.intersection([.maskControl, .maskAlternate]).isEmpty { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        let board = NSPasteboard.general
+        let originalCount = board.changeCount
+        var original: [NSPasteboardItem] = []
+        for item in board.pasteboardItems ?? [] {
+            let snapshot = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), snapshot.setData(data, forType: type) else { return nil }
+            }
+            original.append(snapshot)
+        }
+        guard board.changeCount == originalCount,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        if !pressCopyMenuItem(pid: pid) {
+            down.postToPid(pid)
+            up.postToPid(pid)
+        }
+
+        for _ in 0..<80 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+            let copiedCount = board.changeCount
+            guard copiedCount != originalCount else { continue }
+            guard let copied = board.string(forType: .string), !copied.isEmpty else { continue }
+            guard board.changeCount == copiedCount else { return nil }
+            board.clearContents()
+            if !original.isEmpty { board.writeObjects(original) }
+            return copied
+        }
+        return nil
     }
 
     /// Puts the text on the clipboard and, with Accessibility, pastes it into the app that was in front (Cmd+V).
@@ -199,21 +321,40 @@ enum Selection {
 
 /// The Carbon callback (a plain C function): hands the key press to the main thread.
 private func hotKeyCallback(_ next: EventHandlerCallRef?, _ event: EventRef?, _ data: UnsafeMutableRawPointer?) -> OSStatus {
-    Task { @MainActor in HotKey.handler?() }
+    guard let event = event else { return OSStatus(eventNotHandledErr) }
+    var identifier = EventHotKeyID()
+    let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                   EventParamType(typeEventHotKeyID), nil,
+                                   MemoryLayout<EventHotKeyID>.size, nil, &identifier)
+    guard result == noErr, identifier.signature == 0x494E4B59 else { return OSStatus(eventNotHandledErr) }
+    let id = identifier.id
+    Task { @MainActor in HotKey.actions[id]?() }
     return noErr
 }
 
 @MainActor
 enum HotKey {
-    static var reference: EventHotKeyRef?
-    static var handler: (() -> Void)?
+    static var references: [EventHotKeyRef] = []
+    static var actions: [UInt32: () -> Void] = [:]
 
-    static func register(_ action: @escaping () -> Void) {
-        handler = action
+    static func register(ask: @escaping () -> Void, ocr: @escaping () -> Void) -> [String] {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), hotKeyCallback, 1, &eventType, nil, nil)
-        let identifier = EventHotKeyID(signature: OSType(0x494E4B59), id: 1) // "INKY"
-        RegisterEventHotKey(UInt32(kVK_ANSI_K), UInt32(controlKey | optionKey), identifier, GetApplicationEventTarget(), 0, &reference)
+        guard InstallEventHandler(GetApplicationEventTarget(), hotKeyCallback, 1, &eventType, nil, nil) == noErr else {
+            return ["Ctrl+Option+K", "Ctrl+Option+O"]
+        }
+        var failed: [String] = []
+        for (id, key, label, action) in [(UInt32(1), kVK_ANSI_K, "Ctrl+Option+K", ask),
+                                         (UInt32(2), kVK_ANSI_O, "Ctrl+Option+O", ocr)] {
+            var reference: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey),
+                                             EventHotKeyID(signature: 0x494E4B59, id: id),
+                                             GetApplicationEventTarget(), 0, &reference)
+            if status == noErr, let reference = reference {
+                references.append(reference)
+                actions[id] = action
+            } else { failed.append(label) }
+        }
+        return failed
     }
 }
 
@@ -370,7 +511,24 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
         actionsRow.spacing = 8
         actionsRow.distribution = .fill
 
-        let stack = NSStackView(views: [label(L.t("selection")), scroll(selectionView, height: 70, editable: true),
+        // P18 W626: visible product mark - Red Ink logo (Contents/Resources/Logo.png) left of the title.
+        var top: [NSView] = []
+        if let url = Bundle.main.url(forResource: "Logo", withExtension: "png"), let image = NSImage(contentsOf: url) {
+            let logo = NSImageView(image: image)
+            logo.imageScaling = .scaleProportionallyUpOrDown
+            logo.translatesAutoresizingMaskIntoConstraints = false
+            logo.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            logo.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            logo.setAccessibilityLabel("Red Ink")
+            let title = NSTextField(labelWithString: "Ask Inky")
+            title.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            let header = NSStackView(views: [logo, title, spacer()])
+            header.orientation = .horizontal
+            header.alignment = .centerY
+            header.spacing = 8
+            top.append(header)
+        }
+        let stack = NSStackView(views: top + [label(L.t("selection")), scroll(selectionView, height: 70, editable: true),
                                         label(L.t("question")), scroll(questionView, height: 60, editable: true),
                                         optionsRow,
                                         label(L.t("answer")), scroll(answerView, height: 180, editable: false),
@@ -405,27 +563,29 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
         return false
     }
 
-    func present(selection: String, from app: NSRunningApplication?) {
+    func present(selection: String, from app: NSRunningApplication?, selectionHint: String? = nil) {
         targetApp = app
-        if !selection.isEmpty {
+        if !selection.isEmpty || selectionHint != nil {
             selectionView.string = selection
         }
-        if selection.isEmpty && selectionView.string.isEmpty {
+        if let selectionHint = selectionHint, selection.isEmpty {
+            statusLabel.stringValue = selectionHint
+        } else if selection.isEmpty && selectionView.string.isEmpty {
             statusLabel.stringValue = L.t("noSelectionHint")
         }
         showWindow(nil)
         window?.center()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
-        window?.makeFirstResponder(questionView)
-        loadCapabilities()
+        window?.makeFirstResponder(selection.isEmpty && selectionHint != nil ? selectionView : questionView)
+        loadCapabilities(preserveStatus: selection.isEmpty && selectionHint != nil)
     }
 
-    private func loadCapabilities() {
+    private func loadCapabilities(preserveStatus: Bool = false) {
         Core.run("caps") { [weak self] answer in
             guard let self = self else { return }
             guard Core.ok(answer) else {
-                self.statusLabel.stringValue = Core.message(answer)
+                if !preserveStatus { self.statusLabel.stringValue = Core.message(answer) }
                 return
             }
             self.models = answer["models"] as? [[String: Any]] ?? []
@@ -587,6 +747,9 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
     func windowWillClose(_ notification: Notification) {
         if let process = running, process.isRunning { process.terminate() }
     }
+
+    /// P18 W628: no in-app update while a question or a file is being processed.
+    var isBusy: Bool { return running != nil }
 }
 
 @MainActor
@@ -611,6 +774,104 @@ enum NotificationHint {
     }
 }
 
+@available(macOS 14.0, *)
+final class WindowOCR: NSObject, SCContentSharingPickerObserver {
+    private var active = false
+    private var completion: ((Result<String, Error>?) -> Void)?
+    private var lang = "de"
+
+    @MainActor func selectWindow(completion: @escaping (Result<String, Error>?) -> Void) {
+        guard !active else { return }
+        active = true
+        lang = L.lang
+        self.completion = completion
+        let picker = SCContentSharingPicker.shared
+        var configuration = SCContentSharingPickerConfiguration()
+        configuration.allowedPickerModes = [.singleWindow]
+        picker.defaultConfiguration = configuration
+        picker.add(self)
+        picker.isActive = true
+        picker.present(using: .window)
+    }
+
+    @MainActor private func finish(_ result: Result<String, Error>?) {
+        guard active else { return }
+        active = false
+        SCContentSharingPicker.shared.remove(self)
+        SCContentSharingPicker.shared.isActive = false
+        let callback = completion
+        completion = nil
+        callback?(result)
+    }
+
+    func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+        Task { @MainActor in finish(nil) }
+    }
+    func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        Task { @MainActor in finish(.failure(error)) }
+    }
+    func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+        Self.capture(filter, lang: lang) { result in
+            Task { @MainActor in self.finish(result) }
+        }
+    }
+
+    static func capture(_ filter: SCContentFilter, lang: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let config = SCStreamConfiguration()
+        config.width = max(1, Int(filter.contentRect.width * CGFloat(filter.pointPixelScale)))
+        config.height = max(1, Int(filter.contentRect.height * CGFloat(filter.pointPixelScale)))
+        config.showsCursor = false
+        SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
+            if let error = error {
+                completion(.failure(error))
+            } else if let image = image {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Result { try ScreenText.recognize(VNImageRequestHandler(cgImage: image, options: [:]), lang: lang)
+                        .trimmingCharacters(in: .whitespacesAndNewlines) }
+                    completion(result)
+                }
+            } else {
+                completion(.success(""))
+            }
+        }
+    }
+}
+
+/// A drop on the menu-bar icon is an explicit handoff by the source app.
+final class StatusTextDrop: NSView {
+    var receive: ((String) -> Void)?
+    weak var button: NSStatusBarButton?
+
+    init(button: NSStatusBarButton) {
+        self.button = button
+        super.init(frame: button.bounds)
+        autoresizingMask = [.width, .height]
+        registerForDraggedTypes([.string, .rtf])
+    }
+    required init?(coder: NSCoder) { return nil }
+
+    override func mouseDown(with event: NSEvent) { button?.mouseDown(with: event) }
+    override func rightMouseDown(with event: NSEvent) { button?.rightMouseDown(with: event) }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              sender.draggingPasteboard.availableType(from: [.string, .rtf]) != nil else { return [] }
+        return .copy
+    }
+
+    func accept(_ board: NSPasteboard) -> Bool {
+        let text = board.string(forType: .string) ?? board.data(forType: .rtf).flatMap {
+            NSAttributedString(rtf: $0, documentAttributes: nil)?.string
+        }
+        guard let text = text, !text.isEmpty, let receive = receive else { return false }
+        receive(text)
+        return true
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        accept(sender.draggingPasteboard)
+    }
+}
+
 // MARK: - App (menu-bar item)
 
 @MainActor
@@ -620,6 +881,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let provider = ServicesProvider()
     private var questionWindow: QuestionWindowController?
     private var status: [String: Any] = [:]
+    // P18 W626c: personal set-up link redink-askinky://setup?helper=..&setup_token=.. (Info.plist CFBundleURLTypes).
+    // The core checks it (https only, preview from that server, the server must name the same address) and asks
+    // the person once, naming server and account, before it redeems the one-time token.
+    private var launched = false
+    private var pendingSetupLink: String?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleGetURL(_:withReply:)),
+                                                     forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+    }
+
+    @objc func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        guard let link = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              link.count <= 2048, link.lowercased().hasPrefix("redink-askinky://setup") else { return }
+        if launched { runSetupLink(link) } else { pendingSetupLink = link }
+    }
+
+    private func runSetupLink(_ link: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        Core.run("setup-link", ["url": link]) { [weak self] answer in
+            if !Core.ok(answer), let code = answer["code"] as? String, code != "cancelled", !Core.message(answer).isEmpty {
+                self?.showAlert(L.t("error"), Core.message(answer))
+            }
+            self?.refreshStatus()
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -632,19 +919,134 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.toolTip = "Ask Inky"
         menu.delegate = self
         statusItem.menu = menu
+        if let button = statusItem.button {
+            let drop = StatusTextDrop(button: button)
+            drop.receive = { [weak self] text in
+                self?.showQuestionWindow(selection: text, from: NSWorkspace.shared.frontmostApplication)
+            }
+            button.addSubview(drop)
+        }
         provider.app = self
         NSApp.servicesProvider = provider
         NSUpdateDynamicServices()
-        HotKey.register { [weak self] in self?.hotKeyPressed() }
+        let unavailable = HotKey.register(ask: { [weak self] in self?.hotKeyPressed() },
+                                          ocr: { [weak self] in self?.recognizeScreen() })
+        if CommandLine.arguments.contains("--shortcut-diagnostics") {
+            let info = "K=\(HotKey.actions[1] != nil) O=\(HotKey.actions[2] != nil) AX=\(Selection.trusted)\n"
+            FileHandle.standardOutput.write(Data(info.utf8))
+        }
+        if !unavailable.isEmpty { showAlert(L.t("hotKeyUnavailable"), unavailable.joined(separator: ", ")) }
         guard Core.available else {
             showAlert(L.t("error"), L.t("coreMissing"))
             return
         }
+        // P18 W628: first tell a running update that this version started (the swap script keeps the previous
+        // version until then), or learn that an update was rolled back.
+        Core.run("update-confirm", ["appPath": Bundle.main.bundlePath]) { [weak self] answer in
+            self?.updateResult(answer)
+            self?.beginPermissionSetup()
+        }
+    }
+
+    private var setupPanel: NSPanel?
+    private var setupMessage = NSTextField(wrappingLabelWithString: "")
+    private var awaitingScreen = false
+    private var setupTimer: Timer?
+
+    private func beginPermissionSetup() {
+        let preferences = UserDefaults.standard
+        let hasAccess = Selection.trusted
+        let hasScreen = CGPreflightScreenCaptureAccess()
+        let requestAX = !hasAccess && !preferences.bool(forKey: "didOfferSelectionAccess")
+        let requestScreen = !hasScreen && !preferences.bool(forKey: "didOfferScreenAccess")
+        if CommandLine.arguments.contains("--shortcut-diagnostics") {
+            let line = "offerAX=\(requestAX) offerScreen=\(requestScreen) screen=\(hasScreen)\n"
+            FileHandle.standardOutput.write(Data(line.utf8))
+        }
+        guard requestAX || requestScreen else {
+            finishPermissionSetup()
+            return
+        }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 145),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "Ask Inky"
+        panel.hidesOnDeactivate = false
+        setupMessage.frame = NSRect(x: 20, y: 65, width: 420, height: 64)
+        let settings = NSButton(title: L.t("showPrivacy"), target: self, action: #selector(openSetupSettings))
+        let later = NSButton(title: L.t("later"), target: self, action: #selector(finishPermissionSetup))
+        let buttons = NSStackView(views: [later, settings])
+        buttons.frame = NSRect(x: 20, y: 18, width: 420, height: 32)
+        panel.contentView?.addSubview(setupMessage)
+        panel.contentView?.addSubview(buttons)
+        setupPanel = panel
+        panel.center()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        setupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkSetupPermissions() }
+        }
+        if requestAX {
+            preferences.set(true, forKey: "didOfferSelectionAccess")
+            setupMessage.stringValue = L.t("setupAX")
+            Selection.askForPermission()
+            openSetupSettings()
+        } else { offerScreenPermission() }
+    }
+
+    @objc private func openSetupSettings() {
+        let pane = awaitingScreen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func checkSetupPermissions() {
+        guard setupPanel != nil, awaitingScreen || Selection.trusted else { return }
+        if CGPreflightScreenCaptureAccess() {
+            finishPermissionSetup()
+        } else if !awaitingScreen { offerScreenPermission() }
+    }
+
+    private func offerScreenPermission() {
+        guard !UserDefaults.standard.bool(forKey: "didOfferScreenAccess") else {
+            finishPermissionSetup()
+            return
+        }
+        UserDefaults.standard.set(true, forKey: "didOfferScreenAccess")
+        awaitingScreen = true
+        setupMessage.stringValue = L.t("setupScreen")
+        if CGRequestScreenCaptureAccess() { finishPermissionSetup() }
+        else { openSetupSettings() }
+    }
+
+    private var setupFinished = false
+
+    @objc private func finishPermissionSetup() {
+        // P18 W628 (BUG-8481): "Später", the 1-s timer and the screen-permission path can each end the set-up; the
+        // core set-up and the sign-in dialog must run only once.
+        guard !setupFinished else { return }
+        setupFinished = true
+        if setupPanel != nil {
+            UserDefaults.standard.set(true, forKey: "didOfferSelectionAccess")
+            UserDefaults.standard.set(true, forKey: "didOfferScreenAccess")
+        }
+        setupTimer?.invalidate()
+        setupTimer = nil
+        setupPanel?.orderOut(nil)
+        setupPanel = nil
         Core.run("setup", ["appPath": Bundle.main.bundlePath]) { [weak self] _ in
+            self?.launched = true
+            if let link = self?.pendingSetupLink {
+                self?.pendingSetupLink = nil
+                self?.runSetupLink(link)
+                self?.startUpdateChecks()
+                return
+            }
             self?.refreshStatus { status in
                 if !(status["signedIn"] as? Bool ?? false) && !CommandLine.arguments.contains("--login") {
                     self?.runInteractive("signin")
                 }
+                self?.startUpdateChecks()
             }
         }
     }
@@ -687,7 +1089,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ask.keyEquivalent = "k"
         ask.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(ask)
-        menu.addItem(item(L.t("ocr"), #selector(recognizeScreen)))
+        let ocr = item(L.t("ocr"), #selector(recognizeScreen))
+        if HotKey.actions[2] != nil {
+            ocr.keyEquivalent = "o"
+            ocr.keyEquivalentModifierMask = [.control, .option]
+        }
+        menu.addItem(ocr)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(item(L.t("folders"), #selector(openFolders)))
         let lesedienst = status["lesedienst"] as? [String: Any] ?? [:]
@@ -706,14 +1113,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !Selection.trusted {
             menu.addItem(item(L.t("access"), #selector(allowAccessibility)))
         }
+        if !CGPreflightScreenCaptureAccess() {
+            menu.addItem(item(L.t("showPrivacy") + " … (" + L.t("ocr") + ")", #selector(openScreenPrivacy)))
+        }
         menu.addItem(item(L.t("servicesHelp"), #selector(servicesHelp)))
+        menu.addItem(item(L.t("updateCheck"), #selector(checkForUpdatesManually)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(item(L.t("quit"), #selector(quit)))
     }
 
-    func setBusy(_ busy: Bool) {
-        statusItem.button?.appearsDisabled = busy
-        statusItem.button?.toolTip = busy ? String(format: L.t("working"), 0) : "Ask Inky"
+    private var busyCount = 0
+    private var progressPanel: NSPanel?
+    private var progressIndicator: NSProgressIndicator?
+    private var progressLabel: NSTextField?
+
+    func setBusy(_ busy: Bool, text: String? = nil) {
+        busyCount = max(0, busyCount + (busy ? 1 : -1))   // P18 W628: never below zero
+        if busyCount == 0 {
+            progressIndicator?.stopAnimation(nil)
+            progressPanel?.orderOut(nil)
+            return
+        }
+        guard busy && busyCount == 1 else { return }
+        if progressPanel == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 265, height: 64),
+                                styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.title = "Ask Inky"
+            panel.level = .floating
+            panel.hidesOnDeactivate = false
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            let spinner = NSProgressIndicator(frame: NSRect(x: 18, y: 19, width: 26, height: 26))
+            spinner.style = .spinning
+            spinner.isIndeterminate = true
+            let label = NSTextField(labelWithString: L.t("serviceWorking"))
+            label.frame = NSRect(x: 56, y: 19, width: 200, height: 24)
+            label.lineBreakMode = .byTruncatingTail
+            panel.contentView?.addSubview(spinner)
+            panel.contentView?.addSubview(label)
+            progressPanel = panel
+            progressIndicator = spinner
+            progressLabel = label
+        }
+        progressLabel?.stringValue = text ?? L.t("serviceWorking")
+        progressPanel?.center()
+        progressPanel?.orderFrontRegardless()
+        progressIndicator?.startAnimation(nil)
+        progressPanel?.displayIfNeeded()
     }
 
     func showAlert(_ title: String, _ text: String) {
@@ -724,16 +1170,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    func showQuestionWindow(selection: String, from app: NSRunningApplication?) {
+    func showQuestionWindow(selection: String, from app: NSRunningApplication?, selectionHint: String? = nil) {
         if questionWindow == nil { questionWindow = QuestionWindowController() }
-        questionWindow?.present(selection: selection, from: app)
+        questionWindow?.present(selection: selection, from: app, selectionHint: selectionHint)
     }
 
+    private var readingShortcutSelection = false
+
     private func hotKeyPressed() {
-        let front = NSWorkspace.shared.frontmostApplication
-        let own = front?.bundleIdentifier == Bundle.main.bundleIdentifier
-        let text = own ? "" : (Selection.selectedText() ?? "")
-        showQuestionWindow(selection: text, from: own ? nil : front)
+        guard !readingShortcutSelection else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            showQuestionWindow(selection: "", from: nil)
+            return
+        }
+        guard Selection.trusted else {
+            showQuestionWindow(selection: "", from: front, selectionHint: L.t("shortcutNeedsAccess"))
+            return
+        }
+        if let text = Selection.selectedText() {
+            showQuestionWindow(selection: text, from: front)
+            return
+        }
+        readingShortcutSelection = true
+        Task { @MainActor in
+            defer { readingShortcutSelection = false }
+            let text = await Selection.copySelectedText(from: front)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == front.processIdentifier else { return }
+            showQuestionWindow(selection: text ?? "", from: front, selectionHint: L.t("shortcutNoSelection"))
+        }
     }
 
     private func runInteractive(_ command: String) {
@@ -755,24 +1220,186 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func signOut() { runInteractive("signout") }
     @objc private func openSettings() { runInteractive("settings") }
 
+    private var windowPicker: AnyObject?
+
     @objc private func recognizeScreen() {
-        Core.run("ocr") { [weak self] answer in
-            if Core.ok(answer), let text = answer["text"] as? String {
-                self?.showQuestionWindow(selection: text, from: nil)
-            } else if (answer["code"] as? String ?? "") != "ocrCancelled" {
-                self?.showAlert(L.t("error"), Core.message(answer))
+        guard CGPreflightScreenCaptureAccess() else {
+            if #available(macOS 14.0, *) {
+                let picker = windowPicker as? WindowOCR ?? WindowOCR()
+                windowPicker = picker
+                picker.selectWindow { [weak self] result in
+                    switch result {
+                    case .success(let text) where !text.isEmpty: self?.showQuestionWindow(selection: text, from: nil)
+                    case .success: self?.showAlert(L.t("error"), L.t("ocrEmpty"))
+                    case .failure(let error): self?.showAlert(L.t("error"), error.localizedDescription)
+                    case nil: break
+                    }
+                }
+            } else { NotificationHint.show(L.t("screenPermission")) }
+            return
+        }
+        // P18 W626: the screenshot lives only in a private temp folder (0700) and is deleted right after reading.
+        let lang = L.lang
+        DispatchQueue.global(qos: .userInitiated).async {
+            let files = FileManager.default
+            let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                          attributes: [.posixPermissions: 0o700])
+                defer { try? files.removeItem(at: directory) }
+                let image = directory.appendingPathComponent("selection.png")
+                let capture = Process()
+                capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                capture.arguments = ["-i", "-s", "-x", "-t", "png", image.path]
+                try capture.run()
+                capture.waitUntilExit()
+                guard capture.terminationStatus == 0, files.fileExists(atPath: image.path) else {
+                    DispatchQueue.main.async { NotificationHint.show(L.t("captureEmpty")) }
+                    return
+                }
+                let text = try ScreenText.recognize(image, lang: lang)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async {
+                    if text.isEmpty { self.showAlert(L.t("error"), L.t("ocrEmpty")) }
+                    else { self.showQuestionWindow(selection: text, from: nil) }
+                }
+            } catch {
+                DispatchQueue.main.async { self.showAlert(L.t("error"), error.localizedDescription) }
             }
         }
     }
 
-    @objc private func toggleLogin() {
-        let enabled = !(status["startAtLogin"] as? Bool ?? true)
+    // MARK: In-app update (P18 W628, DARO UID 1587)
+    //
+    // The shell only asks the person and shows progress. askinky-core asks the Helper (signed manifest, checked
+    // there), downloads, checks SHA-256, bundle id, version, signature and architecture, and starts the swap script.
+    // Nothing happens silently: every update needs "Jetzt aktualisieren"; "Später" asks again after 20 h.
+    // No update while a question, a file, a Service or the shortcut is being processed.
+
+    private var updateTimer: Timer?
+    private var updateRunning = false
+    private var updateDialogOpen = false
+
+    private var requestRunning: Bool {
+        return busyCount > 0 || (questionWindow?.isBusy ?? false) || readingShortcutSelection
+    }
+
+    private func updateResult(_ answer: [String: Any]) {
+        if let version = answer["updated"] as? String {
+            // A new signature (ad hoc, no Developer ID): macOS may want the permissions once more -> guided set-up again.
+            UserDefaults.standard.set(false, forKey: "didOfferSelectionAccess")
+            UserDefaults.standard.set(false, forKey: "didOfferScreenAccess")
+            NotificationHint.show(String(format: L.t("updateDone"), version))
+        } else if let version = answer["rolledBack"] as? String {
+            showAlert(L.t("updateTitle"), String(format: L.t("updateRolledBack"), version, answer["current"] as? String ?? ""))
+        }
+    }
+
+    private func startUpdateChecks() {
+        guard updateTimer == nil else { return }
+        checkForUpdate(manual: false)
+        // The core asks the Helper only when 20 h have passed; the hourly tick is cheap (a local file).
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkForUpdate(manual: false) }
+        }
+    }
+
+    @objc private func checkForUpdatesManually() { checkForUpdate(manual: true) }
+
+    private func checkForUpdate(manual: Bool) {
+        guard !updateRunning, !updateDialogOpen else { return }
+        Core.run("update-check", ["manual": manual, "appPath": Bundle.main.bundlePath]) { [weak self] answer in
+            guard let self = self else { return }
+            guard Core.ok(answer) else {
+                if manual { self.showAlert(L.t("error"), Core.message(answer)) }
+                return
+            }
+            guard answer["available"] as? Bool == true, let version = answer["version"] as? String else {
+                if manual { self.showAlert(L.t("updateTitle"), Core.message(answer)) }
+                return
+            }
+            guard manual || answer["ask"] as? Bool == true else { return }
+            self.offerUpdate(version: version, current: answer["current"] as? String ?? "", manual: manual)
+        }
+    }
+
+    private func offerUpdate(version: String, current: String, manual: Bool) {
+        if requestRunning {
+            // Never interrupt a running request: ask again in 5 minutes.
+            if manual { NotificationHint.show(L.t("updateBusy")) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in self?.checkForUpdate(manual: false) }
+            return
+        }
+        updateDialogOpen = true
+        let alert = NSAlert()
+        alert.messageText = L.t("updateTitle")
+        alert.informativeText = String(format: L.t("updateText"), version, current)
+        alert.addButton(withTitle: L.t("updateNow"))
+        alert.addButton(withTitle: L.t("later"))
+        NSApp.activate(ignoringOtherApps: true)
+        let choice = alert.runModal()
+        updateDialogOpen = false
+        if choice == .alertFirstButtonReturn {
+            installUpdate(version)
+        } else {
+            Core.run("update-later", ["version": version]) { _ in }
+        }
+    }
+
+    private func installUpdate(_ version: String) {
+        guard !updateRunning else { return }
+        updateRunning = true
+        setBusy(true, text: L.t("updateDownloading"))
+        Core.run("update-install", ["version": version, "appPath": Bundle.main.bundlePath]) { [weak self] answer in
+            guard let self = self else { return }
+            self.setBusy(false)
+            guard Core.ok(answer) else {
+                self.updateRunning = false
+                self.showAlert(L.t("error"), Core.message(answer))
+                return
+            }
+            self.applyWhenIdle(version, waited: 0)
+        }
+    }
+
+    /// A Service or a question may have started during the download: wait until it is done (max 10 min).
+    private func applyWhenIdle(_ version: String, waited: Int) {
+        if requestRunning {
+            if waited >= 600 {
+                updateRunning = false
+                NotificationHint.show(L.t("updateBusy"))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.applyWhenIdle(version, waited: waited + 2) }
+            return
+        }
+        Core.run("update-apply", ["version": version, "appPath": Bundle.main.bundlePath,
+                                  "pid": Int(ProcessInfo.processInfo.processIdentifier)]) { [weak self] answer in
+            guard let self = self else { return }
+            guard Core.ok(answer) else {
+                self.updateRunning = false
+                self.showAlert(L.t("error"), Core.message(answer))
+                return
+            }
+            // The swap script waits until this app has quit, puts the new version in place and starts it.
+            NSApp.terminate(nil)
+        }
+    }
+
+    @objc private func toggleLogin() {        let enabled = !(status["startAtLogin"] as? Bool ?? true)
         Core.run("autostart", ["enabled": enabled, "appPath": Bundle.main.bundlePath]) { [weak self] _ in self?.refreshStatus() }
     }
 
     @objc private func allowAccessibility() {
         showAlert("Ask Inky", L.t("accessText"))
         Selection.askForPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func openScreenPrivacy() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func servicesHelp() { showAlert("Ask Inky", L.t("servicesText")) }
