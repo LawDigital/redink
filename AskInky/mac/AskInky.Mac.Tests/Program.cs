@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.1"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.4"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -330,6 +330,24 @@ bool Sharing()
     return ok1 && pendingRefused && viewOk && stateOk && s1Refused && pruned && s2Ok && off && line;
 }
 
+// P18 W576 (BUG-7681): an unreadable decisions file keeps the last known revocations
+Check("sharing: unreadable decisions keep revocations", SharingKeep());
+bool SharingKeep()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir);
+    var host = new SharingHost(files, () => true);
+    host.OnShares(new JsonArray(new JsonObject { ["id"] = "s1", ["name"] = "Anna Muster", ["kind"] = "person", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s1", approve: false);
+    var before = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null;
+    File.WriteAllText(files.DecisionsFile, "{ broken");
+    File.SetLastWriteTimeUtc(files.DecisionsFile, DateTime.UtcNow.AddMinutes(1));
+    var after = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null && host.State()["refused"]!.AsArray().Count == 1;
+    File.Delete(files.DecisionsFile);
+    var cleared = host.Guard(new JsonObject { ["viaShare"] = "s1" }) == null;
+    return before && after && cleared;
+}
+
 // ---------------------------------------------------------------------- answer as plain text (window, copy, replace)
 Check("plain: markdown removed, content kept", PlainText.FromMarkdown("## Titel\n\n**Frist:** 30 Tage, *nicht* 60.\n- Punkt A\n- [Link](https://redink.ai)\n\n```\ncode_x = 1\n```")
     == "Titel\n\nFrist: 30 Tage, nicht 60.\n• Punkt A\n• Link (https://redink.ai)\n\ncode_x = 1");
@@ -361,7 +379,8 @@ bool InfoPlist()
     var doc = XDocument.Load(path);
     var text = File.ReadAllText(path);
     var services = doc.Descendants("key").Where(k => k.Value == "NSMessage").Count();
-    return text.Contains("<string>ai.redink.askinky</string>") && text.Contains("<string>2.2.1</string>") && services == 5
+    return text.Contains("<string>ai.redink.askinky</string>") && text.Contains("<string>" + HelperApi.ClientVersion + "</string>") && !text.Contains("<string>2.2.1</string>") && services == 5
+        && doc.Descendants("key").Count(k => k.Value == "NSRequiredContext") == 5
         && text.Contains("improveText") && text.Contains("correctText") && text.Contains("translateText") && text.Contains("askInky")
         && doc.Descendants("key").Count(k => k.Value == "NSReturnTypes") == 4;
 }
@@ -376,7 +395,308 @@ bool SwiftSelectors()
     var messages = doc.Descendants("key").Where(k => k.Value == "NSMessage").Select(k => ((XElement)k.NextNode!).Value).ToList();
     return messages.Count == 5 && messages.All(m => s.Contains("@objc func " + m + "(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>)"));
 }
+// P18 W626 (2.2.3): one version everywhere, app icon set complete, local screen OCR without network.
+Check("w626: same version in Info.plist, core project and client id", SameVersion());
+bool SameVersion()
+{
+    var mac = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
+    var plist = XDocument.Load(Path.Combine(mac, "AskInkyMac", "Info.plist"));
+    string Value(string key) => ((XElement)plist.Descendants("key").First(k => k.Value == key).NextNode!).Value;
+    var csproj = File.ReadAllText(Path.Combine(mac, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
+    var v = Value("CFBundleShortVersionString");
+    return v == Value("CFBundleVersion") && csproj.Contains("<Version>" + v + "</Version>") && HelperApi.ClientVersion == v;
+}
+Check("w626: app icon set has all 10 sizes incl. Retina, window logo present", IconSet());
+bool IconSet()
+{
+    var dir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac");
+    var names = new[] { "16x16", "16x16@2x", "32x32", "32x32@2x", "128x128", "128x128@2x", "256x256", "256x256@2x", "512x512", "512x512@2x" };
+    return names.All(n => File.Exists(Path.Combine(dir, "AskInky.iconset", "icon_" + n + ".png")))
+        && File.Exists(Path.Combine(dir, "Logo.png"));
+}
+Check("w626: screen text is read locally (Vision, private temp folder, no network code)", LocalOcr());
+bool LocalOcr()
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("import Vision") && s.Contains("VNRecognizeTextRequest") && s.Contains("CGPreflightScreenCaptureAccess")
+        && s.Contains("posixPermissions: 0o700") && s.Contains("defer { try? files.removeItem(at: directory) }")
+        && s.Contains("\"/usr/sbin/screencapture\"")
+        && !s.Contains("URLSession") && !s.Contains("NSURLConnection") && !s.Contains("CFNetwork");
+}
 
+// P18 W626c: personal set-up link redink-askinky://setup (same routes as Windows W625).
+const string SetupLink = "redink-askinky://setup?helper=https%3A%2F%2Finky.example.test&setup_token=T-123";
+Check("w626c: setup link parsed", HelperApi.ParseSetupLink(SetupLink) is { } sl && sl.Helper == "https://inky.example.test" && sl.Token == "T-123");
+Check("w626c: setup link http refused", HelperApi.ParseSetupLink("redink-askinky://setup?helper=http%3A%2F%2Finky.example.test&setup_token=T") == null);
+Check("w626c: setup link without token refused", HelperApi.ParseSetupLink("redink-askinky://setup?helper=https%3A%2F%2Finky.example.test") == null);
+Check("w626c: other link kind refused", HelperApi.ParseSetupLink("redink-askinky://connect?helper=https%3A%2F%2Finky.example.test&setup_token=T") == null);
+Check("w626c: over-long token refused", HelperApi.ParseSetupLink("redink-askinky://setup?helper=https%3A%2F%2Finky.example.test&setup_token=" + new string('x', 201)) == null);
+async Task<SetupPreview> PreviewWith(Func<HttpResponseMessage> answer)
+{
+    var fk = new FakeHelper();
+    fk.On("GET", "/askinky/setup/preview", _ => answer());
+    return await Fast(fk).GetSetupPreviewAsync("https://inky.example.test", "T-123", default);
+}
+await CheckAsync("w626c: preview ok names account", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://inky.example.test\",\"account\":\"anna@example.test\",\"displayName\":\"Anna\",\"signIn\":\"link\"}"))) is { Problem: "", Account: "anna@example.test", DisplayName: "Anna" });
+await CheckAsync("w626c: preview from a server naming another address refused", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://evil.example.test\",\"account\":\"a@b.c\"}"))).Problem == "mismatch");
+await CheckAsync("w626c: preview used", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_USED\"}", HttpStatusCode.Conflict))).Problem == "used");
+await CheckAsync("w626c: preview revoked", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_REVOKED\"}", HttpStatusCode.Gone))).Problem == "revoked");
+await CheckAsync("w626c: preview unknown token", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_INVALID\"}", HttpStatusCode.NotFound))).Problem == "invalid");
+await CheckAsync("w626c: redeem issues the device for that server", async () =>
+{
+    var fk = new FakeHelper();
+    string body = "";
+    fk.On("POST", "/auth/askinky/setup-redeem", r => { body = r.Body; return FakeHelper.Json("{\"status\":\"ok\",\"registered\":true,\"userId\":\"u-9\",\"deviceToken\":\"dev-9\"}"); });
+    var c = await Fast(fk).RedeemSetupAsync("https://inky.example.test", "T-123", "Ask Inky (Mac test)", new AskInkyConfig(), default);
+    return c.UserId == "u-9" && c.DeviceToken == "dev-9" && c.CredentialOrigin == "https://inky.example.test" && body.Contains("\"setupToken\":\"T-123\"");
+});
+await CheckAsync("w626c: redeem microsoft-only refused", async () =>
+{
+    var fk = new FakeHelper();
+    fk.On("POST", "/auth/askinky/setup-redeem", _ => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_MICROSOFT_REQUIRED\"}", HttpStatusCode.Conflict));
+    try { await Fast(fk).RedeemSetupAsync("https://inky.example.test", "T", "d", new AskInkyConfig(), default); return false; }
+    catch (HelperFailure e) { return e.Key == "setup.microsoft"; }
+});
+await CheckAsync("w626c: used link ends before any dialog, nothing stored", async () =>
+{
+    var fk = new FakeHelper();
+    fk.On("GET", "/askinky/setup/preview", _ => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_USED\"}", HttpStatusCode.Conflict));
+    var store = new ConfigStore(Temp());
+    var cmd = new CoreCommands(store, Fast(fk), _ => { });
+    var answer = await cmd.ExecuteAsync("setup-link", new JsonObject { ["url"] = SetupLink }, default);
+    return answer["code"]?.GetValue<string>() == "setup.used" && !store.Load().SignedIn && fk.Requests.All(r => r.Method == "GET");
+});
+Check("w626c: Info.plist registers redink-askinky and the app handles kAEGetURL", UrlScheme());
+bool UrlScheme()
+{
+    var dir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac");
+    var plist = File.ReadAllText(Path.Combine(dir, "Info.plist"));
+    var s = File.ReadAllText(Path.Combine(dir, "AskInky.swift"));
+    return plist.Contains("<key>CFBundleURLSchemes</key><array><string>redink-askinky</string></array>")
+        && s.Contains("kAEGetURL") && s.Contains("Core.run(\"setup-link\"");
+}
+
+// ---------------------------------------------------------------------- P18 W628: in-app update (Updater.cs)
+string PlistXml(string id, string version) => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n" +
+    $"<key>CFBundleIdentifier</key><string>{id}</string><key>CFBundleShortVersionString</key><string>{version}</string>" +
+    $"<key>CFBundleVersion</key><string>{version}</string><key>NSServices</key><array><dict><key>NSMessage</key><string>x</string></dict></array>\n</dict></plist>\n";
+string InstalledApp(string version = "2.2.4")
+{
+    var app = Path.Combine(Temp(), "Applications", "Ask Inky.app");
+    Directory.CreateDirectory(Path.Combine(app, "Contents", "MacOS"));
+    File.WriteAllText(Path.Combine(app, "Contents", "Info.plist"), PlistXml("ai.redink.askinky", version));
+    return app;
+}
+byte[] AppZip(string version, string id = "ai.redink.askinky", string? extraEntry = null)
+{
+    using var ms = new MemoryStream();
+    using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+    {
+        void Add(string name, string text) { using var w = new StreamWriter(zip.CreateEntry(name).Open()); w.Write(text); }
+        Add("Ask Inky.app/Contents/Info.plist", PlistXml(id, version));
+        Add("Ask Inky.app/Contents/MacOS/AskInky", "shell");
+        Add("Ask Inky.app/Contents/MacOS/askinky-core", "core");
+        if (extraEntry != null) Add(extraEntry, "x");
+    }
+    return ms.ToArray();
+}
+string Sha(byte[] b) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(b)).ToLowerInvariant();
+string Offer(string version, byte[] zip, string? url = null, string arch = "x64", string? sha = null) =>
+    new JsonObject
+    {
+        ["format"] = "redink-askinky-mac-update/1", ["version"] = version, ["arch"] = arch,
+        ["fileName"] = $"Ask-Inky-{version}-macOS-{arch}.zip", ["sha256"] = sha ?? Sha(zip), ["size"] = zip.Length,
+        ["downloadUrl"] = url ?? $"https://redink.ai/apps/components/Ask-Inky-{version}-macOS-{arch}.zip",
+    }.ToJsonString();
+(Updater U, FakeHelper Helper, FakeHelper Web, FakeUpdateSystem Sys, ConfigStore Store) NewUpdater(string offerJson, byte[] zip, Func<DateTimeOffset>? clock = null)
+{
+    var helper = new FakeHelper();
+    helper.On("GET", "/askinky/mac-update.json", _ => FakeHelper.Json(offerJson));
+    var web = new FakeHelper();
+    web.On("GET", "/apps/components/", _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) });
+    var sys = new FakeUpdateSystem();
+    var store = new ConfigStore(Temp());
+    var cfg = Signed();
+    store.Save(cfg);
+    return (new Updater(store, Fast(helper), sys, web, clock), helper, web, sys, store);
+}
+
+var zip225 = AppZip("2.2.5");
+using (var d = JsonDocument.Parse(Offer("2.2.5", zip225)))
+    Check("w628: offer accepted (redink.ai https)", Updater.ParseOffer(d.RootElement, "x64", "https://inky.example.test").Version == "2.2.5");
+foreach (var (name, bad) in new[]
+{
+    ("other host", Offer("2.2.5", zip225, url: "https://evil.example/apps/components/Ask-Inky-2.2.5-macOS-x64.zip")),
+    ("http redink.ai", Offer("2.2.5", zip225, url: "http://redink.ai/apps/components/Ask-Inky-2.2.5-macOS-x64.zip")),
+    ("query", Offer("2.2.5", zip225, url: "https://redink.ai/apps/components/Ask-Inky-2.2.5-macOS-x64.zip?x=1")),
+    ("redink.ai outside /apps", Offer("2.2.5", zip225, url: "https://redink.ai/Ask-Inky-2.2.5-macOS-x64.zip")),
+    ("file name differs", Offer("2.2.5", zip225, url: "https://redink.ai/apps/components/Other.zip")),
+    ("bad sha", Offer("2.2.5", zip225, sha: "xyz")),
+    ("other arch", Offer("2.2.5", zip225, arch: "arm64")),
+})
+    using (var d = JsonDocument.Parse(bad)) Check("w628: offer refused - " + name, Throws("update.invalidOffer", () => Updater.ParseOffer(d.RootElement, "x64", "https://inky.example.test")));
+Check("w628: download from the Helper itself allowed (relative path)",
+    Updater.DownloadUri("/askinky/mac-download/Ask-Inky-2.2.5-macOS-x64.zip", "https://inky.example.test", out var onHelper) is { } hu && onHelper && hu.Host == "inky.example.test");
+Check("w628: version compare numeric", Updater.Compare("2.10.0", "2.9.9") > 0 && Updater.Compare("2.2.4", "2.2.4") == 0 && Updater.Compare("2.2.3", "2.2.4") < 0);
+Check("w628: installed version read from the bundle", Updater.InstalledVersion(InstalledApp("2.2.7")) == "2.2.7" && Updater.InstalledVersion("") == HelperApi.ClientVersion);
+
+await CheckAsync("w628: check asks the Helper once, then waits 20 h; 'Später' stops asking for 20 h", async () =>
+{
+    var clock = DateTimeOffset.Parse("2026-12-06T08:00:00Z");
+    var (u, helper, _, _, _) = NewUpdater(Offer("2.2.5", zip225), zip225, () => clock);
+    var app = InstalledApp();
+    var a1 = await u.CheckAsync(app, false, false, "de", default, "x64");
+    var a2 = await u.CheckAsync(app, false, false, "de", default, "x64");
+    var calls = helper.Requests.Count(r => r.Path == "/askinky/mac-update.json");
+    var req = helper.Requests.First();
+    u.Later("2.2.5");
+    var a3 = await u.CheckAsync(app, false, false, "de", default, "x64");
+    clock = clock.AddHours(21);
+    var a4 = await u.CheckAsync(app, false, false, "de", default, "x64");
+    return a1["available"]!.GetValue<bool>() && a1["ask"]!.GetValue<bool>() && a1["version"]!.GetValue<string>() == "2.2.5"
+        && calls == 1 && a2["ask"]!.GetValue<bool>() && !a3["ask"]!.GetValue<bool>() && a4["ask"]!.GetValue<bool>()
+        && helper.Requests.Count(r => r.Path == "/askinky/mac-update.json") == 2
+        && req.Headers["X-Device-Token"] == "tok-secret";
+});
+await CheckAsync("w628: admin switched self-update off -> nothing offered, plain message", async () =>
+{
+    var helper = new FakeHelper();
+    helper.On("GET", "/askinky/mac-update.json", _ => FakeHelper.Json("{\"code\":\"ASKINKY_SELF_UPDATE_DISABLED\"}", HttpStatusCode.NotFound));
+    var st = new ConfigStore(Temp());
+    st.Save(Signed());
+    var u = new Updater(st, Fast(helper), new FakeUpdateSystem());
+    var a = await u.CheckAsync(InstalledApp(), true, true, "de", default, "x64");
+    return !a["available"]!.GetValue<bool>() && a["message"]!.GetValue<string>().Contains("ausgeschaltet");
+});
+await CheckAsync("w628: same version is not offered", async () =>
+{
+    var z = AppZip("2.2.4");
+    var (u, _, _, _, _) = NewUpdater(Offer("2.2.4", z), z);
+    var a = await u.CheckAsync(InstalledApp(), true, false, "de", default, "x64");
+    return !a["available"]!.GetValue<bool>();
+});
+await CheckAsync("w628: not signed in -> quiet on the timer, clear message on the menu item", async () =>
+{
+    var store = new ConfigStore(Temp());
+    var u = new Updater(store, Fast(new FakeHelper()), new FakeUpdateSystem());
+    var quiet = await u.CheckAsync(InstalledApp(), false, false, "de", default, "x64");
+    var cmd = new CoreCommands(store, Fast(new FakeHelper()), _ => { }, u);
+    string code;
+    try { await cmd.ExecuteAsync("update-check", new JsonObject { ["manual"] = true, ["appPath"] = InstalledApp() }, default); code = "none"; }
+    catch (Exception e) { code = CoreCommands.Failure(e, "de")["code"]!.GetValue<string>(); }
+    return !quiet["available"]!.GetValue<bool>() && code == "notSignedIn";
+});
+await CheckAsync("w628: install downloads from redink.ai without credentials, checks SHA-256, plist, signature, arch", async () =>
+{
+    var (u, _, web, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    var a = await u.InstallAsync("2.2.5", app, default);
+    var dl = web.Requests.Single();
+    return a["staged"]!.GetValue<bool>() && dl.Host == "redink.ai" && !dl.Headers.ContainsKey("X-Device-Token") && !dl.Headers.ContainsKey("Authorization")
+        && File.Exists(Path.Combine(u.Work("2.2.5"), "staged", "Ask Inky.app", "Contents", "MacOS", "askinky-core"))
+        && !File.Exists(Path.Combine(u.Work("2.2.5"), "Ask-Inky-2.2.5-macOS-x64.zip")) && sys.SignatureChecks == 1;
+});
+foreach (var (name, offerZip, servedZip, key, sig) in new (string, byte[], byte[], string, string)[]
+{
+    ("wrong SHA-256", zip225, AppZip("2.2.5", extraEntry: "Ask Inky.app/Contents/x"), "update.checksum", "ai.redink.askinky"),
+    ("other bundle id", AppZip("2.2.5", id: "com.example.evil"), AppZip("2.2.5", id: "com.example.evil"), "update.invalidApp", "ai.redink.askinky"),
+    ("version inside differs", AppZip("2.2.6"), AppZip("2.2.6"), "update.invalidApp", "ai.redink.askinky"),
+    ("entry outside the app", AppZip("2.2.5", extraEntry: "../evil.sh"), AppZip("2.2.5", extraEntry: "../evil.sh"), "update.invalidApp", "ai.redink.askinky"),
+    ("second top folder", AppZip("2.2.5", extraEntry: "Other.app/x"), AppZip("2.2.5", extraEntry: "Other.app/x"), "update.invalidApp", "ai.redink.askinky"),
+    ("signature not valid", zip225, zip225, "update.signature", ""),
+})
+    await CheckAsync("w628: install refused - " + name + ", nothing kept, attempt counted", async () =>
+    {
+        var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", offerZip), servedZip);
+        sys.Identifier = sig.Length == 0 ? null : sig;
+        var app = InstalledApp();
+        await u.CheckAsync(app, true, false, "de", default, "x64");
+        try { await u.InstallAsync("2.2.5", app, default); return false; }
+        catch (HelperFailure f) when (f.Key == key)
+        {
+            var again = await u.CheckAsync(app, false, false, "de", default, "x64");
+            return !Directory.Exists(u.Work("2.2.5")) && again["attempts"]!.GetValue<int>() == 1
+                && File.ReadAllText(Path.Combine(app, "Contents", "Info.plist")).Contains("2.2.4");
+        }
+    });
+Check("w628: app inside App Translocation or a disk image is refused", Throws("update.translocated", () => Updater.CheckAppLocation(
+    Directory.CreateDirectory(Path.Combine(Temp(), "AppTranslocation", "X", "d", "Ask Inky.app")).FullName.Replace('\\', '/'))));
+Check("w628: only an Ask Inky bundle may be replaced", Throws("update.location", () => Updater.CheckAppLocation(Path.Combine(Temp(), "Other.app"))));
+await CheckAsync("w628: apply starts the swap script with paths as arguments and leaves the old app in place", async () =>
+{
+    var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    await u.InstallAsync("2.2.5", app, default);
+    var a = u.Apply("2.2.5", app, 4242, 0, true);
+    var script = File.ReadAllText(sys.Script!);
+    return a["ok"]!.GetValue<bool>() && sys.Args![0] == "4242" && sys.Args[1] == app && sys.Args[5] == "2.2.5" && sys.Args[6] == "90" && sys.Args[7] == "1"
+        && sys.Args[3].EndsWith(".Ask Inky.update-backup.app") && File.Exists(u.PendingFile) && Directory.Exists(app)
+        && script.Contains("mv \"$OLD\" \"$APP\"") && script.Contains("$WORK/confirmed") && script.Contains("codesign --verify --deep --strict \"$APP\"")
+        && !script.Contains(app) && !script.Contains("\r") && Updater.SwapScript.StartsWith("#!/bin/bash\n");
+});
+await CheckAsync("w628: apply refuses without a checked download", async () =>
+{
+    var (u, _, _, _, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    return Throws("update.notStaged", () => u.Apply("2.2.5", app, 4242, 0, true));
+});
+await CheckAsync("w628: confirm by the new version; rollback reported to the old one; 3 failures stop the automatic offer", async () =>
+{
+    var (u, _, _, _, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    await u.InstallAsync("2.2.5", app, default);
+    u.Apply("2.2.5", app, 4242, 0, true);
+    var oldStart = u.Confirm(app);                       // the swap is still running: nothing to report
+    var newApp = InstalledApp("2.2.5");
+    var confirmed = u.Confirm(newApp);
+    var ok1 = confirmed["updated"]?.GetValue<string>() == "2.2.5" && File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && !File.Exists(u.PendingFile)
+        && !oldStart.ContainsKey("updated") && !oldStart.ContainsKey("rolledBack");
+    // three rollbacks of a new offer 2.2.6
+    var z6 = AppZip("2.2.6");
+    var (u2, _, _, _, _) = NewUpdater(Offer("2.2.6", z6), z6);
+    JsonObject? last = null;
+    for (var i = 0; i < 3; i++)
+    {
+        await u2.CheckAsync(app, true, false, "de", default, "x64");
+        await u2.InstallAsync("2.2.6", app, default);
+        u2.Apply("2.2.6", app, 4242, 0, true);
+        File.WriteAllText(Path.Combine(u2.Work("2.2.6"), "rolledback"), "no-start");
+        last = u2.Confirm(app);
+    }
+    var auto = await u2.CheckAsync(app, false, false, "de", default, "x64");
+    var manual = await u2.CheckAsync(app, false, true, "de", default, "x64");
+    return ok1 && last!["rolledBack"]?.GetValue<string>() == "2.2.6" && last["reason"]?.GetValue<string>() == "no-start"
+        && !auto["ask"]!.GetValue<bool>() && manual["ask"]!.GetValue<bool>();
+});
+Check("w628 (BUG-8480): every command the shell sends with a request reads stdin", ShellCommandsReadInput());
+bool ShellCommandsReadInput()
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    var sent = System.Text.RegularExpressions.Regex.Matches(s, "Core\\.run(?:AndWait)?\\(\"([a-z-]+)\",\\s*\\[").Select(m => m.Groups[1].Value).Distinct().ToList();
+    return sent.Count >= 8 && sent.All(CoreCommands.TakesInput) && sent.Contains("setup-link") && sent.Contains("update-apply");
+}
+Check("w628: shell offers the update visibly, never during a request, confirms at start", SwiftUpdate());
+bool SwiftUpdate()
+{
+    var dir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac");
+    var s = File.ReadAllText(Path.Combine(dir, "AskInky.swift"));
+    var build = File.ReadAllText(Path.Combine(dir, "build-mac.sh"));
+    return s.Contains("Core.run(\"update-confirm\"") && s.Contains("alert.addButton(withTitle: L.t(\"updateNow\"))") && s.Contains("alert.addButton(withTitle: L.t(\"later\"))")
+        && s.Contains("if requestRunning {") && s.Contains("questionWindow?.isBusy") && s.Contains("#selector(checkForUpdatesManually)")
+        && s.Contains("withTimeInterval: 3600") && !s.Contains("URLSession") && !s.Contains("NSURLConnection")
+        && build.Contains("-weak_framework -Xlinker ScreenCaptureKit");
+}
+Check("w628: Mac agent fixes kept (Ctrl+Option+O, progress panel, drop, permission set-up once)", AgentFixes());
+bool AgentFixes()
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("kVK_ANSI_O") && s.Contains("serviceWorking") && s.Contains("final class StatusTextDrop") && s.Contains("guard !setupFinished else { return }")
+        && s.Contains("busyCount = max(0,") && s.Contains("ScreenText.recognize(image, lang: lang)") && !s.Contains("ScreenText.recognize(image)\n");
+}
 Console.WriteLine();
 Console.WriteLine($"{passed} passed, {failed.Count} failed");
 foreach (var f in failed) Console.WriteLine("  FAILED: " + f);
@@ -414,6 +734,17 @@ sealed class FakeHelper : HttpMessageHandler
     }
 }
 
+sealed class FakeUpdateSystem : IUpdateSystem
+{
+    public string? Identifier { get; set; } = "ai.redink.askinky";
+    public int SignatureChecks { get; private set; }
+    public string? Script { get; private set; }
+    public IReadOnlyList<string>? Args { get; private set; }
+    public void Extract(string zip, string folder) => System.IO.Compression.ZipFile.ExtractToDirectory(zip, folder);
+    public string? SignatureIdentifier(string app) { SignatureChecks++; return Identifier; }
+    public string Architectures(string program) => "x86_64 arm64";
+    public void StartDetached(string script, IReadOnlyList<string> args) { Script = script; Args = args; }
+}
 /// <summary>Live contract check: the same calls against a real Helper with a real (test) device.</summary>
 static class Live
 {

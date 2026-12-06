@@ -68,6 +68,11 @@
       </Component>
       <!-- P18 W367 (DARO UID 551): the Helper's download page hands over its address with
            redink-askinky://connect?helper=<address> (no credentials; Ask Inky asks before using it). -->
+      <!-- P18 W625: path of this installer, so the first start can read the download address (Mark-of-the-Web)
+           of a personal set-up link from the welcome mail. No credential is written here. -->
+      <Component Id="AskInkySetupSource" Guid="5D0C1E4B-0E55-4C2F-9D3B-7A2E6F1B9A19">
+        <RegistryValue Root="HKCU" Key="Software\Red Ink\AskInky\Install" Name="Source" Type="string" Value="[OriginalDatabase]" KeyPath="yes" />
+      </Component>
       <Component Id="AskInkyProtocol" Guid="5D0C1E4B-0E55-4C2F-9D3B-7A2E6F1B9A05">
         <RegistryKey Root="HKCU" Key="Software\Classes\redink-askinky">
           <RegistryValue Type="string" Value="URL:Ask Inky" KeyPath="yes" />

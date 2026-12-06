@@ -13711,6 +13711,7 @@ Partial Public Class ThisAddIn
             context.Log($"Converting PDF to Word through Microsoft Word using the user's configured Word conversion environment: {fileName}")
             ApDashboardLog($"📄 Converting PDF to Word through the configured Microsoft Word environment: {fileName}", "step")
 
+            Dim wordBuild As System.String = "build unavailable"
             Dim wordAutomationErrorCode As System.String = System.String.Empty
             Dim wordAutomationError As System.String = System.String.Empty
 
@@ -13724,7 +13725,7 @@ Partial Public Class ThisAddIn
                                             att.TempFilePath,
                                             outputPath,
                                             wordAutomationErrorCode,
-                                            wordAutomationError)
+                                            wordAutomationError, wordBuild)
                                     End Function)
 
             Dim timeoutTask = System.Threading.Tasks.Task.Delay(System.TimeSpan.FromSeconds(120), ct)
@@ -13787,8 +13788,26 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
-            Dim extractedTextCharacters As System.Int32 = GetDocxTextCharacterCount(outputPath)
-            Dim nativeImageOnly As System.Boolean = extractedTextCharacters < 20
+            Dim readError As System.String = Nothing
+            Dim editableCharacters As System.Int32
+            Dim coverage As System.Nullable(Of System.Boolean)
+            Dim drawingContainers As System.Int32
+            SharedMethods.DocxTextExtractor.ReadDocxCore(outputPath, False, readError, coverage, True, editableCharacters, drawingContainers)
+            Dim pdfCharacters As System.Int64 = 0
+            Try
+                Using pdf = UglyToad.PdfPig.PdfDocument.Open(att.TempFilePath)
+                    For Each page In pdf.GetPages()
+                        ct.ThrowIfCancellationRequested()
+                        pdfCharacters += page.Text.Count(Function(ch) System.Char.IsLetterOrDigit(ch))
+                    Next
+                End Using
+            Catch ex As System.Exception When Not TypeOf ex Is System.OperationCanceledException
+                pdfCharacters = 0
+                context.Log("PDF text-layer comparison unavailable: " & ex.Message)
+            End Try
+            Dim nativeImageOnly = Not System.String.IsNullOrEmpty(readError) OrElse editableCharacters < 20 OrElse
+                                  (pdfCharacters > 0 AndAlso CLng(editableCharacters) * 5 < pdfCharacters)
+            context.Log($"Word PDF reflow: {wordBuild}; Word.Documents.Open (automatic converter); editable DOCX characters={editableCharacters}, drawing/object containers={drawingContainers}, PDF text-layer characters={pdfCharacters}, reader detail={readError}")
 
             If nativeImageOnly AndAlso conversionMode = "layout_required" Then
                 Try
@@ -13858,7 +13877,8 @@ Partial Public Class ThisAddIn
             inputPath As System.String,
             outputPath As System.String,
             ByRef errorCode As System.String,
-            ByRef errorMessage As System.String) As System.Boolean
+            ByRef errorMessage As System.String,
+            ByRef wordBuild As System.String) As System.Boolean
 
         errorCode = System.String.Empty
         errorMessage = System.String.Empty
@@ -13875,6 +13895,11 @@ Partial Public Class ThisAddIn
                 Return False
             End If
 
+            Try
+                wordBuild = "Word " & wordApp.Version & " build " & wordApp.Build
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine(ex.Message)
+            End Try
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
@@ -13954,17 +13979,6 @@ Partial Public Class ThisAddIn
         End Select
     End Function
 
-    Private Shared Function GetDocxTextCharacterCount(path As System.String) As System.Int32
-        Try
-            Dim text As System.String = SharedMethods.DocxTextExtractor.ReadDocxSandboxed(path)
-            If text Is Nothing Then Return 0
-            Return text.Trim().Length
-        Catch ex As System.Exception
-            System.Diagnostics.Debug.WriteLine("PDF-to-Word text quality check failed: " & ex.Message)
-            Return 0
-        End Try
-    End Function
-
     Private Shared Function BuildPdfWordConversionResponse(sourceName As System.String,
                                                             outputName As System.String,
                                                             requestedMode As System.String,
@@ -13994,6 +14008,7 @@ Partial Public Class ThisAddIn
             .recommended_exact_anchor_revision_tool = If(usableConvertedBaseline, "word_markup", System.String.Empty),
             .ocr_role_after_successful_conversion = If(usableConvertedBaseline, "analysis_only", System.String.Empty),
             .reconstruction_fallback_allowed = Not usableConvertedBaseline,
+            .recommended_recovery = If(usableConvertedBaseline, System.String.Empty, "Use flatten_pdf or text_export_to_text with force_ocr=true, then reconstruct the DOCX explicitly."),
             .layout_adapter_id = System.String.Empty,
             .selected_adapter_id = System.String.Empty,
             .error_code = If(errorCode, System.String.Empty),

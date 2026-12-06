@@ -93,7 +93,7 @@ Partial Public Class ThisAddIn
                 CancellationToken.ThrowIfCancellationRequested()
                 Dim ext As String = IO.Path.GetExtension(filePath).ToLowerInvariant()
                 Dim FromFile As String = ""
-                Dim wordReadError As System.String = Nothing
+                Dim officeReadError As System.String = Nothing
 
                 Select Case ext
                     Case ".txt", ".ini", ".csv", ".log", ".json", ".xml", ".html", ".htm",
@@ -104,21 +104,22 @@ Partial Public Class ThisAddIn
                         FromFile = ReadRtfAsText(filePath)
                     Case ".doc"
                         If INI_AllowLegacyDocFiles Then
-                            FromFile = ReadWordDocument(filePath, ReturnErrorInsteadOfEmpty:=True, readError:=wordReadError, ReadRangeText:=LegacyWordRangeReader)
+                            FromFile = ReadWordDocument(filePath, ReturnErrorInsteadOfEmpty:=True, readError:=officeReadError, ReadRangeText:=LegacyWordRangeReader)
                         Else
                             FromFile = "Error: File type not supported (disabled for security)."
+                            officeReadError = FromFile
                         End If
                     Case ".docx"
-                        FromFile = ReadDocxSandboxed(filePath, ReturnMarkdown, wordReadError)
+                        FromFile = ReadDocxSandboxed(filePath, ReturnMarkdown, officeReadError)
                     Case ".xlsx"
-                        FromFile = ReadXlsxSandboxed(filePath, Silent, AskWorksheetSelection)
+                        FromFile = ReadXlsxSandboxed(filePath, Silent, AskWorksheetSelection, officeReadError)
                         If String.Equals(FromFile, XlsxSelectionCancelledMarker, StringComparison.Ordinal) Then
                             result.UserCancelled = True
                             result.Content = ""
                             Return result
                         End If
                     Case ".pptx"
-                        FromFile = ReadPptxSandboxed(filePath)
+                        FromFile = ReadPptxSandboxed(filePath, officeReadError)
                     Case ".pdf"
                         Dim pdfResult = Await ReadPdfAsTextEx(
                             filePath,
@@ -172,10 +173,12 @@ Partial Public Class ThisAddIn
                         End If
                 End Select
 
-                If LegacyWordRangeReader IsNot Nothing AndAlso Not System.String.IsNullOrEmpty(wordReadError) Then
-                    result.ReadError = wordReadError
-                    Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Word context file could not be read: " & wordReadError)
-                    Return result
+                If Not System.String.IsNullOrEmpty(officeReadError) Then
+                    result.ReadError = officeReadError
+                    If LegacyWordRangeReader IsNot Nothing Then
+                        Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Office context file could not be read: " & officeReadError)
+                        Return result
+                    End If
                 End If
                 If FromFile.StartsWith("Error") AndAlso Len(FromFile) < 100 AndAlso Not Silent Then
                     ShowCustomMessageBox(FromFile)

@@ -746,6 +746,9 @@
     <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.StartupAvailability.vb">
       <Link>ThisAddIn.StartupAvailability.vb</Link>
     </Compile>
+    <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.PdfFlatten.vb">
+      <Link>ThisAddIn.PdfFlatten.vb</Link>
+    </Compile>
     <Compile Include="ThisAddIn.vb">
       <SubType>Code</SubType>
     </Compile>

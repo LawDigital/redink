@@ -28,6 +28,26 @@ Namespace Agents
 
     Public NotInheritable Class ToolingRuntimePrimitives
 
+        Public Shared Function TryBuildRecoveryReplay(previous As System.String, recoveryLimit As System.Int32, normalLimit As System.Int32,
+                                                      render As System.Func(Of System.Int32, System.String), ByRef payload As System.String,
+                                                      ByRef details As System.String) As System.Boolean
+            Dim budget As System.Int32 = System.Math.Max(1, recoveryLimit)
+            If normalLimit > 0 Then budget = System.Math.Min(budget, normalLimit)
+            Dim previousChars As System.Int32 = If(previous, System.String.Empty).Length
+            payload = previous
+            If System.String.IsNullOrWhiteSpace(payload) OrElse previousChars > budget Then
+                ' Preserve smaller results inline first. Measure after provider-specific escaping, arguments and call IDs.
+                Dim threshold As System.Int32 = System.Math.Max(512, System.Math.Min(65536, budget \ 4))
+                payload = render(threshold)
+                If threshold > 512 AndAlso payload IsNot Nothing AndAlso payload.Length > budget Then payload = render(512)
+            End If
+            Dim retryChars As System.Int32 = If(payload, System.String.Empty).Length
+            details = $"previousChars={previousChars}; retryChars={retryChars}; budgetChars={budget}"
+            If Not System.String.IsNullOrWhiteSpace(payload) AndAlso retryChars <= budget Then Return True
+            payload = Nothing
+            Return False
+        End Function
+
         Private NotInheritable Class EvidencePropertyCandidate
             Public Property Name As System.String
             Public Property Value As JToken

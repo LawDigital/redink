@@ -20,7 +20,7 @@ public sealed class LesedienstConnection
 public sealed class LesedienstClient : IDisposable
 {
     public const int ProtocolVersion = 1;
-    public const string ClientVersion = "1.2.0";
+    public const string ClientVersion = "1.3.0"; // P18 W600: commit/discard (safe write of large files)
     const int MaxResultBatchBytes = 24 * 1024 * 1024;
 
     // P18 W418: sharing. The host returns {allowOthers, approved[], refused[]} for the next exchange (decisions are
@@ -29,6 +29,21 @@ public sealed class LesedienstClient : IDisposable
     public JsonArray Shares { get; private set; } = new JsonArray();
     public event Action? SharesChanged;
     public Func<JsonObject, JsonObject?>? SharedGuard { get; set; }
+
+    /// <summary>P18 W576 (BUG-7681): result of the share check for an operation of another person.
+    /// null = allowed. A check that throws refuses the operation (fail closed), it never allows it.</summary>
+    public static JsonObject? CheckShared(JsonObject request, Func<JsonObject, JsonObject?>? guard)
+    {
+        try { return guard?.Invoke(request); }
+        catch
+        {
+            return new JsonObject
+            {
+                ["ok"] = false, ["code"] = "SHARE_CHECK_FAILED",
+                ["message"] = "The share could not be checked on this computer. Please try again; if it keeps failing, restart Ask Inky.",
+            };
+        }
+    }
 
     readonly LesedienstConnection conn;
     readonly FileService files;
@@ -97,7 +112,8 @@ public sealed class LesedienstClient : IDisposable
                         // P18 W418: operations for another person carry "viaShare"; the host may refuse them at once
                         // (share removed on this device or access by others switched off), before the helper knows.
                         JsonObject? refused = null;
-                        if (request["viaShare"] != null) { try { refused = SharedGuard?.Invoke(request); } catch { refused = null; } }
+                        // P18 W576 (BUG-7681): a share check that fails refuses the operation (fail closed), never allows it.
+                        if (request["viaShare"] != null) refused = CheckShared(request, SharedGuard);
                         var result = refused ?? await Task.Run(() => files.Execute(request), ct).ConfigureAwait(false);
                         try { audit?.Invoke(id, request, result); } catch { }
                         pending.Add(new JsonObject { ["id"] = id, ["result"] = result });

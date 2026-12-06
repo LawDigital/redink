@@ -1518,22 +1518,30 @@ Partial Public Class ThisAddIn
        lastSuccess IsNot Nothing AndAlso
        context.SubAgentEmptyResponseRetryCount < 1 Then
 
+                        Dim retryPayload As System.String = Nothing
+                        Dim replayDetails As System.String = Nothing
+                        Dim latestToolIteration = context.AllToolResponses.Where(Function(item) item IsNot Nothing).Max(Function(item) item.ProducedIteration)
+                        If Not Global.SharedLibrary.Agents.ToolingRuntimePrimitives.TryBuildRecoveryReplay(
+                            INI_APICall_ToolResponses_2, INI_ToolResponseRecoveryBudgetChars, INI_ToolResponsePayloadBudgetChars,
+                            Function(threshold) BuildToolResponsesForModel(context.AllToolResponses, context.ToolingModel,
+                                currentIteration:=latestToolIteration, recoveryReferenceThreshold:=threshold), retryPayload, replayDetails) Then
+                            context.FinalizationBlocked = True
+                            context.FinalizationBlockedReason = "subagent_replay_unavailable"
+                            Dim reason As System.String = "The required tool context could not be replayed within the configured recovery budget. Retry the delegated step with smaller source windows."
+                            context.LogWarn(reason, details:=replayDetails)
+                            ToolingFileLogger.EndSession(False, reason)
+                            Return Global.SharedLibrary.Agents.ToolCallSequencing.BuildBlockedResultPayload(
+                                context.FinalizationBlockedReason, "tool_response_replay", reason, retryable:=False,
+                                completedResults:=PreserveSuccessfulToolResults(context), runState:=context.SequencingState)
+                        End If
+
                         context.SubAgentEmptyResponseRetryCount += 1
                         context.PendingContinuationGuardPrompt = BuildSubAgentEmptyResponseRecoveryPrompt(context)
                         context.PendingGuardTitle = "SUB-AGENT EMPTY-RESPONSE RECOVERY"
-                        context.PendingRejectedTurnExplanation =
-            "Your previous turn was empty after a successful tool call."
+                        context.PendingRejectedTurnExplanation = "Your previous turn was empty after a successful tool call."
                         context.PendingRejectedAssistantTurn = ""
-                        INI_APICall_ToolResponses_2 = BuildToolResponsesForModel(
-            context.AllToolResponses,
-            context.ToolingModel,
-            compactForSubAgent:=True,
-            currentIteration:=context.CurrentIteration)
-
-                        context.LogWarn(
-            $"Empty sub-agent model response after successful tool result; retrying with compact context ({context.SubAgentEmptyResponseRetryCount}/1).",
-            details:=$"host={context.HostKind}; lastTool={If(lastSuccess.ToolName, "")}")
-
+                        INI_APICall_ToolResponses_2 = retryPayload
+                        context.LogWarn("Retrying the empty sub-agent response once with bounded tool context.", details:=replayDetails)
                         Continue While
                     End If
 
@@ -2750,6 +2758,10 @@ Partial Public Class ThisAddIn
                                         details:=$"host={context.HostKind}; tool={tc.ToolName}")
                                 Else
                                     If context.SequencingState IsNot Nothing Then
+                                        If toolResponse.VerifiedReads Is Nothing Then
+                                            toolResponse.VerifiedReads = Global.SharedLibrary.Agents.TextFileSnapshot.VerifyCompleteTextRead(
+                                                tc.ToolName, context.SequencingState, recoveryScopeKey, toolResponse.Response)
+                                        End If
                                         context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
                                             Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
 
@@ -5958,7 +5970,7 @@ Partial Public Class ThisAddIn
                 "",
                 True)
 
-            Return If(responseText, "").Trim()
+            Return Global.SharedLibrary.Agents.ToolCallSequencing.UserFacingOutcomeText(responseText, context.SequencingState)
         Catch
             Return ""
         End Try
@@ -6698,7 +6710,8 @@ Partial Public Class ThisAddIn
                                            Optional staleCompactionPreviewChars As Integer = -1,
                                            Optional currentIteration As Integer = -1,
                                            Optional allowCurrentTurnStructuredCompaction As System.Boolean = False,
-                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False) As String
+                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False,
+                                           Optional recoveryReferenceThreshold As System.Int32 = -1) As String
         If toolingModel Is Nothing Then
             ToolingFileLogger.LogWarn("BuildToolResponsesForModel: toolingModel is Nothing.")
             Return ""
@@ -6818,7 +6831,7 @@ Partial Public Class ThisAddIn
                 effStalePreviewChars,
                 replayRetention,
                 allowCurrentTurnStructuredCompaction,
-                allowCurrentTurnReferenceCompaction)
+                allowCurrentTurnReferenceCompaction, recoveryReferenceThreshold)
 
             ' Model-agnostic handling:
             ' - If the response placeholder is quoted, emit an escaped string.

@@ -943,7 +943,10 @@ Partial Public Class ThisAddIn
         Dim context As New ToolExecutionContext() With {
             .MaxIterations = INI_ToolingMaximumIterations,
             .IsSubAgentRun = subAgentMode,
-            .ParentToolingContext = If(subAgentMode, parentToolingContext, Nothing)
+            .ParentToolingContext = If(subAgentMode, parentToolingContext, Nothing),
+            .CaptureOutcomeIncidents = If(subAgentMode, If(parentToolingContext?.CaptureOutcomeIncidents, False),
+                System.String.Equals(toolingOriginalRequest?.Source, "autopilot_mail", System.StringComparison.Ordinal) OrElse
+                System.String.Equals(toolingOriginalRequest?.Source, "autopilot_voicemail", System.StringComparison.Ordinal))
         }
 
         ' Archive control syntax is accepted only from an explicit host handoff.
@@ -2138,22 +2141,30 @@ Partial Public Class ThisAddIn
        lastSuccess IsNot Nothing AndAlso
        context.SubAgentEmptyResponseRetryCount < 1 Then
 
+                        Dim retryPayload As System.String = Nothing
+                        Dim replayDetails As System.String = Nothing
+                        Dim latestToolIteration = context.AllToolResponses.Where(Function(item) item IsNot Nothing).Max(Function(item) item.ProducedIteration)
+                        If Not Global.SharedLibrary.Agents.ToolingRuntimePrimitives.TryBuildRecoveryReplay(
+                            INI_APICall_ToolResponses_2, INI_ToolResponseRecoveryBudgetChars, INI_ToolResponsePayloadBudgetChars,
+                            Function(threshold) BuildToolResponsesForModel(context.AllToolResponses, context.ToolingModel,
+                                currentIteration:=latestToolIteration, recoveryReferenceThreshold:=threshold), retryPayload, replayDetails) Then
+                            context.FinalizationBlocked = True
+                            context.FinalizationBlockedReason = "subagent_replay_unavailable"
+                            Dim reason As System.String = "The required tool context could not be replayed within the configured recovery budget. Retry the delegated step with smaller source windows."
+                            context.LogWarn(reason, details:=replayDetails)
+                            ToolingFileLogger.EndSession(False, reason)
+                            Return Global.SharedLibrary.Agents.ToolCallSequencing.BuildBlockedResultPayload(
+                                context.FinalizationBlockedReason, "tool_response_replay", reason, retryable:=False,
+                                completedResults:=PreserveSuccessfulToolResults(context), runState:=context.SequencingState)
+                        End If
+
                         context.SubAgentEmptyResponseRetryCount += 1
                         context.PendingContinuationGuardPrompt = BuildSubAgentEmptyResponseRecoveryPrompt(context)
                         context.PendingGuardTitle = "SUB-AGENT EMPTY-RESPONSE RECOVERY"
-                        context.PendingRejectedTurnExplanation =
-            "Your previous turn was empty after a successful tool call."
+                        context.PendingRejectedTurnExplanation = "Your previous turn was empty after a successful tool call."
                         context.PendingRejectedAssistantTurn = ""
-                        INI_APICall_ToolResponses_2 = BuildToolResponsesForModel(
-            context.AllToolResponses,
-            context.ToolingModel,
-            compactForSubAgent:=True,
-            currentIteration:=context.CurrentIteration)
-
-                        context.LogWarn(
-            $"Empty sub-agent model response after successful tool result; retrying with compact context ({context.SubAgentEmptyResponseRetryCount}/1).",
-            details:=$"host={context.HostKind}; lastTool={If(lastSuccess.ToolName, "")}")
-
+                        INI_APICall_ToolResponses_2 = retryPayload
+                        context.LogWarn("Retrying the empty sub-agent response once with bounded tool context.", details:=replayDetails)
                         Continue While
                     End If
 
@@ -3326,10 +3337,16 @@ Partial Public Class ThisAddIn
                                                     serviceErrorDetails:=toolResponse.ServiceErrorDetails,
                                                     boundOutputTarget:=toolResponse.BoundOutputTarget,
                                                     inputRead:=toolResponse.InputRead)
-                                    If ToolingFileLogger.IsEnabled Then
-                                        ToolingFileLogger.LogDiag(context.SequencingState.DescribeFailureIncident(
-                                            normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
-                                            toolResponse.DiagnosticCode, toolResponse.DiagnosticException))
+                                    If ToolingFileLogger.IsEnabled OrElse context.CaptureOutcomeIncidents Then
+                                        Try
+                                            Dim incident = context.SequencingState.DescribeFailureIncident(
+                                                normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
+                                                toolResponse.DiagnosticCode, toolResponse.DiagnosticException)
+                                            If ToolingFileLogger.IsEnabled Then ToolingFileLogger.LogDiag(incident)
+                                            If context.CaptureOutcomeIncidents Then RecordAutoPilotOutcomeIncident(context, incident)
+                                        Catch diagnosticEx As System.Exception
+                                            System.Diagnostics.Trace.TraceWarning("Host failure incident unavailable: " & diagnosticEx.Message)
+                                        End Try
                                     End If
 
                                     Dim repairHint As System.String = context.SequencingState.BuildRepairReferenceHint(tc.ToolName, recoveryScopeKey)
@@ -3397,6 +3414,10 @@ Partial Public Class ThisAddIn
                                         details:=$"host={context.HostKind}; tool={tc.ToolName}")
                                 Else
                                     If context.SequencingState IsNot Nothing Then
+                                        If toolResponse.VerifiedReads Is Nothing Then
+                                            toolResponse.VerifiedReads = Global.SharedLibrary.Agents.TextFileSnapshot.VerifyCompleteTextRead(
+                                                tc.ToolName, context.SequencingState, recoveryScopeKey, toolResponse.Response)
+                                        End If
                                         context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
                                             Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
 
@@ -6304,7 +6325,7 @@ Partial Public Class ThisAddIn
                 True,
                 False)
 
-            Return If(responseText, "").Trim()
+            Return Global.SharedLibrary.Agents.ToolCallSequencing.UserFacingOutcomeText(responseText, context.SequencingState)
         Catch
             Return ""
         End Try
@@ -6892,7 +6913,7 @@ Partial Public Class ThisAddIn
         sb.Append("In THIS turn you must either return the required final JSON object, or call one smaller follow-up tool. ")
         sb.Append("If more source text is needed, request a smaller window using max_chars and start_char/offset.")
 
-        If Not String.IsNullOrWhiteSpace(summary) Then
+        If Not String.IsNullOrWhiteSpace(summary) AndAlso summary.Length <= 512 Then
             sb.AppendLine()
             sb.Append("Last successful tool result: ")
             sb.Append(summary)

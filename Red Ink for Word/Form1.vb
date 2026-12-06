@@ -8878,8 +8878,7 @@ Partial Public Class frmAIChat
         Dim restoredDocuments As New System.Collections.Generic.List(Of ContextDocument)
 
         For Each sourcePath As String In documentPaths
-            If String.IsNullOrWhiteSpace(sourcePath) OrElse
-               Not System.IO.File.Exists(sourcePath) Then
+            If String.IsNullOrWhiteSpace(sourcePath) Then
                 Continue For
             End If
 
@@ -8888,10 +8887,8 @@ Partial Public Class frmAIChat
                     sourcePath,
                     False)
 
-            If String.IsNullOrWhiteSpace(result.Content) OrElse
-               result.Content.StartsWith(
-                   "Error:",
-                   System.StringComparison.OrdinalIgnoreCase) Then
+            If result.FailureMessage IsNot Nothing Then
+                AppendSystemMessage(System.IO.Path.GetFileName(sourcePath) & ": " & result.FailureMessage)
                 Continue For
             End If
 
@@ -9275,14 +9272,24 @@ Partial Public Class frmAIChat
         End Try
     End Function
 
-    Private Async Function LoadSingleContextFileAsync(filePath As String, askUser As Boolean) As Task(Of (Content As String, PdfMayBeIncomplete As Boolean))
+    Private Async Function LoadSingleContextFileAsync(filePath As String, askUser As Boolean) As System.Threading.Tasks.Task(Of (Content As String, PdfMayBeIncomplete As Boolean, FailureMessage As String))
         If String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
-            Return ("", False)
+            Return ("", False, "The source file is unavailable.")
         End If
 
         ' Silent suppresses per-file error boxes; AskUser lets GetFileContentEx handle the OCR prompt itself.
         Dim result = Await Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser, LegacyWordRangeReader:=AddressOf ReadOnlyChatSource)
-        Return (result.Content, result.PdfMayBeIncomplete)
+        Select Case System.IO.Path.GetExtension(filePath).ToLowerInvariant()
+            Case ".doc", ".docx", ".xlsx", ".pptx"
+                If Not System.String.IsNullOrWhiteSpace(result.ReadError) OrElse System.String.IsNullOrWhiteSpace(result.Content) Then
+                    Return ("", False, "Word Chat could not read text from this document. If it is open, save and close it, then add it again.")
+                End If
+            Case Else
+                If System.String.IsNullOrWhiteSpace(result.Content) OrElse result.Content.StartsWith("Error:", System.StringComparison.OrdinalIgnoreCase) Then
+                    Return ("", result.PdfMayBeIncomplete, "Word Chat could not load text from this file.")
+                End If
+        End Select
+        Return (result.Content, result.PdfMayBeIncomplete, Nothing)
     End Function
 
     Private Async Function LoadContextFromPathAsync(selectedPath As String, interactive As Boolean) As Task(Of (Documents As List(Of ContextDocument), DisplayPath As String, LoadedCount As Integer, Summary As String))
@@ -9358,8 +9365,8 @@ Partial Public Class frmAIChat
                 pdfsWithPossibleImages.Add(filePath)
             End If
 
-            If String.IsNullOrWhiteSpace(content) OrElse content.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) Then
-                failedFiles.Add(filePath)
+            If result.FailureMessage IsNot Nothing Then
+                failedFiles.Add(System.IO.Path.GetFileName(filePath) & ": " & result.FailureMessage)
                 Continue For
             End If
 
@@ -9383,7 +9390,8 @@ Partial Public Class frmAIChat
         If failedFiles.Count > 0 Then
             summary.AppendLine($"Failed to load ({failedFiles.Count} item(s)):")
             For Each item In failedFiles
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item)}")
+                summary.AppendLine("  • " & item)
+                If Not interactive Then AppendSystemMessage(item)
             Next
             summary.AppendLine()
         End If
@@ -9777,6 +9785,12 @@ Partial Public Class frmAIChat
                 Return
             End If
 
+            If Not hasLoadedDocuments Then
+                AppendSystemMessage(loaded.Summary)
+                ShowCustomMessageBox(loaded.Summary)
+                Return
+            End If
+
             If Not String.IsNullOrWhiteSpace(loaded.Summary) Then
                 Dim proceedAnswer = ShowCustomYesNoBox(
                     loaded.Summary & vbCrLf & vbCrLf & "Do you want to use this context?",
@@ -9787,11 +9801,6 @@ Partial Public Class frmAIChat
                     Await PromptForLoadedContextAsync(appendMode)
                     Return
                 End If
-            End If
-
-            If Not hasLoadedDocuments Then
-                AppendSystemMessage("Failed to load context or all files are empty.")
-                Return
             End If
 
             ' Loading a document context replaces any previously loaded index (either a document or an index).

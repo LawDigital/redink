@@ -77,7 +77,7 @@ Namespace Agents
             "Enabling OCR only permits it and does not prove it ran. Use the existing ocr_attempted and ocr_used observations when present, retain their unknown state when absent, and do not treat either observation as proof of complete or accurate recognition."
 
         Public Const PartialOutcomeInstruction As System.String =
-            "For an incomplete request, lead with the usable result and where the user can use it. Name the unfinished action and requested file or format. Explain the specific missing capability in everyday language when the evidence identifies one. Distinguish unavailable editing, saving and sending. Include usable findings directly in the reply when possible. If the cause is unknown, say so."
+            "For an incomplete request, lead with the usable result and where the user can use it. Name the unfinished action and requested file or format. Explain the specific missing capability in everyday language when the evidence identifies one. Distinguish unavailable editing, saving and sending. Include usable findings directly in the reply when possible. Describe the impact in the recipient's terms. Keep step numbers, task IDs, work files and diagnostic codes out of the reply. Give a next action only when the evidence supports it. If the cause is unknown, say so."
 
         Public Const ExistingArtifactTransformationInstruction As System.String =
             "EXISTING ARTIFACT RULE: Distinguish each artifact the user wants changed from a source used only as input to a separate new output. Editing, shortening, translating or revising the existing artifact itself is a transformation. " &

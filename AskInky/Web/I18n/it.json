@@ -253,5 +253,14 @@
   "lesedienst.sharePending": "in attesa della Sua conferma",
   "lesedienst.shareByAdmin": "creata dall’amministrazione",
   "lesedienst.shareApprove": "Consenti",
-  "lesedienst.shareRemove": "Rimuovi"
+  "lesedienst.shareRemove": "Rimuovi",
+  "desktop.setup.confirm": "Collegare Ask Inky al server Red Ink {host}, con accesso come {account}?\n\nFaccia clic su «Sì» se ha usato il link della Sua e-mail di benvenuto.",
+  "desktop.setup.done": "Ask Inky è collegato. Selezioni il testo e prema la scorciatoia.",
+  "desktop.setup.used": "Questo link di configurazione è già stato usato. Acceda nelle impostazioni.",
+  "desktop.setup.expired": "Il link di configurazione è scaduto. Acceda nelle impostazioni o chieda all'amministrazione una nuova e-mail di benvenuto.",
+  "desktop.setup.revoked": "Questo link di configurazione non vale più perché ne esiste uno più recente. Usi il link dell'ultima e-mail di benvenuto.",
+  "desktop.setup.forbidden": "Il Suo account è bloccato su questo server. Si rivolga all'amministrazione.",
+  "desktop.setup.invalid": "Il link di configurazione non è valido. Acceda nelle impostazioni.",
+  "desktop.setup.unreachable": "Il server Red Ink al momento non è raggiungibile. Faccia di nuovo clic sul link più tardi.",
+  "desktop.setup.failed": "Non è stato possibile collegare Ask Inky. Acceda nelle impostazioni."
 }

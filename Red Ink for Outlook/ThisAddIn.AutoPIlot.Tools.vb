@@ -2104,100 +2104,107 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Async Function ReadSingleAttachmentText(att As AutoPilotAttachmentInfo,
                                                     context As ToolExecutionContext,
-                                                    Optional returnMarkdown As Boolean = False) As System.Threading.Tasks.Task(Of String)
-        If att Is Nothing Then Return Nothing
-        If att.TempFilePath Is Nothing OrElse Not File.Exists(att.TempFilePath) Then Return Nothing
-
-        Dim ext As String = Path.GetExtension(att.TempFilePath).ToLowerInvariant()
-        Dim markdownCapable As Boolean = (ext = ".docx" OrElse ext = ".pdf")
-        Dim useMarkdown As Boolean = returnMarkdown AndAlso markdownCapable
-
-        ' Return cache if available
-        If useMarkdown Then
-            If att.CachedMarkdownText IsNot Nothing Then Return att.CachedMarkdownText
-        ElseIf att.CachedText IsNot Nothing Then
-            Return att.CachedText
+                                                    Optional returnMarkdown As Boolean = False,
+                                                    Optional status As AttachmentReadStatus = Nothing) As System.Threading.Tasks.Task(Of System.String)
+        If att Is Nothing OrElse System.String.IsNullOrWhiteSpace(att.TempFilePath) OrElse Not System.IO.File.Exists(att.TempFilePath) Then
+            If status IsNot Nothing Then status.SetFailure("attachment_staging_unavailable")
+            Return Nothing
         End If
 
-        Dim text As String = Nothing
-        Dim extracted As Boolean = False
+        Dim ext As System.String = System.IO.Path.GetExtension(att.TempFilePath).ToLowerInvariant()
+        Dim useMarkdown As System.Boolean = returnMarkdown AndAlso (ext = ".docx" OrElse ext = ".pdf")
+        ' Versioned plain-text recovery needs current content. Reuse the existing native conversion and search caches elsewhere.
+        If status Is Nothing OrElse Not HasDirectAttachmentText(ext) Then
+            If useMarkdown Then
+                If att.CachedMarkdownText IsNot Nothing Then Return att.CachedMarkdownText
+            ElseIf att.CachedText IsNot Nothing Then
+                Return att.CachedText
+            End If
+        End If
 
-        ' ── Sandboxed readers first (no COM interop) ──
+        Dim text As System.String = Nothing
+        Dim readError As System.String = Nothing
         Try
             Select Case ext
                 Case ".docx"
-                    text = SharedMethods.ReadDocxSandboxed(att.TempFilePath, useMarkdown)
-                    extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
+                    text = SharedMethods.ReadDocxSandboxed(att.TempFilePath, useMarkdown, readError)
                 Case ".xlsx"
-                    text = SharedMethods.ReadXlsxSandboxed(att.TempFilePath)
-                    extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
+                    text = SharedMethods.ReadXlsxSandboxed(att.TempFilePath, readError:=readError)
                 Case ".pptx"
-                    text = SharedMethods.ReadPptxSandboxed(att.TempFilePath)
-                    extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
+                    text = SharedMethods.ReadPptxSandboxed(att.TempFilePath, readError)
                 Case ".eml"
-                    text = SharedMethods.ReadEmlSandboxed(att.TempFilePath)
-                    extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
+                    text = SharedMethods.ReadEmlSandboxed(att.TempFilePath, readError)
                 Case ".msg"
-                    text = ReadMsgAttachmentText(att.TempFilePath)
-                    extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
+                    text = ReadMsgAttachmentText(att.TempFilePath, readError)
                 Case ".doc"
                     If Not INI_AllowLegacyDocFiles Then
-                        text = "Error: .doc format disabled for security."
-                        extracted = False
+                        If status IsNot Nothing Then status.SetFailure("attachment_format_disabled")
+                        Return Nothing
                     End If
-                    ' Fall through to COM-based TryExtractOfficeText below
             End Select
-        Catch
+            If Not System.String.IsNullOrEmpty(readError) Then
+                If status IsNot Nothing Then status.SetFailure("attachment_reader_failed", readError)
+                text = Nothing
+            End If
+        Catch ex As System.Exception
+            If status IsNot Nothing Then status.SetException(ex)
         End Try
 
-        ' ── Fallback: Office COM interop for .doc, .xls, .ppt, .rtf (legacy formats) ──
-        If Not extracted AndAlso (Not useMarkdown) AndAlso (ext <> ".doc" OrElse (ext = ".doc" AndAlso INI_AllowLegacyDocFiles)) Then
+        If System.String.IsNullOrWhiteSpace(text) AndAlso Not useMarkdown Then
             Try
-                Dim label As String = Nothing
-                Dim officeRead = Await TryExtractOfficeTextAsync(att.TempFilePath).ConfigureAwait(False)
-                extracted = officeRead.Item1
-                text = officeRead.Item2
-                label = officeRead.Item3
-            Catch
+                Dim officeRead = Await TryExtractOfficeTextAsync(att.TempFilePath, status).ConfigureAwait(False)
+                If officeRead.Item1 Then text = officeRead.Item2
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                If status IsNot Nothing Then status.SetException(ex)
+            End Try
+        End If
+        If System.String.IsNullOrWhiteSpace(text) AndAlso Not useMarkdown Then
+            Try
+                Dim textRead = Await TryExtractTextLikeAsync(att.TempFilePath, status).ConfigureAwait(False)
+                If textRead.Item1 Then text = textRead.Item2
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                If status IsNot Nothing Then status.SetException(ex)
             End Try
         End If
 
-        ' ── Fallback: text-like files ──
-        If Not extracted AndAlso (Not useMarkdown) Then
+        If System.String.IsNullOrWhiteSpace(text) AndAlso ext = ".pdf" Then
             Try
-                Dim label As String = Nothing
-                Dim textRead = Await TryExtractTextLikeAsync(att.TempFilePath).ConfigureAwait(False)
-                extracted = textRead.Item1
-                text = textRead.Item2
-                label = textRead.Item3
-            Catch
+                Dim pdf = Await SharedMethods.ReadPdfAsTextEx(att.TempFilePath, ReturnErrorInsteadOfEmpty:=False,
+                    DoOCR:=False, AskUser:=False, ReturnMarkdown:=useMarkdown)
+                If System.String.IsNullOrEmpty(pdf.ErrorCode) Then
+                    text = pdf.Content
+                ElseIf status IsNot Nothing Then
+                    status.SetFailure("attachment_reader_failed", pdf.ErrorCode & " " & pdf.ErrorMessage)
+                End If
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                If status IsNot Nothing Then status.SetException(ex)
             End Try
         End If
 
-        ' ── PDF extraction ──
-        If Not extracted AndAlso ext = ".pdf" Then
-            Try
-                text = Await SharedMethods.ReadPdfAsText(
-                    att.TempFilePath,
-                    ReturnErrorInsteadOfEmpty:=True,
-                    DoOCR:=False,
-                    AskUser:=False,
-                    ReturnMarkdown:=useMarkdown)
-                extracted = Not String.IsNullOrWhiteSpace(text) AndAlso Not text.StartsWith("Error")
-            Catch
-            End Try
-        End If
-
-        If extracted AndAlso Not String.IsNullOrWhiteSpace(text) Then
-            If useMarkdown Then
-                att.CachedMarkdownText = text
-            Else
-                att.CachedText = text
+        If System.String.IsNullOrWhiteSpace(text) Then
+            If status IsNot Nothing AndAlso status.Code Is Nothing Then
+                Select Case ext
+                    Case ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".msg", ".eml", ".pdf"
+                        status.SetFailure("attachment_empty_text")
+                    Case Else
+                        status.SetFailure(If(AttachmentTextExtensions.Contains(ext), "attachment_empty_text", "attachment_format_unsupported"))
+                End Select
             End If
-            Return text
+            Return Nothing
         End If
 
-        Return Nothing
+        If useMarkdown Then
+            att.CachedMarkdownText = text
+        Else
+            att.CachedText = text
+        End If
+        Return text
     End Function
 
 

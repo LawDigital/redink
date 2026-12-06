@@ -549,6 +549,9 @@ Namespace Agents
             Public Property LastFailureToolClassification As ToolCallClassification = ToolCallClassification.Unknown
             Public Property LastFailureToolErrorHandling As String = String.Empty
             Public Property UnresolvedToolFailures As New List(Of ToolFailureRecord)()
+            ' Presentation evidence travels with the authorized continuation snapshot. It never changes recovery eligibility.
+            Public Property OutcomeIncidentTrace As System.String = System.String.Empty
+            Public Property OutcomeTraceTooLarge As System.Boolean
             Private _failureSequence As Long
 
             ' Expose the authoritative counter without creating a second mutable state.
@@ -6483,6 +6486,50 @@ Namespace Agents
             Return result
         End Function
 
+        ' Render host control data only in diagnostics. Keep usable findings and user file references.
+        Public Shared Function UserFacingOutcomeText(value As System.String, runState As ToolingRunState) As System.String
+            Dim body = StripTaskStatusBlocksFromUserFacingText(If(value, "")).Trim()
+            If body.Length = 0 OrElse Not IsUserPresentableFinalText(body) OrElse ContainsProviderToolEnvelope(body) Then Return ""
+            Dim taskIds As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            If runState?.SubAgentTaskRegistry IsNot Nothing Then
+                For Each record In runState.SubAgentTaskRegistry.ExportRecords()
+                    Dim id = If(record?.TaskId, "")
+                    If System.Text.RegularExpressions.Regex.IsMatch(id, "\A(?=[\w.-]*[-_.0-9])[A-Za-z][\w.-]{1,127}\z") Then taskIds.Add(id)
+                Next
+            End If
+            Const protocol As System.String = "(?i:\b(?:wf|tref)_[0-9a-f]{16,}\b|\b(?:failure_sequence|repair_of_failure|subagent_task_id|logical_deliverable_id|output_slot_id|stacktrace|hresult)\s*[:=]|^\s*(?:status\s*:\s*(?:incomplete|blocked)\s*$|(?:\[\d{2}:\d{2}:\d{2}\]|🔧|✗)\s|(?:[\w.]+\.)+[\w]+Exception\s*:|at [\w.]+\.[\w]+\([^)]*\)))"
+            ' Old runs may predate the task registry. Match a stage paired with a parenthesized task id.
+            Const stageAndTask As System.String = "\b[A-Z]{1,3}\d{2,3}[a-z]?\b[^.!?\r\n]*\([a-zA-Z][\w-]*-\d+\)"
+            Dim kept As New System.Collections.Generic.List(Of System.String)()
+            Dim removed As System.Boolean = False
+            For Each line In System.Text.RegularExpressions.Regex.Split(body, "\r\n|\n|\r")
+                Dim sentences = System.Text.RegularExpressions.Regex.Split(line, "(?<=[.!?])(?=\s+\S)")
+                Dim visible As New System.Text.StringBuilder()
+                For Each sentence In sentences
+                    If System.Text.RegularExpressions.Regex.IsMatch(sentence, protocol) OrElse
+                       System.Text.RegularExpressions.Regex.IsMatch(sentence, stageAndTask) Then
+                        removed = True
+                        Continue For
+                    End If
+                    Dim internalTask = System.Text.RegularExpressions.Regex.Matches(sentence, "[\w][\w.-]*[\w]|\w").
+                        Cast(Of System.Text.RegularExpressions.Match)().Any(Function(token) taskIds.Contains(token.Value.TrimEnd("."c)))
+                    If internalTask Then
+                        removed = True
+                    Else
+                        visible.Append(sentence)
+                    End If
+                Next
+                If visible.Length > 0 OrElse line.Length = 0 Then kept.Add(visible.ToString())
+            Next
+            If Not removed Then Return body
+            Return System.String.Join(System.Environment.NewLine, kept).Trim()
+        End Function
+
+        Public Shared Function OutcomeBlockingFailure(runState As ToolingRunState) As ToolFailureRecord
+            If runState Is Nothing OrElse Not runState.HasUnresolvedToolFailure Then Return Nothing
+            Return GetLatestBlockingToolFailure(runState, Nothing)
+        End Function
+
         ' Use the same decision that rejected this turn. Diagnostics must not rehash artifacts
         ' or choose a more recent, already superseded failure as the model's next repair task.
         Private Shared Function GetDiagnosticFailure(runState As ToolingRunState, validation As ActiveToolingTurnValidationResult) As ToolFailureRecord
@@ -7701,7 +7748,7 @@ Namespace Agents
         Public Shared Function BuildProvisionalBlockedFinalMessage(provisionalText As System.String,
                                                                    runState As ToolingRunState,
                                                                    userLanguage As System.String) As System.String
-            Dim body As System.String = If(provisionalText, System.String.Empty).Trim()
+            Dim body As System.String = UserFacingOutcomeText(provisionalText, runState)
             If body = System.String.Empty Then Return System.String.Empty
 
             Dim lang As System.String = If(userLanguage, System.String.Empty).Trim().ToLowerInvariant()
