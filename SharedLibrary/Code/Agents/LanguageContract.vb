@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: LanguageContract.vb
@@ -9,9 +8,9 @@
 '          post-localization decisions for final prose when the model ignored
 '          that contract.
 '
-' KEY ARCHITECTURE
-'   • Surface: LanguageContract (VB implementation).
-'   • Entry points/helpers: BuildSystemPromptFragment, ShouldPostLocalizeFinal,
+' Architecture:
+'   - Surface: LanguageContract (VB implementation).
+'   - Entry points/helpers: BuildSystemPromptFragment, ShouldPostLocalizeFinal,
 '     ContainsEmbeddedJsonPayload.
 ' =============================================================================
 

@@ -72,7 +72,12 @@ Namespace SharedLibrary
         Public Shared Sub RequireInteractiveExecution(operation As System.String,
                                                        Optional code As System.String = "headless_interaction_required")
             Dim state As HeadlessExecutionState = HeadlessStateSlot.Value
-            If state Is Nothing Then Return
+            If state Is Nothing Then
+                If CaptureOfficeStartupNotice("Red Ink requires user interaction for " & operation & ".", True) Then
+                    Throw New System.InvalidOperationException("Complete Red Ink setup from the status window.")
+                End If
+                Return
+            End If
             Dim failure As New HeadlessInteractionRequiredException(operation, code)
             System.Threading.Interlocked.CompareExchange(state.Failure, failure, Nothing)
             Throw failure

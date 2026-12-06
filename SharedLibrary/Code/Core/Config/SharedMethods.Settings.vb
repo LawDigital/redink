@@ -7,7 +7,7 @@
 '   Provides Windows Forms UI and helper methods to view and modify runtime configuration values stored
 '   on `ISharedContext` and to persist configuration changes to disk and/or `My.Settings`.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Settings UI (curated subset):
 '       `ShowSettingsWindow` builds a modal settings dialog dynamically from two dictionaries:
 '         - `Settings`:     settingKey -> label template (may contain "{model}" and "{model2}")
@@ -122,8 +122,17 @@ Namespace SharedLibrary
             Dim labelControls As New Dictionary(Of String, System.Windows.Forms.Label)
             Dim settingControls As New Dictionary(Of String, System.Windows.Forms.Control)
 
+            ' Display local preferences with the same labels, measurements and controls as context settings.
+            Dim rows As New System.Collections.Generic.List(Of System.Collections.Generic.KeyValuePair(Of System.String, System.String))(Settings)
+            Dim anchor As System.String = If(Settings.ContainsKey("ChunkOCR"), "ChunkOCR", "DictionarySegmentPrompt")
+            Dim position As System.Int32 = rows.FindIndex(Function(row) row.Key = anchor)
+            rows.Insert(If(position < 0, rows.Count, position + 1),
+                New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(WindowsOcrPreference, "Always use Windows OCR when available (local preference)"))
+            Dim originalOcrPreference As System.Boolean = PreferWindowsOcr()
+            Dim windowsOcrCheck As System.Windows.Forms.CheckBox = Nothing
+
             Dim maxLabelWidth As Integer = 0
-            For Each setting In Settings
+            For Each setting In rows
                 Dim textSize As System.Drawing.Size
                 If context.INI_SecondAPI Then
                     textSize = TextRenderer.MeasureText(setting.Value.Replace("{model}", context.INI_Model).Replace("{model2}", context.INI_Model_2) & ":", standardFont)
@@ -151,7 +160,8 @@ Namespace SharedLibrary
 
             Dim yPos As Integer = 0
 
-            For Each setting In Settings
+            For Each setting In rows
+                Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
                 Dim label As New System.Windows.Forms.Label()
                 Dim ToolTip As New System.Windows.Forms.ToolTip()
                 If context.INI_SecondAPI Then
@@ -164,16 +174,23 @@ Namespace SharedLibrary
                 label.Location = New System.Drawing.Point(0, yPos)
                 scrollPanel.Controls.Add(label)
                 labelControls.Add(setting.Key, label)
-                Dim ToolTipText As String = SettingsTips(setting.Key)
+                Dim ToolTipText As String = If(isLocalOcr,
+                    "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
+                    SettingsTips(setting.Key))
                 ToolTip.SetToolTip(label, ToolTipText)
 
-                If IsBooleanSetting(setting.Key) Then
+                If isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
                     Dim checkBox As New System.Windows.Forms.CheckBox()
-                    checkBox.Checked = Boolean.Parse(GetSettingValue(setting.Key, context))
+                    If isLocalOcr Then
+                        windowsOcrCheck = checkBox
+                        checkBox.Checked = originalOcrPreference
+                    Else
+                        checkBox.Checked = Boolean.Parse(GetSettingValue(setting.Key, context))
+                        settingControls.Add(setting.Key, checkBox)
+                    End If
                     checkBox.Location = New System.Drawing.Point(controlXOffset, yPos - 2)
                     checkBox.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
                     scrollPanel.Controls.Add(checkBox)
-                    settingControls.Add(setting.Key, checkBox)
                     ToolTip.SetToolTip(checkBox, ToolTipText)
                 Else
                     Dim textBox As New System.Windows.Forms.TextBox()
@@ -188,6 +205,21 @@ Namespace SharedLibrary
 
                 yPos += lineSpacing
             Next
+
+            Dim saveOcrPreference As System.Func(Of System.Boolean) =
+                Function()
+                    If windowsOcrCheck.Checked = originalOcrPreference Then Return True
+                    Try
+                        SaveWindowsOcrPreference(windowsOcrCheck.Checked)
+                        originalOcrPreference = windowsOcrCheck.Checked
+                        Return True
+                    Catch ex As System.Exception
+                        Using SharedMethods.PushDialogOwner(settingsForm)
+                            ShowCustomMessageBox("The local Windows OCR preference could not be saved: " & ex.Message)
+                        End Using
+                        Return False
+                    End Try
+                End Function
 
             ' After populating:
             Dim contentHeight As Integer = yPos
@@ -318,13 +350,13 @@ Namespace SharedLibrary
             Dim saveConfigToolTip As New System.Windows.Forms.ToolTip()
             saveConfigToolTip.SetToolTip(saveConfigButton, $"Will save the current configuration to a local copy of '{AN2}.ini' (overwriting any existing such file).")
 
-            Dim centralRegistrySource As String = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
+            Dim centralRegistrySource As String = GetConfigurationRegistryValue(RegPath_IniPath)
             Dim CentralConfigAvailable As Boolean = False
             If Not String.IsNullOrWhiteSpace(centralRegistrySource) Then
                 If ConfigurationResourceLoader.ClassifyConfigurationSource(centralRegistrySource) = ConfigurationSourceKind.Https Then
                     CentralConfigAvailable = True
                 Else
-                    CentralConfigAvailable = System.IO.File.Exists(System.IO.Path.Combine(ExpandEnvironmentVariables(centralRegistrySource), $"{AN2}.ini"))
+                    CentralConfigAvailable = System.IO.File.Exists(ResolveRegistryConfigurationSource(centralRegistrySource))
                 End If
             End If
             Dim delLocalConfigButton As New System.Windows.Forms.Button()
@@ -338,7 +370,8 @@ Namespace SharedLibrary
             delLocalConfigButton.Size = New System.Drawing.Size(delLocalButtonSize.Width + 20, delLocalButtonSize.Height + 10)
             delLocalConfigButton.Location = New System.Drawing.Point(saveConfigButton.Right + buttonSpacing, buttonYPos)
             settingsForm.Controls.Add(delLocalConfigButton)
-            If Not LocalConfigAvailable Then
+            Dim selectedConfiguration As PriorityConfiguration = Nothing
+            If Not LocalConfigAvailable OrElse (priorityConfigurations.TryGetValue(context, selectedConfiguration) AndAlso Not selectedConfiguration.IsCentral) Then
                 delLocalConfigButton.Enabled = False
             End If
 
@@ -584,6 +617,7 @@ Namespace SharedLibrary
                                                  End Sub
 
             AddHandler saveConfigButton.Click, Sub(sender, e)
+                                                   If Not saveOcrPreference() Then Return
                                                    For Each settingKey In settingControls.Keys
                                                        Dim control = settingControls(settingKey)
                                                        If TypeOf control Is System.Windows.Forms.TextBox Then
@@ -694,6 +728,7 @@ Namespace SharedLibrary
             End If
 
             AddHandler okButton.Click, Sub(sender, e)
+                                           If Not saveOcrPreference() Then Return
 
                                            Dim SaveToMySettings As New Dictionary(Of String, String) From {
                                                      {"DefaultPrefix", "DefaultPrefix"},
@@ -1727,7 +1762,7 @@ Namespace SharedLibrary
             ' Determine if a setting is a Boolean based on its key
             Dim booleanSettings As New List(Of String) From {
         "DoubleS", "NoEmDash", "Clean", "MarkdownBubbles", "KeepFormat1", "MarkdownConvert", "ReplaceText1", "SimpleMenuOverride",
-        "KeepFormat2", "KeepParaFormatInline", "ReplaceText2", "DoMarkupOutlook", "DoMarkupWord", "WordCommentSelectionTracking", "SimpleMenuDefault", "UseHostColorOutlook",
+        "KeepFormat2", "KeepParaFormatInline", "ReplaceText2", "DoMarkupOutlook", "DoMarkupWord", "SimpleMenuDefault", "UseHostColorOutlook",
         "APIDebug", "Crashlog", "AutoPilotAutoStart", "AutoPilotSchedulerLocalChat", "ISearch_Approve", "ISearch", "Lib", "ContextMenu", "NoLocalConfig", "SecondAPI", "APIEncrypted", "APIEncrypted_2",
         "OAuth2", "OAuth2_2", "PromptLib", "Ignore", "ToolingLogWindow", "ToolingDryRun", "ToolResponseCompactOnlyAfterEmpty", "ForceDrawioLocal", "AllowLegacyDocFiles", "JsRunDisable", "BrowserToolsDisable", "PlayWrightUseLocalCache", "EnablePrivacyForSearch",
         "DictionarySegmentPrompt", "UpdateIni", "UpdateIniAllowRemote", "UpdateIniNoSignature", "UpdateIniSilentLog", "NoHelperDownload", "LicenseCounterAnon", "KnowledgeStoreUseLLMIndex", "KnowledgeStoreBackgroundIndexing", "SemanticArchiveBackgroundIndexingEnabled", "SemanticArchiveBackgroundIndexing", "SemanticArchivePermissionMaintenanceEnabled"
@@ -1856,8 +1891,6 @@ Namespace SharedLibrary
                     Return context.INI_DoMarkupOutlook.ToString()
                 Case "DoMarkupWord"
                     Return context.INI_DoMarkupWord.ToString()
-                Case "WordCommentSelectionTracking"
-                    Return context.INI_WordCommentSelectionTracking.ToString()
                 Case "ChunkOCR"
                     Return context.INI_ChunkOCR.ToString()
                 Case "MarkupMethodHelper"
@@ -1882,6 +1915,8 @@ Namespace SharedLibrary
                     Return context.INI_SimpleMenuHide
                 Case "MenuBlock"
                     Return context.INI_MenuBlock
+                Case "LogRedactionTerms"
+                    Return context.INI_LogRedactionTerms
                 Case "WebServerBlock"
                     Return context.INI_WebServerBlock.ToString()
                 Case "SimpleMenuDefault"
@@ -2032,6 +2067,8 @@ Namespace SharedLibrary
                     Return context.INI_LogPath
                 Case "MonitorLink"
                     Return context.INI_MonitorLink
+                Case "AutoPilotQueueMessage"
+                    Return context.INI_AutoPilotQueueMessage
                 Case "PythonAgentPath"
                     Return context.INI_PythonAgentPath
                 Case "ContextMenu"
@@ -2336,8 +2373,6 @@ Namespace SharedLibrary
                     context.INI_DoMarkupOutlook = Boolean.Parse(value)
                 Case "DoMarkupWord"
                     context.INI_DoMarkupWord = Boolean.Parse(value)
-                Case "WordCommentSelectionTracking"
-                    context.INI_WordCommentSelectionTracking = System.Boolean.Parse(value)
                 Case "MarkupMethodHelper"
                     context.INI_MarkupMethodHelper = Integer.Parse(value)
                 Case "MarkupMethodWord"
@@ -2362,6 +2397,8 @@ Namespace SharedLibrary
                     context.INI_SimpleMenuHide = value
                 Case "MenuBlock"
                     context.INI_MenuBlock = value
+                Case "LogRedactionTerms"
+                    context.INI_LogRedactionTerms = value
                 Case "WebServerBlock"
                     context.INI_WebServerBlock = Integer.Parse(value)
                 Case "SimpleMenuDefault"
@@ -2809,15 +2846,11 @@ Namespace SharedLibrary
             Try
 
                 Dim IniFilePath As String = ""
-                Dim RegFilePath As String = ""
                 Dim DefaultPath As String = ""
-                Dim DefaultPath2 As String = ""
                 Dim TempIniFilePath As String = ""
 
                 ' Resolve the write target without ever mutating a remote active source.
-                RegFilePath = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
                 DefaultPath = GetDefaultINIPath(context.RDV)
-                DefaultPath2 = GetDefaultINIPath("Word")
 
                 Dim activeSource As String = GetActiveConfigSource(context)
                 If ConfigurationResourceLoader.ClassifyConfigurationSource(activeSource) = ConfigurationSourceKind.Https Then
@@ -2845,7 +2878,12 @@ Namespace SharedLibrary
                 End If
 
                 ' Create a temporary file for the updated configuration
-                TempIniFilePath = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(IniFilePath), $"{AN2}_temp.ini")
+                Dim stageDirectory As System.String = System.IO.Path.GetDirectoryName(IniFilePath)
+                If UsesPriorityRegistryConfiguration(context) Then
+                    stageDirectory = System.IO.Path.GetDirectoryName(DefaultPath)
+                    System.IO.Directory.CreateDirectory(stageDirectory)
+                End If
+                TempIniFilePath = System.IO.Path.Combine(stageDirectory, $"{AN2}_temp.ini")
 
                 ' Define all expected keys and their default or in-memory values
                 ' Export configured INI defaults, not unrelated personal overrides or unsaved live edits.
@@ -2874,6 +2912,7 @@ Namespace SharedLibrary
                     {"UsageRestrictions", context.INI_UsageRestrictions},
                     {"LogPath", context.INI_LogPath},
                     {"MonitorLink", context.INI_MonitorLink},
+                    {"AutoPilotQueueMessage", context.INI_AutoPilotQueueMessage},
                     {"PythonAgentPath", context.INI_PythonAgentPath},
                     {"Language1", context.INI_Language1},
                     {"Language2", context.INI_Language2},
@@ -2894,7 +2933,6 @@ Namespace SharedLibrary
                     {"ReplaceText2Override", context.INI_ReplaceText2Override},
                     {"DoMarkupOutlook", context.INI_DoMarkupOutlook.ToString()},
                     {"DoMarkupWord", context.INI_DoMarkupWord.ToString()},
-                    {"WordCommentSelectionTracking", context.INI_WordCommentSelectionTracking.ToString()},
                     {"MarkupMethodOutlook", context.INI_MarkupMethodOutlook.ToString()},
                     {"MarkupDiffCap", context.INI_MarkupDiffCap.ToString()},
                     {"MarkupRegexCap", context.INI_MarkupRegexCap.ToString()},
@@ -2964,6 +3002,7 @@ Namespace SharedLibrary
                     {"SimpleMenuHide", context.INI_SimpleMenuHide},
                     {"SimpleMenuDefault", context.INI_SimpleMenuDefault.ToString()},
                     {"MenuBlock", context.INI_MenuBlock},
+                    {"LogRedactionTerms", context.INI_LogRedactionTerms},
                     {"WebServerBlock", context.INI_WebServerBlock.ToString()},
                     {"ShortcutsWordExcel", context.INI_ShortcutsWordExcel},
                     {"ContextMenu", context.INI_ContextMenu.ToString()},
@@ -3031,6 +3070,16 @@ Namespace SharedLibrary
                     {"SP_Translate_Multi", context.SP_Translate_Multi},
                     {"SP_Translate_Multi_Source", context.SP_Translate_Multi_Source},
                     {"SP_Translate_Document", context.SP_Translate_Document},
+                    {"SP_Translate_Style_Close", context.SP_Translate_Style_Close},
+                    {"SP_Translate_Style_Natural", context.SP_Translate_Style_Natural},
+                    {"SP_Translate_Style_Adapt", context.SP_Translate_Style_Adapt},
+                    {"SP_Translate_Length_Flexible", context.SP_Translate_Length_Flexible},
+                    {"SP_Translate_Length_Similar", context.SP_Translate_Length_Similar},
+                    {"SP_Translate_Length_Fit", context.SP_Translate_Length_Fit},
+                    {"SP_Translate_Pdf_Line", context.SP_Translate_Pdf_Line},
+                    {"SP_Translate_Pdf_Group", context.SP_Translate_Pdf_Group},
+                    {"SP_Translate_Pdf_Retry", context.SP_Translate_Pdf_Retry},
+                    {"SP_Translate_Office_Retry", context.SP_Translate_Office_Retry},
                     {"SP_Correct", context.SP_Correct},
                     {"SP_Correct_Document", context.SP_Correct_Document},
                     {"SP_Improve", context.SP_Improve},
@@ -3322,7 +3371,9 @@ Namespace SharedLibrary
                 SemanticArchiveConfiguration.SavePendingUserSettings(context)
                 context.INIloaded = False
 
-                If IniFilePath = DefaultPath Then
+                If UsesPriorityRegistryConfiguration(context) AndAlso Not System.String.Equals(activeSource, DefaultPath, System.StringComparison.OrdinalIgnoreCase) Then
+                    ShowCustomMessageBox("Your local configuration copy has been saved. The registry source keeps priority when available.")
+                ElseIf IniFilePath = DefaultPath Then
                     ShowCustomMessageBox("Your configuration file has been updated.")
                 Else
                     ShowCustomMessageBox("Your configuration has been saved To a local configuration file (which will be used going forward until deleted).")
@@ -3350,6 +3401,16 @@ Namespace SharedLibrary
                 {"SP_Translate_Multi", Default_SP_Translate_Multi},
                 {"SP_Translate_Multi_Source", Default_SP_Translate_Multi_Source},
                 {"SP_Translate_Document", Default_SP_Translate_Document},
+                {"SP_Translate_Style_Close", Default_SP_Translate_Style_Close},
+                {"SP_Translate_Style_Natural", Default_SP_Translate_Style_Natural},
+                {"SP_Translate_Style_Adapt", Default_SP_Translate_Style_Adapt},
+                {"SP_Translate_Length_Flexible", Default_SP_Translate_Length_Flexible},
+                {"SP_Translate_Length_Similar", Default_SP_Translate_Length_Similar},
+                {"SP_Translate_Length_Fit", Default_SP_Translate_Length_Fit},
+                {"SP_Translate_Pdf_Line", Default_SP_Translate_Pdf_Line},
+                {"SP_Translate_Pdf_Group", Default_SP_Translate_Pdf_Group},
+                {"SP_Translate_Pdf_Retry", Default_SP_Translate_Pdf_Retry},
+                {"SP_Translate_Office_Retry", Default_SP_Translate_Office_Retry},
                 {"SP_Correct", Default_SP_Correct},
                 {"SP_Correct_Document", Default_SP_Correct_Document},
                 {"SP_Improve", Default_SP_Improve},
@@ -3474,7 +3535,6 @@ Namespace SharedLibrary
                 {"ReplaceText2", DEFAULT_BOOL_REPLACETEXT2},
                 {"DoMarkupOutlook", DEFAULT_BOOL_DOMARKUPOUTLOOK},
                 {"DoMarkupWord", DEFAULT_BOOL_DOMARKUPWORD},
-                {"WordCommentSelectionTracking", DEFAULT_BOOL_WORDCOMMENTSELECTIONTRACKING},
                 {"ContextMenu", DEFAULT_BOOL_CONTEXTMENU},
                 {"ISearch", DEFAULT_BOOL_ISEARCH_ENABLED},
                 {"ToolingLogWindow", DEFAULT_BOOL_TOOLINGLOGWINDOW},
@@ -3761,7 +3821,6 @@ Namespace SharedLibrary
                     {"LogoPathMedium", context.INI_LogoPathMedium},
                     {"LogoPathLarge", context.INI_LogoPathLarge},
                     {"NoHelperDownload", context.INI_NoHelperDownload.ToString()},
-                    {"WordCommentSelectionTracking", context.INI_WordCommentSelectionTracking.ToString()},
                     {"AutoPilot", context.INI_AutoPilot},
                     {"ToolingLogWindow", context.INI_ToolingLogWindow.ToString()},
                     {"ToolingDryRun", context.INI_ToolingDryRun.ToString()},
@@ -3876,38 +3935,87 @@ Namespace SharedLibrary
         ''' <param name="context">Shared context providing the current application identifier (<c>RDV</c>).</param>
         ''' <returns>The active configuration file path with CR characters removed.</returns>
         Public Shared Function GetActiveConfigSource(context As ISharedContext) As String
-            Dim regPath As String = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
-            Dim defaultPathApp As String = GetDefaultINIPath(context.RDV)
-            Dim defaultPathWord As String = GetDefaultINIPath("Word")
-            Dim candidate As String
-
-            If Not String.IsNullOrWhiteSpace(regPath) AndAlso RegPath_IniPrio Then
-                candidate = ResolveRegistryConfigurationSource(regPath)
-            ElseIf System.IO.File.Exists(defaultPathApp) Then
-                candidate = defaultPathApp
-            ElseIf System.IO.File.Exists(defaultPathWord) Then
-                candidate = defaultPathWord
-            ElseIf Not String.IsNullOrWhiteSpace(regPath) Then
-                candidate = ResolveRegistryConfigurationSource(regPath)
-            Else
-                candidate = defaultPathApp
-            End If
-
-            Return RemoveCR(candidate)
+            Dim selected As PriorityConfiguration = Nothing
+            If priorityConfigurations.TryGetValue(context, selected) Then Return selected.Source
+            Return SelectConfigurationSource(context, False, Nothing)
         End Function
 
-        Private Shared Function ResolveRegistryConfigurationSource(ByVal registryValue As String) As String
-            Dim raw As String = RemoveCR(If(registryValue, "").Trim())
-            If String.IsNullOrWhiteSpace(raw) Then Return ""
+        ' A loaded central configuration and a loaded offline fallback both retain their
+        ' logical source until reload. Never expose the temporary HTTPS snapshot as a write target.
+        Private NotInheritable Class PriorityConfiguration
+            Public ReadOnly Source As System.String
+            Public ReadOnly IsCentral As System.Boolean
 
-            Select Case ConfigurationResourceLoader.ClassifyConfigurationSource(raw)
-                Case ConfigurationSourceKind.Https
-                    Return raw
-                Case ConfigurationSourceKind.UnsupportedUri
-                    Return raw
-                Case Else
-                    Return System.IO.Path.Combine(ExpandEnvironmentVariables(raw), $"{AN2}.ini")
-            End Select
+            Public Sub New(source As System.String, isCentral As System.Boolean)
+                Me.Source = source
+                Me.IsCentral = isCentral
+            End Sub
+        End Class
+
+        Private Shared ReadOnly priorityConfigurations As New System.Runtime.CompilerServices.ConditionalWeakTable(Of ISharedContext, PriorityConfiguration)()
+
+        Private Shared Function SelectConfigurationSource(context As ISharedContext, loading As System.Boolean,
+                                                          ByRef content As System.String) As System.String
+            Dim regPath As System.String = GetConfigurationRegistryValue(RegPath_IniPath)
+            Dim appPath As System.String = GetDefaultINIPath(context.RDV)
+            Dim wordPath As System.String = GetDefaultINIPath("Word")
+            Dim localPath As System.String = If(System.IO.File.Exists(appPath), appPath,
+                If(System.IO.File.Exists(wordPath), wordPath, Nothing))
+            If regPath.Length = 0 Then Return If(localPath, appPath)
+            If Not RegistryConfigurationHasPriority() Then Return If(localPath, ResolveRegistryConfigurationSource(regPath))
+
+            Dim selected As PriorityConfiguration
+            Try
+                Dim central As System.String = ResolveRegistryConfigurationSource(regPath)
+                ' With no fallback, keep the established missing-file/setup and error reporting paths.
+                If localPath Is Nothing Then Return central
+                ReadConfigurationCandidate(central, loading, content)
+                selected = New PriorityConfiguration(central, True)
+            Catch ex As System.Exception When IsConfigurationReadFailure(ex) AndAlso localPath IsNot Nothing
+                WritePathResolutionDiagnostic("registry_configuration_local_fallback", "host=" & context.RDV, ex)
+                Try
+                    ReadConfigurationCandidate(localPath, loading, content)
+                Catch localError As System.Exception When IsConfigurationReadFailure(localError) AndAlso
+                    Not System.String.Equals(localPath, wordPath, System.StringComparison.OrdinalIgnoreCase) AndAlso System.IO.File.Exists(wordPath)
+                    WritePathResolutionDiagnostic("host_configuration_word_fallback", "host=" & context.RDV, localError)
+                    ReadConfigurationCandidate(wordPath, loading, content)
+                    localPath = wordPath
+                End Try
+                selected = New PriorityConfiguration(localPath, False)
+            End Try
+            If loading Then priorityConfigurations.GetValue(context, Function(unused) selected)
+            Return selected.Source
+        End Function
+
+        Private Shared Sub ReadConfigurationCandidate(source As System.String, loading As System.Boolean, ByRef content As System.String)
+            Dim path As System.String = ConfigurationResourceLoader.ResolveForRead(source, "redink.ini")
+            If loading Then
+                content = System.IO.File.ReadAllText(path)
+            Else
+                Using stream As System.IO.FileStream = System.IO.File.OpenRead(path)
+                End Using
+            End If
+        End Sub
+
+        Private Shared Function IsConfigurationReadFailure(ex As System.Exception) As System.Boolean
+            Return TypeOf ex Is System.IO.IOException OrElse TypeOf ex Is System.IO.InvalidDataException OrElse
+                TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is System.Security.SecurityException OrElse
+                TypeOf ex Is System.ArgumentException OrElse TypeOf ex Is System.NotSupportedException
+        End Function
+
+        Friend Shared Function UsesPriorityRegistryConfiguration(context As ISharedContext) As System.Boolean
+            Dim selected As PriorityConfiguration = Nothing
+            If priorityConfigurations.TryGetValue(context, selected) Then Return selected.IsCentral
+            Return RegistryConfigurationHasPriority() AndAlso GetConfigurationRegistryValue(RegPath_IniPath).Length > 0
+        End Function
+
+        Friend Shared Function ResolveRegistryConfigurationSource(registryValue As System.String) As System.String
+            Dim raw As System.String = RemoveCR(registryValue)
+            If ConfigurationResourceLoader.ClassifyConfigurationSource(raw) <> ConfigurationSourceKind.FileSystem Then Return raw
+            Dim expanded As System.String = ExpandEnvironmentVariables(raw)
+            If expanded.Length = 0 Then Return ""
+            If expanded.EndsWith(".ini", System.StringComparison.OrdinalIgnoreCase) AndAlso Not System.IO.Directory.Exists(expanded) Then Return expanded
+            Return System.IO.Path.Combine(expanded, AN2 & ".ini")
         End Function
 
         Public Shared Function GetActiveConfigReadPath(context As ISharedContext) As String
@@ -4129,7 +4237,7 @@ Namespace SharedLibrary
 
                 ' Registry-controlled INI => disable
                 Try
-                    If RegPath_IniPrio Then
+                    If UsesPriorityRegistryConfiguration(context) Then
                         canImport = False
                     End If
                 Catch
@@ -4579,6 +4687,7 @@ Namespace SharedLibrary
             variableValues.Add("UsageRestrictions", context.INI_UsageRestrictions)
             variableValues.Add("LogPath", context.INI_LogPath)
             variableValues.Add("MonitorLink", context.INI_MonitorLink)
+            variableValues.Add("AutoPilotQueueMessage", context.INI_AutoPilotQueueMessage)
             variableValues.Add("PythonAgentPath", context.INI_PythonAgentPath)
             variableValues.Add("Language1", context.INI_Language1)
             variableValues.Add("Language2", context.INI_Language2)
@@ -4593,7 +4702,6 @@ Namespace SharedLibrary
             variableValues.Add("RestrictedModelAccessCode", context.INI_RestrictedModelAccessCode)
             variableValues.Add("DoMarkupOutlook", context.INI_DoMarkupOutlook)
             variableValues.Add("DoMarkupWord", context.INI_DoMarkupWord)
-            variableValues.Add("WordCommentSelectionTracking", context.INI_WordCommentSelectionTracking)
             variableValues.Add("ChunkOCR", context.INI_ChunkOCR)
             variableValues.Add("M365ClientID", context.INI_M365ClientId)
             variableValues.Add("M365TenantID", context.INI_M365TenantId)
@@ -4602,6 +4710,7 @@ Namespace SharedLibrary
             variableValues.Add("SimpleMenuHide", context.INI_SimpleMenuHide)
             variableValues.Add("SimpleMenuDefault", context.INI_SimpleMenuDefault)
             variableValues.Add("MenuBlock", context.INI_MenuBlock)
+            variableValues.Add("LogRedactionTerms", context.INI_LogRedactionTerms)
             variableValues.Add("WebServerBlock", context.INI_WebServerBlock)
             variableValues.Add("ISearch", context.INI_ISearch)
             variableValues.Add("ISearch_Approve", context.INI_ISearch_Approve)
@@ -4708,6 +4817,16 @@ Namespace SharedLibrary
             variableValues.Add("SP_Translate_Multi", context.SP_Translate_Multi)
             variableValues.Add("SP_Translate_Multi_Source", context.SP_Translate_Multi_Source)
             variableValues.Add("SP_Translate_Document", context.SP_Translate_Document)
+            variableValues.Add("SP_Translate_Style_Close", context.SP_Translate_Style_Close)
+            variableValues.Add("SP_Translate_Style_Natural", context.SP_Translate_Style_Natural)
+            variableValues.Add("SP_Translate_Style_Adapt", context.SP_Translate_Style_Adapt)
+            variableValues.Add("SP_Translate_Length_Flexible", context.SP_Translate_Length_Flexible)
+            variableValues.Add("SP_Translate_Length_Similar", context.SP_Translate_Length_Similar)
+            variableValues.Add("SP_Translate_Length_Fit", context.SP_Translate_Length_Fit)
+            variableValues.Add("SP_Translate_Pdf_Line", context.SP_Translate_Pdf_Line)
+            variableValues.Add("SP_Translate_Pdf_Group", context.SP_Translate_Pdf_Group)
+            variableValues.Add("SP_Translate_Pdf_Retry", context.SP_Translate_Pdf_Retry)
+            variableValues.Add("SP_Translate_Office_Retry", context.SP_Translate_Office_Retry)
             variableValues.Add("SP_Correct", context.SP_Correct)
             variableValues.Add("SP_Correct_Document", context.SP_Correct_Document)
             variableValues.Add("SP_Improve", context.SP_Improve)
@@ -4919,6 +5038,7 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("UsageRestrictions") Then context.INI_UsageRestrictions = CStr(updatedValues("UsageRestrictions"))
                 If updatedValues.ContainsKey("LogPath") Then context.INI_LogPath = CStr(updatedValues("LogPath"))
                 If updatedValues.ContainsKey("MonitorLink") Then context.INI_MonitorLink = CStr(updatedValues("MonitorLink"))
+                If updatedValues.ContainsKey("AutoPilotQueueMessage") Then context.INI_AutoPilotQueueMessage = CStr(updatedValues("AutoPilotQueueMessage"))
                 If updatedValues.ContainsKey("PythonAgentPath") Then context.INI_PythonAgentPath = CStr(updatedValues("PythonAgentPath"))
                 If updatedValues.ContainsKey("Language1") Then context.INI_Language1 = CStr(updatedValues("Language1"))
                 If updatedValues.ContainsKey("Language2") Then context.INI_Language2 = CStr(updatedValues("Language2"))
@@ -4933,12 +5053,21 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("RestrictedModelAccessCode") Then context.INI_RestrictedModelAccessCode = CStr(updatedValues("RestrictedModelAccessCode"))
                 If updatedValues.ContainsKey("DoMarkupOutlook") Then context.INI_DoMarkupOutlook = CBool(updatedValues("DoMarkupOutlook"))
                 If updatedValues.ContainsKey("DoMarkupWord") Then context.INI_DoMarkupWord = CBool(updatedValues("DoMarkupWord"))
-                If updatedValues.ContainsKey("WordCommentSelectionTracking") Then context.INI_WordCommentSelectionTracking = CBool(updatedValues("WordCommentSelectionTracking"))
                 If updatedValues.ContainsKey("ChunkOCR") Then context.INI_ChunkOCR = CInt(updatedValues("ChunkOCR"))
                 If updatedValues.ContainsKey("SP_Translate") Then context.SP_Translate = CStr(updatedValues("SP_Translate"))
                 If updatedValues.ContainsKey("SP_Translate_Multi") Then context.SP_Translate_Multi = CStr(updatedValues("SP_Translate_Multi"))
                 If updatedValues.ContainsKey("SP_Translate_Multi_Source") Then context.SP_Translate_Multi_Source = CStr(updatedValues("SP_Translate_Multi_Source"))
                 If updatedValues.ContainsKey("SP_Translate_Document") Then context.SP_Translate_Document = CStr(updatedValues("SP_Translate_Document"))
+                If updatedValues.ContainsKey("SP_Translate_Style_Close") Then context.SP_Translate_Style_Close = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Style_Close")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Style_Natural") Then context.SP_Translate_Style_Natural = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Style_Natural")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Style_Adapt") Then context.SP_Translate_Style_Adapt = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Style_Adapt")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Length_Flexible") Then context.SP_Translate_Length_Flexible = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Length_Flexible")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Length_Similar") Then context.SP_Translate_Length_Similar = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Length_Similar")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Length_Fit") Then context.SP_Translate_Length_Fit = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Length_Fit")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Pdf_Line") Then context.SP_Translate_Pdf_Line = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Pdf_Line")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Pdf_Group") Then context.SP_Translate_Pdf_Group = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Pdf_Group")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Pdf_Retry") Then context.SP_Translate_Pdf_Retry = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Pdf_Retry")), "[\r\n]+", " ")
+                If updatedValues.ContainsKey("SP_Translate_Office_Retry") Then context.SP_Translate_Office_Retry = System.Text.RegularExpressions.Regex.Replace(CStr(updatedValues("SP_Translate_Office_Retry")), "[\r\n]+", " ")
                 If updatedValues.ContainsKey("SP_Correct") Then context.SP_Correct = CStr(updatedValues("SP_Correct"))
                 If updatedValues.ContainsKey("SP_Correct_Document") Then context.SP_Correct_Document = CStr(updatedValues("SP_Correct_Document"))
                 If updatedValues.ContainsKey("SP_Improve") Then context.SP_Improve = CStr(updatedValues("SP_Improve"))
@@ -5067,6 +5196,7 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("SimpleMenuHide") Then context.INI_SimpleMenuHide = CStr(updatedValues("SimpleMenuHide"))
                 If updatedValues.ContainsKey("SimpleMenuDefault") Then context.INI_SimpleMenuDefault = CBool(updatedValues("SimpleMenuDefault"))
                 If updatedValues.ContainsKey("MenuBlock") Then context.INI_MenuBlock = CStr(updatedValues("MenuBlock"))
+                If updatedValues.ContainsKey("LogRedactionTerms") Then context.INI_LogRedactionTerms = CStr(updatedValues("LogRedactionTerms"))
                 If updatedValues.ContainsKey("WebServerBlock") Then context.INI_WebServerBlock = CInt(updatedValues("WebServerBlock"))
                 If updatedValues.ContainsKey("ShortcutsWordExcel") Then context.INI_ShortcutsWordExcel = CStr(updatedValues("ShortcutsWordExcel"))
                 If updatedValues.ContainsKey("ContextMenu") Then context.INI_ContextMenu = CBool(updatedValues("ContextMenu"))

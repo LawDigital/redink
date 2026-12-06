@@ -1,4 +1,4 @@
-﻿' Part of "Red Ink" (Red Ink for Word)
+﻿' Part of "Red Ink for Word"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
@@ -3763,7 +3763,7 @@ Public NotInheritable Class WordTalkToMeSpeechAdapter
 
         If String.IsNullOrWhiteSpace(codeBasis) Then
             Try
-                codeBasis = SharedMethods.GetFromRegistry(SharedMethods.RegPath_Base, SharedMethods.RegPath_CodeBasis, True)
+                codeBasis = SharedMethods.GetConfigurationRegistryValue(SharedMethods.RegPath_CodeBasis)
             Catch
             End Try
         End If

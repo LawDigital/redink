@@ -1622,6 +1622,16 @@ Partial Public Class ThisAddIn
         End Set
     End Property
 
+    Public Shared Property INI_LogRedactionTerms As String
+        Get
+            Return _context.INI_LogRedactionTerms
+        End Get
+        Set(value As String)
+            _context.INI_LogRedactionTerms = value
+        End Set
+    End Property
+
+
     Public Shared Property INI_WebServerBlock As Integer
         Get
             Return _context.INI_WebServerBlock

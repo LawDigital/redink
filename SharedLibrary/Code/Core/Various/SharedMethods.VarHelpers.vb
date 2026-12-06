@@ -98,6 +98,13 @@ Namespace SharedLibrary
             Return ResolveLogoBitmap(logoType, RedInkLogo, ownsResult)
         End Function
 
+        Public Shared Function GetOwnedLogoBitmap(logoType As LogoType) As System.Drawing.Bitmap
+            Dim ownsResult As System.Boolean
+            Dim bitmap = ResolveLogoBitmap(logoType, False, ownsResult)
+            If ownsResult Then Return bitmap
+            Return New System.Drawing.Bitmap(bitmap)
+        End Function
+
         Private Shared Function ResolveLogoBitmap(logoType As LogoType, redInkLogo As System.Boolean, ByRef ownsResult As System.Boolean) As System.Drawing.Bitmap
             ownsResult = False
             If Not redInkLogo Then
@@ -450,6 +457,42 @@ Namespace SharedLibrary
             End Try
         End Sub
 
+
+        ' Machine configuration is shared across Office bitness. Prefer the native 64-bit
+        ' policy on 64-bit Windows, then a 32-bit deployment, then the legacy user value.
+        Public Shared Function GetConfigurationRegistryValue(valueName As System.String) As System.String
+            Dim views As Microsoft.Win32.RegistryView() = If(System.Environment.Is64BitOperatingSystem,
+                New Microsoft.Win32.RegistryView() {Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32},
+                New Microsoft.Win32.RegistryView() {Microsoft.Win32.RegistryView.Registry32})
+            For Each view As Microsoft.Win32.RegistryView In views
+                Try
+                    Using machine As Microsoft.Win32.RegistryKey = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, view)
+                        Using key As Microsoft.Win32.RegistryKey = machine.OpenSubKey("Software\" & AN3, False)
+                            Dim value As System.Object = key?.GetValue(valueName)
+                            If TypeOf value Is System.String OrElse (valueName = "NoLocalConfig" AndAlso TypeOf value Is System.Int32) Then
+                                Dim result As System.String = RemoveCR(value.ToString())
+                                If result.Length > 0 Then Return result
+                            End If
+                        End Using
+                    End Using
+                Catch ex As System.Exception When TypeOf ex Is System.Security.SecurityException OrElse
+                     TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is System.IO.IOException
+                    WritePathResolutionDiagnostic("machine_configuration_read_failed", "value=" & valueName & ";view=" & view.ToString(), ex)
+                End Try
+            Next
+            Return GetFromRegistry(RegPath_Base, valueName, True)
+        End Function
+
+        Public Shared Function RegistryConfigurationHasPriority() As System.Boolean
+            Select Case GetConfigurationRegistryValue("NoLocalConfig").ToLowerInvariant()
+                Case "1", "true", "yes", "on"
+                    Return True
+                Case "0", "false", "no", "off"
+                    Return False
+                Case Else
+                    Return RegPath_IniPrio
+            End Select
+        End Function
 
         ''' <summary>
         ''' Reads a value from the Windows registry.
@@ -916,12 +959,24 @@ Namespace SharedLibrary
             ByVal targetLanguage As System.String,
             ByVal interpolator As System.Func(Of System.String, System.String),
             ByRef cancelled As System.Boolean) As System.String
+            Return BuildInteractiveTranslationPrompt(context, template, title, targetLanguage, interpolator, cancelled, choosePreferences:=False)
+        End Function
+
+        Public Shared Function BuildInteractiveTranslationPrompt(
+            ByVal context As ISharedContext,
+            ByVal template As System.String,
+            ByVal title As System.String,
+            ByVal targetLanguage As System.String,
+            ByVal interpolator As System.Func(Of System.String, System.String),
+            ByRef cancelled As System.Boolean, ByVal choosePreferences As System.Boolean) As System.String
 
             cancelled = False
             Dim selected As System.Collections.Generic.HashSet(Of System.String) =
                 ResolveInteractiveTranslationDictionarySegments(context, title, targetLanguage, cancelled)
             If cancelled Then Return System.String.Empty
-            Return InterpolateTranslationTemplateAtRuntime(context, template, targetLanguage, selected, interpolator)
+            Dim optionsText = If(choosePreferences, ChooseTranslationOptions(context, title, cancelled), System.String.Empty)
+            If cancelled Then Return System.String.Empty
+            Return InterpolateTranslationTemplateAtRuntime(context, template, targetLanguage, selected, interpolator) & optionsText
         End Function
 
         Private Shared Function FilterTranslationDictionary(ByVal rawDictionary As System.String,

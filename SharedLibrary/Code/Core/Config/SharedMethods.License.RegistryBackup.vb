@@ -7,7 +7,7 @@
 '          user.config (My.Settings) deletions caused by VSTO updates, profile
 '          resets, or roaming profile sync issues.
 '
-' Architecture / How it works:
+' Architecture:
 '  - On every successful Pro license save to My.Settings (via SaveProLicenseToSettings),
 '    the same credentials are written as an XOR-encoded JSON blob to the registry
 '    under RegPath_Base & RegPath_License (default value).

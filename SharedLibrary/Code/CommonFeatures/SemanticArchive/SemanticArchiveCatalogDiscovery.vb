@@ -1,7 +1,6 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Catalog-only discovery: no document traversal, model calls, or new authority.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveCatalogDiscovery.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Uses read-only discovery for configured catalogs; metadata visibility is not
 '   document-read authority.
 ' =============================================================================
+
+' Catalog-only discovery: no document traversal, model calls, or new authority.
 
 Option Strict On
 Option Explicit On

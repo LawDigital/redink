@@ -7,7 +7,7 @@
 '   Runs a user-initiated foreground indexing pass for one or more Knowledge
 '   Stores with progress reporting and cancellation support.
 '
-' Responsibilities:
+' Architecture:
 '   - Collect target stores and enumerate supported source documents.
 '   - Skip metadata files and, unless forced, already up-to-date files.
 '   - Drive the shared document-processing pipeline for each queued file.

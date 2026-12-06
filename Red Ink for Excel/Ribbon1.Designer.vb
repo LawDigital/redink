@@ -37,6 +37,7 @@ Partial Class Ribbon1
 
         'This call is required by the Component Designer.
         InitializeComponent()
+        startupRibbonBinding = New OfficeStartupRibbon(Me.Factory, Group1, Group2, AddressOf RefreshAfterStartup)
 
     End Sub
 
@@ -44,6 +45,7 @@ Partial Class Ribbon1
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
             End If
@@ -75,6 +77,7 @@ Partial Class Ribbon1
         Me.RI_Anonymize = Me.Factory.CreateRibbonButton
         Me.RI_SwitchParty = Me.Factory.CreateRibbonButton
         Me.Menu3 = Me.Factory.CreateRibbonMenu
+        Me.RI_SplitPdf = Me.Factory.CreateRibbonButton
         Me.RI_CSVAnalyze = Me.Factory.CreateRibbonButton
         Me.RI_TXTAnalyze = Me.Factory.CreateRibbonButton
         Me.RI_Extractor = Me.Factory.CreateRibbonButton
@@ -152,6 +155,7 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.Settings)
         Me.Menu1.Label = "Task"
         Me.Menu1.Name = "Menu1"
+        Me.Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large, RedInkLogo:=True)
         Me.Menu1.ShowImage = True
         Me.Menu1.SuperTip = "Access other functions of Red Ink"
         '
@@ -231,6 +235,7 @@ Partial Class Ribbon1
         'Menu3
         '
         Me.Menu3.Items.Add(Me.RI_ConvertFilesAnalyze)
+        Me.Menu3.Items.Add(Me.RI_SplitPdf)
         Me.Menu3.Items.Add(Me.RI_CSVAnalyze)
         Me.Menu3.Items.Add(Me.RI_TXTAnalyze)
         Me.Menu3.Items.Add(Me.RI_Extractor)
@@ -246,6 +251,10 @@ Partial Class Ribbon1
         '
         'RI_CSVAnalyze
         '
+        Me.RI_SplitPdf.Label = "Split PDF by Exhibits"
+        Me.RI_SplitPdf.Name = "RI_SplitPdf"
+        Me.RI_SplitPdf.OfficeImageId = "FileSaveAsPdfOrXps"
+        Me.RI_SplitPdf.ShowImage = True
         Me.RI_CSVAnalyze.Label = "Analyze CSV"
         Me.RI_CSVAnalyze.Name = "RI_CSVAnalyze"
         Me.RI_CSVAnalyze.OfficeImageId = "GetPowerQueryDataFromCsv"
@@ -549,6 +558,7 @@ Partial Class Ribbon1
 
 
     Public Async Function InitializeAppAsync() As Task
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
 
         ' UI-Updates nach der Initialisierung
         Me.RI_Primlang.Label = ThisAddIn.INI_Language1 'primlang
@@ -621,6 +631,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_FreestyleNM2 As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_Undo As RibbonButton
     Friend WithEvents RI_Chat As RibbonButton
+    Friend WithEvents RI_SplitPdf As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_CSVAnalyze As RibbonButton
     Friend WithEvents RI_HelpMe As RibbonButton
     Friend WithEvents RI_Extractor As RibbonButton

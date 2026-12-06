@@ -1,4 +1,16 @@
-﻿Imports System
+﻿' Part of "Red Ink for Outlook"
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: AssemblyInfo.vb
+' Purpose:
+'   Declares Outlook add-in assembly identity and metadata.
+'
+' Architecture:
+'   Defines assembly and COM attributes and provides the design-time version constants.
+' =============================================================================
+
+Imports System
 Imports System.Reflection
 Imports System.Runtime.InteropServices
 Imports System.Security

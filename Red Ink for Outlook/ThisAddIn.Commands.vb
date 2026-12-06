@@ -15,7 +15,7 @@
 ' - Command routing: Select Case RI_Command invokes specific LLM-backed operations (Command_InsertAfter, FreeStyle_* etc.).
 ' - COM interop: Outlook (Application, Explorer, Inspector, Selection, MailItem) and Word (Document, Selection, Range) objects acquired via ComRetry for resilience.
 ' - Selection handling: inline response selection offsets captured and reapplied when promoting to Inspector window.
-' - Formatting: plain text mail rejected; HTML/RTF processed; optional HTML preservation or Markdown conversion before LLM requests.
+' - Formatting: plain text conversion offered; HTML/RTF processed; optional HTML preservation or Markdown conversion before LLM requests.
 ' - Markup: three methods (1 Word compare, 2 Diff inline, 3 Diff window) with caps and override logic; Diff size threshold triggers user choice.
 ' - Freestyle: prefix-driven behavior (markup, in-place, clipboard, new document, secondary model, MyStyle, object inclusion); last prompt persistence.
 ' - Clipboard: robust multi-attempt STA-setting with verification; fallback to editable window or temp file write.
@@ -42,6 +42,69 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 Imports SLib = SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
+
+    Private Function EnsureEditableMailFormat(inspector As Microsoft.Office.Interop.Outlook.Inspector,
+                                              mail As Microsoft.Office.Interop.Outlook.MailItem) As System.Boolean
+        If mail.BodyFormat <> Microsoft.Office.Interop.Outlook.OlBodyFormat.olFormatPlain Then Return True
+        If SLib.ShowCustomYesNoBox("This message is in plain text. Convert it to HTML and continue?",
+                                   "Convert to HTML", "Cancel", AN) <> 1 Then Return False
+
+        Try
+            inspector.Activate()
+            If inspector.CurrentItem IsNot mail Then Throw New System.InvalidOperationException("The active message changed.")
+            Dim before = ComRetry(Function() DirectCast(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
+            Dim selected = before.Application.Selection.Range
+            If selected.Document IsNot before Then Throw New System.InvalidOperationException("The active selection belongs to another window.")
+            Dim first As System.Int32 = selected.Start
+            Dim last As System.Int32 = selected.End
+            Dim originalText As System.String = selected.Text
+            Dim originalBody As System.String = before.Content.Text
+            Dim originalSubject As System.String = mail.Subject
+            Dim recipientCount As System.Int32 = mail.Recipients.Count
+
+            ' Run the Inspector's own Format Text > HTML command. Outlook owns both
+            ' the compose envelope and the embedded editor during this transition.
+            Dim commands As Microsoft.Office.Core.CommandBars = inspector.CommandBars
+            If Not commands.GetEnabledMso("MessageFormatHtml") Then
+                Throw New System.InvalidOperationException("HTML format is unavailable in this message window.")
+            End If
+            commands.ExecuteMso("MessageFormatHtml")
+            If inspector.CurrentItem IsNot mail OrElse mail.BodyFormat <> Microsoft.Office.Interop.Outlook.OlBodyFormat.olFormatHTML Then
+                Throw New System.InvalidOperationException("Outlook did not switch this message to HTML.")
+            End If
+            Dim after = ComRetry(Function() DirectCast(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
+            If Not System.String.Equals(mail.Subject, originalSubject, System.StringComparison.Ordinal) OrElse
+               mail.Recipients.Count <> recipientCount Then
+                Throw New System.InvalidOperationException("Outlook changed the message header during conversion. Review the draft before continuing.")
+            End If
+            Dim convertedBody As System.String = after.Content.Text
+            If Not System.String.Equals(convertedBody, originalBody, System.StringComparison.Ordinal) Then
+                ' Recover an omitted leading block only when every surviving character
+                ' is an exact suffix. Never rebuild an entire message from HTMLBody.
+                If Not System.String.IsNullOrWhiteSpace(convertedBody) AndAlso originalBody.EndsWith(convertedBody, System.StringComparison.Ordinal) Then
+                    after.Range(0, 0).InsertBefore(originalBody.Substring(0, originalBody.Length - convertedBody.Length))
+                End If
+                If Not System.String.Equals(after.Content.Text.TrimEnd(Microsoft.VisualBasic.ChrW(13)),
+                                            originalBody.TrimEnd(Microsoft.VisualBasic.ChrW(13)), System.StringComparison.Ordinal) Then
+                    Throw New System.InvalidOperationException("The message text changed during conversion. Review the draft before continuing.")
+                End If
+            End If
+            Dim current = after.Application.Selection
+            If current.Document IsNot after Then Throw New System.InvalidOperationException("The active editor changed during conversion.")
+            If current.Start <> first OrElse current.End <> last OrElse
+               Not System.String.Equals(current.Text, originalText, System.StringComparison.Ordinal) Then
+                Dim restored = after.Range(first, last)
+                If Not System.String.Equals(restored.Text, originalText, System.StringComparison.Ordinal) Then
+                    Throw New System.InvalidOperationException("The selection changed during conversion. Select the intended text and run the command again.")
+                End If
+                current.SetRange(first, last)
+            End If
+            Return True
+        Catch ex As System.Exception
+            SLib.ShowCustomMessageBox(ex.Message, AN)
+            Return False
+        End Try
+    End Function
 
     Private Class ParagraphFormattingSnapshot
         Public Property Style As Object
@@ -799,11 +862,25 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="RI_Command">Internal command string selecting operation.</param>
     Public Sub MainMenu(RI_Command As String)
+        MainMenu(RI_Command, Nothing)
+    End Sub
+
+    Friend Sub MainMenu(RI_Command As String, readInspector As Microsoft.Office.Interop.Outlook.Inspector,
+                        Optional sourceExplorer As Microsoft.Office.Interop.Outlook.Explorer = Nothing)
+        If Not StartupCommandsAvailable Then Return
 
         ' Acquire single-entry guard; if already in MainMenu, bail out
         If System.Threading.Interlocked.CompareExchange(inMainMenu, 1, 0) <> 0 Then Return
 
         Try
+            Dim readMail As Microsoft.Office.Interop.Outlook.MailItem = Nothing
+            If readInspector IsNot Nothing Then
+                readMail = TryCast(ComRetry(Function() readInspector.CurrentItem), Microsoft.Office.Interop.Outlook.MailItem)
+                If readMail Is Nothing Then
+                    SLib.ShowCustomMessageBox("Open a mail message to use this command.")
+                    Return
+                End If
+            End If
             If IsInResumeCooldown() Then
                 SLib.ShowCustomMessageBox("Outlook is resuming from sleep. Please try again in a few seconds.")
                 Return
@@ -829,6 +906,33 @@ Partial Public Class ThisAddIn
 
             If GPTSetupError OrElse INIValuesMissing() Or Not INIloaded Then Return
 
+            If RI_Command = "CalendarFromMail" Then
+                If readInspector IsNot Nothing Then
+                    CreateCalendarDrafts(readMail, GetOutlookWindowOwner(readInspector), readInspector)
+                Else
+                    If sourceExplorer Is Nothing Then sourceExplorer = Application.ActiveExplorer()
+                    Dim selected As Microsoft.Office.Interop.Outlook.Selection = Nothing
+                    Dim item As System.Object = Nothing
+                    Try
+                        If sourceExplorer IsNot Nothing Then selected = sourceExplorer.Selection
+                        If selected IsNot Nothing AndAlso selected.Count = 1 Then item = selected.Item(1)
+                        Dim source = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+                        If source Is Nothing Then
+                            SLib.ShowCustomMessageBox("Select one mail message to create a calendar item.")
+                            Return
+                        End If
+                        CreateCalendarDrafts(source, GetOutlookWindowOwner(sourceExplorer))
+                    Finally
+                        ReleaseCalendarReference(item)
+                        ReleaseCalendarReference(selected)
+                    End Try
+                End If
+                Return
+            End If
+            If readMail IsNot Nothing Then
+                RunReadMailCommand(RI_Command, readMail, readInspector)
+                Return
+            End If
             If RI_Command = "CheckPhishing" Then CheckPhishing() : Return
             If RI_Command = "MarkdownEditor" Then
                 Global.SharedLibrary.SharedLibrary.MarkdownEditorForm.ShowEditor("Outlook")
@@ -864,7 +968,11 @@ Partial Public Class ThisAddIn
             End If
 
             Dim mailItem As Microsoft.Office.Interop.Outlook.MailItem = CType(curr, Microsoft.Office.Interop.Outlook.MailItem)
-            Dim wordEditor As Microsoft.Office.Interop.Word.Document = ComRetry(Function() CType(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
+            ' These commands inspect the selection before entering the common edit handler.
+            Select Case RI_Command
+                Case "Summarize", "Shorten", "ApplyMyStyle"
+                    If Not EnsureEditableMailFormat(inspector, mailItem) Then Return
+            End Select
 
             Select Case RI_Command
 
@@ -877,17 +985,17 @@ Partial Public Class ThisAddIn
                         _context)
                     If String.IsNullOrEmpty(TranslateLanguage) Then Return
                     Dim dictionarySelectionCancelled As System.Boolean = False
-                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
                     If dictionarySelectionCancelled Then Return
                     Command_InsertAfter(translatePrompt, False, INI_KeepFormat1, INI_ReplaceText1)
                 Case "PrimLang"
                     TranslateLanguage = INI_Language1
                     Dim dictionarySelectionCancelled As System.Boolean = False
-                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+                    Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=False)
                     If dictionarySelectionCancelled Then Return
                     Command_InsertAfter(translatePrompt, False, INI_KeepFormat1, INI_ReplaceText1)
                 Case "Correct"
-                    Command_InsertAfter(InterpolateAtRuntime(SP_Correct), INI_DoMarkupOutlook, INI_KeepFormat2, Override(INI_ReplaceText2, INI_ReplaceText2Override), Override(INI_MarkupMethodOutlook, INI_MarkupMethodOutlookOverride))
+                    Command_InsertAfter(InterpolateAtRuntime(SP_Correct), INI_DoMarkupOutlook, INI_KeepFormat2, Override(INI_ReplaceText2, INI_ReplaceText2Override), Override(INI_MarkupMethodOutlook, INI_MarkupMethodOutlookOverride), NativeCorrection:=True)
                 Case "Summarize"
                     Textlength = GetSelectedTextLength()
 
@@ -1132,43 +1240,14 @@ Partial Public Class ThisAddIn
                     End If
                 Else
                     ' Only one email is selected.
-                    If Sumup Then
-                        Dim selectedItem As Object = selection(1)
-                        If TypeOf selectedItem Is Outlook.MailItem Then
-                            Dim mail As Outlook.MailItem = CType(selectedItem, Outlook.MailItem)
-                            Dim selectedText As String = GetMailBody(mail)
-                            ShowSumup(selectedText)
-                            Return
-                        Else
+                    If Sumup OrElse Translate Then
+                        Dim mail = TryCast(selection(1), Outlook.MailItem)
+                        If mail Is Nothing Then
                             ShowCustomMessageBox("The selected item is not an email.")
-                            Return
-                        End If
-                    ElseIf Translate Then
-                        Dim selectedItem As Object = selection(1)
-                        If TypeOf selectedItem Is Outlook.MailItem Then
-
-                            If Command = "Translate" Then
-                                TranslateLanguage = ""
-                                TranslateLanguage = Global.SharedLibrary.SharedLibrary.SharedMethods.PromptForTargetLanguage(
-                                    "Enter your target language:",
-                                    $"{AN} Translate",
-                                    INI_Language2,
-                                    _context)
-                                If String.IsNullOrEmpty(TranslateLanguage) Then Return
-                            Else
-                                TranslateLanguage = INI_Language1
-                            End If
-
-                            ' In OpenInspectorAndReapplySelection, replace the Translate single-item part:
-                            Dim mail As Outlook.MailItem = CType(selectedItem, Outlook.MailItem)
-                            Dim selectedText As String = GetMailBody(mail)
-                            ShowTranslate(selectedText)
-                            Return
-
                         Else
-                            ShowCustomMessageBox("The selected item is not an email.")
-                            Return
+                            RunReadMailCommand(Command, mail, oExplorer)
                         End If
+                        Return
                     Else
                         ShowCustomMessageBox("You can only use this function when you are editing one (single) e-mail.")
                         Return
@@ -1250,6 +1329,27 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+
+    Private Sub RunReadMailCommand(command As String, mail As Microsoft.Office.Interop.Outlook.MailItem, sourceWindow As System.Object)
+        Select Case command
+            Case "Sumup"
+                ShowSumup(GetMailBody(mail))
+            Case "Translate", "PrimLang"
+                If command = "Translate" Then
+                    TranslateLanguage = SLib.PromptForTargetLanguage("Enter your target language:", $"{AN} Translate", INI_Language2, _context)
+                    If String.IsNullOrEmpty(TranslateLanguage) Then Return
+                Else
+                    TranslateLanguage = INI_Language1
+                End If
+                ShowTranslate(GetMailBody(mail), sourceWindow, choosePreferences:=(command = "Translate"))
+            Case "CheckPhishing"
+                CheckPhishing(mail)
+            Case "QuickTranslate"
+                ShowQuickTranslate(sourceWindow)
+            Case "MailMover"
+                MailMover(mail)
+        End Select
+    End Sub
 
     Private Function GetMailBody(mi As Outlook.MailItem) As String
         If mi Is Nothing Then Return ""
@@ -1424,18 +1524,18 @@ Partial Public Class ThisAddIn
         ' fragments; complete Word-exported HTML retains its own native styles.
         Dim htmlFragment As String = BuildSumupHtmlFragment(htmlText)
 
-        ShowHTMLCustomMessageBox(htmlFragment, $"{AN} Sum-up")
+        SLib.ShowIndependentHtmlResult(htmlFragment, $"{AN} Sum-up")
 
     End Sub
 
     ''' <summary>
     ''' Performs translation of selected text using SP_Translate, optional post-correction, converts Markdown to HTML, displays translation.
     ''' </summary>
-    Private Async Sub ShowTranslate(selectedtext As String)
+    Private Async Sub ShowTranslate(selectedtext As String, sourceWindow As System.Object, choosePreferences As Boolean)
 
         Dim LLMResult As String = ""
         Dim dictionarySelectionCancelled As System.Boolean = False
-        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=choosePreferences)
         If dictionarySelectionCancelled Then Return
 
         LLMResult = Await LLM(translatePrompt, "<TEXTTOPROCESS>" & selectedtext & "</TEXTTOPROCESS>", "", "", 0, EnsureUI:=False)
@@ -1451,7 +1551,7 @@ Partial Public Class ThisAddIn
 
         Dim htmlText As String = Markdown.ToHtml(Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeMarkdownForHtmlDisplay(LLMResult), markdownPipeline)
 
-        ShowHTMLCustomMessageBox(htmlText, $"{AN} Translation")
+        SLib.ShowIndependentHtmlResult(htmlText, $"{AN} Translation", Function() GetOutlookWindowOwner(sourceWindow))
 
     End Sub
 
@@ -1482,7 +1582,7 @@ Partial Public Class ThisAddIn
         ' fragments; complete Word-exported HTML retains its own native styles.
         Dim htmlFragment As String = BuildSumupHtmlFragment(htmlText)
 
-        ShowHTMLCustomMessageBox(htmlFragment, $"{AN} Sum-up (of unanswered/unread mails)")
+        SLib.ShowIndependentHtmlResult(htmlFragment, $"{AN} Sum-up (of unanswered/unread mails)")
 
     End Sub
 
@@ -1811,11 +1911,8 @@ Partial Public Class ThisAddIn
                 CType(curr, Microsoft.Office.Interop.Outlook.MailItem)
 
 
-            ' Check if the email is in plain text format
-            If mailItem.BodyFormat = OlBodyFormat.olFormatPlain Then
-                SLib.ShowCustomMessageBox("This operation is not supported for plain text emails. Switch to HTML or RTF format.")
-                Return
-            End If
+            ' Recheck the actual command target in case the active inspector changed.
+            If Not EnsureEditableMailFormat(inspector, mailItem) Then Return
 
             ' Get the Word editor for the email
             Dim wordEditor As Microsoft.Office.Interop.Word.Document = ComRetry(Function() TryCast(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
@@ -1948,7 +2045,7 @@ Partial Public Class ThisAddIn
     ''' Processes selected text (or markup) after selection using SysCommand prompt. Handles formatting preservation, in-place replacement,
     ''' optional markup generation via configured method, and insertion strategy.
     ''' </summary>
-    Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3)
+    Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3, Optional NativeCorrection As System.Boolean = False)
         Try
             Await EnsureUIThread()
             Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
@@ -1982,11 +2079,8 @@ Partial Public Class ThisAddIn
             Dim mailItem As Microsoft.Office.Interop.Outlook.MailItem =
                 CType(curr, Microsoft.Office.Interop.Outlook.MailItem)
 
-            ' Check if the email is in plain text format
-            If mailItem.BodyFormat = Microsoft.Office.Interop.Outlook.OlBodyFormat.olFormatPlain Then
-                ShowCustomMessageBox("This operation is not supported for plain text emails. Switch to HTML or RTF format.")
-                Return
-            End If
+            ' Recheck the actual command target in case the active inspector changed.
+            If Not EnsureEditableMailFormat(inspector, mailItem) Then Return
 
             ' Get the Word editor for the email
             Dim wordEditor As Microsoft.Office.Interop.Word.Document = ComRetry(Function() TryCast(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
@@ -1998,39 +2092,36 @@ Partial Public Class ThisAddIn
 
             ' Get the selected text and range
             Dim selection As Microsoft.Office.Interop.Word.Selection = wordEditor.Application.Selection
-            NormalizeOutlookSelectionTerminalBoundary(selection)
+            If Not NativeCorrection OrElse selection.Range.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                NormalizeOutlookSelectionTerminalBoundary(selection)
+            End If
             Dim range As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate ' Duplicate to preserve original
 
             ' Capture both authorities BEFORE ConvertRangeToMarkdown or any review/selection
             ' operation can move/reshape the live Word Selection. InsertAfter must never derive
             ' its font from the later mutable selection.
             Dim originalInsertAfterFormattingSource As Microsoft.Office.Interop.Word.Range = Nothing
-            If Not Inplace Then
-                originalInsertAfterFormattingSource = ResolveInsertionFormattingSourceBeforePosition(range)
-            End If
-
-            Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot =
-                CaptureReplacementBoundaryFormatting(range)
-            Dim SelectedText As String
+            Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot = Nothing
             Dim sourceParagraphFormatting As System.Collections.Generic.List(Of ParagraphFormattingSnapshot) = Nothing
-
-            'Try
-            'Using New WordUndoScope(wordEditor, $"{AN} Changes")
-
-            If Not KeepFormat Then
-                EncodeHyperlinksAsMarkdown(selection.Range)
-            End If
-
-            If INI_KeepFormatCap > 0 Then If Len(selection.Text) > INI_KeepFormatCap Then KeepFormat = False
-
-            If Not KeepFormat AndAlso INI_MarkdownConvert Then
-                sourceParagraphFormatting = CaptureParagraphFormatting(range)
-            End If
-
-            If KeepFormat Then
-                SelectedText = SLib.GetRangeHtml(selection.Range)
+            Dim SelectedText As String
+            Dim originalCorrection As System.String = Nothing
+            Dim correctionSuffix As System.String = ""
+            If NativeCorrection Then
+                ' Proofreading changes wording only. Native formatting stays in the mail.
+                originalCorrection = range.Text
+                Dim visible = CorrectionModelText(originalCorrection)
+                SelectedText = visible.TrimEnd()
+                correctionSuffix = visible.Substring(SelectedText.Length)
+                KeepFormat = False
             Else
-                If INI_MarkdownConvert Then
+                If Not Inplace Then originalInsertAfterFormattingSource = ResolveInsertionFormattingSourceBeforePosition(range)
+                sourceBoundaryFormatting = CaptureReplacementBoundaryFormatting(range)
+                If Not KeepFormat Then EncodeHyperlinksAsMarkdown(selection.Range)
+                If INI_KeepFormatCap > 0 AndAlso Len(selection.Text) > INI_KeepFormatCap Then KeepFormat = False
+                If Not KeepFormat AndAlso INI_MarkdownConvert Then sourceParagraphFormatting = CaptureParagraphFormatting(range)
+                If KeepFormat Then
+                    SelectedText = SLib.GetRangeHtml(selection.Range)
+                ElseIf INI_MarkdownConvert Then
                     ConvertRangeToMarkdown(selection.Range)
                     SelectedText = CleanMarkdownTextForLlm(selection.Text)
                 Else
@@ -2062,7 +2153,7 @@ Partial Public Class ThisAddIn
             Dim reviewTrailingSpaces As String = ""
             Dim restoreReviewTrailingSpaces As Boolean = False
 
-            If Not KeepFormat Then
+            If Not NativeCorrection AndAlso Not KeepFormat Then
                 StripTrailingSpaces(SelectedText, selectedTextForProcessing, ignoredSelectedSpaces)
             End If
 
@@ -2070,7 +2161,16 @@ Partial Public Class ThisAddIn
             Dim LLMResult As String = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
             Await EnsureUIThread()
 
-            LLMResult = LLMResult.Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "")
+            If NativeCorrection Then
+                If LLMResult Is Nothing Then LLMResult = ""
+                If LLMResult.StartsWith("<TEXTTOPROCESS>", System.StringComparison.Ordinal) AndAlso
+                    LLMResult.EndsWith("</TEXTTOPROCESS>", System.StringComparison.Ordinal) AndAlso
+                    Not SelectedText.StartsWith("<TEXTTOPROCESS>", System.StringComparison.Ordinal) Then
+                    LLMResult = LLMResult.Substring("<TEXTTOPROCESS>".Length, LLMResult.Length - "<TEXTTOPROCESS></TEXTTOPROCESS>".Length)
+                End If
+            Else
+                LLMResult = LLMResult.Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "")
+            End If
 
             If INI_PostCorrection <> "" Then
                 LLMResult = Await AwaitOutlookModelRequestAsync(Function() PostCorrection(LLMResult))
@@ -2078,7 +2178,7 @@ Partial Public Class ThisAddIn
             End If
 
             ' Remove horizontal whitespace (incl. NBSP) between real newline tokens (CRLF/CR/LF)
-            LLMResult = System.Text.RegularExpressions.Regex.Replace(LLMResult, "(\r\n|\r|\n)[^\S\r\n]+(\r\n|\r|\n)", "$1$2")
+            If Not NativeCorrection Then LLMResult = System.Text.RegularExpressions.Regex.Replace(LLMResult, "(\r\n|\r|\n)[^\S\r\n]+(\r\n|\r|\n)", "$1$2")
 
             ' Replace the selected text with the processed result
             If Not String.IsNullOrWhiteSpace(LLMResult) Then
@@ -2118,7 +2218,10 @@ Partial Public Class ThisAddIn
                     Inplace = True
                 End If
 
-                If KeepFormat Then
+                If NativeCorrection Then
+                    ApplyMailCorrection(inspector, range, originalCorrection, CorrectionModelText(LLMResult).TrimEnd() & correctionSuffix,
+                                        Inplace, DoMarkup, MarkupMethod)
+                ElseIf KeepFormat Then
 
                     Dim Plaintext As String = ""
 
@@ -2255,14 +2358,8 @@ Partial Public Class ThisAddIn
                 ShowCustomMessageBox("The LLM did not return any content to insert.")
             End If
 
-            ' End Using
-
-            'Catch ex As System.Exception
-            '   Debug.WriteLine("Error in Undo: " & ex.Message)
-            'End Try
-
             ' Refresh the inspector to show updated content
-            inspector.Display()
+            If Not NativeCorrection Then inspector.Display()
 
             ' Release COM objects in reverse order of creation
             If range IsNot Nothing Then Marshal.ReleaseComObject(range) : range = Nothing
@@ -2359,11 +2456,8 @@ Partial Public Class ThisAddIn
             Dim mailItem As Microsoft.Office.Interop.Outlook.MailItem =
                 CType(curr, Microsoft.Office.Interop.Outlook.MailItem)
 
-            ' Check if the email is in plain text format
-            If mailItem.BodyFormat = Microsoft.Office.Interop.Outlook.OlBodyFormat.olFormatPlain Then
-                SLib.ShowCustomMessageBox("This operation is not supported for plain text emails. Switch to HTML or RTF format.")
-                Return
-            End If
+            ' Recheck the actual command target in case the active inspector changed.
+            If Not EnsureEditableMailFormat(inspector, mailItem) Then Return
 
             ' Get the Word editor for the email
             Dim wordEditor As Microsoft.Office.Interop.Word.Document = ComRetry(Function() TryCast(inspector.WordEditor, Microsoft.Office.Interop.Word.Document))
@@ -3283,24 +3377,27 @@ SkipPromptWin:
     Private Async Function InsertClipboard() As System.Threading.Tasks.Task
         Try
             Await EnsureUIThread()
-            If System.String.IsNullOrWhiteSpace(INI_APICall_Object) Then
-                SLib.ShowCustomMessageBox($"Your model ({INI_Model}) is not configured to process clipboard data (binary/object).")
-                Return
-            End If
+            Dim result As System.String = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context)
+            If result Is Nothing Then
+                If System.String.IsNullOrWhiteSpace(INI_APICall_Object) Then
+                    SLib.ShowCustomMessageBox($"Your model ({INI_Model}) is not configured to process clipboard data (binary/object).")
+                    Return
+                End If
 
-            ' Acquire result — do NOT use ConfigureAwait(False) here,
-            ' because all subsequent COM calls (Inspector, WordEditor, Selection)
-            ' MUST run on the original Outlook UI/STA thread.
-            Dim result As String = Await LLM(
-                InterpolateAtRuntime(SP_InsertClipboard),
-                "", "", "", 0,
-                UseSecondAPI:=False,
-                HideSplash:=False,
-                AddUserPrompt:="",
-                FileObject:="clipboard",
-                cancellationToken:=Nothing,
-                EnsureUI:=False
-            )
+                ' Acquire result — do NOT use ConfigureAwait(False) here,
+                ' because all subsequent COM calls (Inspector, WordEditor, Selection)
+                ' MUST run on the original Outlook UI/STA thread.
+                result = Await LLM(
+                    InterpolateAtRuntime(SP_InsertClipboard),
+                    "", "", "", 0,
+                    UseSecondAPI:=False,
+                    HideSplash:=False,
+                    AddUserPrompt:="",
+                    FileObject:="clipboard",
+                    cancellationToken:=Nothing,
+                    EnsureUI:=False
+                )
+            End If
             Await EnsureUIThread()
 
             If String.IsNullOrWhiteSpace(result) Then Return

@@ -906,7 +906,7 @@ Partial Public Class ThisAddIn
         Optional ByVal maxLength As Integer = 2000
     ) As System.String
 
-        Dim s As System.String = If(value, System.String.Empty)
+        Dim s As System.String = RedactLogText(If(value, System.String.Empty))
 
         s = s.Replace(vbCr, "\r").Replace(vbLf, "\n")
 
@@ -951,7 +951,7 @@ Partial Public Class ThisAddIn
                 header.AppendLine("UICulture:    " & System.Globalization.CultureInfo.CurrentUICulture.Name)
                 header.AppendLine()
 
-                System.IO.File.AppendAllText(logPath, header.ToString(), System.Text.Encoding.UTF8)
+                System.IO.File.AppendAllText(logPath, RedactLogText(header.ToString()), System.Text.Encoding.UTF8)
             Catch
             End Try
         End SyncLock
@@ -970,7 +970,7 @@ Partial Public Class ThisAddIn
                     " [T" &
                     System.Threading.Thread.CurrentThread.ManagedThreadId.ToString(System.Globalization.CultureInfo.InvariantCulture) &
                     "] " &
-                    If(message, System.String.Empty) &
+                    RedactLogText(If(message, System.String.Empty)) &
                     System.Environment.NewLine,
                     System.Text.Encoding.UTF8)
             Catch

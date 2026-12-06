@@ -97,7 +97,11 @@ Partial Public Class ThisAddIn
                                             Optional ReturnMarkdown As System.Boolean = False,
                                             Optional OcrCleanupMode As OcrMarkdownCleanupMode = OcrMarkdownCleanupMode.None,
                                             Optional OcrBatchPages As System.Int32 = -1,
-                                            Optional MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing) As System.Threading.Tasks.Task(Of FileReadResult)
+                                            Optional MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing,
+                                         Optional AllowOcrEngineChoice As System.Boolean = False,
+                                         Optional selectedPdfOcrRoute As System.Nullable(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrRoute) = Nothing,
+                                         Optional windowsOcrLanguageTag As System.String = Nothing,
+                                         Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of FileReadResult)
         Dim result As New FileReadResult()
         Dim filePath As String = ""
 
@@ -120,6 +124,7 @@ Partial Public Class ThisAddIn
             filePath = System.IO.Path.GetFullPath(filePath)
 
             If Not File.Exists(filePath) Then
+                result.ReadError = "Source file not found."
                 If Not Silent Then ShowCustomMessageBox($"The file '{filePath}' was not found.")
                 Return result
             End If
@@ -155,14 +160,17 @@ Partial Public Class ThisAddIn
                     Case ".pdf"
                         Dim pdfResult = Await ReadPdfAsTextEx(filePath, True, DoOCR, AskUser, _context,
                             OcrAdditionalInstruction, ShowOCRProgress, ReturnMarkdown,
-                            OcrBatchPages:=OcrBatchPages, OcrCleanupMode:=OcrCleanupMode,
-                            MarkdownPreparation:=MarkdownPreparation)
+                            OcrBatchPages:=OcrBatchPages, CancellationToken:=cancellationToken, OcrCleanupMode:=OcrCleanupMode,
+                            MarkdownPreparation:=MarkdownPreparation, AllowOcrEngineChoice:=AllowOcrEngineChoice, selectedRoute:=selectedPdfOcrRoute, windowsOcrLanguageTag:=windowsOcrLanguageTag)
                         result.OcrCleanupRawContent = pdfResult.OcrCleanupRawContent
                         result.OcrCleanupReport = pdfResult.OcrCleanupReport
                         result.MarkdownPreparationSkipped = pdfResult.MarkdownPreparationSkipped
                         result.ExtractionWarnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(pdfResult.ExtractionWarnings)
+                        If Not System.String.IsNullOrEmpty(pdfResult.ErrorCode) Then result.ReadError = pdfResult.ErrorCode & ": " & pdfResult.ErrorMessage
+                        If Not System.String.IsNullOrEmpty(pdfResult.UnverifiedOcrPages) Then result.PdfPageCoverage = "Unverified OCR pages: " & pdfResult.UnverifiedOcrPages & "."
                         FromFile = pdfResult.Content
-                        result.PdfMayBeIncomplete = pdfResult.OcrWasSkippedDueToHeuristics
+                        result.PdfMayBeIncomplete = pdfResult.OcrWasSkippedDueToHeuristics OrElse
+                            (pdfResult.OcrAttempted AndAlso Not pdfResult.ExtractionComplete.GetValueOrDefault())
                     Case ".eml"
                         FromFile = ReadEmlSandboxed(filePath)
                     Case ".msg"
@@ -173,12 +181,16 @@ Partial Public Class ThisAddIn
                             Dim taskFlag = TaskFlagForExtension(ext)
                             If IsBinaryMediaSupported(_context, ext, taskFlag) Then
                                 Try
-                                    FromFile = Await ReadBinaryFileViaLLM(filePath, _context, "", AskUser, taskFlag)
+                                    FromFile = Await ReadBinaryFileViaLLM(filePath, _context, "", AskUser, taskFlag, allowOcrEngineChoice:=AllowOcrEngineChoice)
                                     If String.IsNullOrWhiteSpace(FromFile) Then
                                         FromFile = ""
                                     End If
+                                Catch ex As System.OperationCanceledException
+                                    Throw
                                 Catch ex As System.Exception
                                     FromFile = ""
+                                    result.ReadError = ex.Message
+                                    Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "media_extraction_failed: " & ex.Message)
                                     Debug.WriteLine("Binary media extraction failed for '" & filePath & "': " & ex.Message)
                                 End Try
                             Else
@@ -197,9 +209,10 @@ Partial Public Class ThisAddIn
                 End If
             End If
 
-        Catch ex As System.OperationCanceledException When ShowOCRProgress OrElse ReturnMarkdown OrElse MarkdownPreparation IsNot Nothing
+        Catch ex As System.OperationCanceledException When AskUser OrElse AllowOcrEngineChoice OrElse ShowOCRProgress OrElse ReturnMarkdown OrElse MarkdownPreparation IsNot Nothing
             Throw
         Catch ex As System.Exception
+            result.ReadError = ex.Message
             If Not Silent Then ShowCustomMessageBox($"An error occurred reading the file '{filePath}': {ex.Message}")
             result.Content = ""
         End Try

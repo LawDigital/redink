@@ -21,9 +21,9 @@
 '  - A single attachment that cannot fit safely by itself is never submitted
 '    blindly; its filename is disclosed in the primary delivery notice.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, AutoPilotOutgoingDeliveryPlan (host partial/UI).
-'   • Entry points/helpers: GetAutoPilotRecipientSmtpAddress, SubmitAutoPilotMailOnce,
+' Architecture:
+'   - Surface: ThisAddIn, AutoPilotOutgoingDeliveryPlan (host partial/UI).
+'   - Entry points/helpers: GetAutoPilotRecipientSmtpAddress, SubmitAutoPilotMailOnce,
 '     PrepareAutoPilotOutgoingDelivery.
 ' =============================================================================
 
@@ -75,7 +75,7 @@ Partial Public Class ThisAddIn
     Private Shared ReadOnly AP_SubmittedMailObjects As New System.Runtime.CompilerServices.ConditionalWeakTable(Of Microsoft.Office.Interop.Outlook.MailItem, System.Object)()
 
     ' Persist intent BEFORE Send where supported. A transport exception never authorizes resubmission.
-    Private Sub SubmitAutoPilotMailOnce(mail As Microsoft.Office.Interop.Outlook.MailItem)
+    Private Sub SubmitAutoPilotMailOnce(mail As Microsoft.Office.Interop.Outlook.MailItem, Optional useAccountSentItems As System.Boolean = False)
         If mail Is Nothing Then Throw New System.ArgumentNullException(NameOf(mail))
         Dim previous As System.Object = Nothing
         If AP_SubmittedMailObjects.TryGetValue(mail, previous) Then Throw New System.InvalidOperationException("This mail object already has a submission attempt.")
@@ -85,6 +85,7 @@ Partial Public Class ThisAddIn
             ' All callers pass a newly created reply/message. Do not treat inherited source
             ' properties as this new message's send state; the marker is an audit reference.
             AP_SubmittedMailObjects.Add(mail, New System.Object())
+            If useAccountSentItems Then UseAutoPilotAccountSentItems(mail)
             Try
                 accessor = mail.PropertyAccessor
                 accessor.SetProperty(AP_SubmissionProperty, submissionId)
@@ -95,7 +96,13 @@ Partial Public Class ThisAddIn
                 ApDashboardLog("Submission marker persistence unavailable for " & submissionId & ": " & ex.Message & ". Automatic resubmission is disabled.", "warn")
             End Try
             ApDashboardLog("Mail submission attempt: " & submissionId, "step")
-            mail.Send()
+            Try
+                mail.Send()
+            Catch ex As System.Exception
+                ApDashboardLog($"Outlook MailItem.Send failed. submission={submissionId}, HRESULT=0x{ex.HResult:X8}, exception={ex.GetType().FullName}, message={ex.Message}", "error")
+                Throw
+            End Try
+            ApDashboardLog("Outlook MailItem.Send returned. submission=" & submissionId, "step")
         Finally
             If accessor IsNot Nothing Then
                 Try : System.Runtime.InteropServices.Marshal.ReleaseComObject(accessor) : Catch ex As System.Exception : End Try
@@ -324,20 +331,7 @@ Partial Public Class ThisAddIn
 
                 If sendAccount IsNot Nothing Then followUp.SendUsingAccount = sendAccount
 
-                Dim sentSubject As String = followUp.Subject
-                Dim sentTo As String = followUp.To
-                SubmitAutoPilotMailOnce(followUp)
-
-                Try
-                    MoveLastSentToInkyReplies(
-                        cleanupGroupId,
-                        cleanupIsEligible,
-                        cleanupAnsweredUtc,
-                        cleanupDeleteAfterUtc,
-                        sentSubject,
-                        sentTo)
-                Catch
-                End Try
+                SubmitAutoPilotMailOnce(followUp, useAccountSentItems:=True)
 
                 ApDashboardLog(
                     $"✓ SENT attachment follow-up {partNumber}/{partCount} ({plan.FollowUpBatches(batchIndex).Count} attachment(s)).",

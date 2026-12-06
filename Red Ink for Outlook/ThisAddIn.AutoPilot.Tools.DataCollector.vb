@@ -1,5 +1,4 @@
-﻿
-' Part of "Red Ink for Outlook"
+﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
@@ -16,9 +15,9 @@
 '   - DEBUG-only self-test helpers are included at the bottom of this file and can
 '     be removed easily later.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, IDataCollectorOutputWriter (host partial/UI).
-'   • Entry points/helpers: Preview, Write, BuildListCollectionUseCasesTool.
+' Architecture:
+'   - Surface: ThisAddIn, IDataCollectorOutputWriter (host partial/UI).
+'   - Entry points/helpers: Preview, Write, BuildListCollectionUseCasesTool.
 ' =============================================================================
 
 Option Explicit On

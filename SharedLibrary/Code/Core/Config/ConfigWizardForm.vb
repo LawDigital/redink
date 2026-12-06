@@ -7,7 +7,7 @@
 '          Presents a sidebar ListBox for group navigation with a scrollable
 '          content panel showing field controls, descriptions, and branch selectors.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Wizard UI shell: Builds a fixed-dialog form with group list navigation, header,
 '     description, scrollable content panel, footer notes, and action buttons.
 '   - DPI-aware layout: Uses a DPI scale factor to size and position controls and
@@ -568,7 +568,7 @@ Namespace SharedLibrary
         Private Sub BtnIniPath_Click(sender As Object, e As EventArgs) Handles _btnIniPath.Click
             Dim regPath As String = ""
             Try
-                regPath = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
+                regPath = GetConfigurationRegistryValue(RegPath_IniPath)
             Catch
             End Try
 

@@ -21,6 +21,12 @@
 '     - If never API-confirmed: fail closed and require connectivity/license update.
 ' =============================================================================
 
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
+
 Option Strict On
 Option Explicit On
 
@@ -283,7 +289,7 @@ Namespace SharedLibrary
                 End If
 
                 ' Increment startup counter for compliance checks
-                IncrementStartupCounter()
+                RecordOfficeLicenseStart()
 
                 ' ═══════════════════════════════════════════════════════════════
                 ' STEP 1: Config-based Pro License (HIGHEST PRIORITY)
@@ -409,6 +415,7 @@ Namespace SharedLibrary
         ''' <param name="context">Shared execution context.</param>
         ''' <returns><see langword="True"/> when a license flow succeeds; otherwise <see langword="False"/>.</returns>
         Private Shared Function ShowLicenseTypeSelectionDialog(context As ISharedContext) As Boolean
+            If CaptureOfficeStartupNotice("Choose a private or professional license to use Red Ink.", True) Then Return False
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(Function() ShowLicenseTypeSelectionDialog(context), "Red Ink license confirmation", alwaysUseWorker:=True)
             End If
@@ -699,7 +706,8 @@ Namespace SharedLibrary
                 Return True
             End If
 
-            Dim count = GetStartupCount()
+            Dim attempt = officeAttempt.Value
+            Dim count = If(attempt Is Nothing, GetStartupCount(), attempt.Session.RecordedCount)
             Return count > 0 AndAlso (count Mod intervalStartups) = 0
         End Function
 
@@ -709,6 +717,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <returns><see langword="True"/> when user confirms; otherwise <see langword="False"/>.</returns>
         Private Shared Function ShowTestingProComplianceConfirmation() As Boolean
+            If CaptureOfficeStartupNotice("Your testing license requires confirmation of its terms.", True) Then Return False
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(Function() ShowTestingProComplianceConfirmation(), "Red Ink license confirmation", alwaysUseWorker:=True)
             End If
@@ -739,7 +748,12 @@ Namespace SharedLibrary
 
             Catch ex As Exception
                 LogLicenseEvent("Testing Compliance Error", ex.Message)
-                Return True ' Fail open on UI errors
+                If officeAttempt.Value IsNot Nothing Then
+                    officeAttempt.Value.Note("Red Ink could not obtain testing-license confirmation.")
+                    officeAttempt.Value.NeedsSetup = True
+                    Return False
+                End If
+                Return True ' Preserve the legacy behavior outside Office startup.
             End Try
         End Function
 
@@ -1141,7 +1155,7 @@ Namespace SharedLibrary
                         alreadyActivated:=True)
 
                     If Not autoModeSilent AndAlso Not _restoredFromRegistryBackup Then
-                        ShowCustomMessageBox(successMsg.ToString(), $"{AN} - License Active")
+                        ReportActivationSuccess(successMsg, $"{AN} - License Active")
                     End If
 
                     Return True
@@ -1195,7 +1209,7 @@ Namespace SharedLibrary
                         alreadyActivated:=False)
 
                     If Not autoModeSilent AndAlso Not _restoredFromRegistryBackup Then
-                        ShowCustomMessageBox(successMsg.ToString(), $"{AN} - License Activated")
+                        ReportActivationSuccess(successMsg, $"{AN} - License Activated")
                     End If
 
                     Return True
@@ -1221,7 +1235,7 @@ Namespace SharedLibrary
                         alreadyActivated:=True)
 
                     If Not autoModeSilent AndAlso Not _restoredFromRegistryBackup Then
-                        ShowCustomMessageBox(successMsg.ToString(), $"{AN} - License Active")
+                        ReportActivationSuccess(successMsg, $"{AN} - License Active")
                     End If
 
                     Return True
@@ -1681,6 +1695,7 @@ Namespace SharedLibrary
                     ' Within grace period - offer to manage license
                     _currentLicenseState = LicenseState.ProExpired
                     Dim remainingDays = RevocationGracePeriodDays - graceDays
+                    If CaptureOfficeStartupNotice($"Your license was revoked. The existing grace period has {remainingDays} day(s) remaining.") Then Return True
 
                     Dim result = ShowCustomYesNoBox(
                         $"Your license has been deactivated or revoked." & vbCrLf & vbCrLf &

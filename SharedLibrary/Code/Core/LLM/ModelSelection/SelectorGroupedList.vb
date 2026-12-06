@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SelectorGroupedList.vb
-' PURPOSE
+' Purpose:
 '   Renders one-level grouped selector items while preserving check state and filter behavior.
 '
-' KEY ARCHITECTURE
-'   • UI: Displays grouped models with non-selecting headers and filters.
-'   • Selection: Stable model IDs and persisted check state survive presentation changes.
+' Architecture:
+'   - UI: Displays grouped models with non-selecting headers and filters.
+'   - Selection: Stable model IDs and persisted check state survive presentation changes.
 ' =============================================================================
 
 ' One-level presentation of a host-supplied catalog. Headers never change selection.

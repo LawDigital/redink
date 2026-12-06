@@ -3,11 +3,11 @@
 '
 ' =============================================================================
 ' File: PythonExecuteToolCore.vb
-' Purpose: Implements the host-agnostic core of the `python_execute` tool:
+' Purpose:Implements the host-agnostic core of the `python_execute` tool:
 '          schema/instructions, request validation, option handling, and broker
 '          execution orchestration.
 '
-' Architecture / How it works:
+' Architecture:
 '  - `PythonExecuteToolCoreOptions` defines execution policy, size/time limits,
 '    allowed host operations, logging callbacks, and output publication hooks.
 '  - `PythonExecuteToolCoreResult` is the normalized return shape used by host
@@ -88,6 +88,8 @@ Namespace Agents
         Public Property HardKillWait As System.TimeSpan = System.TimeSpan.FromSeconds(5)
         Public Property LogAgentToolCall As System.Action(Of System.Object, System.Object)
         Public Property LogRawResponse As System.Action(Of System.String, System.String)
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property PendingReads As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
         Public Property PublishOutputFile As System.Action(Of RedInkPythonAgentOutput)
 
         ''' <summary>
@@ -149,6 +151,8 @@ Namespace Agents
         Public Property DurationMilliseconds As System.Int64
         Public Property DiagnosticId As System.Guid
         Public Property HumanLogAvailable As System.Boolean
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Public Property VerifiedReads As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
         Public Property RunResult As RedInkPythonAgentRunResult
     End Class
 
@@ -596,9 +600,8 @@ Namespace Agents
 
             If trustedXlsxCandidates.Count = 1 Then
                 trustedBaselineDirectory = CreateTemporaryInputDirectory()
-                Dim sanitizedSourcePath As System.String = System.IO.Path.Combine(
-                    trustedBaselineDirectory,
-                    System.IO.Path.GetFileName(trustedXlsxCandidates(0).SourcePath))
+                Dim sanitizedSourcePath As System.String = FilePathBudget.UniqueCopyPath(
+                    trustedBaselineDirectory, System.IO.Path.GetFileName(trustedXlsxCandidates(0).SourcePath))
                 Dim candidateBaseline As TrustedXlsxExternalRelationshipBaseline = Nothing
                 If TryCreateTrustedXlsxSanitizedBaseline(
                     trustedXlsxCandidates(0).SourcePath,
@@ -644,6 +647,14 @@ Namespace Agents
             Dim stagedInputFiles As System.Collections.Generic.List(Of RedInkPythonAgentInputFile) = resolvedInputFiles
             Dim inputAliases As System.Collections.Generic.Dictionary(Of System.String, System.String) = Nothing
             PrepareCompactInputStaging(callRoot, resolvedInputFiles, stagedInputFiles, inputAliases)
+            Dim witnessInput As RedInkPythonAgentInputFile = Nothing
+            If options.PendingReads IsNot Nothing AndAlso options.PendingReads.Count > 0 AndAlso stagedInputFiles.Count = 1 AndAlso
+               options.PendingReads.Any(Function(read) System.String.Equals(read.SourcePath, stagedInputFiles(0).SourcePath, System.StringComparison.OrdinalIgnoreCase)) Then
+                witnessInput = stagedInputFiles(0)
+                witnessInput.CaptureReadVersion = True
+                witnessInput.ReadSourceLength = options.PendingReads.Where(Function(read) System.String.Equals(read.SourcePath, witnessInput.SourcePath,
+                    System.StringComparison.OrdinalIgnoreCase)).Max(Function(read) read.SourceLength)
+            End If
             If inputAliases IsNot Nothing AndAlso inputAliases.Count > 0 Then
                 code = WrapCodeForInputAliases(code, inputAliases)
                 SafeLog(logDiag, "Python input staging uses " & inputAliases.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & " compact physical alias(es); logical input names remain unchanged.")
@@ -780,6 +791,12 @@ Namespace Agents
                 End If
                 If Not result.Success Then
                     retainDiagnostics = True
+                End If
+                If result.Success AndAlso result.ExitCode = 0 AndAlso witnessInput IsNot Nothing AndAlso
+                   (runResult.Outputs Is Nothing OrElse runResult.Outputs.Count = 0) AndAlso runResult.Result IsNot Nothing Then
+                    Dim data = TryCast(runResult.Result.Value, Newtonsoft.Json.Linq.JObject)
+                    If data IsNot Nothing Then result.VerifiedReads = ToolCallSequencing.ToolingRunState.VerifyReturnedRead(
+                        options.PendingReads, witnessInput.SourcePath, witnessInput.StagedReadVersion, data)
                 End If
                 If result.Success Then
                     SafeLog(logStep, "Python script finished (exit " & result.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture) & ", " & duration.ToString(System.Globalization.CultureInfo.InvariantCulture) & " ms).")
@@ -1919,28 +1936,29 @@ Namespace Agents
 
             Dim occupied As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
             For Each item As RedInkPythonAgentInputFile In logicalInputs
-                occupied.Add(item.RelativePath.Replace("\"c, "/"c))
+                occupied.Add(item.RelativePath.Replace("\"c, "/"c).Split("/"c)(0))
             Next
 
             Dim replacements As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
             Dim physicalInputs As New System.Collections.Generic.List(Of RedInkPythonAgentInputFile)(logicalInputs.Count)
+            Dim stageFolder As System.String = "__ri_stage"
+            Dim folderIndex As System.Int32 = 0
+            While occupied.Contains(stageFolder)
+                folderIndex += 1
+                stageFolder = "__ri_stage" & folderIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            End While
             Dim aliasIndex As System.Int32 = 0
 
             For Each item As RedInkPythonAgentInputFile In logicalInputs
                 Dim logicalRelative As System.String = item.RelativePath.Replace("\"c, "/"c)
-                Dim projected As System.String = System.IO.Path.Combine(projectedPrefix, logicalRelative.Replace("/"c, System.IO.Path.DirectorySeparatorChar))
-                If projected.Length < projectedSafePathLength Then
+                If CLng(projectedPrefix.Length) + 1L + logicalRelative.Length < projectedSafePathLength Then
                     physicalInputs.Add(item)
                     Continue For
                 End If
 
                 Dim extension As System.String = System.IO.Path.GetExtension(logicalRelative)
-                Dim compactRelative As System.String = Nothing
-                Do
-                    aliasIndex += 1
-                    compactRelative = "__ri_stage/i" & aliasIndex.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) & extension
-                Loop While occupied.Contains(compactRelative)
-                occupied.Add(compactRelative)
+                aliasIndex += 1
+                Dim compactRelative As System.String = stageFolder & "/i" & aliasIndex.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) & extension
 
                 physicalInputs.Add(New RedInkPythonAgentInputFile(item.SourcePath, compactRelative))
                 replacements(logicalRelative) = compactRelative
@@ -1960,17 +1978,21 @@ Namespace Agents
 
             Dim normalizedAliases As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
             For Each pair As System.Collections.Generic.KeyValuePair(Of System.String, System.String) In aliases
-                normalizedAliases(pair.Key.Replace("\"c, "/"c).ToLowerInvariant()) = pair.Value.Replace("\"c, "/"c)
+                normalizedAliases(pair.Key.Replace("\"c, "/"c)) = pair.Value.Replace("\"c, "/"c)
             Next
 
             Dim aliasJson As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(normalizedAliases)
+            Dim encodedAliases As System.String = System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(aliasJson))
             Dim encodedSource As System.String = System.Convert.ToBase64String(New System.Text.UTF8Encoding(False, True).GetBytes(code))
             Dim builder As New System.Text.StringBuilder()
             builder.AppendLine("import base64 as __redink_base64")
             builder.AppendLine("import os as __redink_os")
             builder.AppendLine("from redink_pythonagent import agent_api as __redink_agent_api")
-            builder.Append("__redink_input_aliases = ")
-            builder.AppendLine(aliasJson)
+            builder.AppendLine("import json as __redink_alias_json")
+            builder.Append("__redink_input_aliases = __redink_alias_json.loads(__redink_base64.b64decode('")
+            builder.Append(encodedAliases)
+            builder.AppendLine("').decode('utf-8'))")
+            builder.AppendLine("__redink_input_aliases = {k.lower(): v for k, v in __redink_input_aliases.items()}")
             builder.AppendLine("__redink_original_input_path = __redink_agent_api.input_path")
             builder.AppendLine("def __redink_mapped_input_path(name):")
             builder.AppendLine("    try:")
@@ -2120,7 +2142,7 @@ Namespace Agents
         End Sub
 
         Private Shared Function CreateTemporaryInputDirectory() As System.String
-            Dim directory As System.String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "RedInkPythonExecute", System.Guid.NewGuid().ToString("D"))
+            Dim directory As System.String = System.IO.Path.Combine(FilePathBudget.TemporaryWorkingRoot("RedInkPythonExecute" & System.IO.Path.DirectorySeparatorChar), "RedInkPythonExecute", System.Guid.NewGuid().ToString("D"))
             System.IO.Directory.CreateDirectory(directory)
             Return directory
         End Function

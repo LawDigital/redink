@@ -6,7 +6,7 @@
 ' Purpose:
 '   Central orchestration service for the Knowledge Store wiki layer.
 '
-' Responsibilities:
+' Architecture:
 '   - Initialize and maintain the physical wiki structure under `.redink\Wiki`.
 '   - Create, merge, normalize, and persist wiki pages with YAML front matter.
 '   - Build schema-aware prompts for ingestion, supplemental pages, repair,

@@ -1,5 +1,16 @@
-﻿' Part of "Red Ink for Excel".
+﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.FileConversion.vb
+' Purpose:
+'   Loads the native PDFium dependency for Excel file conversion.
+'
+' Architecture:
+'   Checks the add-in and host directories for the matching process architecture before using
+'   the shared conversion adapter.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 

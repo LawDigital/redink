@@ -1,14 +1,14 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
 ' File: WebView2DpiHost.vb
-' PURPOSE
+' Purpose:
 '   Scopes native DPI awareness for visible WebView2 hosts without process-wide changes.
 '
-' KEY ARCHITECTURE
-'   • Scope: Temporarily matches thread DPI awareness to a host window.
-'   • Compatibility: Avoids process-wide awareness changes and WebView2 HTML zoom.
+' Architecture:
+'   - Scope: Temporarily matches thread DPI awareness to a host window.
+'   - Compatibility: Avoids process-wide awareness changes and WebView2 HTML zoom.
 ' =============================================================================
 
 ' Shared native DPI contract for visible WinForms WebView2 hosts in Office.

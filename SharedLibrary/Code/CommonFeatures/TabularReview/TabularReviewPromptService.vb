@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewPromptService.vb
+' Purpose:
+'   Runs instruction-based cross-document checks for Tabular Review.
+'
+' Architecture:
+'   Plans model calls over bounded source groups and validates findings against the referenced
+'   evidence.
+' =============================================================================
+
 ' Combined reviews reuse the full-source analysis contract. Each synthetic segment
 ' maps to exactly one unchanged original segment; only the host maps citations back.
 Option Explicit On

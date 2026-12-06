@@ -9,7 +9,7 @@
 '   are replaced with placeholders and recorded in-memory so placeholders can
 '   later be re-identified during the current session.
 '
-' Architecture / How it works:
+' Architecture:
 '   - Settings Lookup:
 '       `LoadAnonSettingsForModel` reads `redink-anon.txt` and returns the
 '       "mode; type" tuple for a given model name. Model-specific sections

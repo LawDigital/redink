@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SharedMethods.OcrMarkdownCleaner.vb
-' PURPOSE
+' Purpose:
 '   Performs deterministic and validated OCR-layout cleanup without invoking a model.
 '
-' KEY ARCHITECTURE
-'   • Pipeline: Rejoins wrapped OCR prose and optionally handles repeated page headers.
-'   • Validation: Preserves protected content and reports deterministic cleanup results.
+' Architecture:
+'   - Pipeline: Rejoins wrapped OCR prose and optionally handles repeated page headers.
+'   - Validation: Preserves protected content and reports deterministic cleanup results.
 ' =============================================================================
 
 ' Explicit, deterministic OCR layout cleanup. Does not invoke a model.

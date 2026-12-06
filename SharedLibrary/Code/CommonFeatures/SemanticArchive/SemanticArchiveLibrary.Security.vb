@@ -1,7 +1,6 @@
 ' Part of "Red Ink" (SharedLibrary)
-' ACL-protected descriptor publication. No source ACL is altered and no indexed text is published here.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveLibrary.Security.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Uses the administrator-provisioned library as a trust anchor and rejects
 '   unverifiable/writable publication descriptors.
 ' =============================================================================
+
+' ACL-protected descriptor publication. No source ACL is altered and no indexed text is published here.
 
 Option Strict On
 Option Explicit On

@@ -1,4 +1,15 @@
-' Part of Red Ink for Outlook. Copyright (c) LawDigital Ltd., Switzerland.
+' Part of "Red Ink for Outlook"
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: BatchAgentJobForm.vb
+' Purpose:
+'   Provides an Outlook dialog for configuring, starting and resuming file-based agent jobs.
+'
+' Architecture:
+'   Collects job settings and reports progress through the host tooling harness.
+' =============================================================================
+
 ' UI only: dispatches file jobs through the existing host tooling harness.
 Option Strict On
 Option Explicit On

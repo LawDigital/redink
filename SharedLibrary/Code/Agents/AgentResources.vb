@@ -17,9 +17,9 @@
 '  - Design guidance treats an explicitly user-selected source artifact as the format
 '    authority ahead of implicit/default repository designs.
 '
-' KEY ARCHITECTURE
-'   • Surface: AgentResourceBase, SkillDescriptor (VB implementation).
-'   • Entry points/helpers: LoadBody, GetLocalResourceBaseDirectories,
+' Architecture:
+'   - Surface: AgentResourceBase, SkillDescriptor (VB implementation).
+'   - Entry points/helpers: LoadBody, GetLocalResourceBaseDirectories,
 '     GetCentralResourceBaseDirectories.
 ' =============================================================================
 

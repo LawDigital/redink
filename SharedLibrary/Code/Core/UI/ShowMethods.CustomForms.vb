@@ -518,7 +518,7 @@ Namespace SharedLibrary
                 inputTextBox.MinimumSize = New Size(desiredInputWidth, desiredInputHeight)
                 inputTextBox.Dock = DockStyle.Fill
             End If
-            mainLayout.Controls.Add(inputTextBox, 0, 1)
+            mainLayout.Controls.Add(If(SimpleInput, DirectCast(inputTextBox, System.Windows.Forms.Control), CreateDictationInput(inputTextBox, Context, modalCaller:=True)), 0, 1)
 
             ' OK and Cancel buttons.
             Dim okButton As New Button() With {.Text = "OK", .AutoSize = True, .Font = standardFont}
@@ -860,6 +860,9 @@ Namespace SharedLibrary
                         Optional nonModal As Boolean = False
                     ) As Integer
 
+            If Not IsHeadlessExecution AndAlso CaptureOfficeStartupNotice(bodyText, True) Then
+                Throw New System.InvalidOperationException("Red Ink requires user confirmation.")
+            End If
             RequireInteractiveExecution("confirmation_dialog")
             RequireCustomFormCallbackThread(extraButtonAction IsNot Nothing)
             If Not SharedMethods.IsOnHostUiThread AndAlso Not SharedMethods.IsOnHostNeutralSta Then
@@ -1208,6 +1211,7 @@ Namespace SharedLibrary
     Optional extraButtonAction As System.Action = Nothing,
     Optional CloseAfterExtra As Boolean = False
 )
+            If Not IsHeadlessExecution AndAlso CaptureOfficeStartupNotice(bodyText) Then Return
             RequireInteractiveExecution("message_dialog")
             If autoCloseSeconds.HasValue AndAlso Not SeparateThread Then
                 If SharedMethods.HasHostUiDispatcher Then
@@ -1904,6 +1908,17 @@ Namespace SharedLibrary
             RunOnStaThread(Sub() ShowHTMLCustomMessageBoxInternal(bodyText, header, extraButtonText, extraButtonAction, CloseAfterExtra, additionalButtons, onClose, False), "Red Ink HTML preview", alwaysUseWorker:=Not SharedMethods.IsOnHostNeutralSta)
         End Sub
 
+        Public Shared Sub ShowIndependentHtmlResult(bodyText As System.String, header As System.String)
+            ShowIndependentHtmlResult(bodyText, header, Nothing)
+        End Sub
+
+        Public Shared Sub ShowIndependentHtmlResult(bodyText As System.String, header As System.String,
+                                                    resolveOwner As System.Func(Of System.Windows.Forms.IWin32Window))
+            RequireInteractiveExecution("html_dialog")
+            ObserveCustomFormDispatch(SharedMethods.PostToHostUiAsync(
+                Sub() ShowHTMLCustomMessageBoxInternal(bodyText, header, Nothing, Nothing, False, Nothing, Nothing, independentResult:=True, resolveOwner:=resolveOwner)))
+        End Sub
+
         Private Shared Sub ShowHTMLCustomMessageBoxInternal(
             ByVal bodyText As String,
             header As String,
@@ -1912,7 +1927,9 @@ Namespace SharedLibrary
             CloseAfterExtra As Boolean,
             additionalButtons As System.Tuple(Of System.String, System.Action, System.Boolean)(),
             onClose As System.Action,
-            Optional showModelessOnHost As System.Boolean = False
+            Optional showModelessOnHost As System.Boolean = False,
+            Optional independentResult As System.Boolean = False,
+            Optional resolveOwner As System.Func(Of System.Windows.Forms.IWin32Window) = Nothing
         )
             ' Create and configure form
             Dim retainedByHost As System.Boolean = False
@@ -2057,25 +2074,34 @@ Namespace SharedLibrary
                                                        End Sub
             End If
 
-            AddHandler HTMLMessageForm.Shown,
-                Sub(sender, e)
-                    SharedMethods.ForceDialogToForeground(HTMLMessageForm)
-                End Sub
+            If Not independentResult Then
+                AddHandler HTMLMessageForm.Shown, Sub(sender, e) SharedMethods.ForceDialogToForeground(HTMLMessageForm)
+            End If
 
             HTMLMessageForm.Opacity = 1
-                If showModelessOnHost Then
-                    SharedMethods.ShowHostUiForm(HTMLMessageForm)
-                    retainedByHost = True
+            If independentResult Then
+                SharedMethods.RegisterHostUiForm(HTMLMessageForm)
+                Dim owner As System.Windows.Forms.IWin32Window = Nothing
+                If resolveOwner IsNot Nothing Then owner = SharedMethods.IfOwnerOnCurrentThread(resolveOwner())
+                If owner IsNot Nothing AndAlso SharedMethods.CanReceiveHostForeground(owner.Handle) Then
+                    ' Modeless ownership keeps the result above this mail while allowing it to scroll.
+                    Dim area = System.Windows.Forms.Screen.FromHandle(owner.Handle).WorkingArea
+                    HTMLMessageForm.StartPosition = System.Windows.Forms.FormStartPosition.Manual
+                    HTMLMessageForm.Location = New System.Drawing.Point(
+                        area.Left + System.Math.Max(0, (area.Width - HTMLMessageForm.Width) \ 2),
+                        area.Top + System.Math.Max(0, (area.Height - HTMLMessageForm.Height) \ 2))
+                    HTMLMessageForm.Show(owner)
                 Else
-            Dim __owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
-            If __owner IsNot Nothing Then
-                HTMLMessageForm.ShowDialog(__owner)
-            Else
-                HTMLMessageForm.ShowDialog()
-            End If
+                    If resolveOwner IsNot Nothing Then RiCrashLogger.LogMarker("HTML_RESULT_OWNER_UNAVAILABLE", "Opening result independently.")
+                    HTMLMessageForm.Show()
                 End If
-
-
+                retainedByHost = True
+            ElseIf showModelessOnHost Then
+                SharedMethods.ShowHostUiForm(HTMLMessageForm)
+                retainedByHost = True
+            Else
+                HTMLMessageForm.ShowDialog(SharedMethods.ResolveSameThreadDialogOwner())
+            End If
             Finally
                 If Not retainedByHost AndAlso Not HTMLMessageForm.IsDisposed Then HTMLMessageForm.Dispose()
             End Try
@@ -2507,6 +2533,10 @@ Namespace SharedLibrary
 
                 If Not System.String.IsNullOrWhiteSpace(param.ToolTipText) Then toolTip.SetToolTip(ctrl, param.ToolTipText)
                 param.InputControl = ctrl
+                Dim multi = TryCast(ctrl, System.Windows.Forms.TextBox)
+                If multi IsNot Nothing AndAlso multi.Multiline AndAlso multi.Enabled Then
+                    ctrl = CreateDictationInput(multi, Nothing, modalCaller:=True)
+                End If
                 If showLabel Then
                     mainLayout.Controls.Add(ctrl, 1, i + 1)
                 Else
@@ -4262,7 +4292,7 @@ Namespace SharedLibrary
                                     .Margin = New System.Windows.Forms.Padding(0)
                                 }
 
-                                root.Controls.Add(promptTextBox, 0, 1)
+                                root.Controls.Add(CreateDictationInput(promptTextBox, options.Context, modalCaller:=True), 0, 1)
 
                                 ' =========================================================
                                 ' SETTINGS HOST

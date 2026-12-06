@@ -31,6 +31,12 @@
 '    tokens, API keys, client secrets, passwords and private-key material are redacted.
 '
 ' =============================================================================
+
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 Option Strict On
 Option Explicit On
 
@@ -782,19 +788,52 @@ Namespace SharedLibrary
         ''' <param name="ToolExecution">If <c>True</c> then LLM expects to be in the tooling execution mode when calling an LLM (necessary for building APICall).</c>.</param>
         ''' <param name="transportRetryProfile">Provider-agnostic transport retry profile. Inherit uses the current async-flow scope and otherwise falls back to Interactive.</param>
         ''' <returns>Extracted text from the JSON response. Caller cancellation is propagated; request timeout is surfaced as System.TimeoutException.</returns>
-        Public Shared Async Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit) As System.Threading.Tasks.Task(Of String)
+        Public Shared Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit) As System.Threading.Tasks.Task(Of String)
+            Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Model, Temperature, Timeout, UseSecondAPI, Hidesplash,
+                                        AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile)
+        End Function
+
+        Private Shared ReadOnly reviewEndpoints As New System.Collections.Concurrent.ConcurrentDictionary(Of System.String, System.Threading.SemaphoreSlim)(System.StringComparer.OrdinalIgnoreCase)
+
+        ' Structured callers use an isolated context and handle transport failures separately from model content.
+        Friend Shared Function RequestReviewTextAsync(context As ISharedContext, promptSystem As System.String, promptUser As System.String,
+                timeout As System.Int64, secondary As System.Boolean, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Timeout:=timeout, UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation, propagateFailure:=True)
+        End Function
+
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
-            Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
+            Dim isolatedGate As System.Threading.SemaphoreSlim = Nothing
+            If propagateFailure AndAlso TypeOf context Is IsolatedModelCallContext AndAlso Not context.INI_APIDebug Then
+                Dim configuredModel = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
+                Dim anon = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
+                Dim template = If(UseSecondAPI, context.INI_APICall_2, context.INI_APICall)
+                Dim endpoint As System.Uri = Nothing
+                ' Interactive parameters, anonymization maps and diagnostic files use shared state.
+                If System.String.IsNullOrWhiteSpace(anon) AndAlso System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel)) AndAlso
+                    Not System.Text.RegularExpressions.Regex.IsMatch(If(configuredModel, "") & If(template, ""), "\{\s*parameter", System.Text.RegularExpressions.RegexOptions.IgnoreCase) AndAlso
+                    System.Uri.TryCreate(If(UseSecondAPI, context.INI_Endpoint_2, context.INI_Endpoint), System.UriKind.Absolute, endpoint) Then
+                    isolatedGate = reviewEndpoints.GetOrAdd(endpoint.Authority, Function(key) New System.Threading.SemaphoreSlim(4, 4))
+                End If
+            End If
+            If isolatedGate Is Nothing Then
+                Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
+            Else
+                Await isolatedGate.WaitAsync(cancellationToken).ConfigureAwait(False)
+            End If
+            Dim backgroundScope As HeadlessExecutionScope = Nothing
             Dim requestProfileScope As System.IDisposable = Nothing
             Dim requestFailureScope As System.IDisposable = Nothing
             Try
                 If transportRetryPolicy.Profile = LlmTransportRetryProfile.Unattended Then
                     ' One logical request owns its bounded retry budget. Do not reset a
                     ' mutable parent budget: other concurrent requests may still use it.
+                    backgroundScope = BeginHeadlessExecution()
+                    Hidesplash = True
                     requestProfileScope = LlmTransportRetryPolicyScope.Push(transportRetryPolicy.Profile)
                     requestFailureScope = LlmTransportRetryPolicyScope.PushIsolatedFailureBudget()
                 End If
@@ -1221,7 +1260,7 @@ Namespace SharedLibrary
                             Else
                                 ' Standard case: file processed via MimeHelper.
                                 Dim mresult = MimeHelper.GetFileMimeTypeAndBase64(FileObject)
-                                mimeType = FixMimeType(mresult.MimeType.Trim())
+                                mimeType = FixMimeType(If(fileObjectMimeType, mresult.MimeType).Trim())
                                 If Not requiresMultipart Then
                                     encodedData = mresult.EncodedData.Trim()
                                 Else
@@ -1230,51 +1269,7 @@ Namespace SharedLibrary
                                 End If
                             End If
 
-                            ' --- Handle multiple ObjectCall variants with MIME-type filters ---
-                            ' Format: [mime1,mime2]variant1¦[mime3]variant2¦variant3 (unfiltered fallback)
-                            Dim variantSep As String = "¦"
-                            Dim objectCallVariants() As String = ObjectCall.Split(New String() {variantSep}, StringSplitOptions.None)
-
-                            Dim selectedObjectCall As String = Nothing
-                            Dim unfilteredObjectCall As String = Nothing
-
-                            For Each objCallEntry As String In objectCallVariants
-                                Dim trimmedEntry As String = objCallEntry.Trim()
-                                If String.IsNullOrEmpty(trimmedEntry) Then Continue For
-
-                                ' Check if entry starts with a MIME filter [...]
-                                If trimmedEntry.StartsWith("[") Then
-                                    Dim closeBracketIdx As Integer = trimmedEntry.IndexOf("]"c)
-                                    If closeBracketIdx > 0 Then
-                                        ' Extract MIME types from filter
-                                        Dim filterPart As String = trimmedEntry.Substring(1, closeBracketIdx - 1)
-                                        Dim allowedMimes() As String = filterPart.Split(","c)
-
-                                        ' Check if current mimeType matches any allowed MIME type
-                                        For Each allowedMime As String In allowedMimes
-                                            Dim normalizedAllowed As String = FixMimeType(allowedMime.Trim()).ToLowerInvariant()
-                                            If mimeType.ToLowerInvariant() = normalizedAllowed Then
-                                                ' Match found - use the entry content after the filter
-                                                selectedObjectCall = trimmedEntry.Substring(closeBracketIdx + 1).TrimStart()
-                                                Exit For
-                                            End If
-                                        Next
-
-                                        If selectedObjectCall IsNot Nothing Then Exit For
-                                    Else
-                                        ' Malformed filter (no closing bracket) - treat as unfiltered
-                                        If unfilteredObjectCall Is Nothing Then unfilteredObjectCall = trimmedEntry
-                                    End If
-                                Else
-                                    ' No filter - this is an unfiltered fallback entry
-                                    If unfilteredObjectCall Is Nothing Then unfilteredObjectCall = trimmedEntry
-                                End If
-                            Next
-
-                            ' Use selected entry, or fall back to unfiltered entry
-                            If selectedObjectCall Is Nothing Then
-                                selectedObjectCall = unfilteredObjectCall
-                            End If
+                            Dim selectedObjectCall As System.String = ResolveBinaryObjectCall(ObjectCall, mimeType)
 
                             ' If no matching entry found, show error
                             If selectedObjectCall Is Nothing Then
@@ -1348,6 +1343,7 @@ Namespace SharedLibrary
                             End If
 
                         Catch ex As System.Exception
+                    If propagateFailure Then Throw
                             If Not Hidesplash Then ShowCustomMessageBox($"Error encoding '{FileObject}': {ex.Message}") Else Return $"Error encoding '{FileObject}': {ex.Message}"
                             Return ""
                         End Try
@@ -1498,6 +1494,7 @@ Namespace SharedLibrary
                                                 Continue For
                                             Else
                                                 Dim errorContent As String = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
+                                                If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(response.StatusCode).ToString() & ". Check the model connection and service limits.")
                                                 Dim errMsg As String = $"HTTP Error {response.StatusCode} when accessing the LLM endpoint: {errorContent}"
                                                 If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, errorContent)
                                                 If Not Hidesplash Then ShowCustomMessageBox(errMsg)
@@ -1554,7 +1551,7 @@ Namespace SharedLibrary
 
                                         Select Case root.Type
                                             Case Newtonsoft.Json.Linq.JTokenType.Object
-                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                             Case Newtonsoft.Json.Linq.JTokenType.Array
                                                 Dim hasLoop = Regex.IsMatch(ResponseKey, "\{\%\s*for\s+", RegexOptions.Singleline)
                                                 If hasLoop Then
@@ -1562,7 +1559,7 @@ Namespace SharedLibrary
                                                 Else
                                                     For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                         If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
-                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                         End If
                                                     Next
                                                 End If
@@ -1573,17 +1570,20 @@ Namespace SharedLibrary
                                         End Select
 
                                     Catch ex As System.Net.Http.HttpRequestException When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw
                                         If context.INI_APIDebug Then WriteDebugError("HTTP request exception (multipart).", Endpoint, requestBody, "", ex)
                                         If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint.")
                                     Catch ex As TaskCanceledException When ct.IsCancellationRequested
                                         Throw New OperationCanceledException(ct)
                                     Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
                                         If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
                                         If splash IsNot Nothing Then splash.Close()
                                         If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                                     Catch ex As LlmTransientTransportException
                                         Throw
                                     Catch ex As System.Exception When Not ct.IsCancellationRequested
+                                        If propagateFailure Then Throw
                                         If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
                                         If splash IsNot Nothing Then splash.Close()
                                         If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
@@ -1709,6 +1709,7 @@ Namespace SharedLibrary
                                     LlmTransportRetryPolicyScope.ReportTransientAttempt(transportRetryPolicy.Profile, result.StatusCode, attempt + 1, maxRetries + 1, pendingRetryDelayMs)
                                     Continue For
                                 Else
+                                    If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(result.StatusCode).ToString() & ". Check the model connection and service limits.")
                                     Dim errMsg As String = $"HTTP Error {result.StatusCode} when accessing the LLM endpoint: {result.Body}"
                                     System.Diagnostics.Debug.WriteLine($"[LLM FATAL] " & errMsg)
                                     If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, result.Body)
@@ -1921,7 +1922,7 @@ Namespace SharedLibrary
                                 Select Case root2.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim obj2 As Newtonsoft.Json.Linq.JObject = CType(root2, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1934,7 +1935,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                 End If
                                             Next
                                         End If
@@ -1981,7 +1982,7 @@ Namespace SharedLibrary
                                 Select Case root.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim jsonObject As Newtonsoft.Json.Linq.JObject = CType(root, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1994,7 +1995,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash)
+                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
                                                 End If
                                             Next
                                         End If
@@ -2010,15 +2011,18 @@ Namespace SharedLibrary
                         Catch ex As SemanticSearchRequestBudgetException
                             Throw
                         Catch ex As System.Net.WebException When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw
                             If context.INI_APIDebug Then WriteDebugError("HTTP request exception when accessing the LLM endpoint (2).", Endpoint, requestBody, "", ex)
                             If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint (2).")
                         Catch ex As TaskCanceledException When ct.IsCancellationRequested
                             Throw New OperationCanceledException(ct)
                         Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
                             If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
                             If splash IsNot Nothing Then splash.Close()
                             If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                         Catch ex As System.Exception When Not ct.IsCancellationRequested
+                            If propagateFailure Then Throw
                             If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
                             If splash IsNot Nothing Then splash.Close()
                             If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
@@ -2103,6 +2107,8 @@ PostProcess:
                     Throw
 
                 Catch ex As System.Exception
+                    If propagateFailure Then Throw
+                    If IsHeadlessExecution Then Throw
 
 #If DEBUG Then
                     Debug.WriteLine("Error: " & ex.Message)
@@ -2126,7 +2132,12 @@ PostProcess:
             Finally
                 If requestFailureScope IsNot Nothing Then requestFailureScope.Dispose()
                 If requestProfileScope IsNot Nothing Then requestProfileScope.Dispose()
-                Agents.AgentGate.Release()
+                If backgroundScope IsNot Nothing Then backgroundScope.Dispose()
+                If isolatedGate Is Nothing Then
+                    Agents.AgentGate.Release()
+                Else
+                    isolatedGate.Release()
+                End If
             End Try
         End Function
 
@@ -2835,13 +2846,14 @@ PostProcess:
         ''' <param name="DetectToolCall">Regex pattern for tool call detection.</param>
         ''' <param name="binaryOutputDirectory">Optional directory where binary outputs (images) are saved instead of the Desktop.</param>
         ''' <returns>Extracted response text; empty string on handled error.</returns>
-        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False) As String
+        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False) As String
 
             ' Extract the "error" segment
             Dim text As String = FindJsonProperty(jsonObject, "error")
 
             If Not String.IsNullOrEmpty(text) Then
                 text = FindJsonProperty(jsonObject, "message")
+                If propagateFailure Then Throw New System.IO.IOException("The model service rejected the request. " & Left(If(text, ""), 256))
                 If Not Hidesplash Then
                     ShowCustomMessageBox($"The LLM API generated the following error message: {Environment.NewLine}{text}{Environment.NewLine}{ResponseText}")
                 End If
@@ -3354,6 +3366,27 @@ PostProcess:
             End Try
         End Sub
 
+        ' Keep routing and the transport on the same MIME contract. An exact filter takes
+        ' precedence over the first unfiltered variant, including its legacy malformed-filter fallback.
+        Private Shared Function ResolveBinaryObjectCall(variants As System.String, mime As System.String) As System.String
+            Dim fallback As System.String = Nothing
+            For Each raw In If(variants, System.String.Empty).Split("¦"c)
+                Dim entry = raw.Trim()
+                If entry.Length = 0 Then Continue For
+                Dim closeBracket = If(entry.StartsWith("[", System.StringComparison.Ordinal), entry.IndexOf("]"c), -1)
+                If closeBracket <= 0 Then
+                    If fallback Is Nothing Then fallback = entry
+                Else
+                    For Each allowed In entry.Substring(1, closeBracket - 1).Split(","c)
+                        If System.String.Equals(FixMimeType(allowed.Trim()), mime, System.StringComparison.OrdinalIgnoreCase) Then
+                            Return entry.Substring(closeBracket + 1).TrimStart()
+                        End If
+                    Next
+                End If
+            Next
+            Return fallback
+        End Function
+
         ''' <summary>
         ''' Returns a standards-compliant MIME type for a given (possibly legacy or vendor-prefixed) MIME type.
         ''' </summary>
@@ -3453,6 +3486,7 @@ PostProcess:
         ''' <returns>Access token string; returns an empty string on errors.</returns>
         Public Shared Async Function GetFreshAccessToken(context As ISharedContext, ByVal clientEmail As String, ByVal ClientScopes As String, ByVal PrivateKey As String, ByVal AuthServer As String, ByVal TLife As Long, ByVal SecondAPI As Boolean, Optional ByVal silent As Boolean = False, Optional ByVal forceRefresh As Boolean = False, Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional mcpEndpoint As System.String = "", Optional rejectedMcpToken As System.String = "") As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
+            silent = silent OrElse IsHeadlessExecution
             If IsAutomaticMCPOAuth(AuthServer) Then
                 Dim resourceEndpoint As System.String = mcpEndpoint
                 If System.String.IsNullOrWhiteSpace(resourceEndpoint) Then resourceEndpoint = If(SecondAPI, context.INI_Endpoint_2, context.INI_Endpoint)
@@ -3551,7 +3585,7 @@ PostProcess:
                     End If
                 Next
 
-                If TypeOf context Is IsolatedModelCallContext Then
+                If silent OrElse TypeOf context Is IsolatedModelCallContext Then
                     If forceRefresh OrElse System.String.IsNullOrEmpty(accessToken) OrElse System.DateTime.UtcNow >= currentexpiry Then
                         Dim lifetime As System.Int64 = If(TLife > 0, TLife, 3600)
                         Dim pemKey As System.String = "-----BEGIN PRIVATE KEY-----" & Microsoft.VisualBasic.vbLf & formattedKey & "-----END PRIVATE KEY-----" & Microsoft.VisualBasic.vbLf
@@ -3611,7 +3645,7 @@ PostProcess:
             Catch ex As System.OperationCanceledException When cancellationToken.IsCancellationRequested
                 Throw
             Catch ex As System.Exception
-                If TypeOf context Is IsolatedModelCallContext Then Throw
+                If IsHeadlessExecution OrElse TypeOf context Is IsolatedModelCallContext Then Throw
                 ' Handle exceptions explicitly with System.Exception
                 If context.INI_APIDebug Then WriteDebugError("[OAuth2 Debug] Exception in GetFreshAccessToken.", "", "", "", ex)
                 If Not silent Then

@@ -6,7 +6,7 @@
 ' Purpose: Converts a .drawio diagram file into a self-contained interactive
 '          HTML flowchart navigator.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - XML Parsing: Reads .drawio XML and extracts mxCell elements, separating
 '    vertices (nodes) and edges (arrows) by their attributes.
 '  - Object Wrappers: Handles <object>/<UserObject> elements that wrap mxCell

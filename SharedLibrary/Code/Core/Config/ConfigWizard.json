@@ -748,13 +748,6 @@
                     "description": "Enable this if Word should automatically show a markup for predefined text-changing functions such as corrections or abbreviations. Example: True. [DoMarkupWord]"
                 },
                 {
-                    "key": "WordCommentSelectionTracking",
-                    "label": "Background Word selection tracking",
-                    "type": "boolean",
-                    "default": "True",
-                    "description": "Track the selected comment card while Word is open and enable the DocCheck selection guard. When off, both Word selection handlers and the comment UI Automation/input observer remain unregistered. Explicit comment commands use the selection Word reports. A single matching comment in the document text is used automatically. Apply Comment To Para also checks the paragraph if the cursor or selected text misses the comment. Restart Word after changing this setting. APIDebug reports the loaded value, effective startup mode and handler registration states in RI_Word_Performance.log. [WordCommentSelectionTracking]"
-                },
-                {
                     "key": "MarkupMethodHelper",
                     "label": "Helper Method (1-3)",
                     "type": "integer",
@@ -900,6 +893,13 @@
                     "type": "multiline",
                     "default": "Markup Time Span; Regex Search && Replace; Context Search; Talk to me!; Create Podcast; Apply Comment (Edit);  Apply Comment To Para (Edit); Freestyle (redo); Apply MyStyle; Define MyStyle; Document Check; Find Clause; Add Clause; Run WebAgent; Edit WebAgent; Convert Markdown; Remove Content Controls; Propose PDF Redactions; Finalize PDF Redactions; Anonymize Text (terms); Edit Instructions; Filibuster (Expand Text); Apply MyDocStyle; Learn MyDocStyle; Edit/Create Diagrams (draw.io); Snapshot && Compare; Remove RI: Reference; Flowchart to Webapp; Store Clause for Justification; Justify Markup; Stamp PDF Exhibits; Switch Model; Flatten PDFs To Images; Create Audio; Transcriptor; Switch Party; Tabular Overview; Mail Mover; Expert Tools; Microsoft 365 Mail Search; Excel Helpers; Analyze Tools; Semantic Archives; Markdown Editor; Reset Spacing; Import Text File",
                     "description": "List of additional menu items to hide when Simple Menu mode is active. Word and Outlook also hide Semantic Archives, Markdown Editor, Reset Spacing and Import Text File, even with a custom or empty list. Full mode restores available items unless MenuBlock hides them. You may use exact internal control names such as RI_Correct (in Word, you can retrieve them with the Freestyle short command 'menunames') or exact visible labels such as Correct Text/Files. Separate entries with commas or semicolons. This works across all add-ins. Example: RI_Correct;RI_Translate;Task. [SimpleMenuHide]"
+                },
+                {
+                    "key": "LogRedactionTerms",
+                    "label": "Log redaction terms",
+                    "type": "string",
+                    "default": "",
+                    "description": "Enter names and aliases separated by semicolons. In user tooling logs, chat progress and AutoPilot engineering diagnostics, matching text is replaced with [redacted]. Matching ignores case. Spaces in a term also match whitespace, underscores and hyphens in skill names. Leave empty to disable. Example: Example AG;Project Cedar. [LogRedactionTerms]"
                 },
                 {
                     "key": "MenuBlock",
@@ -1738,6 +1738,13 @@
                     "type": "boolean",
                     "default": "False",
                     "description": "Enable this if AutoPilot should automatically start with the last saved configuration when Outlook launches. A 30-second countdown dialog allows the user to cancel or open the full setup instead. Example: True. [AutoPilotAutoStart]"
+                },
+                {
+                    "key": "AutoPilotQueueMessage",
+                    "label": "AutoPilot queue notification",
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional template for initial and repeat waiting notices. Use {Position} for the queue number, {PositionText} for the position sentence, {WaitDescription} for expected delays, and {MonitorStatus} for the optional status sentence. If omitted, a configured monitor link is appended. Leave blank for the built-in notices. [AutoPilotQueueMessage]"
                 },
                 {
                     "key": "MonitorLink",

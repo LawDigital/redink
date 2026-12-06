@@ -12,6 +12,8 @@
 '     output while persisting only user-facing session/preferences needed for reopening.
 '   - Resolves personas/missions and optional file/directory knowledge, then composes that
 '     context with the active Word document before invoking the shared LLM bridge.
+'   - Each attached index keeps the last successful standalone question and search intents
+'     alongside selected IDs so short follow-ups survive transcript truncation.
 '   - Autorespond and "Sort It Out" are orchestration modes over the same conversation
 '     engine; alternate/special-task model scopes are temporary and restored after calls.
 '   - Optional tools are executed through Globals.ThisAddIn.ExecuteToolingLoop rather than
@@ -300,8 +302,8 @@ Public Class DiscussInky
     ' Ensures the "persist this index?" prompt is raised at most once per knowledge set, so loading
     ' several files/indexes in one operation does not ask repeatedly. Reset on delete/replace.
     Private _indexPersistenceOffered As Boolean = False
-    ' Per-index semantic conversation state (previously used segment ids), keyed by index id.
-    Private ReadOnly _indexConversationState As New Dictionary(Of String, List(Of String))(StringComparer.OrdinalIgnoreCase)
+    ' Last successful semantic search state, keyed by index id.
+    Private ReadOnly _indexConversationState As New System.Collections.Generic.Dictionary(Of System.String, SharedMethods.SemanticSearchConversationState)(StringComparer.OrdinalIgnoreCase)
 
     ' Autorespond state
     Private _autoRespondInProgress As Boolean = False
@@ -477,7 +479,7 @@ Public Class DiscussInky
 
         ' Place chat and input into the SplitContainer
         _splitChat.Panel1.Controls.Add(_chat)
-        _splitChat.Panel2.Controls.Add(_txtInput)
+        _splitChat.Panel2.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(_txtInput, _context))
         _splitChat.SplitterDistance = 300 ' Default: generous space for chat transcript
 
         Dim pnlButtons As New FlowLayoutPanel() With {
@@ -740,7 +742,7 @@ Public Class DiscussInky
         _toolTip.SetToolTip(_btnAlternateModel, "Switch between the primary model and an alternate or secondary model.")
         _toolTip.SetToolTip(_btnClear, "Clear the current discussion and start a new one.")
         _toolTip.SetToolTip(_btnSendToDoc, "Export the full discussion to a new Word document.")
-        _toolTip.SetToolTip(_btnInsertSelectionToDoc, "Insert the selected chat text into the active Word document at the current selection or cursor.")
+        _toolTip.SetToolTip(_btnInsertSelectionToDoc, "Insert selected chat text into Word. Selecting any part of a recognized text diagram inserts its full block.")
         _toolTip.SetToolTip(_btnClose, "Close this discussion window.")
         _toolTip.SetToolTip(_btnAutoRespond, "Start an automated back-and-forth discussion.")
         _toolTip.SetToolTip(_btnSortOut, "Run a structured Advocate versus Challenger discussion.")
@@ -751,30 +753,250 @@ Public Class DiscussInky
     ''' <summary>
     ''' Gets the currently selected text from the discussion thread.
     ''' </summary>
-    Private Function GetSelectedChatText() As String
-        Try
-            If _chat.Document Is Nothing Then
-                Return ""
+    Private Function GetSelectedChatText(diagrams As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
+        If _chat.Document Is Nothing Then Return System.String.Empty
+        Dim payload As System.String = System.Convert.ToString(_chat.Document.InvokeScript("getSelectedParts"))
+        If System.String.IsNullOrEmpty(payload) Then Return System.String.Empty
+
+        Dim output As New System.Text.StringBuilder()
+        Dim selection As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(payload)
+        For Each part As Newtonsoft.Json.Linq.JToken In selection("parts")
+            Dim selectedText As System.String = CStr(part("text"))
+            Dim blockText As System.String = CStr(part("block"))
+            Dim language As System.String = CStr(part("language"))
+            If IsTextDiagram(blockText, language) Then
+                If output.Length > 0 AndAlso output(output.Length - 1) <> ChrW(10) Then output.Append(vbCrLf)
+                output.Append(RegisterDiscussionDiagram(diagrams, blockText)).Append(vbCrLf)
+            Else
+                output.Append(selectedText)
             End If
-
-            Dim selectedTextObject As Object = _chat.Document.InvokeScript("getSelectedText")
-            Dim selectedText As String = If(selectedTextObject, "").ToString()
-
-            If String.IsNullOrWhiteSpace(selectedText) Then
-                Return ""
-            End If
-
-            selectedText = selectedText.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf).Replace(vbLf, vbCrLf)
-            Return selectedText.Trim()
-        Catch
-            Return ""
-        End Try
+        Next
+        Dim plainSelection As System.String = CStr(selection("text"))
+        If diagrams.Count = 0 AndAlso IsStandaloneDiscussionDiagram(plainSelection) Then
+            Return RegisterDiscussionDiagram(diagrams, plainSelection)
+        End If
+        Dim text As System.String = If(diagrams.Count > 0, output.ToString(), plainSelection)
+        Return text.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf).Replace(vbLf, vbCrLf).Trim()
     End Function
 
-    ''' <summary>
-    ''' Returns a random adverb used to vary assistant tone.
-    ''' </summary>
     ''' <returns>Randomly selected adverb string.</returns>
+    Private Shared Function RegisterDiscussionDiagram(diagrams As System.Collections.Generic.Dictionary(Of System.String, System.String),
+                                                      source As System.String) As System.String
+        Dim marker As System.String = "RIDiscussionDiagram" & System.Guid.NewGuid().ToString("N")
+        diagrams.Add(marker, source)
+        Return marker
+    End Function
+
+    Private Shared Function IsTextDiagram(source As System.String, language As System.String) As System.Boolean
+        If System.String.IsNullOrWhiteSpace(source) Then Return False
+        Dim lines As System.String() = source.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf).Split(ChrW(10))
+        If lines.Length < 2 Then Return False
+        Select Case If(language, System.String.Empty).Trim().ToLowerInvariant().Replace("language-", "")
+            Case "diagram", "flowchart", "ascii", "unicode"
+                Return True
+            Case "", "text", "plaintext", "txt"
+                ' Require multiple lines of framing or connectors to distinguish charts from snippets.
+                Dim unicodeFrameLines As System.Int32 = 0
+                Dim asciiFrameLines As System.Int32 = 0
+                Dim asciiNodeLines As System.Int32 = 0
+                Dim asciiConnectorLines As System.Int32 = 0
+                For Each line As System.String In lines
+                    If System.Text.RegularExpressions.Regex.IsMatch(line, "[\u2500-\u257F].*[\u2500-\u257F]|^\s*[\u2500-\u257F▼▲▶◀]\s*$") Then unicodeFrameLines += 1
+                    If System.Text.RegularExpressions.Regex.IsMatch(line, "\+[-=]{2,}\+") Then asciiFrameLines += 1
+                    If System.Text.RegularExpressions.Regex.IsMatch(line, "^\s*(?:\[[^\]]+\]|<[^>]+>)") Then asciiNodeLines += 1
+                    If System.Text.RegularExpressions.Regex.IsMatch(line, "^\s*[|vV^]\s*$|--+>|<--+") Then asciiConnectorLines += 1
+                Next
+                Return unicodeFrameLines >= 2 OrElse asciiFrameLines >= 2 OrElse
+                    (asciiNodeLines >= 2 AndAlso asciiConnectorLines >= 2)
+            Case Else
+                Return False
+        End Select
+    End Function
+
+    Private Shared Function IsStandaloneDiscussionDiagram(source As System.String) As System.Boolean
+        If Not IsTextDiagram(source, System.String.Empty) Then Return False
+        Dim first As System.String = source.TrimStart()
+        Return first.StartsWith("┌", System.StringComparison.Ordinal) OrElse
+            first.StartsWith("╔", System.StringComparison.Ordinal) OrElse
+            first.StartsWith("+", System.StringComparison.Ordinal) OrElse
+            first.StartsWith("[", System.StringComparison.Ordinal)
+    End Function
+
+    Private Function PrepareDiscussionDiagramMarkdown(markdown As System.String,
+                                                       diagrams As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
+        If System.String.IsNullOrEmpty(markdown) Then Return markdown
+        Dim document As Markdig.Syntax.MarkdownDocument = Markdig.Markdown.Parse(markdown, _mdPipeline)
+        Dim result As New System.Text.StringBuilder(markdown)
+        ' Replace only complete top-level code blocks. Their contents reach Word directly,
+        ' without Markdown or HTML reinterpreting ASCII arrows or significant whitespace.
+        For index As System.Int32 = document.Count - 1 To 0 Step -1
+            Dim block As Markdig.Syntax.Block = document(index)
+            Dim code As Markdig.Syntax.CodeBlock = TryCast(block, Markdig.Syntax.CodeBlock)
+            Dim source As System.String
+            If code IsNot Nothing Then
+                Dim fence As Markdig.Syntax.FencedCodeBlock = TryCast(code, Markdig.Syntax.FencedCodeBlock)
+                Dim language As System.String = If(fence Is Nothing, System.String.Empty, fence.Info)
+                source = code.Lines.ToString()
+                If Not IsTextDiagram(source, language) Then Continue For
+            ElseIf TypeOf block Is Markdig.Syntax.ParagraphBlock Then
+                Dim start As System.Int32 = markdown.LastIndexOf(ChrW(10), block.Span.Start) + 1
+                source = markdown.Substring(start, block.Span.End - start + 1)
+                If Not IsStandaloneDiscussionDiagram(source) Then Continue For
+            Else
+                Continue For
+            End If
+            Dim marker As System.String = RegisterDiscussionDiagram(diagrams, source)
+            result.Remove(block.Span.Start, block.Span.End - block.Span.Start + 1)
+            result.Insert(block.Span.Start, marker)
+        Next
+        Return result.ToString()
+    End Function
+
+    Private Shared Function DiscussionDiagramLines(source As System.String) As System.String()
+        Dim lines As System.String() = source.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf).Split(ChrW(10))
+        ' HTML PRE and a Markdown fence can end with a separator after the last content row.
+        If lines.Length > 1 AndAlso lines(lines.Length - 1).Length = 0 Then System.Array.Resize(lines, lines.Length - 1)
+        For index As System.Int32 = 0 To lines.Length - 1
+            If lines(index).IndexOf(ChrW(9)) < 0 Then Continue For
+            Dim expanded As New System.Text.StringBuilder()
+            For Each character As System.Char In lines(index)
+                If character = ChrW(9) Then
+                    expanded.Append(" "c, 8 - (expanded.Length Mod 8))
+                Else
+                    expanded.Append(character)
+                End If
+            Next
+            lines(index) = expanded.ToString()
+        Next
+        Return lines
+    End Function
+
+    Private Shared Function DiscussionDiagramWidth(paragraph As Microsoft.Office.Interop.Word.Range) As System.Single
+        Dim page As Microsoft.Office.Interop.Word.PageSetup = paragraph.Sections(1).PageSetup
+        Dim width As System.Single = page.PageWidth - page.LeftMargin - page.RightMargin - page.Gutter
+        Dim columns As Microsoft.Office.Interop.Word.TextColumns = page.TextColumns
+        If columns.Count > 1 Then
+            For index As System.Int32 = 1 To columns.Count
+                width = System.Math.Min(width, columns(index).Width)
+            Next
+        End If
+        If CBool(paragraph.Information(Microsoft.Office.Interop.Word.WdInformation.wdWithInTable)) Then
+            Dim cell As Microsoft.Office.Interop.Word.Cell = paragraph.Cells(1)
+            width = System.Math.Min(width, cell.Width - cell.LeftPadding - cell.RightPadding)
+        End If
+        Return System.Math.Max(1.0F, width - 8.0F)
+    End Function
+
+    ' Resolve the internal diagram slots before any text is handed to Word. A Markdown
+    ' paste may collapse the selection, so its selection cannot identify the pasted blocks.
+    Private Shared Function WriteDiscussionWithDiagrams(selection As Microsoft.Office.Interop.Word.Selection,
+                                                         prepared As System.String,
+                                                         diagrams As System.Collections.Generic.Dictionary(Of System.String, System.String),
+                                                         exportDocument As Microsoft.Office.Interop.Word.Document) As System.Boolean
+        Dim slots As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)()
+        For Each key As System.String In diagrams.Keys
+            Dim position As System.Int32 = prepared.IndexOf(key, System.StringComparison.Ordinal)
+            If position < 0 Then Throw New System.InvalidOperationException("The discussion export could not locate a source diagram.")
+            slots.Add(position, key)
+        Next
+
+        Dim sourceOffset As System.Int32 = 0
+        Dim needsMoreWidth As System.Boolean = False
+        For Each slot As System.Collections.Generic.KeyValuePair(Of System.Int32, System.String) In slots
+            WriteDiscussionProse(selection, prepared.Substring(sourceOffset, slot.Key - sourceOffset), exportDocument)
+            Dim lines As System.String() = DiscussionDiagramLines(diagrams(slot.Value))
+            Dim diagram As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate
+            Dim text As System.String = System.String.Join(ChrW(11).ToString(), lines)
+            ' Create the following paragraph before formatting, so subsequent prose
+            ' does not inherit the diagram font or paragraph alignment.
+            If exportDocument IsNot Nothing AndAlso diagram.Start > diagram.Paragraphs(1).Range.Start Then
+                diagram.InsertBefore(vbCr)
+                diagram.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
+            End If
+            diagram.Text = text & vbCr
+            Dim afterDiagram As Microsoft.Office.Interop.Word.Range = diagram.Duplicate
+            afterDiagram.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
+            diagram.MoveEnd(Microsoft.Office.Interop.Word.WdUnits.wdCharacter, -1)
+            Try
+                needsMoreWidth = FormatDiscussionDiagram(diagram, lines) OrElse needsMoreWidth
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine("Discussion diagram text retained after Word formatting failed: " & ex.Message)
+                needsMoreWidth = True
+            End Try
+            afterDiagram.Select()
+            sourceOffset = slot.Key + slot.Value.Length
+            ' One structural separator was already written with the diagram.
+            If prepared.IndexOf(vbCrLf, sourceOffset, System.StringComparison.Ordinal) = sourceOffset Then sourceOffset += vbCrLf.Length
+        Next
+        WriteDiscussionProse(selection, prepared.Substring(sourceOffset), exportDocument)
+        Return needsMoreWidth
+    End Function
+
+    Private Shared Sub WriteDiscussionProse(selection As Microsoft.Office.Interop.Word.Selection, prose As System.String,
+                                             exportDocument As Microsoft.Office.Interop.Word.Document)
+        If exportDocument Is Nothing Then
+            If prose.Length > 0 Then selection.TypeText(prose.Replace(vbCrLf, vbCr))
+            Return
+        End If
+        If System.String.IsNullOrWhiteSpace(prose) Then Return
+        InsertTextWithMarkdown(selection, prose, True)
+        ' Send to Doc owns this newly created document. Use its actual end after
+        ' Word imports headings, tables or lists, irrespective of the selection.
+        Dim tail As Microsoft.Office.Interop.Word.Range = exportDocument.Content
+        tail.SetRange(tail.End - 1, tail.End - 1)
+        tail.Select()
+    End Sub
+
+    Private Shared Function FormatDiscussionDiagram(location As Microsoft.Office.Interop.Word.Range, lines As System.String()) As System.Boolean
+        location.Font.Reset()
+        location.Font.Name = "Consolas"
+        location.Font.NameAscii = "Consolas"
+        location.Font.NameOther = "Consolas"
+        location.Font.Scaling = 100
+        location.Font.Spacing = 0
+        location.Font.Kerning = 0
+        location.NoProofing = True
+        With location.ParagraphFormat
+            .Alignment = Microsoft.Office.Interop.Word.WdParagraphAlignment.wdAlignParagraphLeft
+            .FirstLineIndent = 0
+            .LeftIndent = 0
+            .RightIndent = 0
+            .SpaceBefore = 0
+            .SpaceAfter = 0
+            .LineSpacingRule = Microsoft.Office.Interop.Word.WdLineSpacing.wdLineSpaceSingle
+            .KeepTogether = False
+            .KeepWithNext = False
+        End With
+
+        Dim longest As System.Single = 0
+        Using surface As New System.Drawing.Bitmap(1, 1),
+              graphics As System.Drawing.Graphics = System.Drawing.Graphics.FromImage(surface),
+              font As New System.Drawing.Font("Consolas", 10.0F, System.Drawing.GraphicsUnit.Point),
+              format As System.Drawing.StringFormat = System.Drawing.StringFormat.GenericTypographic
+            graphics.PageUnit = System.Drawing.GraphicsUnit.Point
+            format.FormatFlags = format.FormatFlags Or System.Drawing.StringFormatFlags.MeasureTrailingSpaces
+            For Each line As System.String In lines
+                longest = System.Math.Max(longest, graphics.MeasureString(line, font, System.Drawing.PointF.Empty, format).Width)
+            Next
+        End Using
+        Dim fitSize As System.Single = CSng(System.Math.Floor(20.0R * DiscussionDiagramWidth(location) / System.Math.Max(1.0F, longest)) / 2.0R)
+        Const minSize As System.Single = 6.0F
+        location.Font.Size = System.Math.Max(minSize, System.Math.Min(10.0F, fitSize))
+        While location.Font.Size > minSize AndAlso
+            location.ComputeStatistics(Microsoft.Office.Interop.Word.WdStatistic.wdStatisticLines) > lines.Length
+            location.Font.Size -= 0.5F
+        End While
+        Return fitSize < minSize OrElse
+            location.ComputeStatistics(Microsoft.Office.Interop.Word.WdStatistic.wdStatisticLines) > lines.Length
+    End Function
+
+    Private Sub ReportDiscussionDiagramWidth(needsMoreWidth As System.Boolean)
+        If needsMoreWidth Then
+            AppendSystemMessage("Word could not fit or fully format one or more diagrams. The source lines are preserved. If lines wrap, try a wider column or a landscape page.")
+        End If
+    End Sub
+
+    ' Returns a random adverb used to vary assistant tone.
     Private Function GetRandomModifier() As String
         Return _randomModifiers(_rng.Next(_randomModifiers.Length))
     End Function
@@ -2973,6 +3195,7 @@ Public Class DiscussInky
         Dim snapshot As List(Of DiscussIndexRef) = _attachedIndexes.ToList()
         Dim total As Integer = snapshot.Count
         Dim position As Integer = 0
+        Dim unavailable As System.Int32 = 0
         Dim indexesWithHits As Integer = 0
         Dim totalSegments As Integer = 0
 
@@ -2980,14 +3203,22 @@ Public Class DiscussInky
             position += 1
 
             If String.IsNullOrWhiteSpace(indexRef.ActivePath) OrElse Not File.Exists(indexRef.ActivePath) Then
+                unavailable += 1
+                AppendSystemMessage($"Attached index '{indexRef.DisplayName}' is unavailable. Check its path or attach it again.")
                 reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' is unavailable and was skipped.")
                 Continue For
             End If
 
             reportStatus?.Invoke($"Searching index {position} of {total}: '{indexRef.DisplayName}' ...")
 
-            Dim previousIds As List(Of String) = Nothing
-            _indexConversationState.TryGetValue(indexRef.Id, previousIds)
+            Dim previous As SharedMethods.SemanticSearchConversationState = Nothing
+            _indexConversationState.TryGetValue(indexRef.Id, previous)
+            Dim turn As New SharedMethods.SemanticSearchConversationState()
+            If previous IsNot Nothing Then
+                turn.CurrentTopic = previous.CurrentTopic
+                turn.IntentSummary = previous.IntentSummary
+                turn.LastUsedEntryIds = previous.LastUsedEntryIds
+            End If
 
             Try
                 Dim options As New SharedMethods.SemanticSearchRetrievalOptions() With {
@@ -3000,8 +3231,9 @@ Public Class DiscussInky
                         _context,
                         queryText,
                         If(conversation, ""),
-                        previousIds,
-                        options).ConfigureAwait(False)
+                        turn,
+                        options, _formLifetimeCts.Token)
+                If FormLifetimeEnded Then Return ""
 
                 Dim matchCount As Integer =
                     If(retrieval IsNot Nothing AndAlso retrieval.SelectedEntryIds IsNot Nothing,
@@ -3011,6 +3243,9 @@ Public Class DiscussInky
                    retrieval.IsIndexed AndAlso
                    Not String.IsNullOrWhiteSpace(retrieval.ReducedSourceText) Then
 
+                    If Not System.String.IsNullOrWhiteSpace(retrieval.DiagnosticMessage) Then
+                        AppendSystemMessage(indexRef.DisplayName & ": " & retrieval.DiagnosticMessage)
+                    End If
                     sb.AppendLine($"<document name=""{indexRef.DisplayName}"">")
                     sb.AppendLine(retrieval.ReducedSourceText)
                     sb.AppendLine("</document>")
@@ -3020,19 +3255,28 @@ Public Class DiscussInky
                     totalSegments += matchCount
 
                     If retrieval.SelectedEntryIds IsNot Nothing AndAlso retrieval.SelectedEntryIds.Count > 0 Then
-                        _indexConversationState(indexRef.Id) = New List(Of String)(retrieval.SelectedEntryIds)
+                        ' Keep topic and identifiers. Reload source text from the attached file on each search.
+                        turn.LastLoadedSources.Clear()
+                        _indexConversationState(indexRef.Id) = turn
                     End If
 
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — {matchCount:N0} relevant segment(s) found.")
+                ElseIf retrieval Is Nothing OrElse Not retrieval.IsIndexed Then
+                    unavailable += 1
+                    AppendSystemMessage($"Could not read the semantic index in '{indexRef.DisplayName}'. Check the file or attach it again.")
                 Else
+                    _indexConversationState(indexRef.Id) = turn
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — no relevant material found.")
                 End If
-            Catch ex As Exception
+            Catch ex As System.OperationCanceledException When _formLifetimeCts.IsCancellationRequested
+                Throw
+            Catch ex As System.Exception
+                unavailable += 1
                 AppendSystemMessage($"Index retrieval failed for '{indexRef.DisplayName}': {ex.Message}")
             End Try
         Next
 
-        reportStatus?.Invoke($"Index search complete: {totalSegments:N0} relevant segment(s) from {indexesWithHits:N0} of {total:N0} index(es).")
+        reportStatus?.Invoke($"Index search complete: {totalSegments:N0} relevant segment(s) from {indexesWithHits:N0} of {total:N0} index(es). Searches unavailable or failed: {unavailable:N0}.")
 
         Return sb.ToString().TrimEnd()
     End Function
@@ -4965,6 +5209,7 @@ Public Class DiscussInky
     Private Async Sub OnClear(sender As Object, e As EventArgs)
         Try
             _history.Clear()
+            _indexConversationState.Clear()
             ClearCurrentActiveDialogueArchive()
             InitializeChatHtml()
             My.Settings.DiscussLastChat = ""
@@ -4984,7 +5229,8 @@ Public Class DiscussInky
     ''' </summary>
     Private Sub OnInsertSelectionToDoc(sender As Object, e As EventArgs)
         Try
-            Dim selectedChatText As String = GetSelectedChatText()
+            Dim diagrams As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+            Dim selectedChatText As System.String = GetSelectedChatText(diagrams)
             If String.IsNullOrWhiteSpace(selectedChatText) Then
                 AppendSystemMessage("Select text in the discussion thread first.")
                 Return
@@ -5016,8 +5262,24 @@ Public Class DiscussInky
                 Return
             End If
 
-            sel.TypeText(selectedChatText)
+            If diagrams.Count = 0 Then
+                sel.TypeText(selectedChatText)
+                AppendSystemMessage("Selected chat text inserted into the active document.")
+                Return
+            End If
+            Dim diagramNeedsMoreWidth As System.Boolean
+            Using undo As New ThisAddIn.WordUndoScope(app, "Insert discussion selection")
+                ' Separate a diagram at either selection boundary from existing document text.
+                Dim firstLine As System.String = selectedChatText.Split({vbCrLf}, System.StringSplitOptions.None)(0)
+                Dim lastLine As System.String = selectedChatText.Substring(selectedChatText.LastIndexOf(vbLf, System.StringComparison.Ordinal) + 1)
+                If diagrams.ContainsKey(firstLine) AndAlso sel.Start > sel.Paragraphs(1).Range.Start Then
+                    selectedChatText = vbCrLf & selectedChatText
+                End If
+                If diagrams.ContainsKey(lastLine) Then selectedChatText &= vbCrLf
+                diagramNeedsMoreWidth = WriteDiscussionWithDiagrams(sel, selectedChatText, diagrams, Nothing)
+            End Using
             AppendSystemMessage("Selected chat text inserted into the active document.")
+            ReportDiscussionDiagramWidth(diagramNeedsMoreWidth)
         Catch ex As Exception
             AppendSystemMessage($"Error inserting selected chat text into document: {ex.Message}")
         End Try
@@ -5046,6 +5308,7 @@ Public Class DiscussInky
 
             ' Build markdown content for the conversation
             Dim mdBuilder As New StringBuilder()
+            Dim diagrams As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
 
             ' Title
             mdBuilder.AppendLine($"# Discussion with {_currentPersonaName}")
@@ -5070,7 +5333,7 @@ Public Class DiscussInky
                     Case "user"
                         mdBuilder.AppendLine("**You:**")
                         mdBuilder.AppendLine()
-                        mdBuilder.AppendLine(msg.Content)
+                        mdBuilder.AppendLine(PrepareDiscussionDiagramMarkdown(msg.Content, diagrams))
                         mdBuilder.AppendLine()
 
                     Case "assistant"
@@ -5091,7 +5354,7 @@ Public Class DiscussInky
 
                         mdBuilder.AppendLine($"**{displayName}:**")
                         mdBuilder.AppendLine()
-                        mdBuilder.AppendLine(messageText)
+                        mdBuilder.AppendLine(PrepareDiscussionDiagramMarkdown(messageText, diagrams))
                         mdBuilder.AppendLine()
 
                     Case "autoresponder"
@@ -5104,13 +5367,13 @@ Public Class DiscussInky
                             Dim responderMessage = content.Substring(colonIdx + 2)
                             mdBuilder.AppendLine($"**{responderName}:**")
                             mdBuilder.AppendLine()
-                            mdBuilder.AppendLine(responderMessage)
+                            mdBuilder.AppendLine(PrepareDiscussionDiagramMarkdown(responderMessage, diagrams))
                             mdBuilder.AppendLine()
                         Else
                             ' Fallback: just output the content with a generic label
                             mdBuilder.AppendLine("**Autoresponder:**")
                             mdBuilder.AppendLine()
-                            mdBuilder.AppendLine(content)
+                            mdBuilder.AppendLine(PrepareDiscussionDiagramMarkdown(content, diagrams))
                             mdBuilder.AppendLine()
                         End If
 
@@ -5121,13 +5384,19 @@ Public Class DiscussInky
 
             ' Use the shared InsertTextWithMarkdown method which handles HTML/paste properly
             sel.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
-            InsertTextWithMarkdown(sel, mdBuilder.ToString(), True)
+            Dim diagramNeedsMoreWidth As System.Boolean = False
+            If diagrams.Count = 0 Then
+                InsertTextWithMarkdown(sel, mdBuilder.ToString(), True)
+            Else
+                diagramNeedsMoreWidth = WriteDiscussionWithDiagrams(sel, mdBuilder.ToString(), diagrams, newDoc)
+            End If
 
             ' Move cursor to start
             newDoc.Content.Paragraphs(1).Range.Select()
             app.Selection.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
 
             AppendSystemMessage($"Chat exported to new document ({_history.Count} messages).")
+            ReportDiscussionDiagramWidth(diagramNeedsMoreWidth)
 
         Catch ex As Exception
             AppendSystemMessage($"Error exporting to document: {ex.Message}")
@@ -5447,7 +5716,7 @@ Public Class DiscussInky
             Dim cleanedUserText = userText
             If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userText) Then
                 archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True)
+                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=BuildConversationForAutoResponder())
                 If FormLifetimeEnded Then Return
                 cleanedUserText = archivePrepared.CleanPrompt
                 systemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
@@ -5556,7 +5825,7 @@ Public Class DiscussInky
                 If Not String.IsNullOrWhiteSpace(indexExcerpts) Then
                     UpdateAssistantThinking($"Relevant material found. {_currentPersonaName} is now thinking ...")
                 Else
-                    UpdateAssistantThinking($"No matching material found in the attached index(es). {_currentPersonaName} is now thinking ...")
+                    UpdateAssistantThinking($"No excerpts loaded from the attached index(es). {_currentPersonaName} is now thinking ...")
                 End If
             Else
                 indexExcerpts = Await BuildIndexExcerptsAsync(cleanedUserText, BuildConversationForAutoResponder())
@@ -5790,7 +6059,7 @@ Public Class DiscussInky
                     <meta charset=""utf-8"">
                     <style>{css}</style>
                     <script>
-                    var lastSelectedText = '';
+                    var lastSelectedParts = '';
                     function appendMessage(html) {{
                       var c=document.getElementById('chat'); if(!c) return;
                       var temp=document.createElement('div'); temp.innerHTML=html;
@@ -5807,29 +6076,79 @@ Public Class DiscussInky
                       if(c && c.length>0){{ c[0].innerText = text; }}
                       window.scrollTo(0, document.body.scrollHeight);
                     }}
-                    function getWindowSelectionText() {{
-                      try {{
-                        if (window.getSelection) {{
-                          return window.getSelection().toString();
-                        }}
-                        if (document.selection) {{
-                          return document.selection.createRange().text;
-                        }}
-                      }} catch (e) {{
-                      }}
-                      return '';
+                    function rangePoint(container, offset) {{
+                      var point = document.createRange();
+                      point.setStart(container, offset);
+                      point.collapse(true);
+                      return point;
                     }}
                     function captureSelection() {{
-                      var text = getWindowSelectionText();
-                      if (text && text.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').length > 0) {{
-                        lastSelectedText = text;
+                      var selection = window.getSelection();
+                      if (!selection || !selection.rangeCount || selection.isCollapsed) return;
+                      lastSelectedParts = JSON.stringify({{ text: selection.toString(), parts: [] }});
+                      var range = selection.getRangeAt(0);
+                      var cursor = rangePoint(range.startContainer, range.startOffset);
+                      var finish = rangePoint(range.endContainer, range.endOffset);
+                      var parts = [];
+                      function between(start, end, preserveParagraphs) {{
+                        var result = document.createRange();
+                        result.setStart(start.startContainer, start.startOffset);
+                        result.setEnd(end.startContainer, end.startOffset);
+                        if (!preserveParagraphs) return result.toString();
+                        // Read detached text nodes only. Never add cloned message HTML to the browser.
+                        var text = '';
+                        function lineBreak() {{
+                          if (text && text.charAt(text.length - 1) !== '\n') text += '\n';
+                        }}
+                        function visit(node) {{
+                          if (node.nodeType === 3) {{
+                            text += node.nodeValue.replace(/[\t\r\n ]+/g, ' ');
+                            return;
+                          }}
+                          var tag = node.nodeName;
+                          if (tag === 'BR') {{ text += '\n'; return; }}
+                          var block = /^(DIV|P|LI|UL|OL|H[1-6]|BLOCKQUOTE|TR)$/.test(tag);
+                          if (block) lineBreak();
+                          for (var child = node.firstChild; child; child = child.nextSibling) visit(child);
+                          if (block) lineBreak();
+                        }}
+                        visit(result.cloneContents());
+                        return text;
                       }}
+                      var blocks = document.getElementById('chat').getElementsByTagName('pre');
+                      for (var i = 0; i < blocks.length; ++i) {{
+                        var pre = blocks[i];
+                        var bounds = document.createRange();
+                        bounds.selectNodeContents(pre);
+                        var left = rangePoint(bounds.startContainer, bounds.startOffset);
+                        var right = rangePoint(bounds.endContainer, bounds.endOffset);
+                        if (right.compareBoundaryPoints(0, cursor) <= 0) continue;
+                        if (left.compareBoundaryPoints(0, finish) >= 0) break;
+                        if (cursor.compareBoundaryPoints(0, left) < 0) {{
+                          parts.push({{ text: between(cursor, left, true) }});
+                          cursor = left;
+                        }}
+                        var end = right.compareBoundaryPoints(0, finish) < 0 ? right : finish;
+                        var code = pre.getElementsByTagName('code')[0];
+                        parts.push({{
+                          text: between(cursor, end),
+                          block: (code || pre).textContent,
+                          language: code ? code.className : ''
+                        }});
+                        cursor = end;
+                      }}
+                      if (!parts.length) {{
+                        parts.push({{ text: selection.toString() }});
+                      }} else if (cursor.compareBoundaryPoints(0, finish) < 0) {{
+                        parts.push({{ text: between(cursor, finish, true) }});
+                      }}
+                      lastSelectedParts = JSON.stringify({{ text: selection.toString(), parts: parts }});
                     }}
                     document.onmouseup = captureSelection;
                     document.onkeyup = captureSelection;
-                    function getSelectedText() {{
+                    function getSelectedParts() {{
                       captureSelection();
-                      return lastSelectedText || '';
+                      return lastSelectedParts;
                     }}
                     </script>
                     </head>
@@ -8009,6 +8328,17 @@ Public Class DiscussInky
     End Function
 
     Private Shared Sub WriteArchiveAtomically(path As System.String, document As System.Xml.Linq.XDocument)
+        ' Keep listing metadata ahead of the potentially large session payload.
+        Dim root = document.Root
+        If root.Element("ProjectFolder") Is Nothing Then root.Add(New System.Xml.Linq.XElement("ProjectFolder", ""))
+        If root.Element("ProjectName") Is Nothing Then root.Add(New System.Xml.Linq.XElement("ProjectName", ""))
+        Dim metadata = {"ArchiveName", "SavedAtUtc", "ProjectName", "ProjectFolder"}.
+            Select(Function(name) root.Element(name)).Where(Function(element) element IsNot Nothing).ToArray()
+        For Each element In metadata
+            element.Remove()
+        Next
+        root.AddFirst(metadata)
+
         Dim temp = path & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
         Try
             document.Save(temp, System.Xml.Linq.SaveOptions.DisableFormatting)
@@ -8627,50 +8957,84 @@ Public Class DiscussInky
         End If
     End Sub
 
-    Private Function GetDialogueArchives() As List(Of DialogueArchiveInfo)
-        Dim result As New List(Of DialogueArchiveInfo)()
-        Dim archiveDir = GetDialogueArchiveDirectoryPath()
+    Private Function GetDialogueArchives(
+        Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Collections.Generic.List(Of DialogueArchiveInfo)
 
-        If Not Directory.Exists(archiveDir) Then
-            Return result
-        End If
+        Dim result As New System.Collections.Generic.List(Of DialogueArchiveInfo)()
+        For Each filePath In System.IO.Directory.EnumerateFiles(
+            GetDialogueArchiveDirectoryPath(), "*" & DialogueArchiveFileExtension, System.IO.SearchOption.TopDirectoryOnly)
 
-        For Each filePath In Directory.GetFiles(archiveDir, "*" & DialogueArchiveFileExtension, SearchOption.TopDirectoryOnly)
-            Try
-                Dim doc = XDocument.Load(filePath)
-                Dim root = doc.Root
-
-                Dim name = GetArchiveNameFromFilePath(filePath)
-                Dim folder As System.String = ""
-                Dim savedAtLocal = File.GetLastWriteTime(filePath)
-
-                If root IsNot Nothing Then
-                    name = ProjectTitle(root, name)
-                    folder = If(CStr(root.Element("ProjectFolder")), "")
-
-                    Dim savedAtElement = root.Element("SavedAtUtc")
-                    Dim parsedUtc As DateTime
-                    If savedAtElement IsNot Nothing AndAlso DateTime.TryParse(savedAtElement.Value, parsedUtc) Then
-                        savedAtLocal = parsedUtc.ToLocalTime()
-                    End If
-                End If
-
-                result.Add(New DialogueArchiveInfo With {
-                    .Name = name,
-                    .Folder = folder,
-                    .FilePath = filePath,
-                    .SavedAtLocal = savedAtLocal
-                })
-            Catch
-                result.Add(New DialogueArchiveInfo With {
-                    .Name = GetArchiveNameFromFilePath(filePath),
-                    .FilePath = filePath,
-                    .SavedAtLocal = File.GetLastWriteTime(filePath)
-                })
-            End Try
+            cancellationToken.ThrowIfCancellationRequested()
+            If filePath.EndsWith(DialogueArchiveFileExtension, System.StringComparison.OrdinalIgnoreCase) Then
+                result.Add(ReadDialogueArchiveInfo(filePath, cancellationToken))
+            End If
         Next
+        Return result
+    End Function
 
-        Return result.OrderByDescending(Function(x) x.SavedAtLocal).ToList()
+    Private Function ReadDialogueArchiveInfo(
+        filePath As System.String,
+        Optional cancellationToken As System.Threading.CancellationToken = Nothing) As DialogueArchiveInfo
+
+        Dim archive As New DialogueArchiveInfo With {.Name = GetArchiveNameFromFilePath(filePath), .FilePath = filePath}
+        Try
+            archive.SavedAtLocal = System.IO.File.GetLastWriteTime(filePath)
+            Dim metadata As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal) From {
+                {"ArchiveName", Nothing}, {"ProjectName", Nothing}, {"ProjectFolder", Nothing}, {"SavedAtUtc", Nothing}
+            }
+            Dim remaining = metadata.Count
+            Dim settings As New System.Xml.XmlReaderSettings With {
+                .DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                .IgnoreWhitespace = True
+            }
+
+            Using stream As New System.IO.FileStream(
+                filePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read Or System.IO.FileShare.Delete)
+                Using reader = System.Xml.XmlReader.Create(stream, settings)
+                    If reader.MoveToContent() <> System.Xml.XmlNodeType.Element OrElse
+                       reader.Name <> "DiscussInkyState" OrElse reader.NamespaceURI.Length <> 0 Then
+                        Throw New System.IO.InvalidDataException("Invalid dialogue archive.")
+                    End If
+
+                    If Not reader.IsEmptyElement Then
+                        reader.Read()
+                        While reader.Depth > 0 AndAlso Not reader.EOF
+                            cancellationToken.ThrowIfCancellationRequested()
+                            ' Older archives may store project metadata after the transcript. Skip
+                            ' payload subtrees without constructing their XML objects.
+                            Dim value As System.String = Nothing
+                            If reader.NodeType = System.Xml.XmlNodeType.Element AndAlso reader.Depth = 1 AndAlso
+                               reader.NamespaceURI.Length = 0 AndAlso metadata.TryGetValue(reader.LocalName, value) AndAlso
+                               value Is Nothing Then
+                                Dim field = reader.LocalName
+                                metadata(field) = DirectCast(System.Xml.Linq.XNode.ReadFrom(reader), System.Xml.Linq.XElement).Value
+                                remaining -= 1
+                                If remaining = 0 Then Exit While
+                            Else
+                                reader.Skip()
+                            End If
+                        End While
+                    End If
+                End Using
+            End Using
+
+            Dim projectName = metadata("ProjectName")
+            Dim archiveName = metadata("ArchiveName")
+            If Not System.String.IsNullOrWhiteSpace(projectName) Then
+                archive.Name = projectName.Trim()
+            ElseIf Not System.String.IsNullOrWhiteSpace(archiveName) Then
+                archive.Name = archiveName.Trim()
+            End If
+            archive.Folder = If(metadata("ProjectFolder"), "")
+            Dim parsedUtc As System.DateTime
+            If System.DateTime.TryParse(metadata("SavedAtUtc"), parsedUtc) Then archive.SavedAtLocal = parsedUtc.ToLocalTime()
+        Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse
+                                           TypeOf ex Is System.IO.InvalidDataException OrElse
+                                           TypeOf ex Is System.UnauthorizedAccessException OrElse
+                                           TypeOf ex Is System.Xml.XmlException
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_METADATA_FALLBACK", ex)
+        End Try
+        Return archive
     End Function
 
     Private Function HasDialogueStateToArchive() As Boolean
@@ -8872,7 +9236,8 @@ Public Class DiscussInky
     End Function
 
     Private Sub ShowDialogueArchiveManager()
-        Using frm As New Form() With {
+        Using loadCancellation As New System.Threading.CancellationTokenSource(),
+              frm As New System.Windows.Forms.Form() With {
             .Text = $"{AN} - Dialogue Archive",
             .StartPosition = FormStartPosition.CenterParent,
             .Size = New System.Drawing.Size(780, 460),
@@ -8927,7 +9292,20 @@ Public Class DiscussInky
                 .Margin = New Padding(0)
             }
 
-            Dim sortByName As New System.Windows.Forms.CheckBox() With {.Text = "Sort by name (A–Z)", .AutoSize = True, .Checked = _sortArchiveByName}
+            Dim sortOptions As New System.Windows.Forms.FlowLayoutPanel() With {
+                .AutoSize = True,
+                .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                .WrapContents = False,
+                .Margin = New System.Windows.Forms.Padding(0)
+            }
+            Dim sortByDate As New System.Windows.Forms.RadioButton() With {
+                .Text = "Sort by date (newest first)", .AutoSize = True, .Checked = Not _sortArchiveByName
+            }
+            Dim sortByName As New System.Windows.Forms.RadioButton() With {
+                .Text = "Sort by name (A–Z)", .AutoSize = True, .Checked = _sortArchiveByName
+            }
+            sortOptions.Controls.Add(sortByDate)
+            sortOptions.Controls.Add(sortByName)
             Dim btnRename As New System.Windows.Forms.Button() With {.Text = "Rename Selected", .AutoSize = True}
             Dim btnFolder As New System.Windows.Forms.Button() With {.Text = "Set Project Folder", .AutoSize = True}
             Dim folderFilter As New System.Windows.Forms.ComboBox() With {
@@ -8947,7 +9325,7 @@ Public Class DiscussInky
             buttonBar.Controls.Add(btnDelete)
             buttonBar.Controls.Add(btnRename)
             buttonBar.Controls.Add(btnFolder)
-            buttonBar.Controls.Add(sortByName)
+            buttonBar.Controls.Add(sortOptions)
             buttonBar.Controls.Add(folderFilter)
             buttonBar.Controls.Add(btnClose)
 
@@ -8957,103 +9335,153 @@ Public Class DiscussInky
 
             frm.CancelButton = btnClose
 
-            Dim updateInfoLabel As System.Action =
+            Dim archiveCatalog As New System.Collections.Generic.List(Of DialogueArchiveInfo)()
+            Dim catalogLoaded As System.Boolean = False
+            Dim linkedArchiveInCatalog As System.Boolean = False
+            lblInfo.Text = "Loading dialogue archives…"
+
+            Dim updateSelectionButtons As System.Action =
                 Sub()
-                    Dim wrapWidth = Math.Max(250, layout.ClientSize.Width - layout.Padding.Horizontal)
-                    lblInfo.MaximumSize = New System.Drawing.Size(wrapWidth, 0)
-                    lblInfo.Text = BuildDialogueArchiveManagerInfoText()
-                End Sub
-
-            Dim refreshArchives As System.Action =
-                Sub()
-                    Dim previouslySelectedPath = ""
-                    Dim currentlySelected = TryCast(lstArchives.SelectedItem, DialogueArchiveInfo)
-                    If currentlySelected IsNot Nothing Then
-                        previouslySelectedPath = currentlySelected.FilePath
-                    End If
-
-                    Dim archives = GetDialogueArchives()
-                    Dim previousFolder As System.String = If(folderFilter.SelectedIndex > 0, CStr(folderFilter.SelectedItem), Nothing)
-                    refreshing = True
-                    Try
-                        folderFilter.Items.Clear()
-                        folderFilter.Items.Add("All project folders")
-                        For Each folderName In archives.Select(Function(item) item.Folder).Where(Function(name) name <> "").
-                                Distinct(System.StringComparer.CurrentCultureIgnoreCase).OrderBy(Function(name) name, System.StringComparer.CurrentCultureIgnoreCase)
-                            folderFilter.Items.Add(folderName)
-                        Next
-                        Dim longest As System.Int32 = folderFilter.Items.Cast(Of System.String)().Max(
-                            Function(text) System.Windows.Forms.TextRenderer.MeasureText(text, folderFilter.Font).Width)
-                        Dim desiredWidth As System.Int32 = longest + System.Windows.Forms.SystemInformation.VerticalScrollBarWidth + 12
-                        folderFilter.DropDownWidth = System.Math.Min(System.Windows.Forms.Screen.FromControl(frm).WorkingArea.Width,
-                            System.Math.Max(folderFilter.Width, desiredWidth))
-                        folderFilter.Width = System.Math.Max(240, System.Math.Min(folderFilter.DropDownWidth, 420))
-                        folderFilter.SelectedIndex = If(previousFolder Is Nothing, 0, System.Math.Max(0, folderFilter.Items.IndexOf(previousFolder)))
-                    Finally
-                        refreshing = False
-                    End Try
-                    If folderFilter.SelectedIndex > 0 Then archives = archives.Where(Function(item) System.String.Equals(item.Folder, CStr(folderFilter.SelectedItem), System.StringComparison.CurrentCultureIgnoreCase)).ToList()
-                    If _sortArchiveByName Then archives = archives.OrderBy(Function(item) item.Name, System.StringComparer.CurrentCultureIgnoreCase).ThenBy(Function(item) item.FilePath, System.StringComparer.OrdinalIgnoreCase).ToList()
-
-                    lstArchives.BeginUpdate()
-                    lstArchives.Items.Clear()
-                    For Each archive In archives
-                        lstArchives.Items.Add(archive)
-                    Next
-                    lstArchives.EndUpdate()
-
-                    Dim restoredSelection As DialogueArchiveInfo = Nothing
-                    If previouslySelectedPath.Length > 0 Then
-                        For Each item As Object In lstArchives.Items
-                            Dim archive = TryCast(item, DialogueArchiveInfo)
-                            If archive IsNot Nothing AndAlso
-                               archive.FilePath.Equals(previouslySelectedPath, StringComparison.OrdinalIgnoreCase) Then
-                                restoredSelection = archive
-                                Exit For
-                            End If
-                        Next
-                    End If
-
-                    If restoredSelection IsNot Nothing Then
-                        lstArchives.SelectedItem = restoredSelection
-                    ElseIf lstArchives.Items.Count > 0 Then
-                        lstArchives.SelectedIndex = 0
-                    End If
-
-                    Dim hasSelection = (TryCast(lstArchives.SelectedItem, DialogueArchiveInfo) IsNot Nothing)
+                    Dim hasSelection = catalogLoaded AndAlso TypeOf lstArchives.SelectedItem Is DialogueArchiveInfo
+                    btnSave.Enabled = catalogLoaded
                     btnRestore.Enabled = hasSelection
                     btnDelete.Enabled = hasSelection
                     btnRename.Enabled = hasSelection
                     btnFolder.Enabled = hasSelection
                     btnUpdate.Text = If(HasTrackedDialogueArchive(), "Update Current Archive", "Update Selected Archive…")
-                    btnUpdate.Enabled = If(HasTrackedDialogueArchive(), System.IO.File.Exists(_activeDialogueArchiveFilePath), hasSelection AndAlso HasDialogueStateToArchive())
-
-                    updateInfoLabel.Invoke()
+                    btnUpdate.Enabled = catalogLoaded AndAlso
+                        If(HasTrackedDialogueArchive(), linkedArchiveInCatalog, hasSelection AndAlso HasDialogueStateToArchive())
                 End Sub
 
-            AddHandler frm.SizeChanged,
+            Dim renderArchives As System.Action =
                 Sub()
-                    updateInfoLabel.Invoke()
+                    Dim selected = TryCast(lstArchives.SelectedItem, DialogueArchiveInfo)
+                    Dim folder = If(folderFilter.SelectedIndex > 0, CStr(folderFilter.SelectedItem), Nothing)
+                    Dim visibleArchives As System.Collections.Generic.IEnumerable(Of DialogueArchiveInfo) = archiveCatalog
+                    If folder IsNot Nothing Then
+                        visibleArchives = visibleArchives.Where(
+                            Function(item) System.String.Equals(item.Folder, folder, System.StringComparison.CurrentCultureIgnoreCase))
+                    End If
+                    If _sortArchiveByName Then
+                        visibleArchives = visibleArchives.OrderBy(Function(item) item.Name, System.StringComparer.CurrentCultureIgnoreCase).
+                            ThenBy(Function(item) item.FilePath, System.StringComparer.OrdinalIgnoreCase)
+                    Else
+                        visibleArchives = visibleArchives.OrderByDescending(Function(item) item.SavedAtLocal)
+                    End If
+                    Dim items = visibleArchives.ToArray()
+
+                    refreshing = True
+                    lstArchives.BeginUpdate()
+                    Try
+                        lstArchives.Items.Clear()
+                        lstArchives.Items.AddRange(items)
+                        If items.Length > 0 Then
+                            Dim selectedIndex = If(selected Is Nothing, -1, System.Array.FindIndex(
+                                items, Function(item) System.String.Equals(
+                                    item.FilePath, selected.FilePath, System.StringComparison.OrdinalIgnoreCase)))
+                            lstArchives.SelectedIndex = System.Math.Max(0, selectedIndex)
+                        End If
+                    Finally
+                        lstArchives.EndUpdate()
+                        refreshing = False
+                    End Try
+                    updateSelectionButtons.Invoke()
                 End Sub
+
+            Dim applyCatalogChanges As System.Action =
+                Sub()
+                    linkedArchiveInCatalog = HasTrackedDialogueArchive() AndAlso archiveCatalog.Any(
+                        Function(item) System.String.Equals(item.FilePath, _activeDialogueArchiveFilePath, System.StringComparison.OrdinalIgnoreCase))
+                    Dim previousFolder = If(folderFilter.SelectedIndex > 0, CStr(folderFilter.SelectedItem), Nothing)
+                    Dim folders = archiveCatalog.Select(Function(item) item.Folder).Where(Function(name) name <> "").
+                        Distinct(System.StringComparer.CurrentCultureIgnoreCase).
+                        OrderBy(Function(name) name, System.StringComparer.CurrentCultureIgnoreCase).ToArray()
+                    refreshing = True
+                    Try
+                        folderFilter.Items.Clear()
+                        folderFilter.Items.Add("All project folders")
+                        folderFilter.Items.AddRange(folders)
+                        Dim longest = folderFilter.Items.Cast(Of System.String)().Max(
+                            Function(value) System.Windows.Forms.TextRenderer.MeasureText(value, folderFilter.Font).Width)
+                        Dim desiredWidth = longest + System.Windows.Forms.SystemInformation.VerticalScrollBarWidth + 12
+                        folderFilter.DropDownWidth = System.Math.Min(System.Windows.Forms.Screen.FromControl(frm).WorkingArea.Width,
+                            System.Math.Max(folderFilter.Width, desiredWidth))
+                        folderFilter.Width = System.Math.Max(240, System.Math.Min(folderFilter.DropDownWidth, 420))
+                        Dim folderIndex = System.Array.FindIndex(folders, Function(name) System.String.Equals(
+                            name, previousFolder, System.StringComparison.CurrentCultureIgnoreCase))
+                        folderFilter.SelectedIndex = folderIndex + 1
+                    Finally
+                        refreshing = False
+                    End Try
+                    renderArchives.Invoke()
+                    lblInfo.Text = BuildDialogueArchiveManagerInfoText()
+                End Sub
+
+            Dim updateCatalogEntry As System.Action(Of System.String) =
+                Sub(filePath)
+                    Dim updated = ReadDialogueArchiveInfo(filePath)
+                    Dim index = archiveCatalog.FindIndex(Function(item) System.String.Equals(
+                        item.FilePath, filePath, System.StringComparison.OrdinalIgnoreCase))
+                    If index < 0 Then
+                        archiveCatalog.Add(updated)
+                    Else
+                        archiveCatalog(index) = updated
+                    End If
+                    applyCatalogChanges.Invoke()
+                End Sub
+
+            Dim updateInfoWidth As System.Action =
+                Sub()
+                    lblInfo.MaximumSize = New System.Drawing.Size(
+                        System.Math.Max(250, layout.ClientSize.Width - layout.Padding.Horizontal), 0)
+                End Sub
+            AddHandler frm.SizeChanged, Sub() updateInfoWidth.Invoke()
+            updateInfoWidth.Invoke()
 
             AddHandler lstArchives.SelectedIndexChanged,
                 Sub()
-                    Dim hasSelection = (TryCast(lstArchives.SelectedItem, DialogueArchiveInfo) IsNot Nothing)
-                    btnRestore.Enabled = hasSelection
-                    btnDelete.Enabled = hasSelection
-                    btnRename.Enabled = hasSelection
-                    btnFolder.Enabled = hasSelection
+                    If Not refreshing Then updateSelectionButtons.Invoke()
                 End Sub
 
             AddHandler folderFilter.SelectedIndexChanged,
                 Sub()
-                    If Not refreshing Then refreshArchives.Invoke()
+                    If Not refreshing Then renderArchives.Invoke()
                 End Sub
 
-            AddHandler sortByName.CheckedChanged,
-                Sub()
-                    _sortArchiveByName = sortByName.Checked
-                    refreshArchives.Invoke()
+            Dim archiveSortChanged As System.EventHandler =
+                Sub(sender As System.Object, e As System.EventArgs)
+                    If Not DirectCast(sender, System.Windows.Forms.RadioButton).Checked Then Return
+                    _sortArchiveByName = (sender Is sortByName)
+                    renderArchives.Invoke()
+                End Sub
+            AddHandler sortByDate.CheckedChanged, archiveSortChanged
+            AddHandler sortByName.CheckedChanged, archiveSortChanged
+
+            folderFilter.Enabled = False
+            sortOptions.Enabled = False
+            updateSelectionButtons.Invoke()
+
+            Dim cancellationToken = loadCancellation.Token
+            AddHandler frm.Shown,
+                Async Sub()
+                    Try
+                        archiveCatalog = Await System.Threading.Tasks.Task.Run(
+                            Function() GetDialogueArchives(cancellationToken), cancellationToken)
+                        If cancellationToken.IsCancellationRequested OrElse frm.IsDisposed Then Return
+
+                        catalogLoaded = True
+                        applyCatalogChanges.Invoke()
+                        folderFilter.Enabled = True
+                        sortOptions.Enabled = True
+                    Catch ex As System.OperationCanceledException When cancellationToken.IsCancellationRequested
+                        ' The user closed the archive window during the scan.
+                    Catch ex As System.Exception
+                        RiCrashLogger.LogException("DISCUSS_ARCHIVE_LOAD_FAILED", ex)
+                        If cancellationToken.IsCancellationRequested OrElse frm.IsDisposed Then Return
+                        catalogLoaded = False
+                        updateSelectionButtons.Invoke()
+                        lblInfo.Text = "Could not load dialogue archives. Close this window and reopen Archive to try again."
+                    End Try
                 End Sub
 
             Dim editProject As System.Action(Of System.Boolean) =
@@ -9086,7 +9514,7 @@ Public Class DiscussInky
                             _activeProjectTitle = value
                             UpdateWindowTitle()
                         End If
-                        refreshArchives.Invoke()
+                        updateCatalogEntry.Invoke(selected.FilePath)
                     Catch ex As System.Exception
                         ShowCustomMessageBox(ex.Message)
                     End Try
@@ -9102,7 +9530,7 @@ Public Class DiscussInky
             AddHandler btnSave.Click,
                 Sub()
                     If PromptAndSaveCurrentDialogueArchive() Then
-                        refreshArchives.Invoke()
+                        updateCatalogEntry.Invoke(_activeDialogueArchiveFilePath)
                     End If
                 End Sub
 
@@ -9118,7 +9546,7 @@ Public Class DiscussInky
                         title = selected.Name
                     End If
                     If SaveCurrentDialogueArchive(title, overwriteWithoutPrompt:=True, targetPath:=target) Then
-                        refreshArchives.Invoke()
+                        updateCatalogEntry.Invoke(_activeDialogueArchiveFilePath)
                     End If
                 End Sub
 
@@ -9150,8 +9578,9 @@ Public Class DiscussInky
                         End If
 
                         AppendSystemMessage($"Archived dialogue deleted: {selected.Name}")
-                        refreshArchives.Invoke()
-                    Catch ex As Exception
+                        archiveCatalog.Remove(selected)
+                        applyCatalogChanges.Invoke()
+                    Catch ex As System.Exception
                         AppendSystemMessage($"Failed to delete archived dialogue: {ex.Message}")
                     End Try
                 End Sub
@@ -9178,15 +9607,25 @@ Public Class DiscussInky
                     End If
                 End Sub
 
-            refreshArchives.Invoke()
-            Using dialogOwner = SharedMethods.PushDialogOwner(frm)
-                frm.ShowDialog(Me)
-            End Using
+            Try
+                Using dialogOwner = SharedMethods.PushDialogOwner(frm)
+                    frm.ShowDialog(Me)
+                End Using
+            Finally
+                loadCancellation.Cancel()
+            End Try
         End Using
     End Sub
 
     Private Sub OnArchiveClick(sender As Object, e As EventArgs)
-        ShowDialogueArchiveManager()
+        Try
+            ShowDialogueArchiveManager()
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_OPEN_FAILED", ex)
+            Using dialogOwner = SharedMethods.PushDialogOwner(Me)
+                ShowCustomMessageBox("Could not open the dialogue archive. Click Archive to try again.")
+            End Using
+        End Try
     End Sub
 
 #End Region

@@ -1,4 +1,16 @@
-' Part of Red Ink (SharedLibrary). Copyright (c) LawDigital Ltd., Switzerland.
+' Part of "Red Ink" (SharedLibrary)
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: BatchAgentJob.vb
+' Purpose:
+'   Provides a shared file queue and persisted checkpoints for batch agent jobs.
+'
+' Architecture:
+'   Discovers source items, delegates attempts to the caller and verifies recorded outputs when
+'   resuming a job.
+' =============================================================================
+
 ' File queue/checkpoints only. Each item delegates to the EXISTING host tooling harness.
 ' This class contains no model calling, tool dispatch, tool recovery or finalization loop.
 Option Strict On

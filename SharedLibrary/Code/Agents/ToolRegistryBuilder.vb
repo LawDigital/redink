@@ -14,9 +14,9 @@
 '  - AddAgents(...): registers discovered agents as lazy agent_<name> entries.
 '  - This file is additive; does not alter existing call sites.
 '
-' KEY ARCHITECTURE
-'   • Surface: ToolRegistryBuilder (VB implementation).
-'   • Entry points/helpers: ToSafeToolSuffix, BuildSkillToolName, BuildAgentToolName.
+' Architecture:
+'   - Surface: ToolRegistryBuilder (VB implementation).
+'   - Entry points/helpers: ToSafeToolSuffix, BuildSkillToolName, BuildAgentToolName.
 ' =============================================================================
 
 Option Strict On

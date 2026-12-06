@@ -29,6 +29,7 @@ Namespace SharedLibrary
         Public Property APIKeyBack As String
         Public Property Temperature As String
         Public Property Timeout As Long
+        Public Property ContextWindowTokens As System.Int32
         Public Property MaxOutputToken As Integer
         Public Property Model As String
         Public Property Endpoint As String

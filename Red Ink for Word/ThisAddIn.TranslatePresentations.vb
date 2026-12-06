@@ -6,7 +6,7 @@
 ' Purpose: Translates or corrects PowerPoint documents while preserving 100% of formatting
 '          by editing only DrawingML text nodes (<a:t>) inside PPTX slide parts.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - Called from the unified ProcessWordDocuments pipeline in ThisAddIn.TranslateDocuments.vb
 '    when a .pptx file is encountered.
 '  - Reuses the same batch processing, LLM communication, text redistribution, and
@@ -87,7 +87,11 @@ Partial Public Class ThisAddIn
                 ProgressBarModule.GlobalProgressValue = partIdx
                 ProgressBarModule.GlobalProgressLabel = allParts(partIdx).Label
 
-                Await ProcessPptxXmlPart(allParts(partIdx).FilePath, targetLanguage, mode, allParts(partIdx).Label)
+                If Not Await ProcessPptxXmlPart(allParts(partIdx).FilePath, targetLanguage, mode, allParts(partIdx).Label) Then
+                    ProgressBarModule.GlobalProgressMax = savedProgressMax
+                    ProgressBarModule.GlobalProgressValue = savedProgressValue
+                    Return False
+                End If
             Next
 
             ' Restore progress for the outer file loop

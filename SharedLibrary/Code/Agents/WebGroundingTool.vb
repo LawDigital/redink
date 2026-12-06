@@ -10,9 +10,9 @@
 '          original Outlook AutoPilot implementation, while allowing host-
 '          specific logging callbacks (e.g. AutoPilot dashboard).
 '
-' KEY ARCHITECTURE
-'   • Surface: WebGroundingTool (VB implementation).
-'   • Entry points/helpers: IsWebGroundingTool, Build, ExecuteAsync.
+' Architecture:
+'   - Surface: WebGroundingTool (VB implementation).
+'   - Entry points/helpers: IsWebGroundingTool, Build, ExecuteAsync.
 ' =============================================================================
 
 Option Strict On

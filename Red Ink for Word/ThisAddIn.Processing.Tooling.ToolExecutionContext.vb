@@ -294,7 +294,7 @@ Partial Public Class ThisAddIn
                 msg = _lastProgressText
             End If
 
-            msg = msg.Trim()
+            msg = ThisAddIn.RedactLogText(msg.Trim())
             If msg = "" Then Return
             If String.Equals(_lastEmittedProgress, msg, StringComparison.Ordinal) Then Return
             _lastEmittedProgress = msg
@@ -331,7 +331,7 @@ Partial Public Class ThisAddIn
                     hostName:=HostKind,
                     leadingMarker:=leadingMarker)
 
-            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {fullMessage}"
+            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {ThisAddIn.RedactLogText(fullMessage)}"
             LogEntries.Add(entry)
             Debug.WriteLine($"[Tooling] {entry}")
 
@@ -359,6 +359,7 @@ Partial Public Class ThisAddIn
             ' Keep exactly the same filtered payload that a live dashboard receives.
             ' A dashboard opened mid-run replays this collection rather than the broader
             ' diagnostic LogEntries collection, so late enablement cannot expose extra noise.
+            visibleMessage = ThisAddIn.RedactLogText(visibleMessage)
             VisibleLogEntries.Add(System.Tuple.Create(visibleMessage, normalizedLevel))
 
             If LogWindowForm IsNot Nothing AndAlso Not LogWindowForm.IsDisposed Then

@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ContextProgressPolicy.vb
-' PURPOSE
+' Purpose:
 '   Detects repeated context-management reads without new coverage and bounds recovery.
 '
-' KEY ARCHITECTURE
-'   • State: Tracks covered context ranges and repeated reads within one execution.
-'   • Recovery: Bounds stagnation without treating delivered ranges as verified analysis.
+' Architecture:
+'   - State: Tracks covered context ranges and repeated reads within one execution.
+'   - Recovery: Bounds stagnation without treating delivered ranges as verified analysis.
 ' =============================================================================
 
 ' Per-execution context-management progress; coverage is delivery history, NOT proof of

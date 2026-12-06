@@ -21,6 +21,13 @@ Imports SharedLibrary.SharedLibrary
 
 Public Class Ribbon1
 
+    Private startupRibbonBinding As OfficeStartupRibbon
+
+    Private Async Function RefreshAfterStartup() As System.Threading.Tasks.Task
+        ApplyThemeAwareMenuIcon()
+        Await UpdateRibbon()
+    End Function
+
     Private Enum OfficeTheme
         Unknown
         Light
@@ -28,17 +35,18 @@ Public Class Ribbon1
     End Enum
 
     Private Sub ApplyThemeAwareMenuIcon()
+        If startupRibbonBinding Is Nothing OrElse Not ThisAddIn.StartupCommandsAvailable Then Return
         Try
             Dim theme = DetectOfficeTheme()
             Select Case theme
                 Case OfficeTheme.Dark
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
                 Case Else
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             End Select
             Menu1.ShowImage = True
         Catch
-            Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+            startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             Menu1.ShowImage = True
         End Try
     End Sub
@@ -258,6 +266,7 @@ Public Class Ribbon1
     End Sub
 
     Public Sub ApplyRibbonVisibilityConfiguration()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         ApplySimpleModeToRibbonControls(
             ThisAddIn.INI_SimpleMenuHide,
             ThisAddIn.INI_MenuBlock,
@@ -422,7 +431,7 @@ Public Class Ribbon1
 
     Private Sub RI_QuickTranslate_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_QuickTranslate.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "QuickTranslate_Outlook invoked")
-        Globals.ThisAddIn.ShowQuickTranslate()
+        Globals.ThisAddIn.ShowQuickTranslate(e.Control.Context)
     End Sub
 
 
@@ -430,6 +439,11 @@ Public Class Ribbon1
     Private Sub Settings_Click(sender As Object, e As RibbonControlEventArgs) Handles Settings.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Settings_Outlook invoked")
         Globals.ThisAddIn.ShowSettings()
+    End Sub
+
+    Private Sub CalendarFromCompose_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_CalendarFromMail.Click
+        Dim inspector = TryCast(e.Control.Context, Microsoft.Office.Interop.Outlook.Inspector)
+        If inspector IsNot Nothing Then Globals.ThisAddIn.MainMenu("CalendarFromMail", inspector)
     End Sub
 
     Private Sub RI_Sumup_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Sumup.Click
@@ -502,6 +516,12 @@ End Class
 
 Public Class Ribbon2
 
+    Private startupRibbonBinding As OfficeStartupRibbon
+
+    Private Async Function RefreshAfterStartup() As System.Threading.Tasks.Task
+        Await UpdateRibbon()
+    End Function
+
 
     Private Enum OfficeTheme
         Unknown
@@ -510,17 +530,18 @@ Public Class Ribbon2
     End Enum
 
     Public Sub ApplyThemeAwareMenuIcon()
+        If startupRibbonBinding Is Nothing OrElse Not ThisAddIn.StartupCommandsAvailable Then Return
         Try
             Dim theme = DetectOfficeTheme()
             Select Case theme
                 Case OfficeTheme.Light
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Medium)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Medium)
                 Case Else
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Standard)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Standard)
             End Select
             Menu1.ShowImage = True
         Catch
-            Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Standard)
+            startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Standard)
             Menu1.ShowImage = True
         End Try
     End Sub
@@ -739,12 +760,14 @@ Public Class Ribbon2
     End Sub
 
     Public Sub ApplyRibbonVisibilityConfiguration()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         SetRibbonControlVisibleByAvailability(RI_SemanticArchives, SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.IsConfigured(ThisAddIn._context))
         ApplySimpleModeToRibbonControls(
             ThisAddIn.INI_SimpleMenuHide,
             ThisAddIn.INI_MenuBlock,
             ThisAddIn.INI_SimpleMenuOverride
         )
+        ReadMailRibbon.NotifyConfigurationChanged()
     End Sub
 
     Public Sub ApplySimpleModeToRibbonControls(
@@ -904,13 +927,17 @@ Public Class Ribbon2
 
     Private Sub RI_QuickTranslate_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_QuickTranslate.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "QuickTranslate_Outlook invoked")
-        Globals.ThisAddIn.ShowQuickTranslate()
+        Globals.ThisAddIn.ShowQuickTranslate(e.Control.Context)
     End Sub
 
 
     Private Sub Settings_Click(sender As Object, e As RibbonControlEventArgs) Handles Settings.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Settings_Outlook invoked")
         Globals.ThisAddIn.ShowSettings()
+    End Sub
+
+    Private Sub CalendarFromMail_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_CalendarFromMail.Click
+        Globals.ThisAddIn.MainMenu("CalendarFromMail", Nothing, TryCast(e.Control.Context, Microsoft.Office.Interop.Outlook.Explorer))
     End Sub
 
     Private Sub RI_Sumup_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Sumup.Click

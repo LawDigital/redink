@@ -350,7 +350,7 @@ Partial Public Class ThisAddIn
                 Dim ocrChoice As Integer = ShowCustomYesNoBox(
                     $"The directory contains {pdfCount} PDF files." & vbCrLf & vbCrLf &
                     "How would you like to handle OCR for these PDF files?" & vbCrLf &
-                    "(OCR uses the LLM to extract text from scanned documents and can take a moment per file.)",
+                    "(OCR extracts text from scanned pages and can take a moment per file.)",
                     "Enable OCR for all PDFs",
                     "Choose individually for each PDF",
                     extraButtonText:="Skip OCR entirely",
@@ -909,7 +909,7 @@ Partial Public Class ThisAddIn
                 selectedRange.Select()
             End If
             Dim dictionarySelectionCancelled As System.Boolean = False
-            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
             If dictionarySelectionCancelled Then Return False
             Dim result As Boolean = Await ProcessSelectedRange(translatePrompt, True, False, False, False, True, False, SysCommandAlreadyInterpolated:=True)
             Return result
@@ -931,7 +931,7 @@ Partial Public Class ThisAddIn
             _context)
         If Not String.IsNullOrEmpty(TranslateLanguage) Then
             Dim dictionarySelectionCancelled As System.Boolean = False
-            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
             If dictionarySelectionCancelled Then Return False
             Dim result As Boolean = Await ProcessSelectedRange(translatePrompt, True, False, True, False, True, False, SysCommandAlreadyInterpolated:=True)
             Return result

@@ -1,5 +1,15 @@
 ﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.BatchAgentJob.Dialog.vb
+' Purpose:
+'   Provides the Outlook UI for configuring and running batch agent jobs.
+'
+' Architecture:
+'   Collects inputs, model and tool selections and displays progress from the host runner.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On

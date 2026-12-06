@@ -15,9 +15,9 @@
 '  - RejectDeliverableFallbackRequired: request requires deliverable, untried fallbacks exist.
 '  - Hosts call EvaluateFinalTurn(...) from existing loops; minimal integration.
 '
-' KEY ARCHITECTURE
-'   • Surface: FinalTurnEvaluation, FallbackReviewState (VB implementation).
-'   • Entry points/helpers: TakeUnreviewed, EvaluateFinalTurn,
+' Architecture:
+'   - Surface: FinalTurnEvaluation, FallbackReviewState (VB implementation).
+'   - Entry points/helpers: TakeUnreviewed, EvaluateFinalTurn,
 '     BuildMissingDeliverableGuardPrompt.
 ' =============================================================================
 
@@ -72,14 +72,19 @@ Namespace Agents
             "Check the material actually read against the requested scope. If it is already known to contain only metadata or repeated marginal text and lacks the required body content, report the source as insufficient or incomplete using the existing caller response contract; do not present an empty findings list as a completed review or infer absence from unread content. " &
             "Use an authorized recovery path when available; if necessary evidence remains unavailable, identify that limitation instead of claiming completion. Unknown extraction metadata alone is not a reason to block; a task asking only for metadata can be satisfied by adequate metadata. " &
             "For each expressly requested research topic or designated source, check what the inspected material actually supports. One source may cover several topics. A URL by itself supplies no article content. " &
+            "Acknowledge a newly received file only from this turn's host inventory or a confirmed retrieval linked to this turn. Distinguish earlier retained sources and names quoted in a message. For comparisons, identify which sources were actually inspected. " &
             "When delegating source-dependent work, pass the relevant inspected content or an accessible source reference using the existing source contract. Identify uncovered topics in the result. If the sole required source remains unavailable, report the dependent part as blocked. " &
             "Enabling OCR only permits it and does not prove it ran. Use the existing ocr_attempted and ocr_used observations when present, retain their unknown state when absent, and do not treat either observation as proof of complete or accurate recognition."
+
+        Public Const PartialOutcomeInstruction As System.String =
+            "For an incomplete request, lead with the usable result and where the user can use it. Name the unfinished action and requested file or format. Explain the specific missing capability in everyday language when the evidence identifies one. Distinguish unavailable editing, saving and sending. Include usable findings directly in the reply when possible. Describe the impact in the recipient's terms. Keep step numbers, task IDs, work files and diagnostic codes out of the reply. Give a next action only when the evidence supports it. If the cause is unknown, say so."
 
         Public Const ExistingArtifactTransformationInstruction As System.String =
             "EXISTING ARTIFACT RULE: Distinguish each artifact the user wants changed from a source used only as input to a separate new output. Editing, shortening, translating or revising the existing artifact itself is a transformation. " &
             "Use an available editing or transformation path that preserves native styles, layouts, masters, placeholders and structure except for the requested changes. Reading its text does not authorize rebuilding it from Markdown or plain text, or applying an implicit default design. " &
             "sourceFormatAuthority=false does not authorize reconstructing an artifact being edited. Apply this rule per artifact: a separately requested new synthesis or other new output may use source facts as content, including in mixed requests. " &
-            "Respect an explicit request for a different format or redesign. If source preservation is impossible, use only an authorized controlled fallback and disclose the limitation."
+            "Select tools by the intended operation, the actual file type and location from the host inventory, and the requested deliverable. Interpret the request by meaning across languages and phrasings, including implicit references to files attached to the current request. " &
+            "When a transformation has a file deliverable and no output format is specified, keep the input format. Prefer a tool that performs the operation directly in that format. Add conversion only for a requested format change, an independent conversion task, or an authorized fallback when the direct path is unavailable. Respect explicit requests for redesign and disclose fallback limitations."
 
         ' ---------------------------------------------------------------------
         ' TASK_STATUS footer contract text (replaces the per-host const).
@@ -103,6 +108,8 @@ Namespace Agents
     "(5) If the user's request covers multiple items, you may emit 'complete' only after all required items have actually been processed via tool calls and the full final result is ready. " &
     "For requests naming several topics or source categories, check actual evidence for each before declaring complete. One result may cover several categories. Continue if required coverage is missing. If it remains unavailable despite reasonable attempts, report the gap and use blocked. " &
     "When a new or modified file is the requested output, use the relevant producer and declare its output through the available artifact contract. Inline text alone cannot complete an explicitly requested file change. Distinguish that from drafting text in the reply or editing a live host document in place. " &
+    "Claim that an external action was performed or scheduled only for the effect confirmed by the responsible tool or host. For a batch with mixed outcomes, reconcile individual failed actions before claiming full completion. " &
+    PartialOutcomeInstruction & " " &
     "(6) If the task is not yet complete and more tool work is required or possible, emit the next required tool call instead of final prose. " &
     "(7) If required Memory grounding is active and the final answer relies only on a retrieved subset of listed Memory entries, include ""memoryGroundingScope"":""subset"" inside the TASK_STATUS JSON footer. " &
     "(8) NEVER pair 'blocked' with prose that announces a future fallback action (""I will try to..."", ""instead I'll...""). Either invoke the fallback now via a tool call, or declare blocked WITHOUT announcing further work. " &

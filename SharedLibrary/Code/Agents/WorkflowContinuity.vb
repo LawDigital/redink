@@ -566,47 +566,80 @@ Namespace Agents
             Optional readOnlyRetrieval As System.Boolean = False) As OutcomeReport
             Dim result As New OutcomeReport()
             Dim sb As New System.Text.StringBuilder()
-            sb.AppendLine("# Work status").AppendLine()
-            sb.AppendLine("**Status: {{OUTCOME_STATUS}}**").AppendLine()
-            sb.AppendLine(If(readOnlyRetrieval,
-                "I retrieved the saved outcome without rerunning the work. This does not change the original task's completion status. The agent answer alone does not prove completion.",
-                "The task remains incomplete. The agent answer alone does not prove completion.")).AppendLine()
-            sb.AppendLine("UTC: {{OUTCOME_TIME}}").AppendLine()
-            result.Literals.Add("{{OUTCOME_STATUS}}", If(readOnlyRetrieval, "RETAINED_OUTCOME", "INCOMPLETE"))
-            result.Literals.Add("{{OUTCOME_TIME}}", System.DateTime.UtcNow.ToString("o"))
-            If additionalNotice <> "" Then sb.AppendLine(additionalNotice).AppendLine()
-            If runState IsNot Nothing AndAlso runState.HasExpectedDeliverableContract AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then
-                sb.AppendLine("Expected output slots: {{OUTCOME_EXPECTED_COUNT}}").AppendLine()
-                result.Literals.Add("{{OUTCOME_EXPECTED_COUNT}}", runState.ExpectedDeliverableSlots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).
+                Where(Function(name) Not System.String.IsNullOrWhiteSpace(name)).
+                Select(Function(name) System.IO.Path.GetFileName(name)).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+            Dim opening As System.String = additionalNotice
+            If System.String.IsNullOrWhiteSpace(opening) Then opening = "I could not complete your request."
+            If readOnlyRetrieval Then opening = "Here is what I could recover from your earlier request."
+            Dim blocking = ToolCallSequencing.OutcomeBlockingFailure(runState)
+            If blocking IsNot Nothing AndAlso Not readOnlyRetrieval AndAlso System.String.IsNullOrWhiteSpace(additionalNotice) Then
+                Select Case blocking.Category
+                    Case ToolCallSequencing.ToolFailureCategory.DocumentProcessing
+                        opening = "I stopped while processing a document needed for your request."
+                    Case ToolCallSequencing.ToolFailureCategory.ArtifactContract
+                        opening = "I could not confirm that the requested file was ready to use."
+                    Case ToolCallSequencing.ToolFailureCategory.Transport
+                        opening = "A service I needed could not complete the request."
+                    Case ToolCallSequencing.ToolFailureCategory.Model
+                        opening = "I could not finish one part of your request because I received no usable answer."
+                End Select
             End If
-            If runState IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(runState.LastErrorCode) Then
-                sb.AppendLine("Last technical issue: {{OUTCOME_ERROR_CODE}}").AppendLine()
-                result.Literals.Add("{{OUTCOME_ERROR_CODE}}", OutcomeLabel(runState.LastErrorCode))
-            End If
-            sb.AppendLine("## Files in this reply").AppendLine()
-            Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).Select(Function(name) System.IO.Path.GetFileName(name)).ToList()
-            If names.Count = 0 Then
-                sb.AppendLine("This reply contains no result files.")
-            Else
-                sb.AppendLine("{{OUTCOME_FILES}}")
-                result.Literals.Add("{{OUTCOME_FILES}}", System.String.Join(System.Environment.NewLine, names.Select(Function(name) "- " & OutcomeLabel(name))))
-            End If
-            sb.AppendLine().AppendLine("## Next step").AppendLine().AppendLine(If(nextAction, "")).AppendLine()
-            If runState IsNot Nothing AndAlso runState.RegisteredDeliverableArtifacts IsNot Nothing Then
-                Dim withheld = runState.RegisteredDeliverableArtifacts.Where(Function(artifact) artifact IsNot Nothing AndAlso
-                    artifact.LifecycleState <> ArtifactLifecycleState.Superseded AndAlso
-                    Not names.Contains(System.IO.Path.GetFileName(If(artifact.SessionPath, "")), System.StringComparer.OrdinalIgnoreCase)).ToList()
-                If withheld.Count > 0 Then
-                    sb.AppendLine("## Working files not ready for delivery").AppendLine()
-                    sb.AppendLine("I do not present these working files as finished results.").AppendLine()
-                    sb.AppendLine("{{OUTCOME_WORKING_FILES}}").AppendLine()
-                    result.Literals.Add("{{OUTCOME_WORKING_FILES}}", System.String.Join(System.Environment.NewLine, withheld.Select(Function(artifact) "- " & OutcomeLabel(System.IO.Path.GetFileName(If(artifact.SessionPath, ""))))))
+            sb.AppendLine(opening).AppendLine()
+            If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then
+                Dim missing As New System.Collections.Generic.List(Of System.String)()
+                Dim otherFormats As New System.Collections.Generic.List(Of System.String)()
+                Dim availableFiles As New System.Collections.Generic.List(Of System.String)(names)
+                ' A delivered file covers at most one expected file of that type.
+                For Each slot In runState.ExpectedDeliverableSlots
+                    Dim ext As System.String = If(slot?.RequiredFileExtension, "").Trim().ToLowerInvariant()
+                    If Not System.Text.RegularExpressions.Regex.IsMatch(ext, "\A\.[a-z0-9]+(?:\.[a-z0-9]+)*\z") Then Continue For
+                    Dim found As System.Int32 = availableFiles.FindIndex(Function(name) name.EndsWith(ext, System.StringComparison.OrdinalIgnoreCase))
+                    If found >= 0 Then
+                        availableFiles.RemoveAt(found)
+                    Else
+                        Dim label As System.String
+                        Select Case ext
+                            Case ".xlsx", ".xlsm", ".xls"
+                                label = "Excel workbook"
+                            Case ".docx", ".docm", ".doc"
+                                label = "Word document"
+                            Case ".pptx", ".pptm"
+                                label = "PowerPoint presentation"
+                            Case ".pdf"
+                                label = "PDF"
+                            Case Else
+                                If Not otherFormats.Contains(ext) Then otherFormats.Add(ext)
+                                Continue For
+                        End Select
+                        If Not missing.Contains(label) Then missing.Add(label)
+                    End If
+                Next
+                If otherFormats.Count > 0 Then
+                    result.Literals.Add("{{OUTCOME_FORMATS}}", System.String.Join(", ", otherFormats))
+                    missing.Add("{{OUTCOME_FORMATS}}")
                 End If
+                If missing.Count > 0 Then sb.AppendLine("Requested files I could not deliver: " & System.String.Join(", ", missing) & ".").AppendLine()
             End If
-            If Not System.String.IsNullOrWhiteSpace(userResponse) Then
-                sb.AppendLine("## Agent answer").AppendLine().AppendLine("{{OUTCOME_ANSWER}}")
-                result.Literals.Add("{{OUTCOME_ANSWER}}", userResponse)
+            If names.Count > 0 Then
+                sb.AppendLine("Files prepared for delivery: {{OUTCOME_FILES}}.").AppendLine()
+                result.Literals.Add("{{OUTCOME_FILES}}", System.String.Join(", ", names.Select(Function(name) OutcomeLabel(name))))
             End If
+            If runState IsNot Nothing AndAlso runState.HasUnresolvedToolFailure AndAlso runState.UnresolvedToolFailures IsNot Nothing Then
+                For Each capability In runState.UnresolvedToolFailures.Where(
+                    Function(item) item IsNot Nothing AndAlso Not item.RecoveryEvidenceObserved AndAlso
+                        If(item.ToolName, "").StartsWith(AgentToolRouter.AgentToolPrefix, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                        Not System.String.IsNullOrWhiteSpace(item.ServiceErrorDetails?.MissingCapability)).
+                    Select(Function(item) item.ServiceErrorDetails.MissingCapability).Distinct(System.StringComparer.OrdinalIgnoreCase)
+                    sb.AppendLine("I could not complete a step that requires " & capability & ".").AppendLine()
+                Next
+            End If
+            Dim answer As System.String = ToolCallSequencing.UserFacingOutcomeText(userResponse, runState)
+            If answer.Length > 0 Then
+                sb.AppendLine("{{OUTCOME_ANSWER}}").AppendLine()
+                result.Literals.Add("{{OUTCOME_ANSWER}}", answer)
+            End If
+            sb.AppendLine(nextAction)
             result.Template = sb.ToString()
             Return result
         End Function
@@ -1419,17 +1452,39 @@ Namespace Agents
                         Using hash As System.Security.Cryptography.SHA256 = System.Security.Cryptography.SHA256.Create()
                             identityHash = System.BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(identity))).Replace("-", "").ToLowerInvariant()
                         End Using
-                        Dim artifactDir As System.String = System.IO.Path.Combine(cacheRoot, identityHash, contentHash)
+                        Dim artifactDir As System.String
+                        Dim name As System.String = If(artifact.Value(Of System.String)("CachedOriginalFileName"), System.String.Empty)
+                        If name = "" Then name = System.IO.Path.GetFileName(sourcePath)
+                        Dim targetPath As System.String
+                        If CLng(cacheRoot.Length) + identityHash.Length + contentHash.Length + name.Length + 3L <= FilePathBudget.MaximumGeneratedPathLength Then
+                            artifactDir = System.IO.Path.Combine(cacheRoot, identityHash, contentHash)
+                            targetPath = System.IO.Path.Combine(artifactDir, FilePathBudget.FitFileName(name, FilePathBudget.FileNameBudget(artifactDir)))
+                        Else
+                            ' Keep the cache inside its workflow's existing retention/cleanup tree.
+                            ' The compact key includes the complete artifact identity AND byte hash.
+                            Dim key As System.String
+                            Using sha As System.Security.Cryptography.SHA256 = System.Security.Cryptography.SHA256.Create()
+                                key = System.BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.ASCII.GetBytes(identityHash & contentHash))).Replace("-", "").Substring(0, 32)
+                            End Using
+                            artifactDir = System.IO.Path.Combine(cacheRoot, "c" & key)
+                            Dim leaf As System.String = FilePathBudget.FitFileName(name, FilePathBudget.FileNameBudget(artifactDir))
+                            targetPath = System.IO.Path.Combine(artifactDir, leaf)
+                            If Not System.String.Equals(leaf, name, System.StringComparison.Ordinal) Then artifact("CachedOriginalFileName") = name
+                            System.Diagnostics.Trace.TraceInformation("Bounded workflow artifact cache copy: " & name & " -> " & targetPath)
+                        End If
                         System.IO.Directory.CreateDirectory(artifactDir)
-                        Dim targetPath As System.String = System.IO.Path.Combine(artifactDir, System.IO.Path.GetFileName(sourcePath))
                         If Not System.IO.File.Exists(targetPath) Then
-                            Dim stagingPath As System.String = targetPath & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
+                            Dim stagingPath As System.String = FilePathBudget.UniqueCopyPath(artifactDir, "." & System.Guid.NewGuid().ToString("N") & ".tmp")
                             Try
                                 System.IO.File.Copy(sourcePath, stagingPath, overwrite:=False)
                                 If Not System.String.Equals(ComputeContinuationFileHash(stagingPath), contentHash, System.StringComparison.Ordinal) Then
                                     Throw New System.IO.IOException("Continuation artifact changed while being copied.")
                                 End If
-                                System.IO.File.Move(stagingPath, targetPath)
+                                Try
+                                    System.IO.File.Move(stagingPath, targetPath)
+                                Catch ex As System.IO.IOException When System.IO.File.Exists(targetPath)
+                                    ' Another writer published first. Verify those bytes below.
+                                End Try
                             Finally
                                 If System.IO.File.Exists(stagingPath) Then System.IO.File.Delete(stagingPath)
                             End Try

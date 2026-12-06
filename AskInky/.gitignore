@@ -1,0 +1,11 @@
+# Ask Inky build outputs and local build tools (W382: everything of Ask Inky lives in this folder)
+dist/
+.tools/
+.wix/
+
+# P18 W472: build outputs of the sub projects and the Mac build
+bin/
+obj/
+mac/out/
+mac/.dotnet/
+mac/.dotnet-install.sh

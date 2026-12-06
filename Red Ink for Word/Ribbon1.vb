@@ -21,6 +21,14 @@ Imports SharedLibrary.SharedLibrary
 
 Public Class Ribbon1
 
+    Private startupRibbonBinding As OfficeStartupRibbon
+
+    Private Async Function RefreshAfterStartup() As System.Threading.Tasks.Task
+        Await InitializeAppAsync()
+        ApplyThemeAwareMenuIcon()
+        ApplyRibbonVisibilityConfiguration()
+    End Function
+
     Private Enum OfficeTheme
         Unknown
         Light
@@ -28,17 +36,18 @@ Public Class Ribbon1
     End Enum
 
     Private Sub ApplyThemeAwareMenuIcon()
+        If startupRibbonBinding Is Nothing OrElse Not ThisAddIn.StartupCommandsAvailable Then Return
         Try
             Dim theme = DetectOfficeTheme()
             Select Case theme
                 Case OfficeTheme.Light
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
                 Case Else
-                    Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+                    startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             End Select
             Menu1.ShowImage = True
         Catch
-            Menu1.Image = SharedMethods.GetLogoBitmap(SharedMethods.LogoType.Large)
+            startupRibbonBinding.ApplyMenuIcon(Menu1, SharedMethods.LogoType.Large)
             Menu1.ShowImage = True
         End Try
     End Sub
@@ -222,6 +231,7 @@ Public Class Ribbon1
             New TalkToMeRibbonCommandEntry With {.Name = "apply_comment_to_para_edit", .Category = "Improve", .Button = RI_BalloonMergeFullPrompt, .Execute = AddressOf RunBalloonMergeFullPromptCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "store_original_clause", .Category = "Improve", .Button = RI_StoreOriginalClause, .Execute = AddressOf RunStoreOriginalClauseCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "justify_markup", .Category = "Improve", .Button = RI_JustifyMarkup, .Execute = AddressOf RunJustifyMarkupCommand},
+            New TalkToMeRibbonCommandEntry With {.Name = "dynamic_cross_references", .Category = "Improve", .Button = RI_DynamicReferences, .Execute = AddressOf RunDynamicReferencesCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "filibuster", .Category = "Improve", .Button = RI_Filibuster, .Execute = AddressOf RunFilibusterCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "apply_doc_style", .Category = "Improve", .Button = RI_ApplyDocStyle, .Execute = AddressOf RunApplyDocStyleCommand},
             New TalkToMeRibbonCommandEntry With {.Name = "learn_doc_style", .Category = "Improve", .Button = RI_LearnDocStyle, .Execute = AddressOf RunLearnDocStyleCommand},
@@ -337,6 +347,7 @@ Public Class Ribbon1
             {"primary language", AddressOf RunPrimaryLanguageCommand},
             {"secondary language", AddressOf RunSecondaryLanguageCommand},
             {"improve", AddressOf RunImproveCommand},
+            {"dynamic_cross_references", AddressOf RunDynamicReferencesCommand},
             {"chat", AddressOf RunChatCommand},
             {"search", AddressOf RunSearchCommand},
             {"help me", AddressOf RunHelpMeCommand},
@@ -574,6 +585,7 @@ Public Class Ribbon1
     End Sub
 
     Public Sub ApplyRibbonVisibilityConfiguration()
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
         SetRibbonControlVisibleByAvailability(RI_SemanticArchives, SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.IsConfigured(ThisAddIn._context))
         ApplySimpleModeToRibbonControls(
             ThisAddIn.INI_SimpleMenuHide,
@@ -693,6 +705,10 @@ Public Class Ribbon1
     End Sub
 
     Private Sub ExecuteLoggedCommand(logMessage As String, command As System.Action)
+        If Not ThisAddIn.StartupCommandsAvailable Then
+            Globals.ThisAddIn.ShowOfficeStartupStatus()
+            Return
+        End If
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, logMessage)
         command.Invoke()
     End Sub
@@ -715,6 +731,14 @@ Public Class Ribbon1
 
     Private Sub RunSecondaryLanguageCommand()
         ExecuteLoggedCommand("SecLang_Word invoked", Sub() Globals.ThisAddIn.InLanguage2())
+    End Sub
+
+    Private Sub RunDynamicReferencesCommand()
+        ExecuteLoggedCommand("Dynamic cross-references invoked", Sub() Globals.ThisAddIn.ConvertDynamicCrossReferences())
+    End Sub
+
+    Private Sub RI_DynamicReferences_Click(sender As Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs)
+        RunDynamicReferencesCommand()
     End Sub
 
     Private Sub RunImproveCommand()

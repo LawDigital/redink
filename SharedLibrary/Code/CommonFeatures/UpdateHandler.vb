@@ -117,6 +117,7 @@ Namespace SharedLibrary
         ''' Shows (or updates) the splash window with the specified message, marshaling to the UI thread when needed.
         ''' </summary>
         Private Shared Sub ShowUpdatingSplash(message As String)
+            ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
             Try
                 If MainControl IsNot Nothing AndAlso MainControl.InvokeRequired Then
                     MainControl.Invoke(Sub() ShowUpdatingSplashCore(message))
@@ -266,6 +267,7 @@ Namespace SharedLibrary
         ''' <param name="prompt">Prompt body text.</param>
         ''' <param name="caption">Dialog caption.</param>
         Private Shared Function UIInvokePrompt(prompt As String, caption As String) As Integer
+            ReviewScheduledInteraction(prompt)
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 Dim result As Integer = 0
                 MainControl.Invoke(
@@ -287,6 +289,7 @@ Namespace SharedLibrary
         ''' <param name="msg">Message body.</param>
         ''' <param name="caption">Dialog caption.</param>
         Private Shared Sub UIInvokeMessage(msg As String, caption As String)
+            If ReviewScheduledInteraction(msg, False) Then Return
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 MainControl.Invoke(
                     Sub()
@@ -330,6 +333,23 @@ Namespace SharedLibrary
             Return IsTrustNotGranted(ex.InnerException)
         End Function
 
+        Private Shared Function UpdateHostName(appname As System.String) As System.String
+            Select Case Left(appname, 4)
+                Case "Word" : Return "Word"
+                Case "Exce" : Return "Excel"
+                Case "Outl" : Return "Outlook"
+                Case Else : Return System.String.Empty
+            End Select
+        End Function
+
+        Private Shared Function LocalUpdateManifest(root As System.String, appname As System.String) As System.String
+            Dim folder = SharedMethods.ExpandEnvironmentVariables(root)
+            If System.String.IsNullOrWhiteSpace(folder) Then Throw New System.IO.InvalidDataException("UpdatePath does not resolve to an update folder.")
+            Dim host = UpdateHostName(appname)
+            If host.Length = 0 Then Throw New System.ArgumentException("Unknown Office host for local updates.", NameOf(appname))
+            Return System.IO.Path.Combine(folder, host.ToLowerInvariant(), SharedMethods.AN3 & " for " & host & ".vsto")
+        End Function
+
         ''' <summary>
         ''' Determines whether the current add-in instance was installed via the central MSI package
         ''' rather than ClickOnce. Any ClickOnce deployment (network-deployed, whether from a local path
@@ -344,14 +364,7 @@ Namespace SharedLibrary
                 Return False
             End If
 
-            Dim host As String
-            Select Case Left(appname, 4)
-                Case "Word" : host = "Word"
-                Case "Exce" : host = "Excel"
-                Case "Outl" : host = "Outlook"
-                Case Else : host = String.Empty
-            End Select
-
+            Dim host As System.String = UpdateHostName(appname)
             If host = String.Empty Then Return False
 
             For Each channel As String In New String() {"Preview", "GA"}
@@ -501,22 +514,16 @@ Namespace SharedLibrary
                     End Select
                     My.Settings.Save()
                 Else
-                    If LocalPath = "" Then
+                    If System.String.IsNullOrWhiteSpace(LocalPath) Then
                         UIInvokeMessage(
                             $"This version of {SharedMethods.AN} has not been configured with an update path ('UpdatePath ='). Ask your administrator.",
                             $"{SharedMethods.AN} Updater")
                     Else
-                        LocalPath = SharedMethods.ExpandEnvironmentVariables(LocalPath)
+                        Dim vstoFilePath = LocalUpdateManifest(LocalPath, appname)
                         Dim dialogResult As Integer = SharedMethods.ShowCustomYesNoBox(
-                            $"This will start the local installer. If a newer version exists under '{LocalPath}', it will be installed. Proceed?",
+                            $"This will start the local installer. If a newer version exists at '{vstoFilePath}', it will be installed. Proceed?",
                             "Yes", "No", $"{SharedMethods.AN} Updater")
                         If dialogResult = 1 Then
-                            Dim vstoFilePath As String = ""
-                            Select Case Left(appname, 4)
-                                Case "Word" : vstoFilePath = Path.Combine(LocalPath, $"word\{SharedMethods.AN3} for Word.vsto")
-                                Case "Exce" : vstoFilePath = Path.Combine(LocalPath, $"excel\{SharedMethods.AN3} for Excel.vsto")
-                                Case "Outl" : vstoFilePath = Path.Combine(LocalPath, $"outlook\{SharedMethods.AN3} for Outlook.vsto")
-                            End Select
                             If File.Exists(vstoFilePath) Then
                                 ShowUpdatingSplash("Updating …")
                                 Try
@@ -600,9 +607,6 @@ Namespace SharedLibrary
 
         ''' <summary>Cached add-in name used by async handlers and retry logic.</summary>
         Private Shared _appname As String
-
-        ''' <summary>Cached local update path used by periodic checks.</summary>
-        Private Shared _localPath As String
 
         ''' <summary>Cached update check interval in days (special -1 value implies infinite retry mode in this class).</summary>
         Private Shared _checkIntervalInDays As Integer
@@ -755,6 +759,7 @@ Namespace SharedLibrary
         ''' <param name="caption">Dialog caption.</param>
         ''' <returns>Dialog result as returned by `SharedMethods.ShowCustomYesNoBox`.</returns>
         Private Shared Function UIInvokeYesNo(bodyText As String, button1Text As String, button2Text As String, caption As String) As Integer
+            ReviewScheduledInteraction(bodyText)
             If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
                 Try
                     Return CInt(MainControl.Invoke(New Func(Of Integer)(
@@ -799,18 +804,35 @@ Namespace SharedLibrary
         ''' <param name="LocalPath">Optional local update root path; if empty and network deployed, ClickOnce is used.</param>
         ''' <param name="context">Optional shared context used for INI configuration update checks.</param>
         Public Shared Sub PeriodicCheckForUpdates(
-            checkIntervalInDays As Integer,
-            appname As String,
-            LocalPath As String,
+            checkIntervalInDays As Integer, appname As String, LocalPath As String,
             Optional context As ISharedContext = Nothing)
+            PeriodicCheckForUpdates(checkIntervalInDays, appname, LocalPath, context, Nothing)
+        End Sub
 
+        Private Shared ReadOnly scheduledReview As New System.Threading.AsyncLocal(Of System.Action(Of System.String, System.Boolean))()
+
+        Friend Shared Function ReviewScheduledInteraction(message As System.String, Optional needsDecision As System.Boolean = True) As System.Boolean
+            Dim review = scheduledReview.Value
+            If review Is Nothing Then Return False
+            review.Invoke(message, needsDecision)
+            Return True
+        End Function
+
+        Public Shared Sub PeriodicCheckForUpdates(
+            checkIntervalInDays As System.Int32, appname As System.String, LocalPath As System.String,
+            context As ISharedContext, review As System.Action(Of System.String, System.Boolean))
             If checkIntervalInDays = 0 Then Return
-
-            ' Offload all blocking work (startup delay, network checks, retries, installer) to a
-            ' background thread so the Office UI thread is never blocked. All dialog/splash calls
-            ' already marshal back via MainControl.Invoke.
             System.Threading.Tasks.Task.Run(
-                Sub() PeriodicCheckForUpdatesCore(checkIntervalInDays, appname, LocalPath, context))
+                Sub()
+                    scheduledReview.Value = review
+                    Try
+                        PeriodicCheckForUpdatesCore(checkIntervalInDays, appname, LocalPath, context)
+                    Catch ex As System.OperationCanceledException
+                        WriteUpdateLog("[PeriodicCheck] office session ended.")
+                    Finally
+                        scheduledReview.Value = Nothing
+                    End Try
+                End Sub)
         End Sub
 
         ''' <summary>
@@ -824,7 +846,6 @@ Namespace SharedLibrary
 
             Try
                 _appname = appname
-                _localPath = LocalPath
                 _checkIntervalInDays = checkIntervalInDays
                 _context = context
 
@@ -841,7 +862,7 @@ Namespace SharedLibrary
                 ResetRetryIfNewDay(rDay, rCount, rShown)
                 Dim allowRetryToday As Boolean = (rCount > 0 AndAlso rCount < MaxDailyUpdateRetries)
 
-                WriteUpdateLog($"[PeriodicCheck] app='{_appname}' localPath='{_localPath}' interval={_checkIntervalInDays} lastCheck='{lastCheck:yyyy-MM-dd HH:mm:ss}' ageDays={days:0.0} retryToday={rCount}")
+                WriteUpdateLog($"[PeriodicCheck] app='{_appname}' localPath='{LocalPath}' interval={_checkIntervalInDays} lastCheck='{lastCheck:yyyy-MM-dd HH:mm:ss}' ageDays={days:0.0} retryToday={rCount}")
 
                 If days < _checkIntervalInDays AndAlso _checkIntervalInDays > 0 AndAlso Not allowRetryToday Then
                     WriteUpdateLog("[PeriodicCheck] skipped - interval not reached")
@@ -850,7 +871,7 @@ Namespace SharedLibrary
 
                 If IsRunningFromMsi(_appname) Then
                     WriteUpdateLog($"[PeriodicCheck] MSI installation detected app='{_appname}' — ClickOnce/local update check suppressed (silent)")
-                ElseIf ApplicationDeployment.IsNetworkDeployed AndAlso String.IsNullOrWhiteSpace(_localPath) Then
+                ElseIf ApplicationDeployment.IsNetworkDeployed AndAlso String.IsNullOrWhiteSpace(LocalPath) Then
                     Dim dep = ApplicationDeployment.CurrentDeployment
                     WriteUpdateLog($"[PeriodicCheck] network-deployed url='{dep.UpdateLocation}' zone='{GetUrlZoneName(dep.UpdateLocation.AbsoluteUri)}'")
 
@@ -1012,11 +1033,10 @@ Namespace SharedLibrary
                         SetUpdateFailureCount(0)
                     End If
 
+                ElseIf System.String.IsNullOrWhiteSpace(LocalPath) Then
+                    WriteUpdateLog("[PeriodicCheck] skipped program update: no ClickOnce deployment or configured UpdatePath")
                 Else
-                    ' --- Local path deployment ---
-                    Dim vstoFile = Path.Combine(
-                    Environment.ExpandEnvironmentVariables(_localPath),
-                    $"{_appname.ToLowerInvariant()}\{SharedMethods.AN3} for {_appname}.vsto")
+                    Dim vstoFile = LocalUpdateManifest(LocalPath, appname)
 
                     WriteUpdateLog($"[PeriodicCheck] local-deployed vsto='{vstoFile}'")
 
@@ -1059,7 +1079,7 @@ Namespace SharedLibrary
                 End If
 
                 ' === INI Configuration Updates ===
-                ' Only run after a confirmed successful network/local check.
+                ' INI refresh has its own configuration, including when no program update source exists.
                 ' PeriodicCheckForUpdatesCore already runs on a background thread. Keep the potentially
                 ' blocking INI/network work there; CheckForIniUpdates marshals only actual UI interactions.
                 If _context IsNot Nothing Then
@@ -1075,6 +1095,8 @@ Namespace SharedLibrary
                     End Try
                 End If
 
+            Catch ex As System.OperationCanceledException When scheduledReview.Value IsNot Nothing
+                Throw
             Catch dex As DeploymentException
                 WriteUpdateLog("[PeriodicCheck] DeploymentException", dex)
                 Dim failCount = GetUpdateFailureCount() + 1
@@ -1570,6 +1592,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="pathOrUrl">Local path or URL to the `.vsto` deployment manifest.</param>
         Private Shared Sub RunVstoInstaller(pathOrUrl As String)
+            ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
             ' Try to locate VSTOInstaller in both x64 and x86 common locations
             Dim candidates As New List(Of String)
             Try
@@ -1718,6 +1741,7 @@ Namespace SharedLibrary
         ''' Includes the current version and environment (Preview/Develop/GA) in the message.
         ''' </summary>
         Private Shared Sub ShowManualUpdateFallback()
+            ReviewScheduledInteraction("The automatic Red Ink update check repeatedly failed. Choose Review update for the manual download options.")
             Dim downloadUrl = $"{SharedMethods.AppsUrl}{SharedMethods.UpdateSubUrl}"
 
             ' Build version info string including environment qualifier

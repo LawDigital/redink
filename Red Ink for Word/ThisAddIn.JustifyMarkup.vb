@@ -478,17 +478,14 @@ Partial Public Class ThisAddIn
     Public Async Function BalloonMergeWithJustification(
         ByVal selectWholeParagraph As Boolean, Silent As Boolean) As System.Threading.Tasks.Task
 
-        Dim app As Word.Application = Globals.ThisAddIn.Application
-        Dim sel As Microsoft.Office.Interop.Word.Selection = app.Selection
-        Dim doc As Microsoft.Office.Interop.Word.Document = sel.Range.Document
-
         Try
             ' Capture once, before visibility helpers can change the live Word selection.
-            Dim mergeContext As BalloonMergeContext = Await CaptureBalloonMergeContextAsync(sel, selectWholeParagraph)
+            Dim mergeContext As BalloonMergeContext = Await CaptureBalloonMergeContextAsync(selectWholeParagraph)
             If mergeContext Is Nothing Then
                 ShowCustomMessageBox("Select a comment, or place the cursor in the text that the comment refers to.", "Inky - Apply Comment")
                 Return
             End If
+            Dim doc As Microsoft.Office.Interop.Word.Document = mergeContext.TargetRange.Document
             Dim balloonCommentText As System.String = mergeContext.FullCommentText
             Dim targetRange As Microsoft.Office.Interop.Word.Range = mergeContext.TargetRange.Duplicate
 

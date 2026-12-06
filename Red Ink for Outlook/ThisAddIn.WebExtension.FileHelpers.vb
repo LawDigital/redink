@@ -9,7 +9,7 @@
 '
 ' Architecture:
 '   - Async entry points dispatch legacy COM readers to the captured Office host STA; sandboxed readers stay on the caller.
-'   - Word/Excel: early-bound Microsoft Office Interop with explicit COM release (SafeCloseWord/SafeCloseExcel).
+'   - Word/Excel: early-bound Microsoft Office Interop with explicit COM release (SafeCloseWord/UnattendedExcel).
 '   - PowerPoint: late binding (CreateObject) to avoid PIA dependency; manual COM release.
 '   - Excel extraction: attempts bulk 2D array retrieval (Value2 and Formula) then per-cell fallback.
 '   - PowerPoint extraction: iterates slides, shapes, optional notes.
@@ -35,13 +35,13 @@ Partial Public Class ThisAddIn
 
 
     ''' <summary>Returns success, text and label while dispatching only legacy Office COM work.</summary>
-    Private Async Function TryExtractOfficeTextAsync(filePath As System.String) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
+    Private Async Function TryExtractOfficeTextAsync(filePath As System.String, Optional status As AttachmentReadStatus = Nothing) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
         Dim reader As System.Func(Of System.Tuple(Of System.Boolean, System.String, System.String)) =
             Function()
                 ' Outputs are local to the dispatched operation; no ByRef parameter crosses threads.
                 Dim extracted As System.String = Nothing
                 Dim label As System.String = Nothing
-                Dim succeeded As System.Boolean = TryExtractOfficeText(filePath, extracted, label)
+                Dim succeeded As System.Boolean = TryExtractOfficeText(filePath, extracted, label, status)
                 Return System.Tuple.Create(succeeded, extracted, label)
             End Function
         Dim extension As System.String = If(System.String.IsNullOrWhiteSpace(filePath), System.String.Empty,
@@ -69,7 +69,8 @@ Partial Public Class ThisAddIn
     Private Function TryExtractOfficeText(
     ByVal filePath As System.String,
     ByRef extracted As System.String,
-    ByRef label As System.String
+    ByRef label As System.String,
+    Optional status As AttachmentReadStatus = Nothing
 ) As System.Boolean
 
         extracted = Nothing
@@ -80,23 +81,24 @@ Partial Public Class ThisAddIn
 
         Dim ext As System.String = System.IO.Path.GetExtension(filePath).ToLowerInvariant()
 
+        Dim readError As System.String = Nothing
         Try
             Select Case ext
                 ' ── Sandboxed readers (no COM) ──
                 Case ".docx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadDocxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadDocxSandboxed(filePath, readError:=readError)
                     label = "Word document: " & System.IO.Path.GetFileName(filePath)
                 Case ".xlsx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadXlsxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadXlsxSandboxed(filePath, readError:=readError)
                     label = "Excel workbook: " & System.IO.Path.GetFileName(filePath)
                 Case ".pptx"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadPptxSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadPptxSandboxed(filePath, readError:=readError)
                     label = "PowerPoint presentation: " & System.IO.Path.GetFileName(filePath)
                 Case ".eml"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadEmlSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadEmlSandboxed(filePath, readError:=readError)
                     label = "Email message: " & System.IO.Path.GetFileName(filePath)
                 Case ".msg"
-                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadMsgSandboxed(filePath)
+                    extracted = SharedLibrary.SharedLibrary.SharedMethods.ReadMsgSandboxed(filePath, readError:=readError)
                     label = "Email message: " & System.IO.Path.GetFileName(filePath)
 
                 ' ── COM fallback for legacy binary formats ──
@@ -120,14 +122,15 @@ Partial Public Class ThisAddIn
                     Return False
             End Select
         Catch ex As System.Exception
+            If status IsNot Nothing Then status.SetException(ex)
             System.Diagnostics.Debug.WriteLine("Office extract failed: " & ex.Message)
             extracted = Nothing
             label = Nothing
             Return False
         End Try
 
-        ' Sandboxed readers return "Error:..." on failure — treat as not extracted
-        If extracted IsNot Nothing AndAlso extracted.StartsWith("Error") AndAlso extracted.Length < 200 Then
+        If Not System.String.IsNullOrEmpty(readError) Then
+            If status IsNot Nothing Then status.SetFailure("attachment_reader_failed", readError)
             extracted = Nothing
             Return False
         End If
@@ -211,32 +214,27 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="path">Absolute workbook file path.</param>
     ''' <returns>Trimmed textual representation of workbook data.</returns>
-    Private Function ExtractExcelText(ByVal path As System.String) As System.String
+    Private Function ExtractExcelText(ByVal path As System.String, Optional selectedSheet As System.String = Nothing,
+                                      Optional observedSheets As Newtonsoft.Json.Linq.JObject = Nothing) As System.String
         If Not SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
             Throw New System.InvalidOperationException("Office text extraction requires the captured host UI thread.")
         End If
-        Dim app As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
         Dim sb As New System.Text.StringBuilder(4096)
-        Dim weOwnApp As System.Boolean = False
+        Dim session As UnattendedExcel = Nothing
 
+        Dim observedCount As System.Int32 = 0
+        Dim matchedSheet As System.Boolean = False
         Try
-            ' Try to reuse an existing Excel instance
-            Try
-                app = CType(System.Runtime.InteropServices.Marshal.GetActiveObject("Excel.Application"),
-                            Microsoft.Office.Interop.Excel.Application)
-            Catch ex As System.Runtime.InteropServices.COMException
-                app = New Microsoft.Office.Interop.Excel.Application()
-                weOwnApp = True
-            End Try
-
-            app.Visible = False
-            wb = app.Workbooks.Open(Filename:=path, ReadOnly:=True, AddToMru:=False)
+            session = New UnattendedExcel()
+            wb = session.OpenWorkbook(path, True)
 
             For Each shObj As System.Object In wb.Worksheets
                 Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
                 Try
                     ws = CType(shObj, Microsoft.Office.Interop.Excel.Worksheet)
+                    If Not System.String.IsNullOrEmpty(selectedSheet) AndAlso Not System.String.Equals(ws.Name, selectedSheet, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                    matchedSheet = True
                     Dim used As Microsoft.Office.Interop.Excel.Range = ws.UsedRange
                     If used Is Nothing Then Continue For
 
@@ -244,6 +242,17 @@ Partial Public Class ThisAddIn
 
                     Dim rows As System.Int32 = used.Rows.Count
                     Dim cols As System.Int32 = used.Columns.Count
+                    Dim observedCells As Newtonsoft.Json.Linq.JObject = Nothing
+                    If observedSheets IsNot Nothing AndAlso observedCount >= 0 Then
+                        If CLng(rows) * cols > Global.SharedLibrary.Agents.WorkbookReadEvidence.MaxCells - observedCount Then
+                            observedSheets.RemoveAll()
+                            observedCount = -1
+                        Else
+                            observedCount += rows * cols
+                            observedCells = New Newtonsoft.Json.Linq.JObject()
+                            observedSheets.Add(ws.Name, observedCells)
+                        End If
+                    End If
                     Dim rowOffset As System.Int32 = used.Row      ' 1-based
                     Dim colOffset As System.Int32 = used.Column   ' 1-based
 
@@ -282,6 +291,13 @@ Partial Public Class ThisAddIn
                                     ' If the formula appears identical to the value (often empty), leave blank.
                                 End If
 
+                                If observedCells IsNot Nothing Then
+                                    If fStr.StartsWith("=", System.StringComparison.Ordinal) Then
+                                        observedCells(addr) = New Newtonsoft.Json.Linq.JObject From {{"formula", fStr}, {"value", vStr}}
+                                    Else
+                                        observedCells(addr) = vStr
+                                    End If
+                                End If
                                 sb.Append(addr)
                                 sb.Append(vbTab)
                                 sb.Append("FORMULA:")
@@ -308,12 +324,33 @@ Partial Public Class ThisAddIn
 
                                     Dim vObj As System.Object = Nothing
                                     Dim fObj As System.Object = Nothing
-                                    Try : vObj = cell.Value2 : Catch : vObj = Nothing : End Try
-                                    Try : fObj = cell.Formula : Catch : fObj = Nothing : End Try
+                                    Try
+                                        vObj = cell.Value2
+                                    Catch ex As System.Exception
+                                        vObj = Nothing
+                                        If observedSheets IsNot Nothing Then observedSheets.RemoveAll()
+                                        observedCells = Nothing
+                                        observedCount = -1
+                                    End Try
+                                    Try
+                                        fObj = cell.Formula
+                                    Catch ex As System.Exception
+                                        fObj = Nothing
+                                        If observedSheets IsNot Nothing Then observedSheets.RemoveAll()
+                                        observedCells = Nothing
+                                        observedCount = -1
+                                    End Try
 
                                     Dim vStr As System.String = System.Convert.ToString(vObj, System.Globalization.CultureInfo.InvariantCulture)
                                     Dim fStr As System.String = System.Convert.ToString(fObj, System.Globalization.CultureInfo.InvariantCulture)
 
+                                    If observedCells IsNot Nothing Then
+                                        If fStr.StartsWith("=", System.StringComparison.Ordinal) Then
+                                            observedCells(addr) = New Newtonsoft.Json.Linq.JObject From {{"formula", fStr}, {"value", vStr}}
+                                        Else
+                                            observedCells(addr) = vStr
+                                        End If
+                                    End If
                                     sb.Append(addr)
                                     sb.Append(vbTab)
                                     sb.Append("FORMULA:")
@@ -338,11 +375,12 @@ Partial Public Class ThisAddIn
                 End Try
             Next
 
+            If Not matchedSheet AndAlso Not System.String.IsNullOrEmpty(selectedSheet) Then Throw New System.IO.InvalidDataException("The requested worksheet was not found.")
             Return sb.ToString().Trim()
         Catch ex As System.Exception
             Throw
         Finally
-            SafeCloseExcel(wb, app, weOwnApp)
+            If session IsNot Nothing Then session.CloseWorkbook(wb)
         End Try
     End Function
 
@@ -365,31 +403,6 @@ Partial Public Class ThisAddIn
         Return chars.ToString()
     End Function
 
-    ''' <summary>
-    ''' Safely closes and releases Excel Workbook and Application COM objects without saving changes.
-    ''' </summary>
-    ''' <param name="wb">Excel workbook instance.</param>
-    ''' <param name="app">Excel application instance.</param>
-    Private Sub SafeCloseExcel(
-    ByVal wb As Microsoft.Office.Interop.Excel.Workbook,
-    ByVal app As Microsoft.Office.Interop.Excel.Application,
-    ByVal weOwnApp As System.Boolean
-)
-        Try
-            If wb IsNot Nothing Then
-                Try : wb.Close(SaveChanges:=False) : Catch : End Try
-                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wb) : Catch : End Try
-            End If
-        Finally
-            If app IsNot Nothing Then
-                ' Only quit if we created this instance
-                If weOwnApp Then
-                    Try : app.Quit() : Catch : End Try
-                End If
-                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(app) : Catch : End Try
-            End If
-        End Try
-    End Sub
 
     '──────────────────────────────────────────────────────────────────────────────
     ' POWERPOINT
@@ -535,13 +548,29 @@ Partial Public Class ThisAddIn
         Return System.Security.SecurityElement.Escape(s)
     End Function
 
+    Private Shared ReadOnly AttachmentTextExtensions As System.String() = {
+        ".txt", ".log", ".csv", ".tsv", ".md",
+        ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".toml",
+        ".sql",
+        ".cs", ".vb", ".vbs", ".js", ".ts", ".jsx", ".tsx",
+        ".py", ".rb", ".php", ".java", ".kt", ".kts",
+        ".c", ".h", ".hpp", ".hh", ".cpp", ".cc",
+        ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".zsh",
+        ".rtf", ".html", ".htm"
+    }
+
+    Private Shared Function HasDirectAttachmentText(extension As System.String) As System.Boolean
+        Return AttachmentTextExtensions.Contains(extension) AndAlso extension <> ".rtf" AndAlso
+               extension <> ".csv" AndAlso extension <> ".tsv"
+    End Function
+
     ''' <summary>Returns success, text and label; the existing Word-based RTF fallback runs on the host.</summary>
-    Private Async Function TryExtractTextLikeAsync(filePath As System.String) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
+    Private Async Function TryExtractTextLikeAsync(filePath As System.String, Optional status As AttachmentReadStatus = Nothing) As System.Threading.Tasks.Task(Of System.Tuple(Of System.Boolean, System.String, System.String))
         Dim reader As System.Func(Of System.Tuple(Of System.Boolean, System.String, System.String)) =
             Function()
                 Dim extracted As System.String = Nothing
                 Dim label As System.String = Nothing
-                Dim succeeded As System.Boolean = TryExtractTextLike(filePath, extracted, label)
+                Dim succeeded As System.Boolean = TryExtractTextLike(filePath, extracted, label, status)
                 Return System.Tuple.Create(succeeded, extracted, label)
             End Function
         If Not System.String.IsNullOrWhiteSpace(filePath) AndAlso
@@ -564,7 +593,8 @@ Partial Public Class ThisAddIn
     Private Function TryExtractTextLike(
     ByVal filePath As System.String,
     ByRef extracted As System.String,
-    ByRef label As System.String
+    ByRef label As System.String,
+    Optional status As AttachmentReadStatus = Nothing
 ) As System.Boolean
 
         extracted = Nothing
@@ -575,21 +605,7 @@ Partial Public Class ThisAddIn
 
         Dim ext As System.String = System.IO.Path.GetExtension(filePath).ToLowerInvariant()
 
-        ' List of common text/code extensions (extensible)
-        Dim textLike As System.String() = {
-        ".txt", ".log", ".csv", ".tsv", ".md",
-        ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".toml",
-        ".sql",
-        ".cs", ".vb", ".vbs", ".js", ".ts", ".jsx", ".tsx",
-        ".py", ".rb", ".php", ".java", ".kt", ".kts",
-        ".c", ".h", ".hpp", ".hh", ".cpp", ".cc",
-        ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".zsh",
-        ".rtf", ".html", ".htm"
-    }
-
-        If Not textLike.Contains(ext) Then
-            Return False
-        End If
+        If Not AttachmentTextExtensions.Contains(ext) Then Return False
 
         Try
             ' Optionally treat RTF as Office document (for plaintext RTF use Word Interop)
@@ -606,7 +622,7 @@ Partial Public Class ThisAddIn
                 End Try
             End If
 
-            Dim content As System.String = ReadAllTextSmart(filePath)
+            Dim content As System.String = ReadAllTextSmart(filePath, status)
             If System.String.IsNullOrWhiteSpace(content) Then Return False
 
             ' For CSV/TSV add small header
@@ -623,6 +639,7 @@ Partial Public Class ThisAddIn
 
             Return True
         Catch ex As System.Exception
+            If status IsNot Nothing Then status.SetException(ex)
             System.Diagnostics.Debug.WriteLine("Text-like extract failed: " & ex.Message)
             extracted = Nothing
             label = Nothing
@@ -636,7 +653,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="path">Absolute file path.</param>
     ''' <returns>File content or Nothing.</returns>
-    Private Function ReadAllTextSmart(ByVal path As System.String) As System.String
+    Private Function ReadAllTextSmart(ByVal path As System.String, Optional status As AttachmentReadStatus = Nothing) As System.String
         ' UTF-8 (with BOM detection), fallback: Windows-1252 -> UTF-8
         Try
             Using sr As New System.IO.StreamReader(path, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks:=True)
@@ -652,7 +669,8 @@ Partial Public Class ThisAddIn
             ' Final fallback
             Try
                 Return System.IO.File.ReadAllText(path)
-            Catch
+            Catch ex As System.Exception
+                If status IsNot Nothing Then status.SetException(ex)
                 Return Nothing
             End Try
         End Try

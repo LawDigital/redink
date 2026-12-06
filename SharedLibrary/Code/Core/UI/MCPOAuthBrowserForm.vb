@@ -7,7 +7,7 @@
 '          related authentication flows, captures the redirect callback URL,
 '          and returns authorization results without requiring copy/paste.
 '
-' Responsibilities:
+' Architecture:
 '  - Initializes an embedded WebView2 browser with a temporary user-data folder.
 '  - Navigates to the supplied authorization URL.
 '  - Intercepts navigation to the configured redirect URI prefix.

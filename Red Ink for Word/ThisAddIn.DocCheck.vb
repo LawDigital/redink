@@ -17,9 +17,8 @@
 '  - Execution Flow: Collects runtime parameters, runs isolated or multi-clause
 '    analyses, and streams record prompts to the LLM with cancellation support.
 '  - Output Handling: Applies comment bubbles, summaries, notices, and UI panes
-'    while guarding Word selections and respecting Markdown settings.
-'  - Utilities: Provides JSON extraction, display-name uniqueness, and selection
-'    redirection helpers to keep the process stable for reviewers.
+'    using the analyzed document range for comments and the configured Markdown mode.
+'  - Utilities: Provides JSON extraction and unique display names for rule sets.
 ' =============================================================================
 
 Option Explicit On
@@ -91,7 +90,7 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
-            ' 1) Acquire text (selection → otherwise whole document), but KEEP a Selection (not just a Range)
+            ' 1) Acquire text from the selection, the whole document or an external file.
             Dim app As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
             If app Is Nothing Then
                 ShowCustomMessageBox("Word application was not found.")
@@ -368,7 +367,18 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
-            If FromFile = "" Then textToAnalyze = currentSelection.Range.Text
+            Dim outputScope As Microsoft.Office.Interop.Word.Range = Nothing
+            If FromFile = "" Then
+                Dim source As Microsoft.Office.Interop.Word.Range = currentSelection.Range.Duplicate
+                textToAnalyze = source.Text
+                If doBubbles.GetValueOrDefault() Then
+                    If source.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse source.Start >= source.End Then
+                        ShowCustomMessageBox("Select text in the document body to add DocCheck comments.")
+                        Return
+                    End If
+                    outputScope = source
+                End If
+            End If
 
             If do2ndModel Then
 
@@ -382,11 +392,11 @@ Partial Public Class ThisAddIn
 
             End If
 
-            ' 6) Run (pass the Selection as required by your SetBubbles pipeline)
+            ' 6) Run with the same document range from which we read the text.
             If checkOnlyOneClause Then
-                Dim Response As String = Await RunIsolatedClause(chosenRuleSet, textToAnalyze, insertDocs, currentSelection, doBubbles, do2ndModel)
+                Dim Response As String = Await RunIsolatedClause(chosenRuleSet, textToAnalyze, insertDocs, outputScope, doBubbles, do2ndModel)
             Else
-                Dim Response As String = Await RunSetOfClauses(chosenRuleSet, textToAnalyze, insertDocs, currentSelection, doBubbles, do2ndModel, doSummary, DocCheckPath, DocCheckPathLocal)
+                Dim Response As String = Await RunSetOfClauses(chosenRuleSet, textToAnalyze, insertDocs, outputScope, doBubbles, do2ndModel, doSummary, DocCheckPath, DocCheckPathLocal)
             End If
 
 
@@ -730,14 +740,14 @@ Partial Public Class ThisAddIn
     ''' <param name="ruleSet">Rule set providing prompts and notices.</param>
     ''' <param name="textToAnalyze">Text being analyzed.</param>
     ''' <param name="insertDocs">Additional context appended to the user prompt.</param>
-    ''' <param name="Selection">Active Word selection, required for bubble insertion.</param>
+    ''' <param name="outputScope">Document text range captured for comment output.</param>
     ''' <param name="PutinBubbles">True to insert comment bubbles; False to show a window.</param>
     ''' <param name="UseSecondAPI">True to route the request through the secondary model/API.</param>
     ''' <returns>LLM response text (possibly empty when aborted).</returns>
     Private Async Function RunIsolatedClause(ByVal ruleSet As DocCheckRuleSet,
                                          ByVal textToAnalyze As System.String,
                                          ByVal insertDocs As System.String,
-                                         ByVal Selection As Microsoft.Office.Interop.Word.Selection,
+                                         ByVal outputScope As Microsoft.Office.Interop.Word.Range,
                                          ByVal PutinBubbles As System.Boolean,
                                          ByVal UseSecondAPI As System.Boolean) As System.Threading.Tasks.Task(Of System.String)
         Try
@@ -774,15 +784,13 @@ Partial Public Class ThisAddIn
                         changed = True
                     End If
                     Try
-                        Dim docRef As Word.Document = Selection.Range.Document
-                        Dim endPos As Integer = Selection.Range.End
-                        SetBubbles(answer, Selection, False)
+                        SetDocCheckBubbles(answer, outputScope, False)
                         If Not System.String.IsNullOrWhiteSpace(ruleSet.NoticeText) Then
                             ShowCustomMessageBox("DocCheck analysis completed." & vbCrLf & vbCrLf & ruleSet.NoticeText)
                         End If
                         ' Add the Notice as a final bubble at the selection end (no text applied)
                         If Not System.String.IsNullOrWhiteSpace(ruleSet.NoticeText) Then
-                            AddNoticeBubbleAt(docRef, endPos, ruleSet.NoticeText)
+                            AddDocCheckNotice(outputScope, Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd, ruleSet.NoticeText)
                         End If
                     Finally
                         If changed Then INI_MarkdownBubbles = oldMd
@@ -805,97 +813,13 @@ Partial Public Class ThisAddIn
 
     ' Multi clause:
 
-    ' Place inside Class ThisAddIn (near other private fields)
-    Private _docCheckRunning As Boolean = False
-    Private _docCheckAnchorStart As Integer = 0
-
-    ' Re-entrant blocker compatible with SetBubbles()
-    Private _suppressBalloonClicks As Integer = 0
-    Private _handlingSelectionChange As Boolean = False
-    Private _docCheckAnchorDoc As Word.Document
-    Private _docCheckSelectionApplication As Microsoft.Office.Interop.Word.Application
-
-    Private Sub StartDocCheckSelectionTracking()
-        If Not WordSelectionTrackingEnabled Then Return
-        If GetWordEventSubscriptionStatus("DocCheck.WindowSelectionChange") <> WordEventSubscriptionStatus.Inactive Then Return
-        Try
-            _docCheckSelectionApplication = Application
-            If Not WordSelectionTrackingEnabled Then
-                StopDocCheckSelectionTracking()
-                Return
-            End If
-            If _docCheckSelectionApplication Is Nothing Then Throw New System.InvalidOperationException("The Word event source is unavailable.")
-            SetWordEventSubscription("DocCheck.WindowSelectionChange", True,
-                Sub()
-                    AddHandler _docCheckSelectionApplication.WindowSelectionChange, AddressOf WordApp_WindowSelectionChange
-                End Sub)
-        Catch ex As System.Exception
-            LogWordCommandDiagnostic("DocCheck.SelectionTracking.Startup", ex.ToString())
-        End Try
-    End Sub
-
-    Private Sub StopDocCheckSelectionTracking()
-        If _docCheckSelectionApplication Is Nothing Then Return
-        If SetWordEventSubscription("DocCheck.WindowSelectionChange", False,
-            Sub()
-                RemoveHandler _docCheckSelectionApplication.WindowSelectionChange, AddressOf WordApp_WindowSelectionChange
-            End Sub) Then
-            _docCheckSelectionApplication = Nothing
-        End If
-    End Sub
-
-    ''' <summary>
-    ''' Redirects the Word selection back to the guarded anchor range when balloon clicks are suppressed.
-    ''' </summary>
-    Private Sub RedirectSelectionToAnchor()
-        Try
-            If _docCheckAnchorDoc Is Nothing Then Exit Sub
-            Dim p As Integer = System.Math.Max(0, System.Math.Min(_docCheckAnchorDoc.Content.End - 1, _docCheckAnchorStart))
-            Dim r As Word.Range = _docCheckAnchorDoc.Range(Start:=p, End:=p)
-            r.Select()
-        Catch
-            ' ignore
-        End Try
-    End Sub
-
-    ' Keep selection out of the comment balloons while a guarded run is active
-    ''' <summary>
-    ''' Handles Word selection changes to keep focus out of the comments pane when DocCheck protections are active.
-    ''' </summary>
-    ''' <param name="Sel">Current Word selection supplied by the event.</param>
-    Private Sub WordApp_WindowSelectionChange(ByVal Sel As Microsoft.Office.Interop.Word.Selection)
-        If Not WordSelectionTrackingEnabled OrElse GetWordEventSubscriptionStatus("DocCheck.WindowSelectionChange") <> WordEventSubscriptionStatus.Active Then Return
-        If _handlingSelectionChange Then Exit Sub
-
-        ' Activate guard if either a run is ongoing or a suppress request is active
-        If _suppressBalloonClicks <= 0 AndAlso Not _docCheckRunning Then Exit Sub
-
-        Try
-            _handlingSelectionChange = True
-
-            Dim inComments As Boolean = False
-            Try
-                inComments = (Sel.Range.StoryType = Word.WdStoryType.wdCommentsStory) _
-                         OrElse CBool(Sel.Information(Word.WdInformation.wdInCommentPane))
-            Catch
-                inComments = False
-            End Try
-
-            If inComments Then
-                RedirectSelectionToAnchor()
-            End If
-        Finally
-            _handlingSelectionChange = False
-        End Try
-    End Sub
-
     ''' <summary>
     ''' Runs the multi-clause pipeline, iterating over each record JSON and optionally inserting bubbles or generating summaries.
     ''' </summary>
     ''' <param name="ruleSet">Rule set containing the record JSON collection.</param>
     ''' <param name="textToAnalyze">Full text block to evaluate.</param>
     ''' <param name="insertDocs">Additional context text gathered from other documents.</param>
-    ''' <param name="Selection">Word selection guiding bubble placement.</param>
+    ''' <param name="outputScope">Document text range captured for comment output.</param>
     ''' <param name="PutInBubbles">True to emit comment bubbles for each response.</param>
     ''' <param name="UseSecondAPI">True when the request should use the secondary model/API.</param>
     ''' <param name="DoSummary">True to request a summary bubble or report.</param>
@@ -905,18 +829,16 @@ Partial Public Class ThisAddIn
     Private Async Function RunSetOfClauses(ByVal ruleSet As DocCheckRuleSet,
                                        ByVal textToAnalyze As System.String,
                                        ByVal insertDocs As System.String,
-                                       ByVal Selection As Microsoft.Office.Interop.Word.Selection,
+                                       ByVal outputScope As Microsoft.Office.Interop.Word.Range,
                                        ByVal PutInBubbles As System.Boolean,
                                        ByVal UseSecondAPI As System.Boolean,
                                        ByVal DoSummary As System.Boolean,
                                        ByVal DocCheckPath As String, ByVal DocCheckPathLocal As String) As System.Threading.Tasks.Task(Of System.String)
         Dim sw As Stopwatch = Stopwatch.StartNew()
         Dim prevScreenUpdating As Boolean = True
+        Dim progressStarted As System.Boolean = False
         Try
-            ' Guard against user clicking into comment balloons during the run
             prevScreenUpdating = wordApp.ScreenUpdating
-            'wordApp.ScreenUpdating = False
-            _docCheckRunning = True
 
             Dim records As System.Collections.Generic.List(Of System.String) = ruleSet.RecordJsons
             If records Is Nothing OrElse records.Count = 0 Then
@@ -981,6 +903,7 @@ Partial Public Class ThisAddIn
             End If
 
             ShowProgressBarInSeparateThread(AN & " DocCheck", "Analyzing text...")
+            progressStarted = True
             ProgressBarModule.CancelOperation = False
 
             GlobalProgressMax = records.Count
@@ -989,17 +912,6 @@ Partial Public Class ThisAddIn
 
             Dim OverallAnswer As System.String = System.String.Empty
             Dim idx As System.Int32 = 0
-
-            Dim docRef As Word.Document = Selection.Range.Document
-            Dim startPos As Integer = Selection.Range.Start
-            Dim endPos As Integer = Selection.Range.End
-
-            ' Anchor for selection bounce-back and re-entrant suppression
-            _docCheckAnchorDoc = docRef
-            _suppressBalloonClicks += 1
-
-            ' Snapshot anchor used by selection-change guard
-            _docCheckAnchorStart = startPos
 
             ' Apply MarkdownBubbles override only for bubble workflows
             Dim oldMd As Boolean = INI_MarkdownBubbles
@@ -1039,8 +951,7 @@ Partial Public Class ThisAddIn
 
                     If answer.Length > 3 Then
                         If PutInBubbles Then
-                            ' NOTE: SetBubbles uses Selection; the guard keeps Selection in main story to prevent COM errors if user clicks into balloons
-                            SetBubbles(answer, Selection, True)
+                            SetDocCheckBubbles(answer, outputScope, True)
                             OverallAnswer &= answer & System.Environment.NewLine & System.Environment.NewLine
                         Else
                             OverallAnswer &= answer & System.Environment.NewLine & System.Environment.NewLine
@@ -1075,13 +986,11 @@ Partial Public Class ThisAddIn
                             Dim OverallAnswer2 As System.String = Await LLM(InterpolateAtRuntime(summaryPromptBubbles), "<TEXTTOPROCESS>" & OverallAnswer & "</TEXTTOPROCESS>", "", "", 0, False)
                             OverallAnswer = OverallAnswer2.Trim()
                             If OverallAnswer2 <> "" Then
-                                ' Always use startPos for summary (beginning of selection)
-                                Dim summaryAnchor As Integer = startPos
-                                AddNoticeBubbleAt(docRef, summaryAnchor, OverallAnswer2)
+                                AddDocCheckNotice(outputScope, Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart, OverallAnswer2)
                             End If
                         End If
                         If Not System.String.IsNullOrWhiteSpace(ruleSet.NoticeText) Then
-                            AddNoticeBubbleAt(docRef, endPos, ruleSet.NoticeText)
+                            AddDocCheckNotice(outputScope, Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd, ruleSet.NoticeText)
                         End If
                         ProgressBarModule.CancelOperation = True
 
@@ -1113,13 +1022,32 @@ Partial Public Class ThisAddIn
             ShowCustomMessageBox("DocCheck 'Multi Clause' run failed: " & ex.Message & If(elapsedFmt <> "", " (Elapsed: " & elapsedFmt & ")", ""))
             Return System.String.Empty
         Finally
-            _docCheckRunning = False
+            If progressStarted Then ProgressBarModule.CancelOperation = True
             sw.Stop()
-            ' Restore selection guard nesting
-            If _suppressBalloonClicks > 0 Then _suppressBalloonClicks -= 1
             wordApp.ScreenUpdating = prevScreenUpdating
         End Try
     End Function
+
+    Private Sub AddDocCheckNotice(scope As Microsoft.Office.Interop.Word.Range,
+                                  direction As Microsoft.Office.Interop.Word.WdCollapseDirection, noticeText As System.String)
+        ValidateDocCheckOutputRange(scope)
+        Dim anchor As Microsoft.Office.Interop.Word.Range = scope.Duplicate
+        anchor.Collapse(direction)
+        Dim text As System.String = $"{AN5}: " & noticeText
+        Using BeginMarkupAuthorScope(anchor.Document.Application)
+            Dim comment As Microsoft.Office.Interop.Word.Comment = anchor.Document.Comments.Add(anchor, text)
+            If INI_MarkdownBubbles Then
+                Try
+                    Dim body As Microsoft.Office.Interop.Word.Range = comment.Range
+                    body.Text = System.String.Empty
+                    InsertMarkdownToComment(body, text)
+                Catch ex As System.Exception
+                    LogWordCommandDiagnostic("DocCheck.Notice.Markdown", ex.ToString())
+                    comment.Range.Text = text
+                End Try
+            End If
+        End Using
+    End Sub
 
     ' Helper to add a zero-length comment at a specific position
     ''' <summary>

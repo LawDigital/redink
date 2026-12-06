@@ -6,7 +6,7 @@
 ' Purpose: Provides minimal P/Invoke declarations for calling Windows (Win32) APIs
 '          required by this library.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Exposes `Public` Win32 API declarations in a dedicated module to keep unmanaged
 '    imports centralized and easy to audit.
 '  - Uses `DllImport` to declare the native `user32.dll` function `FindWindow`.

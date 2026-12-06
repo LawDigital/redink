@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ThisAddIn.WebExtension.Security.vb
@@ -17,9 +16,9 @@
 '   - Persistence is optional: missing My.Settings entries fall back to process-memory
 '     state, never to unauthenticated access.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: GetLocalHttpSecurity, LogLocalHttpSecurity,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: GetLocalHttpSecurity, LogLocalHttpSecurity,
 '     ReadLocalHttpSecuritySetting.
 ' =============================================================================
 

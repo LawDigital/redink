@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SelectorGroupsEditorForm.vb
-' PURPOSE
+' Purpose:
 '   Edits and saves personal selector group layout metadata in a Windows Forms dialog.
 '
-' KEY ARCHITECTURE
-'   • UI: Edits one-level group assignments in a Windows Forms grid.
-'   • Persistence: Saves only personal presentation metadata, not tool permissions.
+' Architecture:
+'   - UI: Edits one-level group assignments in a Windows Forms grid.
+'   - Persistence: Saves only personal presentation metadata, not tool permissions.
 ' =============================================================================
 
 ' Explicit layout editor. Saving never writes tool selections or central resources.

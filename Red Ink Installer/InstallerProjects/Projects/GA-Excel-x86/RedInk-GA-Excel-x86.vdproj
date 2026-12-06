@@ -447,7 +447,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_C918D0B8EFBC4095BD6FBD1529B8E6B8"
+        "MsmKey" = "8:_557DF63F27225E53225556A6D3193A1B"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -483,13 +483,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_93EDCC7A086061E1EC5123AB4619DFAC"
+        "MsmKey" = "8:_A94DB0CE69BCD8C0566781DD212B161A"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_34CA9273AA7562FC804DF3E194244904"
+        "MsmKey" = "8:_16BCEB3FCE526735EA09C6A6B3DD74D3"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -531,7 +531,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_2E2CF192E2633B226F9122F2A1E0E754"
+        "MsmKey" = "8:_8DDF2D54058EF6EC45A337BD1526F747"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -549,13 +549,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_525CF77742E5F0BEF658D5A9D4ABFE37"
+        "MsmKey" = "8:_F9DCD9AF6F002A805F00323B19C143FE"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_972C3426E47D74F8F2BCFB167F46923F"
+        "MsmKey" = "8:_525CF77742E5F0BEF658D5A9D4ABFE37"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -573,25 +573,31 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_823EC013F7ED1C9A5C42A5BDC18B40A1"
+        "MsmKey" = "8:_EC309E1946F460C5A3C4430C3832D312"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_66F9E38C46CF15C557B47CA0CEC4970F"
+        "MsmKey" = "8:_2F92E994D6B5DBC2F7AE302C654D46B8"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_5485C67D88FD312AC9BDA7A9D8495573"
+        "MsmKey" = "8:_525C36CD2710E2BE1227A35EF7BD7E18"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_941AAE711AE2C43C8666202067D34D3E"
+        "MsmKey" = "8:_68412638F87FBA4E4942F796604AB9EE"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_7F7277DAB0AB2556AD0F40711E876835"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -621,13 +627,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_7EFAAA47E802807123CF9DB8BE47CE08"
+        "MsmKey" = "8:_996559573DD28D1960B2A1B6D9D561A3"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_B50E00589B76AC83229CABF0B02F69AD"
+        "MsmKey" = "8:_7EFAAA47E802807123CF9DB8BE47CE08"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -645,7 +651,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_32EEA09EBBF056239D52538F58EFF2B2"
+        "MsmKey" = "8:_E9CF90834F79C7058001FA1B2EA3E52E"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -669,7 +675,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_5B3C383D69148CC79B9691461666B196"
+        "MsmKey" = "8:_80102E6C4B2178E8F5151531A5DC8367"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -1558,6 +1564,24 @@
         "Entry"
         {
         "MsmKey" = "8:_A124460A0692D1DA1DEC472D7F1FCB3E"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_C86C8D09324DD7755AE6309438B5D752"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_CC13EE5D675471C426E77988380989F8"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_44FF53BF2A8C6D29302A0171C6CFF9ED"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -3813,10 +3837,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C918D0B8EFBC4095BD6FBD1529B8E6B8"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_557DF63F27225E53225556A6D3193A1B"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-CQ8RZGBm.js"
-            "TargetName" = "8:codeMirrorModule-CQ8RZGBm.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-D5SeAdMv.js"
+            "TargetName" = "8:codeMirrorModule-D5SeAdMv.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_AD67638767E517765EF25F634BF50688"
             "Condition" = "8:"
@@ -3933,10 +3957,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_93EDCC7A086061E1EC5123AB4619DFAC"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_A94DB0CE69BCD8C0566781DD212B161A"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-AwgwcYie.css"
-            "TargetName" = "8:index-AwgwcYie.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-BnQkOdFO.css"
+            "TargetName" = "8:index-BnQkOdFO.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_AD67638767E517765EF25F634BF50688"
             "Condition" = "8:"
@@ -3953,10 +3977,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_34CA9273AA7562FC804DF3E194244904"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_16BCEB3FCE526735EA09C6A6B3DD74D3"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-hRvO4yU2.js"
-            "TargetName" = "8:index-hRvO4yU2.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-C_gcIYdA.js"
+            "TargetName" = "8:index-C_gcIYdA.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_AD67638767E517765EF25F634BF50688"
             "Condition" = "8:"
@@ -4093,10 +4117,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_2E2CF192E2633B226F9122F2A1E0E754"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_8DDF2D54058EF6EC45A337BD1526F747"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-DK72OMRi.js"
-            "TargetName" = "8:codeMirrorModule-DK72OMRi.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-ClnuDfLq.js"
+            "TargetName" = "8:codeMirrorModule-ClnuDfLq.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_427862B2D48BA79F67AA8787A1E903D4"
             "Condition" = "8:"
@@ -4153,10 +4177,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_525CF77742E5F0BEF658D5A9D4ABFE37"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_F9DCD9AF6F002A805F00323B19C143FE"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BZpYJZ-P.css"
-            "TargetName" = "8:index-BZpYJZ-P.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BwOPSdeb.js"
+            "TargetName" = "8:index-BwOPSdeb.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_427862B2D48BA79F67AA8787A1E903D4"
             "Condition" = "8:"
@@ -4173,10 +4197,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_972C3426E47D74F8F2BCFB167F46923F"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_525CF77742E5F0BEF658D5A9D4ABFE37"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-Cn0mmDuv.js"
-            "TargetName" = "8:index-Cn0mmDuv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BZpYJZ-P.css"
+            "TargetName" = "8:index-BZpYJZ-P.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_427862B2D48BA79F67AA8787A1E903D4"
             "Condition" = "8:"
@@ -4233,10 +4257,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_823EC013F7ED1C9A5C42A5BDC18B40A1"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_EC309E1946F460C5A3C4430C3832D312"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-BEB2e8M3.js"
-            "TargetName" = "8:codeMirrorModule-BEB2e8M3.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-DNqxPF-E.js"
+            "TargetName" = "8:codeMirrorModule-DNqxPF-E.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_86FD01315850D2B2ECAAF75955BDCAEC"
             "Condition" = "8:"
@@ -4253,10 +4277,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_66F9E38C46CF15C557B47CA0CEC4970F"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_2F92E994D6B5DBC2F7AE302C654D46B8"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView-D-g2vrvf.js"
-            "TargetName" = "8:defaultSettingsView-D-g2vrvf.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView-BQT9Z6FV.js"
+            "TargetName" = "8:defaultSettingsView-BQT9Z6FV.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_86FD01315850D2B2ECAAF75955BDCAEC"
             "Condition" = "8:"
@@ -4273,10 +4297,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_5485C67D88FD312AC9BDA7A9D8495573"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_525C36CD2710E2BE1227A35EF7BD7E18"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-L3liM589.js"
-            "TargetName" = "8:urlMatch-L3liM589.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\rolldown-runtime-QTnfLwEv.js"
+            "TargetName" = "8:rolldown-runtime-QTnfLwEv.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_86FD01315850D2B2ECAAF75955BDCAEC"
             "Condition" = "8:"
@@ -4293,10 +4317,30 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_941AAE711AE2C43C8666202067D34D3E"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_68412638F87FBA4E4942F796604AB9EE"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-B794rD2Z.js"
-            "TargetName" = "8:xtermModule-B794rD2Z.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-Cgl6axSs.js"
+            "TargetName" = "8:urlMatch-Cgl6axSs.js"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_86FD01315850D2B2ECAAF75955BDCAEC"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7F7277DAB0AB2556AD0F40711E876835"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-Cv6bi7od.js"
+            "TargetName" = "8:xtermModule-Cv6bi7od.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_86FD01315850D2B2ECAAF75955BDCAEC"
             "Condition" = "8:"
@@ -4393,10 +4437,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7EFAAA47E802807123CF9DB8BE47CE08"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_996559573DD28D1960B2A1B6D9D561A3"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.html"
-            "TargetName" = "8:index.html"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.BY2vkw8A.js"
+            "TargetName" = "8:index.BY2vkw8A.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_14DBF2058888E5B6E16B1206B6BD2E6B"
             "Condition" = "8:"
@@ -4413,10 +4457,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B50E00589B76AC83229CABF0B02F69AD"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7EFAAA47E802807123CF9DB8BE47CE08"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.oNry3Hjv.js"
-            "TargetName" = "8:index.oNry3Hjv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.html"
+            "TargetName" = "8:index.html"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_14DBF2058888E5B6E16B1206B6BD2E6B"
             "Condition" = "8:"
@@ -4473,10 +4517,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_32EEA09EBBF056239D52538F58EFF2B2"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_E9CF90834F79C7058001FA1B2EA3E52E"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.B_Jk1wbt.js"
-            "TargetName" = "8:snapshot.B_Jk1wbt.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.-ChLTbql.js"
+            "TargetName" = "8:snapshot.-ChLTbql.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_14DBF2058888E5B6E16B1206B6BD2E6B"
             "Condition" = "8:"
@@ -4553,10 +4597,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_5B3C383D69148CC79B9691461666B196"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_80102E6C4B2178E8F5151531A5DC8367"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.CYwC_gH1.js"
-            "TargetName" = "8:uiMode.CYwC_gH1.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.DuLwZHRf.js"
+            "TargetName" = "8:uiMode.DuLwZHRf.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_14DBF2058888E5B6E16B1206B6BD2E6B"
             "Condition" = "8:"
@@ -6655,7 +6699,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_DFFE1B5CD7494BBED42C811D30BD6362"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\Microsoft.Web.WebView2.Wpf.dll"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Microsoft.Web.WebView2.Wpf.dll"
             "TargetName" = "8:Microsoft.Web.WebView2.Wpf.dll"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_33E9A5235B654A598A4F3191D4F5D7D1"
@@ -6675,7 +6719,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_62C8AA40EEA5340FB5E50EFA1B26BA9C"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\Microsoft.Web.WebView2.Wpf.xml"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Microsoft.Web.WebView2.Wpf.xml"
             "TargetName" = "8:Microsoft.Web.WebView2.Wpf.xml"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_33E9A5235B654A598A4F3191D4F5D7D1"
@@ -7519,6 +7563,66 @@
             "TargetName" = "8:Red Ink for Excel.xml"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_33E9A5235B654A598A4F3191D4F5D7D1"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C86C8D09324DD7755AE6309438B5D752"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\THIRD-PARTY-NOTICES.txt"
+            "TargetName" = "8:THIRD-PARTY-NOTICES.txt"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_5C94286520894742261629EE0721E105"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_CC13EE5D675471C426E77988380989F8"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\x64\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_DF2990D00BBCFB31C946DA7F45F1BC50"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_44FF53BF2A8C6D29302A0171C6CFF9ED"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\Resources\\PdfTools\\x86\\qpdf.exe"
+            "TargetName" = "8:qpdf.exe"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_4D401138AF708B20A13C89DB3551B992"
             "Condition" = "8:"
             "Transitive" = "11:FALSE"
             "Vital" = "11:TRUE"
@@ -9695,7 +9799,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_A14DC6323F61E61E49F8A83A829ECDE6"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\UglyToad.PdfPig.Package.dll"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\UglyToad.PdfPig.Package.dll"
             "TargetName" = "8:UglyToad.PdfPig.Package.dll"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_33E9A5235B654A598A4F3191D4F5D7D1"
@@ -9715,7 +9819,7 @@
             }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B9F6C6C20E771775523A3CAE908D4BDE"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\SharedLibrary\\bin\\Release\\UglyToad.PdfPig.Package.xml"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Excel\\bin\\Release\\UglyToad.PdfPig.Package.xml"
             "TargetName" = "8:UglyToad.PdfPig.Package.xml"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_33E9A5235B654A598A4F3191D4F5D7D1"
@@ -10356,6 +10460,50 @@
                             {
                             }
                         }
+                        "{9EF0B969-E518-4E46-987F-47570745A589}:_21FF7D9C7A2C1C10D3E100CC910C6857"
+                        {
+                        "Name" = "8:Resources"
+                        "AlwaysCreate" = "11:FALSE"
+                        "Condition" = "8:"
+                        "Transitive" = "11:FALSE"
+                        "Property" = "8:_E4468C0B779C695D60DAF595D5FD65E4"
+                            "Folders"
+                            {
+                                "{9EF0B969-E518-4E46-987F-47570745A589}:_5C94286520894742261629EE0721E105"
+                                {
+                                "Name" = "8:PdfTools"
+                                "AlwaysCreate" = "11:FALSE"
+                                "Condition" = "8:"
+                                "Transitive" = "11:FALSE"
+                                "Property" = "8:_311F1F3E4B840479EAAA98B79E95A59E"
+                                    "Folders"
+                                    {
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_DF2990D00BBCFB31C946DA7F45F1BC50"
+                                        {
+                                        "Name" = "8:x64"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_632BBB24340102D8B13FBFB163EF3ADE"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_4D401138AF708B20A13C89DB3551B992"
+                                        {
+                                        "Name" = "8:x86"
+                                        "AlwaysCreate" = "11:FALSE"
+                                        "Condition" = "8:"
+                                        "Transitive" = "11:FALSE"
+                                        "Property" = "8:_010A939E7F4783F60B0AC8BF65385E9D"
+                                            "Folders"
+                                            {
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "{9EF0B969-E518-4E46-987F-47570745A589}:_09548BD6188419A80BB0C5F403FB0EAF"
                         {
                         "Name" = "8:runtimes"
@@ -10610,15 +10758,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Excel"
-        "ProductCode" = "8:{8547C97E-572D-41A6-9277-BBFE37A67B89}"
-        "PackageCode" = "8:{F6D9485A-E39F-4CAD-ACFB-64281312F2A4}"
+        "ProductCode" = "8:{DC316615-352C-412F-B34F-D76986659F76}"
+        "PackageCode" = "8:{99CB7927-5FF5-4819-A0EC-0B0F8B68167E}"
         "UpgradeCode" = "8:{A1748051-E411-4F9F-BF1A-0D31CEC9F465}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.8.5"
+        "ProductVersion" = "8:1.9.0"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

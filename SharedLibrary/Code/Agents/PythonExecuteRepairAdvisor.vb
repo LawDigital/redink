@@ -9,7 +9,7 @@
 '          annotates the model-facing failure payload with repair guidance so the
 '          model stops guessing nonexistent APIs after deterministic errors.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Stateless entry point Annotate(...) is called by every host adapter
 '    (Word tooling, Outlook Local Agent, Outlook AutoPilot) right after a
 '    python_execute call returns a payload.

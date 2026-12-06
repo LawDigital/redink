@@ -1,8 +1,6 @@
-﻿' Shared artifact namespaces are recognized by an immutable protocol marker.
-' No per-document registry entries are needed, including for another producer's output.
-
-' Part of "Red Ink" (SharedLibrary)
+﻿' Part of "Red Ink" (SharedLibrary)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: GeneratedOutputRegistry.Namespaces.vb
 ' Purpose:
@@ -12,6 +10,9 @@
 '   Identifies marked output namespaces without per-document registrations or directory-
 '   name guessing.
 ' =============================================================================
+
+' Shared artifact namespaces are recognized by an immutable protocol marker.
+' No per-document registry entries are needed, including for another producer's output.
 
 Option Strict On
 Option Explicit On

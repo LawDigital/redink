@@ -1,5 +1,15 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: TabularReviewPreviewService.vb
+' Purpose:
+'   Prepares source previews for Tabular Review evidence.
+'
+' Architecture:
+'   Resolves the selected document and evidence to preview content and its source location.
+' =============================================================================
+
 '
 ' Native-layout preview adapter. A private, byte-verified source snapshot is
 ' projected to PDF (where necessary) and highlighted only after an unambiguous
@@ -96,6 +106,8 @@ Namespace Global.SharedLibrary.TabularReview
                 If Not System.String.Equals(hash, document.SourceHash, System.StringComparison.Ordinal) Then
                     Return Fallback("The file contents have changed since this document was extracted. No new-file preview is combined with the old evidence. Refresh the source before reviewing it; the stored extraction remains available.")
                 End If
+
+                If extension = ".xlsx" OrElse extension = ".xlsm" Then Return Fallback("Spreadsheet preview shows the extracted worksheets and cells. Open original to inspect formatting and pagination.", "info")
 
                 Dim nativePdf As System.String = System.IO.Path.Combine(cacheDirectory, "native-" & hash & ".pdf")
                 If Not System.IO.File.Exists(nativePdf) Then

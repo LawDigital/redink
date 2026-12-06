@@ -1,5 +1,16 @@
 ﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.BatchAgentJob.Outputs.vb
+' Purpose:
+'   Defines and validates output contracts for Outlook batch agent jobs.
+'
+' Architecture:
+'   Normalizes output paths and worksheet contracts and checks generated artifacts against the
+'   selected output policy.
+' =============================================================================
+
 ' Format-specific validation/normalization is isolated from batch orchestration.
 ' The model declares table intent; native workbook styles and committed content are authoritative.
 Option Explicit On

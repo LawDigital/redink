@@ -7,7 +7,7 @@
 '          `ISharedContext` and is used to pass configuration values and prompt strings
 '          through the SharedLibrary and host add-ins.
 '
-' Architecture / How it works:
+' Architecture:
 '  - `ISharedContext` defines the complete contract (properties) for shared settings and
 '    runtime values that are initialized by each host project (e.g., in `ThisAddIn.Properties.vb`)
 '    and then read/updated by SharedLibrary code.
@@ -21,6 +21,12 @@
 '    `SharedContext` implementation, and ensure each host project initializes it consistently
 '    (see the existing checklist below).
 ' =============================================================================
+
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -112,6 +118,7 @@ Namespace SharedLibrary
             Property INI_AutoPilotAutoStart As Boolean
             Property INI_AutoPilotSchedulerLocalChat As Boolean
             Property INI_MonitorLink As String
+            Property INI_AutoPilotQueueMessage As String
             Property INI_Language1 As String
             Property INI_Language2 As String
             Property INI_DefaultPrefix As String
@@ -133,6 +140,7 @@ Namespace SharedLibrary
             Property INI_SimpleMenuDefault As Boolean
             Property INI_SimpleMenuHide As String
             Property INI_MenuBlock As String
+            Property INI_LogRedactionTerms As String
             Property INI_WebServerBlock As Integer
             Property DecodedAPI As String
             Property DecodedAPI_2 As String
@@ -183,6 +191,16 @@ Namespace SharedLibrary
 
             Property SP_Translate_Multi_Source As String
             Property SP_Translate_Document As String
+            Property SP_Translate_Style_Close As String
+            Property SP_Translate_Style_Natural As String
+            Property SP_Translate_Style_Adapt As String
+            Property SP_Translate_Length_Flexible As String
+            Property SP_Translate_Length_Similar As String
+            Property SP_Translate_Length_Fit As String
+            Property SP_Translate_Pdf_Line As String
+            Property SP_Translate_Pdf_Group As String
+            Property SP_Translate_Pdf_Retry As String
+            Property SP_Translate_Office_Retry As String
             Property SP_Correct As String
 
             Property SP_Correct_Document As String
@@ -535,6 +553,7 @@ Namespace SharedLibrary
         Public Property INI_AutoPilotAutoStart As Boolean Implements ISharedContext.INI_AutoPilotAutoStart
         Public Property INI_AutoPilotSchedulerLocalChat As Boolean Implements ISharedContext.INI_AutoPilotSchedulerLocalChat
         Public Property INI_MonitorLink As String Implements ISharedContext.INI_MonitorLink
+        Public Property INI_AutoPilotQueueMessage As String Implements ISharedContext.INI_AutoPilotQueueMessage
         Public Property INI_UsageRestrictions As String Implements ISharedContext.INI_UsageRestrictions
         Public Property INI_LogPath As String Implements ISharedContext.INI_LogPath
         Public Property INI_PythonAgentPath As String Implements ISharedContext.INI_PythonAgentPath
@@ -564,6 +583,7 @@ Namespace SharedLibrary
         Public Property INI_SimpleMenuDefault As Boolean Implements ISharedContext.INI_SimpleMenuDefault
         Public Property INI_SimpleMenuHide As String Implements ISharedContext.INI_SimpleMenuHide
         Public Property INI_MenuBlock As String Implements ISharedContext.INI_MenuBlock
+        Public Property INI_LogRedactionTerms As String Implements ISharedContext.INI_LogRedactionTerms
         Public Property INI_WebServerBlock As Integer Implements ISharedContext.INI_WebServerBlock
         Public Property DecodedAPI As String Implements ISharedContext.DecodedAPI
         Public Property DecodedAPI_2 As String Implements ISharedContext.DecodedAPI_2
@@ -612,6 +632,16 @@ Namespace SharedLibrary
         Public Property SP_Translate_Multi As String Implements ISharedContext.SP_Translate_Multi
         Public Property SP_Translate_Multi_Source As String Implements ISharedContext.SP_Translate_Multi_Source
         Public Property SP_Translate_Document As String Implements ISharedContext.SP_Translate_Document
+        Public Property SP_Translate_Style_Close As String Implements ISharedContext.SP_Translate_Style_Close
+        Public Property SP_Translate_Style_Natural As String Implements ISharedContext.SP_Translate_Style_Natural
+        Public Property SP_Translate_Style_Adapt As String Implements ISharedContext.SP_Translate_Style_Adapt
+        Public Property SP_Translate_Length_Flexible As String Implements ISharedContext.SP_Translate_Length_Flexible
+        Public Property SP_Translate_Length_Similar As String Implements ISharedContext.SP_Translate_Length_Similar
+        Public Property SP_Translate_Length_Fit As String Implements ISharedContext.SP_Translate_Length_Fit
+        Public Property SP_Translate_Pdf_Line As String Implements ISharedContext.SP_Translate_Pdf_Line
+        Public Property SP_Translate_Pdf_Group As String Implements ISharedContext.SP_Translate_Pdf_Group
+        Public Property SP_Translate_Pdf_Retry As String Implements ISharedContext.SP_Translate_Pdf_Retry
+        Public Property SP_Translate_Office_Retry As String Implements ISharedContext.SP_Translate_Office_Retry
         Public Property SP_Correct As String Implements ISharedContext.SP_Correct
         Public Property SP_Correct_Document As String Implements ISharedContext.SP_Correct_Document
         Public Property SP_Improve As String Implements ISharedContext.SP_Improve

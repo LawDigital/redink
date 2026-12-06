@@ -7,9 +7,9 @@
 '       insert, format, comment.
 '
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: HasActiveDocument, ListOpenDocuments, GetActiveDocument.
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: HasActiveDocument, ListOpenDocuments, GetActiveDocument.
 ' =============================================================================
 
 Option Strict Off

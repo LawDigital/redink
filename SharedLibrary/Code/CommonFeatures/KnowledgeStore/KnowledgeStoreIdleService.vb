@@ -7,7 +7,7 @@
 '   Hosts the shared background-indexing lifecycle used by Office hosts from
 '   their idle or timer callbacks.
 '
-' Responsibilities:
+' Architecture:
 '   - Initialize and retain the shared `KnowledgeStoreWatcher` instance.
 '   - Enable or disable background indexing based on persisted settings.
 '   - Trigger periodic scans and incremental queue processing during idle ticks.

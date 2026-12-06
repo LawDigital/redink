@@ -6,7 +6,7 @@
 ' Purpose: Implements the host-agnostic `python_execute` `web.get` helper for
 '          safe page retrieval and supported document extraction.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Validates that only absolute HTTP/HTTPS URLs are accepted and blocks known
 '    authenticated cloud-storage hosts that cannot be fetched anonymously.
 '  - Uses a lightweight HEAD request plus URL extension fallback to classify the

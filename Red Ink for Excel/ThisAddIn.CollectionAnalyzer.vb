@@ -1,14 +1,15 @@
-﻿' Part of Red Ink for Excel. Independent Collection Analyzer UI adapter.
+﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
 ' File: ThisAddIn.CollectionAnalyzer.vb
-' PURPOSE
+' Purpose:
+' Independent Collection Analyzer UI adapter.
 '   Excel UI adapter for independent collection-wide, evidence-based analysis.
 '
-' KEY ARCHITECTURE
-'   • UI: Dedicated collection dialog captures sources, objectives and model preferences.
-'   • Boundary: Delegates analysis to the shared service; existing Excel extraction stays
+' Architecture:
+'   - UI: Dedicated collection dialog captures sources, objectives and model preferences.
+'   - Boundary: Delegates analysis to the shared service; existing Excel extraction stays
 '     separate.
 ' =============================================================================
 

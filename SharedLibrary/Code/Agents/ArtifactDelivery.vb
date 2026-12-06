@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ArtifactDelivery.vb
@@ -31,7 +30,8 @@
 '          - PersistOnly
 '          - DeliverAndPersist
 '
-' Design rules:
+' Architecture:
+'   Design rules:
 '   - Storage location does NOT determine whether a file is a deliverable.
 '   - Files may be created temporarily in both staging and a connected workspace.
 '   - Multiple files may legitimately belong to one logical deliverable.
@@ -248,6 +248,14 @@ Namespace Agents
     End Class
 
     Public NotInheritable Class ArtifactDelivery
+
+        Public NotInheritable Class IncompleteExpectedOutputsException
+            Inherits System.InvalidOperationException
+
+            Public Sub New()
+                MyBase.New("At least one requested result file is missing a verified final version. The output set is incomplete.")
+            End Sub
+        End Class
 
         ''' <summary>
         ''' Returns True when a caller supplied any explicit artifact-identity field.
@@ -927,6 +935,7 @@ Namespace Agents
             existing.ArtifactId = artifactId
             existing.LogicalDeliverableId = logicalId
             existing.OutputSlotId = slotId
+            If Not System.String.Equals(existing.SessionPath, fullPath, System.StringComparison.OrdinalIgnoreCase) Then existing.CachedOriginalFileName = System.String.Empty
             existing.SessionPath = fullPath
             If finalHash <> "" Then
                 existing.VerifiedContentSha256 = finalHash
@@ -1301,7 +1310,11 @@ Namespace Agents
                 End If
                 slots.Add(entry)
             Next
-            Return "legacyOutputs=" & entries.ToString(Newtonsoft.Json.Formatting.None) &
+            Dim summary = "legacyOpen=" & openPaths.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) &
+                "; producerMatched=" & entries.Where(Function(entry) entry.Value(Of System.Boolean)("producer_source_matched")).Count().ToString(System.Globalization.CultureInfo.InvariantCulture) &
+                "; expectedCount=" & slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            If verifySlots Then summary &= "; satisfiedCount=" & slots.Where(Function(entry) entry.Value(Of System.Boolean)("satisfied")).Count().ToString(System.Globalization.CultureInfo.InvariantCulture)
+            Return summary & "; legacyOutputs=" & entries.ToString(Newtonsoft.Json.Formatting.None) &
                 "; expectedSlots=" & slots.ToString(Newtonsoft.Json.Formatting.None)
         End Function
 
@@ -1360,7 +1373,7 @@ Namespace Agents
                     }
                     Try
                         independentPaths.AddRange(ResolvePathsForDelivery(groupState))
-                    Catch ex As System.IO.IOException
+                    Catch ex As System.Exception When TypeOf ex Is IncompleteExpectedOutputsException OrElse TypeOf ex Is System.IO.IOException
                         System.Diagnostics.Trace.TraceWarning("Delivery group '" & group.Key & "' retained but not deliverable: " & ex.Message)
                     End Try
                 Next
@@ -1397,8 +1410,7 @@ Namespace Agents
                runState.ExpectedDeliverableSlots.Count > 0 AndAlso
                Not runState.HasAllExpectedDeliverableSlots Then
 
-                Throw New System.IO.IOException(
-                    "The requested expected-artifact contract is incomplete; automatic delivery of a partial sibling set is blocked.")
+                Throw New IncompleteExpectedOutputsException()
             End If
 
             If runState.RegisteredDeliverableArtifacts Is Nothing Then
@@ -2287,6 +2299,19 @@ Namespace Agents
             End Using
         End Function
 
+        Friend Shared Function HasDifferentVerifiedContent(artifact As ToolCallSequencing.DeliverableArtifact) As System.Boolean
+            If artifact Is Nothing OrElse System.String.IsNullOrEmpty(artifact.VerifiedContentSha256) Then Return False
+            Try
+                Return Not System.String.Equals(artifact.VerifiedContentSha256, ComputeFileSha256(artifact.SessionPath), System.StringComparison.Ordinal)
+            Catch ex As System.IO.IOException
+                Return False
+            Catch ex As System.UnauthorizedAccessException
+                Return False
+            Catch ex As System.ArgumentException
+                Return False
+            End Try
+        End Function
+
         Public Shared Function IsVerifiedArtifactRevisionCurrent(artifact As ToolCallSequencing.DeliverableArtifact) As System.Boolean
             If artifact Is Nothing OrElse System.String.IsNullOrWhiteSpace(artifact.SessionPath) Then Return False
             Try
@@ -2347,6 +2372,7 @@ Namespace Agents
                 .RegisteredUtc = source.RegisteredUtc,
                 .VerifiedContentSha256 = source.VerifiedContentSha256,
                 .PreservedRevisionPath = source.PreservedRevisionPath,
+                .CachedOriginalFileName = source.CachedOriginalFileName,
                 .VerifiedAfterFailureSequence = source.VerifiedAfterFailureSequence,
                 .VerifiedEffects = New System.Collections.Generic.HashSet(Of System.String)(
                     If(source.VerifiedEffects, New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)),

@@ -7,7 +7,7 @@
 '   Provides embedding generation, embedding persistence, and local semantic
 '   search for Knowledge Store content.
 '
-' Responsibilities:
+' Architecture:
 '   - Acquire embeddings through the configured embedding model or special-task
 '     model override.
 '   - Split source and wiki content into chunks suitable for embedding.

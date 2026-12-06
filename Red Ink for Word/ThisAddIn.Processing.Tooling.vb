@@ -280,7 +280,8 @@ Partial Public Class ThisAddIn
         Optional retainedToolResultsSink As System.Action(Of Newtonsoft.Json.Linq.JArray) = Nothing,
         Optional workflowContinuationRetentionDays As System.Int32 = 0,
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
-        Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
+        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing) As System.Threading.Tasks.Task(Of String)
 
 
         ' Capture the original host input before archive cleanup, prompt enrichment,
@@ -1517,22 +1518,30 @@ Partial Public Class ThisAddIn
        lastSuccess IsNot Nothing AndAlso
        context.SubAgentEmptyResponseRetryCount < 1 Then
 
+                        Dim retryPayload As System.String = Nothing
+                        Dim replayDetails As System.String = Nothing
+                        Dim latestToolIteration = context.AllToolResponses.Where(Function(item) item IsNot Nothing).Max(Function(item) item.ProducedIteration)
+                        If Not Global.SharedLibrary.Agents.ToolingRuntimePrimitives.TryBuildRecoveryReplay(
+                            INI_APICall_ToolResponses_2, INI_ToolResponseRecoveryBudgetChars, INI_ToolResponsePayloadBudgetChars,
+                            Function(threshold) BuildToolResponsesForModel(context.AllToolResponses, context.ToolingModel,
+                                currentIteration:=latestToolIteration, recoveryReferenceThreshold:=threshold), retryPayload, replayDetails) Then
+                            context.FinalizationBlocked = True
+                            context.FinalizationBlockedReason = "subagent_replay_unavailable"
+                            Dim reason As System.String = "The required tool context could not be replayed within the configured recovery budget. Retry the delegated step with smaller source windows."
+                            context.LogWarn(reason, details:=replayDetails)
+                            ToolingFileLogger.EndSession(False, reason)
+                            Return Global.SharedLibrary.Agents.ToolCallSequencing.BuildBlockedResultPayload(
+                                context.FinalizationBlockedReason, "tool_response_replay", reason, retryable:=False,
+                                completedResults:=PreserveSuccessfulToolResults(context), runState:=context.SequencingState)
+                        End If
+
                         context.SubAgentEmptyResponseRetryCount += 1
                         context.PendingContinuationGuardPrompt = BuildSubAgentEmptyResponseRecoveryPrompt(context)
                         context.PendingGuardTitle = "SUB-AGENT EMPTY-RESPONSE RECOVERY"
-                        context.PendingRejectedTurnExplanation =
-            "Your previous turn was empty after a successful tool call."
+                        context.PendingRejectedTurnExplanation = "Your previous turn was empty after a successful tool call."
                         context.PendingRejectedAssistantTurn = ""
-                        INI_APICall_ToolResponses_2 = BuildToolResponsesForModel(
-            context.AllToolResponses,
-            context.ToolingModel,
-            compactForSubAgent:=True,
-            currentIteration:=context.CurrentIteration)
-
-                        context.LogWarn(
-            $"Empty sub-agent model response after successful tool result; retrying with compact context ({context.SubAgentEmptyResponseRetryCount}/1).",
-            details:=$"host={context.HostKind}; lastTool={If(lastSuccess.ToolName, "")}")
-
+                        INI_APICall_ToolResponses_2 = retryPayload
+                        context.LogWarn("Retrying the empty sub-agent response once with bounded tool context.", details:=replayDetails)
                         Continue While
                     End If
 
@@ -2638,6 +2647,10 @@ Partial Public Class ThisAddIn
 
                         toolResponse.OriginalCallJson = tc.RawJson
                         toolResponse.NormalizedCallSignature = normalizedToolCallSignature
+                        If toolResponse.Success AndAlso Not toolResponse.WasDuplicateReplay AndAlso context.SequencingState IsNot Nothing Then
+                            toolResponse.MutationTaskStatus = context.SequencingState.RecordBatchMutationResult(
+                                tc.ToolName, tc.Arguments, toolResponse.Response)
+                        End If
                         AddToolResponseToHistory(context, toolResponse)
 
                         If Not toolResponse.WasDuplicateReplay Then
@@ -2645,7 +2658,7 @@ Partial Public Class ThisAddIn
                                 context.SequencingState,
                                 tc.ToolName,
                                 tc.Arguments,
-                                toolResponse.Success)
+                                toolResponse.SucceededInFull)
 
                             If toolResponse.Success Then
                                 SharedLibrary.Agents.ToolCallSequencing.NoteToolResultForRepair(
@@ -2659,7 +2672,7 @@ Partial Public Class ThisAddIn
                                 If context.SequencingState IsNot Nothing Then
                                     Dim recoverableSubAgentTaskFailure As Boolean =
                                         IsRecoverableSubAgentTaskFailure(tc, toolResponse, context)
-                                    context.SequencingState.NoteToolFailure(tc.ToolName,
+                                    context.SequencingState.NoteToolFailureWithInputRead(tc.ToolName,
                                                     If(toolResponse.ErrorCode, ""),
                                                     If(toolResponse.ErrorMessage, "Tool failed."),
                                                     skippedByPolicy:=If(recoverableSubAgentTaskFailure, False, skippedStructuredAgentFailure),
@@ -2671,7 +2684,14 @@ Partial Public Class ThisAddIn
                                                     recoveryScopeKey:=recoveryScopeKey,
                                                     retryCorrelationArguments:=tc.Arguments,
                                                     rejectedBeforeExecution:=toolResponse.RejectedBeforeExecution,
-                                                    serviceErrorDetails:=toolResponse.ServiceErrorDetails)
+                                                    serviceErrorDetails:=toolResponse.ServiceErrorDetails,
+                                                    boundOutputTarget:=toolResponse.BoundOutputTarget,
+                                                    inputRead:=toolResponse.InputRead)
+                                    If ToolingFileLogger.IsEnabled Then
+                                        ToolingFileLogger.LogDiag(context.SequencingState.DescribeFailureIncident(
+                                            normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
+                                            toolResponse.DiagnosticCode, toolResponse.DiagnosticException))
+                                    End If
 
                                     Dim repairHint As System.String = context.SequencingState.BuildRepairReferenceHint(tc.ToolName, recoveryScopeKey)
                                     If repairHint.Length > 0 Then
@@ -2696,7 +2716,7 @@ Partial Public Class ThisAddIn
                                 ' Feed exact caller-supplied logical operation ids and their
                                 ' structured outcomes into the shared operation registry.
                                 ' Calls without operation_id are unaffected.
-                                If context.SequencingState IsNot Nothing AndAlso
+                                If toolResponse.MutationTaskStatus <> "invalid_task_result" AndAlso context.SequencingState IsNot Nothing AndAlso
                                    context.SequencingState.OperationRegistry IsNot Nothing Then
 
                                     context.SequencingState.OperationRegistry.ApplyToolResult(
@@ -2717,7 +2737,13 @@ Partial Public Class ThisAddIn
                                 Dim isZeroChangeOp As Boolean =
                                     SharedLibrary.Agents.ToolCallSequencing.IsZeroChangeOperationResult(toolResponse.Response)
 
-                                If isZeroChangeOp Then
+                                If toolResponse.MutationTaskStatus = "invalid_task_result" Then
+                                    context.SequencingState.NoteToolFailure(tc.ToolName, toolResponse.MutationTaskStatus,
+                                        "Task result counts or operation identities did not match the request.", recoveryScopeKey:=recoveryScopeKey)
+                                ElseIf toolResponse.MutationTaskStatus = "partial" OrElse toolResponse.MutationTaskStatus = "none" Then
+                                    context.LogWarn("Some requested operations were not applied. Retry only the unresolved steps.",
+                                                    details:=$"host={context.HostKind}; tool={tc.ToolName}; status={toolResponse.MutationTaskStatus}")
+                                ElseIf isZeroChangeOp Then
                                     If context.SequencingState IsNot Nothing Then
                                         context.SequencingState.NoteToolFailure(
                                             tc.ToolName,
@@ -2732,7 +2758,12 @@ Partial Public Class ThisAddIn
                                         details:=$"host={context.HostKind}; tool={tc.ToolName}")
                                 Else
                                     If context.SequencingState IsNot Nothing Then
-                                        context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments)
+                                        If toolResponse.VerifiedReads Is Nothing Then
+                                            toolResponse.VerifiedReads = Global.SharedLibrary.Agents.TextFileSnapshot.VerifyCompleteTextRead(
+                                                tc.ToolName, context.SequencingState, recoveryScopeKey, toolResponse.Response)
+                                        End If
+                                        context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
+                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
 
                                         Dim recoveredFailureSummary As System.String =
                                             SharedLibrary.Agents.ToolCallSequencing.ConsumeRecoveredFailureSummary(context.SequencingState)
@@ -3202,18 +3233,8 @@ Partial Public Class ThisAddIn
                             Not context.SequencingState.HasAllExpectedDeliverableSlots
 
                         If nestedExpectedContractIncomplete Then
-                            Dim nestedReturnedStructuredError As Boolean = False
-                            Try
-                                Dim nestedObj As Newtonsoft.Json.Linq.JObject =
-                                    Newtonsoft.Json.Linq.JObject.Parse(currentResponse)
-                                nestedReturnedStructuredError =
-                                    String.Equals(If(CStr(nestedObj("resultKind")), ""), "error", StringComparison.OrdinalIgnoreCase) OrElse
-                                    nestedObj("error") IsNot Nothing
-                            Catch ex As System.Exception
-                                nestedReturnedStructuredError = False
-                            End Try
-
-                            If Not nestedReturnedStructuredError Then
+                            Dim declaredFailure As System.String = System.String.Empty
+                            If Not Global.SharedLibrary.Agents.SubAgentRuntimeHardening.TryNormalizeIncompleteArtifactFailure(currentResponse, declaredFailure) Then
                                 If context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
                                     context.PrematureTextRetryCount += 1
                                     context.PendingContinuationGuardPrompt =
@@ -3237,6 +3258,9 @@ Partial Public Class ThisAddIn
                                     context.SequencingState.HasOpenToolWorkflow = False
                                 End If
                             Else
+                                currentResponse = declaredFailure
+                                context.FinalizationBlocked = True
+                                context.FinalizationBlockedReason = Global.SharedLibrary.Agents.ToolCallSequencing.RequestedDeliverableSlotsIncompleteCode
                                 acceptedFinalStatus = "blocked"
                             End If
                         End If
@@ -4347,6 +4371,9 @@ Partial Public Class ThisAddIn
                 transportRetryScope = Nothing
             End If
 
+            If subAgentMode AndAlso childOperationsSink IsNot Nothing AndAlso context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
+                childOperationsSink(context.SequencingState.OperationRegistry)
+            End If
             If subAgentMode AndAlso context IsNot Nothing AndAlso retainedToolResultsSink IsNot Nothing Then
                 Try
                     retainedToolResultsSink(PreserveSuccessfulToolResults(context))
@@ -4408,6 +4435,9 @@ Partial Public Class ThisAddIn
             If Not subAgentMode Then
                 Try
                     WordCollectAndCopyOutputs()
+                Catch incomplete As Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException
+                    wordDeliveryFailure = incomplete
+                    ToolingFileLogger.LogWarn(incomplete.Message)
                 Catch ex As System.Exception
                     wordDeliveryFailure = ex
                     ToolingFileLogger.LogError(
@@ -4427,10 +4457,12 @@ Partial Public Class ThisAddIn
                     Dim preservedWordStaging As String = If(_wordAgentTempDir, "")
                     _wordAgentTempDir = Nothing
                     SharedLibrary.Agents.PathPolicy.SetSessionStagingRoot(parentStagingRoot)
-                    context.LogError(
-                        "Word deliverable transport failed; staging was preserved for recovery.",
-                        details:=$"staging={preservedWordStaging}",
-                        ex:=wordDeliveryFailure)
+                    If Not TypeOf wordDeliveryFailure Is Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException Then
+                        context.LogError(
+                            "Word deliverable transport failed; staging was preserved for recovery.",
+                            details:=$"staging={preservedWordStaging}",
+                            ex:=wordDeliveryFailure)
+                    End If
                 End If
             End If
 
@@ -4466,7 +4498,11 @@ Partial Public Class ThisAddIn
                 End If
             End If
 
-            If wordDeliveryFailure IsNot Nothing Then
+            If TypeOf wordDeliveryFailure Is Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException Then
+                If Not (context.FinalizationBlocked OrElse System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase)) Then
+                    Throw New Global.SharedLibrary.Agents.ArtifactDelivery.IncompleteExpectedOutputsException()
+                End If
+            ElseIf wordDeliveryFailure IsNot Nothing Then
                 Throw New System.IO.IOException(
                     "Word deliverable transport failed. Source deliverables remain at their original staging/workspace locations; session staging was preserved when applicable.",
                     wordDeliveryFailure)
@@ -4560,7 +4596,7 @@ Partial Public Class ThisAddIn
     Private Function WordEnsureAgentTempDir() As String
         If String.IsNullOrWhiteSpace(_wordAgentTempDir) OrElse Not Directory.Exists(_wordAgentTempDir) Then
             WordCleanupStaleAgentTempDirs()
-            _wordAgentTempDir = Path.Combine(Path.GetTempPath(), WordAgentTempPrefix & Guid.NewGuid().ToString("N"))
+            _wordAgentTempDir = Path.Combine(Global.SharedLibrary.Agents.FilePathBudget.TemporaryWorkingRoot(WordAgentTempPrefix), WordAgentTempPrefix & Guid.NewGuid().ToString("N"))
             Directory.CreateDirectory(_wordAgentTempDir)
         End If
 
@@ -4590,7 +4626,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Sub WordCleanupStaleAgentTempDirs()
         Try
-            Dim tempRoot = Path.GetTempPath()
+            Dim tempRoot = Global.SharedLibrary.Agents.FilePathBudget.TemporaryWorkingRoot(WordAgentTempPrefix)
             Dim cutoff = DateTime.UtcNow.AddHours(-24)
 
             For Each dirPath In Directory.GetDirectories(tempRoot, WordAgentTempPrefix & "*")
@@ -4673,17 +4709,7 @@ Partial Public Class ThisAddIn
                 Dim destinationName As String = System.IO.Path.GetFileName(sourcePath)
                 If System.String.IsNullOrWhiteSpace(destinationName) Then Continue For
 
-                Dim destinationPath As String = System.IO.Path.Combine(preferredRoot, destinationName)
-                Dim counter As Integer = 1
-
-                While System.IO.File.Exists(destinationPath)
-                    Dim baseName As String = System.IO.Path.GetFileNameWithoutExtension(destinationName)
-                    Dim extension As String = System.IO.Path.GetExtension(destinationName)
-                    destinationPath = System.IO.Path.Combine(
-                        preferredRoot,
-                        baseName & "_" & counter.ToString(System.Globalization.CultureInfo.InvariantCulture) & extension)
-                    counter += 1
-                End While
+                Dim destinationPath As System.String = Global.SharedLibrary.Agents.FilePathBudget.UniqueCopyPath(preferredRoot, destinationName)
 
                 System.IO.File.Copy(sourcePath, destinationPath, overwrite:=False)
                 excludedOriginalPaths.Add(sourcePath)
@@ -4962,28 +4988,7 @@ Partial Public Class ThisAddIn
                         Continue For
                     End If
 
-                    Dim destPath As String =
-                        System.IO.Path.Combine(pendingDir, destName)
-
-                    Dim fileCounter As Integer = 1
-
-                    While System.IO.File.Exists(destPath)
-                        Dim baseName As String =
-                            System.IO.Path.GetFileNameWithoutExtension(destName)
-
-                        Dim ext As String =
-                            System.IO.Path.GetExtension(destName)
-
-                        destPath =
-                            System.IO.Path.Combine(
-                                pendingDir,
-                                baseName &
-                                "_" &
-                                fileCounter.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-                                ext)
-
-                        fileCounter += 1
-                    End While
+                    Dim destPath As System.String = Global.SharedLibrary.Agents.FilePathBudget.UniqueCopyPath(pendingDir, destName)
 
                     System.IO.File.Copy(srcPath, destPath, overwrite:=False)
                     publishedFileNames.Add(System.IO.Path.GetFileName(destPath))
@@ -5198,8 +5203,16 @@ Partial Public Class ThisAddIn
                     outcome = "aborted"
                     errorCode = "execution_outcome_unavailable"
                 ElseIf correlatedResponse.Success Then
-                    outcome = "succeeded"
                     errorCode = System.String.Empty
+                    Select Case correlatedResponse.MutationTaskStatus
+                        Case "partial", "none"
+                            outcome = correlatedResponse.MutationTaskStatus
+                        Case "invalid_task_result"
+                            outcome = "failed"
+                            errorCode = correlatedResponse.MutationTaskStatus
+                        Case Else
+                            outcome = "succeeded"
+                    End Select
                 Else
                     outcome = "failed"
                     errorCode = If(correlatedResponse.ErrorCode, System.String.Empty)
@@ -5264,7 +5277,7 @@ Partial Public Class ThisAddIn
         If context Is Nothing OrElse response Is Nothing Then Return
         response.ProducedIteration = context.CurrentIteration
         context.AllToolResponses.Add(response)
-        If response.Success Then
+        If response.SucceededInFull Then
             context.ContextProgress.RecordSuccess(response.ToolName, response.Response, response.NormalizedCallSignature)
         End If
     End Sub
@@ -5930,7 +5943,7 @@ Partial Public Class ThisAddIn
 
         Dim systemPrompt As String =
             "Write a short end-user office-assistant status message in the requested language. " &
-            "Briefly say what was already completed or prepared, and then what could not be completed or may still be incomplete. " &
+            Global.SharedLibrary.Agents.ToolingOrchestrator.PartialOutcomeInstruction & " " &
             "Keep it short, non-technical, task-specific, and easy to understand. " &
             "Do not mention tools, validators, workflows, JSON, retries, memory grounding, checkpoints, or internal state. " &
             "Do not use bullet points. Do not add a TASK_STATUS footer. Do not invent details. " &
@@ -5957,7 +5970,7 @@ Partial Public Class ThisAddIn
                 "",
                 True)
 
-            Return If(responseText, "").Trim()
+            Return Global.SharedLibrary.Agents.ToolCallSequencing.UserFacingOutcomeText(responseText, context.SequencingState)
         Catch
             Return ""
         End Try
@@ -6039,7 +6052,7 @@ Partial Public Class ThisAddIn
                     "Returning safe provisional user-facing result after finalization was blocked.",
                     details:=$"host={If(context.HostKind, System.String.Empty)}; finalizationReason={If(context.FinalizationBlockedReason, System.String.Empty)}; producedUserDeliverable={If(SharedLibrary.Agents.ToolCallSequencing.HasProducedUserDeliverable(context.SequencingState), "true", "false")}")
 
-                Return provisionalMessage.Trim() & " " &
+                Return provisionalMessage.Trim() & vbCrLf &
                     SharedLibrary.Agents.ToolCallSequencing.BuildTaskStatusFooter(
                         "blocked",
                         If(errorCode, "host_generated_blocked"))
@@ -6054,7 +6067,7 @@ Partial Public Class ThisAddIn
             deterministicHostMessage,
             producedUserDeliverable:=SharedLibrary.Agents.ToolCallSequencing.HasProducedUserDeliverable(context.SequencingState)) Then
 
-            Return deterministicHostMessage.Trim() & " " &
+            Return deterministicHostMessage.Trim() & vbCrLf &
                 SharedLibrary.Agents.ToolCallSequencing.BuildTaskStatusFooter(
                     "blocked",
                     If(errorCode, "host_generated_blocked"))
@@ -6069,7 +6082,7 @@ Partial Public Class ThisAddIn
                 hideSplash)
 
         If Not String.IsNullOrWhiteSpace(partialMessage) Then
-            Return partialMessage.Trim() & " " &
+            Return partialMessage.Trim() & vbCrLf &
                 SharedLibrary.Agents.ToolCallSequencing.BuildTaskStatusFooter(
                     "blocked",
                     If(errorCode, "host_generated_blocked"))
@@ -6328,13 +6341,17 @@ Partial Public Class ThisAddIn
     End Function
 
 
-    Private Sub LoadSkillAllowedToolsFromResponse(skillResponse As String, context As ToolExecutionContext)
-        If context Is Nothing OrElse String.IsNullOrWhiteSpace(skillResponse) Then
+    Private Sub LoadSkillAllowedToolsFromResponse(skillResponse As ToolResponse, context As ToolExecutionContext)
+        If context Is Nothing OrElse skillResponse Is Nothing OrElse System.String.IsNullOrWhiteSpace(skillResponse.Response) Then
             Return
         End If
 
         Try
-            Dim obj As JObject = JObject.Parse(skillResponse)
+            Dim obj As JObject
+            Using reader As New Newtonsoft.Json.JsonTextReader(New System.IO.StringReader(skillResponse.Response))
+                reader.DateParseHandling = Newtonsoft.Json.DateParseHandling.None
+                obj = Newtonsoft.Json.Linq.JObject.Load(reader)
+            End Using
             Dim allowedToolsToken As JToken = obj("allowed_tools")
 
             If allowedToolsToken Is Nothing OrElse allowedToolsToken.Type <> JTokenType.Array Then
@@ -6366,17 +6383,17 @@ Partial Public Class ThisAddIn
             context.AllowedToolNames = New HashSet(Of String)(expandedToolNames, StringComparer.OrdinalIgnoreCase)
             context.EnforceAllowedToolScope = True
 
-            For Each toolName As String In expandedToolNames
-                EnsureVisibleToolLoaded(toolName, context)
-            Next
-
-            context.Log(
-                "Skill allowed-tool scope enforced: " &
-                If(context.AllowedToolNames.Count = 0,
-                   "(none)",
-                   String.Join(", ", context.AllowedToolNames.OrderBy(Function(n) n))),
-                "diag")
-        Catch
+            Dim availability As Newtonsoft.Json.Linq.JObject =
+                SharedLibrary.Agents.SkillInvokeTool.ResolveSkillToolAvailability(
+                    expandedToolNames,
+                    Function(name) EnsureVisibleToolLoaded(name, context) IsNot Nothing)
+            obj("skill_tool_availability") = availability
+            skillResponse.Response = obj.ToString(Newtonsoft.Json.Formatting.None)
+            context.Log("Skill allowed-tool scope enforced: declared=" &
+                        allowedToolsToken.ToString(Newtonsoft.Json.Formatting.None) &
+                        "; resolved=" & availability.ToString(Newtonsoft.Json.Formatting.None), "diag")
+        Catch ex As System.Exception
+            context.LogWarn("Skill tool scope resolution failed.", details:=ex.Message, visibleToUser:=False)
         End Try
     End Sub
 
@@ -6693,7 +6710,8 @@ Partial Public Class ThisAddIn
                                            Optional staleCompactionPreviewChars As Integer = -1,
                                            Optional currentIteration As Integer = -1,
                                            Optional allowCurrentTurnStructuredCompaction As System.Boolean = False,
-                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False) As String
+                                           Optional allowCurrentTurnReferenceCompaction As System.Boolean = False,
+                                           Optional recoveryReferenceThreshold As System.Int32 = -1) As String
         If toolingModel Is Nothing Then
             ToolingFileLogger.LogWarn("BuildToolResponsesForModel: toolingModel is Nothing.")
             Return ""
@@ -6813,7 +6831,7 @@ Partial Public Class ThisAddIn
                 effStalePreviewChars,
                 replayRetention,
                 allowCurrentTurnStructuredCompaction,
-                allowCurrentTurnReferenceCompaction)
+                allowCurrentTurnReferenceCompaction, recoveryReferenceThreshold)
 
             ' Model-agnostic handling:
             ' - If the response placeholder is quoted, emit an escaped string.

@@ -8,7 +8,7 @@
 '          values from the target INI file, evaluates conditional field visibility,
 '          validates input, and writes changes back with a timestamped backup.
 '
-' Architecture / Responsibilities:
+' Architecture:
 '   - Data model: WizardDefinition / WizardGroup / WizardField / WizardBranch
 '     represent the JSON-defined wizard structure.
 '   - Access control: Restricts wizard use via CentralConfigClients (same pattern
@@ -180,11 +180,11 @@ Namespace SharedLibrary
             End If
 
             ' Determine the central path (registry-directed)
-            Dim regPath As String = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
+            Dim regPath As String = GetConfigurationRegistryValue(RegPath_IniPath)
             Dim centralPath As String = ""
             If Not String.IsNullOrWhiteSpace(regPath) AndAlso
                ConfigurationResourceLoader.ClassifyConfigurationSource(regPath) = ConfigurationSourceKind.FileSystem Then
-                centralPath = Path.Combine(ExpandEnvironmentVariables(regPath), $"{AN2}.ini")
+                centralPath = SharedMethods.ResolveRegistryConfigurationSource(regPath)
             End If
 
             ' Also check the Word default as a potential shared/central path
@@ -240,10 +240,10 @@ Namespace SharedLibrary
             Dim candidates As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
 
             ' 1. Central / registry-directed path
-            Dim regPath As String = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
+            Dim regPath As String = GetConfigurationRegistryValue(RegPath_IniPath)
             Dim centralPath As String = ""
             If Not String.IsNullOrWhiteSpace(regPath) Then
-                centralPath = Path.Combine(ExpandEnvironmentVariables(regPath), $"{AN2}.ini")
+                centralPath = SharedMethods.ResolveRegistryConfigurationSource(regPath)
             End If
             If Not String.IsNullOrWhiteSpace(centralPath) AndAlso File.Exists(centralPath) Then
                 candidates($"Central ({centralPath})") = centralPath
@@ -358,16 +358,7 @@ Namespace SharedLibrary
                 editedValues As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
             If context Is Nothing Then Throw New System.ArgumentNullException(NameOf(context))
             If editedValues Is Nothing Then Throw New System.ArgumentNullException(NameOf(editedValues))
-            If context.INI_NoLocalConfig Then Throw New System.InvalidOperationException("Local configuration changes are disabled by NoLocalConfig=True.")
-            Dim iniPath As System.String = SharedMethods.GetWritableLocalConfigPath(context)
-            If System.String.IsNullOrWhiteSpace(iniPath) Then Throw New System.Configuration.ConfigurationErrorsException("No standard personal configuration path is available for this Office host.")
-            Dim activeSource As System.String = SharedMethods.GetActiveConfigSource(context)
-            If SharedMethods.RegPath_IniPrio AndAlso
-               Not System.String.IsNullOrWhiteSpace(SharedMethods.GetFromRegistry(SharedMethods.RegPath_Base, SharedMethods.RegPath_IniPath, True)) Then
-                Dim sameFile As System.Boolean = ConfigurationResourceLoader.ClassifyConfigurationSource(activeSource) = ConfigurationSourceKind.FileSystem AndAlso
-                    System.String.Equals(System.IO.Path.GetFullPath(activeSource), System.IO.Path.GetFullPath(iniPath), System.StringComparison.OrdinalIgnoreCase)
-                If Not sameFile Then Throw New System.InvalidOperationException("Registry configuration priority prevents a personal INI override. Ask your configuration administrator to change the active configuration.")
-            End If
+            Dim iniPath As System.String = GetEditableLocalIniPath(context)
             ' A non-Nothing seed also guards an existing personal file disappearing before the core reads it.
             Dim initialConfigurationPath As System.String = iniPath
             If Not System.IO.File.Exists(iniPath) Then
@@ -379,6 +370,20 @@ Namespace SharedLibrary
             Dim directory As System.String = System.IO.Path.GetDirectoryName(iniPath)
             If Not System.String.IsNullOrWhiteSpace(directory) Then System.IO.Directory.CreateDirectory(directory)
             WriteIniValuesCore(iniPath, editedValues, initialConfigurationPath)
+            Return iniPath
+        End Function
+
+        ' Preflight the same policy in setup and repeat it at the point of the write.
+        Friend Shared Function GetEditableLocalIniPath(context As ISharedContext) As System.String
+            If context.INI_NoLocalConfig Then Throw New System.InvalidOperationException("Local configuration changes are disabled by NoLocalConfig=True.")
+            Dim iniPath As System.String = SharedMethods.GetWritableLocalConfigPath(context)
+            If System.String.IsNullOrWhiteSpace(iniPath) Then Throw New System.Configuration.ConfigurationErrorsException("No standard personal configuration path is available for this Office host.")
+            If SharedMethods.UsesPriorityRegistryConfiguration(context) Then
+                Dim activeSource As System.String = SharedMethods.GetActiveConfigSource(context)
+                Dim sameFile As System.Boolean = ConfigurationResourceLoader.ClassifyConfigurationSource(activeSource) = ConfigurationSourceKind.FileSystem AndAlso
+                    System.String.Equals(System.IO.Path.GetFullPath(activeSource), System.IO.Path.GetFullPath(iniPath), System.StringComparison.OrdinalIgnoreCase)
+                If Not sameFile Then Throw New System.InvalidOperationException("Registry configuration priority prevents a personal INI override. Ask your configuration administrator to change the active configuration.")
+            End If
             Return iniPath
         End Function
 

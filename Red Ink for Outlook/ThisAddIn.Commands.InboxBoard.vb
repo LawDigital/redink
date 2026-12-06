@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ThisAddIn.Commands.InboxBoard.vb
@@ -13,7 +12,7 @@
 ' Architecture:
 '  - Data collection:
 '      * Scans default Inbox and builds board entries from MailItem metadata.
-'      * Includes categorized mails; optionally includes flagged mails.
+'      * Adds flags and a bounded window of uncategorized identifiers when enabled.
 '      * Prompts for load cap when qualifying mail volume exceeds configurable threshold.
 '  - Conversation mode:
 '      * Optional grouping by ConversationTopic into a representative card with
@@ -39,7 +38,8 @@
 '      * EntryID-based summary cache persisted in `My.Settings` (bounded size).
 '
 ' COM / Threading:
-'  - Outlook COM operations run on UI thread (with `ComRetry` access pattern).
+'  - Read folder table pages and selected items in short slices on the Outlook UI thread.
+'    Order candidates, group conversations and serialize the scan snapshot on background workers.
 '  - LLM summary generation is asynchronous with cancellation on reload/close.
 '
 ' Persistence (`My.Settings`):
@@ -99,8 +99,8 @@ Partial Public Class ThisAddIn
     ''' <summary>Maximum number of board folders a user can create.</summary>
     Private Const InboxBoard_MaxFolders As Integer = 20
 
-    ''' <summary>Display label for the currently tracked folder (updated on each scan).</summary>
-    Private _inboxBoardTrackedFolderLabel As String = "Inbox"
+    ''' <summary>Prevents overlapping initial scans from repeated ribbon clicks.</summary>
+    Private _inboxBoardOpening As System.Boolean
 
 
     ''' <summary>Column IDs for date-bucketed flagged columns.</summary>
@@ -146,6 +146,7 @@ Partial Public Class ThisAddIn
 
     ''' <summary>Represents a categorized mail displayed on the board.</summary>
     Private Class InboxBoardEntry
+        Public Property StoreId As System.String
         Public Property EntryID As String
         Public Property Subject As String
         Public Property SenderName As String
@@ -176,6 +177,8 @@ Partial Public Class ThisAddIn
         Public Property CategoryName As String
         Public Property Color As String               ' Hex color
         Public Property Tag As String                 ' Display tag
+        Public Property AllFlags As System.Boolean
+        Public Property IncludeCompleted As System.Boolean
         Public Property IsFlaggedColumn As Boolean    ' True for the synthetic "Flagged" column
     End Class
 
@@ -416,7 +419,8 @@ Partial Public Class ThisAddIn
     ''' Renames a board folder: updates UserProperty on all affected mails
     ''' and updates My.Settings.
     ''' </summary>
-    Private Sub RenameBoardFolder(oldName As String, newName As String, mails As List(Of InboxBoardEntry))
+    Private Async Function RenameBoardFolderAsync(oldName As String, newName As String, mails As List(Of InboxBoardEntry),
+            clock As System.Diagnostics.Stopwatch, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
         If String.IsNullOrWhiteSpace(oldName) OrElse String.IsNullOrWhiteSpace(newName) Then Return
         If oldName.Equals(newName, StringComparison.OrdinalIgnoreCase) Then Return
 
@@ -429,6 +433,7 @@ Partial Public Class ThisAddIn
                                                         m.ConversationEntryIDs,
                                                         New List(Of String) From {m.EntryID})
                 For Each id In idsToUpdate
+                    Await YieldBoardUiAsync(clock, token)
                     SetMailBoardFolder(id, newName)
                 Next
                 m.BoardFolder = newName
@@ -449,13 +454,14 @@ Partial Public Class ThisAddIn
         Dim expanded = GetExpandedFolders()
         If expanded.Remove(oldName) Then expanded.Add(newName)
         SaveExpandedFolders(expanded)
-    End Sub
+    End Function
 
     ''' <summary>
     ''' Deletes a board folder: clears UserProperty on all affected mails
     ''' (releasing them back to the main board) and removes from My.Settings.
     ''' </summary>
-    Private Sub DeleteBoardFolder(folderName As String, mails As List(Of InboxBoardEntry))
+    Private Async Function DeleteBoardFolderAsync(folderName As String, mails As List(Of InboxBoardEntry),
+            clock As System.Diagnostics.Stopwatch, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
         If String.IsNullOrWhiteSpace(folderName) Then Return
 
         ' Clear folder assignment on all mails
@@ -466,6 +472,7 @@ Partial Public Class ThisAddIn
                                                         m.ConversationEntryIDs,
                                                         New List(Of String) From {m.EntryID})
                 For Each id In idsToUpdate
+                    Await YieldBoardUiAsync(clock, token)
                     SetMailBoardFolder(id, "")
                 Next
                 m.BoardFolder = ""
@@ -481,7 +488,7 @@ Partial Public Class ThisAddIn
         Dim expanded = GetExpandedFolders()
         expanded.Remove(folderName)
         SaveExpandedFolders(expanded)
-    End Sub
+    End Function
 
 #End Region
 
@@ -490,40 +497,20 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Main entry point for the Inbox Board feature.
     ''' </summary>
-    Public Sub InboxBoard()
+    Public Async Sub InboxBoard()
+        If mainThreadControl.InvokeRequired Then
+            If Not IsHostModelessClosing Then mainThreadControl.BeginInvoke(New System.Windows.Forms.MethodInvoker(AddressOf InboxBoard))
+            Return
+        End If
+        If _inboxBoardOpening OrElse IsHostModelessClosing Then Return
+        _inboxBoardOpening = True
         Try
-            Using progress As New InboxBoardProgressScope(
-                "Inbox Board",
-                "Preparing inbox board…",
-                1, HostWindowLifetimeToken)
-
-                ReportInboxBoardProgress(progress, 0, 1, "Preparing inbox board…")
-                If progress.CancelRequested Then Return
-
-                ' _inboxBoardLastMaxToLoad starts at 0 each session so the user is
-                ' always prompted on first launch when mails exceed the threshold.
-                ' It is only set after the user makes a selection, allowing in-session
-                ' reloads (Refresh button) to reuse the choice without re-prompting.
-
-                ReportInboxBoardProgress(progress, 0, 1, "Loading summary cache…")
-                LoadSummaryCache()
-                If progress.CancelRequested Then Return
-
-                Dim mails As List(Of InboxBoardEntry) = CollectCategorizedInboxMails(0, progress)
-                If mails Is Nothing Then Return
-                If progress.CancelRequested Then Return
-
-                ReportInboxBoardProgress(progress, 1, 1, "Building board columns…")
-                Dim columns As List(Of InboxBoardColumn) = BuildBoardColumns(mails)
-                If columns Is Nothing Then columns = New List(Of InboxBoardColumn)()
-
-                If progress.CancelRequested Then Return
-
-                ShowInboxBoardForm(mails, columns)
-            End Using
-
+            EnsureInboxBoardUiContext()
+            Await RunInboxBoardScanAsync(HostWindowLifetimeToken, AddressOf ShowInboxBoardForm)
         Catch ex As System.Exception
-            ShowCustomMessageBox($"Inbox Board error: {ex.Message}", $"{AN} - Inbox Board")
+            If Not IsHostModelessClosing Then ShowCustomMessageBox("Could not load Inbox Board. " & ex.Message, AN & " - Inbox Board")
+        Finally
+            _inboxBoardOpening = False
         End Try
     End Sub
 
@@ -531,406 +518,574 @@ Partial Public Class ThisAddIn
 
 #Region "InboxBoard Mail Collection"
 
-    Private NotInheritable Class InboxBoardProgressScope
-        Implements System.IDisposable
-
-        Private ReadOnly _hostLifetimeToken As System.Threading.CancellationToken
-        Private _uiThread As System.Threading.Thread
-        Private _form As System.Windows.Forms.Form
-        Private _closed As System.Int32 = 0
-
-        Public Sub New(headerText As System.String,
-                       initialLabel As System.String,
-                       max As System.Int32,
-                       hostLifetimeToken As System.Threading.CancellationToken)
-            _hostLifetimeToken = hostLifetimeToken
-            If _hostLifetimeToken.IsCancellationRequested Then Return
-
-            ProgressBarModule.CancelOperation = False
-            ProgressBarModule.GlobalProgressMax = System.Math.Max(1, max)
-            ProgressBarModule.GlobalProgressValue = 0
-            ProgressBarModule.GlobalProgressLabel = If(initialLabel, System.String.Empty)
-
-            _uiThread = New System.Threading.Thread(Sub() RunProgressWindow(headerText, initialLabel))
-            _uiThread.IsBackground = True
-            _uiThread.Name = "Red Ink Inbox Board progress"
-            _uiThread.SetApartmentState(System.Threading.ApartmentState.STA)
-            _uiThread.Start()
-        End Sub
-
-        Private Sub RunProgressWindow(headerText As System.String, initialLabel As System.String)
-            System.Threading.SynchronizationContext.SetSynchronizationContext(Nothing)
-            Dim workerUiContext As System.Windows.Forms.WindowsFormsSynchronizationContext = Nothing
-            Try
-                If CancelRequested Then Return
-                Using form As System.Windows.Forms.Form =
-                    New Global.SharedLibrary.SharedLibrary.DPIProgressForm(headerText, initialLabel)
-                    System.Threading.Interlocked.Exchange(Of System.Windows.Forms.Form)(_form, form)
-                    If CancelRequested Then Return
-
-                    ' Create and own the handle on this worker. Dispose can arrive before
-                    ' construction, during handle creation or immediately before Run.
-                    Dim ownedHandle As System.IntPtr = form.Handle
-                    workerUiContext = TryCast(System.Threading.SynchronizationContext.Current,
-                                              System.Windows.Forms.WindowsFormsSynchronizationContext)
-                    If CancelRequested Then Return
-                    Using shutdownRegistration As System.Threading.CancellationTokenRegistration =
-                        _hostLifetimeToken.Register(Sub() RequestClose())
-                        If CancelRequested Then Return
-                        System.Windows.Forms.Application.Run(form)
-                    End Using
-                End Using
-            Catch ex As System.Exception
-                System.Diagnostics.Trace.TraceWarning("Inbox Board progress window failed: {0}", ex.Message)
-            Finally
-                System.Threading.Interlocked.Exchange(Of System.Windows.Forms.Form)(_form, Nothing)
-                System.Threading.Interlocked.Exchange(_closed, 1)
-                If workerUiContext Is Nothing Then
-                    workerUiContext = TryCast(System.Threading.SynchronizationContext.Current,
-                                              System.Windows.Forms.WindowsFormsSynchronizationContext)
-                End If
-                Try
-                    System.Windows.Forms.Application.ExitThread()
-                Catch ex As System.Exception
-                    System.Diagnostics.Trace.TraceWarning("Inbox Board progress loop cleanup failed: {0}", ex.Message)
-                End Try
-                Try
-                    If workerUiContext IsNot Nothing Then workerUiContext.Dispose()
-                Catch ex As System.Exception
-                    System.Diagnostics.Trace.TraceWarning("Inbox Board progress context cleanup failed: {0}", ex.Message)
-                Finally
-                    System.Threading.SynchronizationContext.SetSynchronizationContext(Nothing)
-                End Try
-            End Try
-        End Sub
-
-        Private Sub RequestClose()
-            Dim form As System.Windows.Forms.Form =
-                System.Threading.Interlocked.CompareExchange(Of System.Windows.Forms.Form)(_form, Nothing, Nothing)
-            If form Is Nothing Then Return
-            Try
-                If form.IsHandleCreated AndAlso Not form.IsDisposed Then
-                    form.BeginInvoke(New System.Action(
-                        Sub()
-                            If Not form.IsDisposed Then form.Close()
-                        End Sub))
-                End If
-            Catch ex As System.InvalidOperationException
-                ' The worker disposed its form before the asynchronous close was queued.
-            End Try
-        End Sub
-
-        Public Shared Sub Report(current As System.Int32,
-                                 Optional max As System.Int32 = -1,
-                                 Optional label As System.String = Nothing)
-            If max >= 1 Then ProgressBarModule.GlobalProgressMax = max
-            If label IsNot Nothing Then ProgressBarModule.GlobalProgressLabel = label
-            ProgressBarModule.GlobalProgressValue =
-                System.Math.Max(0, System.Math.Min(current, ProgressBarModule.GlobalProgressMax))
-        End Sub
-
-        Public ReadOnly Property CancelRequested As System.Boolean
-            Get
-                Return System.Threading.Volatile.Read(_closed) <> 0 OrElse
-                    _hostLifetimeToken.IsCancellationRequested OrElse ProgressBarModule.CancelOperation
-            End Get
-        End Property
-
-        Public Sub Dispose() Implements System.IDisposable.Dispose
-            If System.Threading.Interlocked.Exchange(_closed, 1) <> 0 Then Return
-            ProgressBarModule.CancelOperation = True
-            ' Never wait for this worker on Office's UI thread. Its own loop performs
-            ' Close, Using/Dispose and synchronization-context cleanup.
-            RequestClose()
-        End Sub
-    End Class
-
-
-    Private Class InboxBoardScanProgressState
-        Public Property ExpectedItems As Integer
-        Public Property ProcessedItems As Integer
-    End Class
-
-    Private Shared Function ShouldReportInboxBoardProgress(current As Integer, total As Integer) As Boolean
-        If total <= 0 Then Return False
-        If current <= 1 OrElse current >= total Then Return True
-        If total <= 100 Then Return True
-        Return (current Mod 25) = 0
+    Private Shared Async Function YieldBoardUiAsync(clock As System.Diagnostics.Stopwatch, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        token.ThrowIfCancellationRequested()
+        If clock.ElapsedMilliseconds < 20 Then Return
+        ' A short timer lets Outlook dispatch input before the next batch of COM calls.
+        Await System.Threading.Tasks.Task.Delay(1, token)
+        clock.Restart()
     End Function
 
-    Private Shared Sub ReportInboxBoardProgress(progress As InboxBoardProgressScope,
-                                                current As Integer,
-                                                max As Integer,
-                                                label As String)
-        If progress Is Nothing Then Return
-        InboxBoardProgressScope.Report(current, Math.Max(1, max), label)
+    Private NotInheritable Class InboxBoardScan
+        Public UnreadableItems As System.Int32
+        Public ReadOnly ExtraLimit As System.Int32
+        Public ReadOnly CollectTopics As System.Boolean
+        Public ReadOnly GroupConversations As System.Boolean
+        Public ReadOnly Dialog As SLib.OcrChunkStatusDialog
+        Public ReadOnly Token As System.Threading.CancellationToken
+        Private ReadOnly clock As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
+
+        Public Sub New(window As SLib.OcrChunkStatusDialog, lifetime As System.Threading.CancellationToken)
+            ExtraLimit = If(My.Settings.InboxBoardShowUncategorized, InboxBoardUncategorizedLimit(), 0)
+            GroupConversations = My.Settings.InboxBoardGroupConversations
+            CollectTopics = ExtraLimit > 0 AndAlso GroupConversations
+            Dialog = window
+            Token = lifetime
+        End Sub
+
+        Public Function YieldIfDueAsync() As System.Threading.Tasks.Task
+            Return YieldBoardUiAsync(clock, Token)
+        End Function
+    End Class
+
+    ' A comma cannot occur within a parsed Outlook category. Keep identity independent of the UI language.
+    Private Const InboxBoard_UncategorizedId As System.String = "redink,column/uncategorized"
+    Private Const InboxBoard_UncategorizedColor As System.String = "#94a3b8"
+    Private Const InboxBoard_UncategorizedCeiling As System.Int32 = 1000
+
+    Private Shared Function InboxBoardUncategorizedLimit() As System.Int32
+        Dim value = My.Settings.InboxBoardUncategorizedMax
+        Return If(value < 1, 200, System.Math.Min(value, InboxBoard_UncategorizedCeiling))
+    End Function
+
+    Private Shared Function InboxBoardUncategorizedTitle() As System.String
+        Select Case System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName
+            Case "de" : Return "Ohne Kategorie"
+            Case "fr" : Return "Sans catégorie"
+            Case "it" : Return "Senza categoria"
+            Case Else : Return "No category"
+        End Select
+    End Function
+
+    Private NotInheritable Class InboxBoardCandidate
+        Public EntryId As System.String
+        Public StoreId As System.String
+        Public Received As System.DateTime
+        Public Visible As System.Boolean
+        Public Supplemental As System.Boolean
+        Public Categories As System.String
+        Public Topic As System.String
+    End Class
+
+    ' Regular candidates retain the existing load-limit contract. Only the best N additional
+    ' identifiers survive discovery. No Outlook item or message body is retained here.
+    Private NotInheritable Class InboxBoardCandidates
+        Public ReadOnly Regular As New System.Collections.Generic.List(Of InboxBoardCandidate)()
+        Public ReadOnly Limit As System.Int32
+        Public ReadOnly Newest As New System.Collections.Generic.SortedSet(Of InboxBoardCandidate)(
+            System.Collections.Generic.Comparer(Of InboxBoardCandidate).Create(AddressOf CompareCandidates))
+        Private ReadOnly selected As New System.Collections.Generic.Dictionary(Of System.String, InboxBoardCandidate)(System.StringComparer.OrdinalIgnoreCase)
+
+        Public Sub New(maximum As System.Int32)
+            Limit = maximum
+        End Sub
+
+        Private Shared Function CompareCandidates(left As InboxBoardCandidate, right As InboxBoardCandidate) As System.Int32
+            Dim order = right.Received.CompareTo(left.Received)
+            If order = 0 Then order = System.StringComparer.OrdinalIgnoreCase.Compare(left.StoreId, right.StoreId)
+            If order = 0 Then order = System.StringComparer.OrdinalIgnoreCase.Compare(left.EntryId, right.EntryId)
+            Return order
+        End Function
+
+        Public Sub Add(row As InboxBoardCandidate)
+            If row Is Nothing Then Return
+            If Not row.Supplemental Then
+                Regular.Add(row)
+                Return
+            End If
+            If Limit = 0 Then Return
+            Dim worst = Newest.Max
+            If Newest.Count = Limit AndAlso CompareCandidates(row, worst) >= 0 Then Return
+            Dim key = row.StoreId & ":" & row.EntryId
+            Dim previous As InboxBoardCandidate = Nothing
+            If selected.TryGetValue(key, previous) Then
+                If CompareCandidates(row, previous) >= 0 Then Return
+                Newest.Remove(previous)
+            ElseIf Newest.Count = Limit Then
+                Newest.Remove(worst)
+                selected.Remove(worst.StoreId & ":" & worst.EntryId)
+            End If
+            Newest.Add(row)
+            selected(key) = row
+        End Sub
+    End Class
+
+    Private NotInheritable Class InboxBoardSnapshot
+        Public Mails As System.Collections.Generic.List(Of InboxBoardEntry)
+        Public Columns As System.Collections.Generic.List(Of InboxBoardColumn)
+        Public Label As System.String
+        Public Json As System.String
+        Public ReloadMessage As System.String
+    End Class
+
+    Private Shared Sub ReleaseInboxBoardReference(value As System.Object)
+        ' Balance this method's acquisition only. Other Outlook windows can share the RCW.
+        If value IsNot Nothing AndAlso System.Runtime.InteropServices.Marshal.IsComObject(value) Then
+            System.Runtime.InteropServices.Marshal.ReleaseComObject(value)
+        End If
     End Sub
 
-    ''' <summary>
-    ''' Scans the configured target folder (defaulting to default Inbox) for mails that
-    ''' have at least one category assigned, and optionally mails that are flagged for follow-up.
-    ''' If qualifying mails exceed the user's load threshold, asks how many to load.
-    ''' When "include subfolders" is enabled, recursively scans child folders as well.
-    ''' </summary>
-    Private Function CollectCategorizedInboxMails(Optional maxOverride As Integer = 0,
-                                                  Optional progress As InboxBoardProgressScope = Nothing) As List(Of InboxBoardEntry)
-
-        Dim ownsProgress As Boolean = (progress Is Nothing)
-        If ownsProgress Then
-            progress = New InboxBoardProgressScope(
-                "Inbox Board",
-                "Preparing inbox board…",
-                1, HostWindowLifetimeToken)
-        End If
-
-        Try
-            ReportInboxBoardProgress(progress, 0, 1, "Resolving target folder…")
-
-            ' Resolve target folder from My.Settings (StoreId + FolderPath)
-            Dim targetFolder As MAPIFolder = GetInboxBoardTargetFolder()
-
-            If progress IsNot Nothing AndAlso progress.CancelRequested Then Return Nothing
-
-            If targetFolder Is Nothing Then
-                ShowCustomMessageBox("Could not access the target folder.", $"{AN} - Inbox Board")
-                Return Nothing
-            End If
-
-            ' Read subfolder setting
-            Dim includeSubfolders As Boolean = True
-            Try : includeSubfolders = My.Settings.InboxBoardIncludeSubfolders : Catch : End Try
-
-            ' Read flag-related settings
-            Dim includeFlagged As Boolean = False
-            Dim hideDoneFlags As Boolean = True
-            Try : includeFlagged = My.Settings.InboxBoardIncludeFlagged : Catch : End Try
-            Try : hideDoneFlags = My.Settings.InboxBoardHideDoneFlags : Catch : End Try
-
-            ' Read user-configurable load threshold (0 = use default)
-            Dim loadThreshold As Integer = 0
-            Try : loadThreshold = My.Settings.InboxBoardLoadThreshold : Catch : End Try
-            If loadThreshold <= 0 Then loadThreshold = InboxBoard_DefaultLoadThreshold
-
-            Dim allMailItems As List(Of MailItem) = Nothing
-            Dim totalQualifying As Integer = 0
-
-            ' Stage 1: scan mailbox + count qualifying mails
-            ReportInboxBoardProgress(
-                progress,
-                0,
-                1,
-                $"Scanning ""{_inboxBoardTrackedFolderLabel}""…")
-
-            Dim scanState As New InboxBoardScanProgressState()
-            allMailItems = CollectMailItemsFromFolder(targetFolder, includeSubfolders, progress, scanState)
-            If progress.CancelRequested Then Return Nothing
-
-            Dim scanStageMax As Integer = Math.Max(1, allMailItems.Count * 2)
-
-            ReportInboxBoardProgress(
-                progress,
-                allMailItems.Count,
-                scanStageMax,
-                $"Checking {allMailItems.Count:N0} mails…")
-
-            Dim countIndex As Integer = 0
-            For Each mi In allMailItems
-                If progress.CancelRequested Then Return Nothing
-
-                countIndex += 1
-
-                Try
-                    Dim cats As String = ""
-                    Try : cats = ComRetry(Of String)(Function() If(mi.Categories, "")) : Catch : End Try
-                    Dim hasCats As Boolean = Not String.IsNullOrWhiteSpace(cats)
-
-                    Dim qualifies As Boolean = hasCats
-                    If Not qualifies Then
-                        Dim flagStatus As Integer = 0
-                        Try : flagStatus = ComRetry(Of Integer)(Function() CInt(mi.FlagStatus)) : Catch : End Try
-                        If flagStatus = 2 Then
-                            qualifies = True
-                        ElseIf flagStatus = 1 AndAlso Not hideDoneFlags Then
-                            qualifies = True
-                        End If
-                    End If
-
-                    If qualifies Then totalQualifying += 1
-                Catch
-                End Try
-
-                If ShouldReportInboxBoardProgress(countIndex, allMailItems.Count) Then
-                    ReportInboxBoardProgress(
-                        progress,
-                        allMailItems.Count + countIndex,
-                        scanStageMax,
-                        $"Checking qualifying mails… {countIndex:N0}/{allMailItems.Count:N0}")
-                End If
-            Next
-
-            If totalQualifying = 0 Then
-                Dim hasPinnedColumns As Boolean = False
-                Try
-                    Dim pinned As String = If(My.Settings.InboxBoardColumns, "")
-                    If Not String.IsNullOrEmpty(pinned) Then hasPinnedColumns = True
-                Catch
-                End Try
-
-                Dim hasPinnedFlagColumns As Boolean = False
-                Try
-                    Dim pinnedFlags As String = If(My.Settings.InboxBoardPinnedFlagColumns, "")
-                    If Not String.IsNullOrEmpty(pinnedFlags) Then hasPinnedFlagColumns = True
-                Catch
-                End Try
-
-                If Not hasPinnedColumns AndAlso Not hasPinnedFlagColumns Then
-                    ShowCustomMessageBox($"No categorized or flagged mails found in ""{_inboxBoardTrackedFolderLabel}"".", $"{AN} - Inbox Board")
-                    Return Nothing
-                End If
-
-                Return New List(Of InboxBoardEntry)()
-            End If
-
-            Dim maxToLoad As Integer = totalQualifying
-            If maxOverride > 0 Then maxToLoad = Math.Min(maxOverride, totalQualifying)
-
-            ' Prompt user if qualifying mails exceed the threshold.
-            ' Keep the existing behavior: reuse the remembered choice if available.
-            If maxOverride <= 0 AndAlso totalQualifying > loadThreshold Then
-                If _inboxBoardLastMaxToLoad > 0 Then
-                    maxToLoad = _inboxBoardLastMaxToLoad
-                Else
-                    Dim items As New List(Of SelectionItem)()
-                    items.Add(New SelectionItem($"{loadThreshold} mails", loadThreshold))
-                    If loadThreshold * 2 < totalQualifying Then
-                        items.Add(New SelectionItem($"{loadThreshold * 2} mails", loadThreshold * 2))
-                    End If
-                    If loadThreshold * 5 < totalQualifying Then
-                        items.Add(New SelectionItem($"{loadThreshold * 5} mails", loadThreshold * 5))
-                    End If
-                    If loadThreshold * 10 < totalQualifying Then
-                        items.Add(New SelectionItem($"{loadThreshold * 10} mails", loadThreshold * 10))
-                    End If
-                    items.Add(New SelectionItem($"All ({totalQualifying} mails)", totalQualifying))
-
-                    Dim chosen As Integer = SelectValue(items, loadThreshold,
-                        $"Found {totalQualifying} qualifying mails in ""{_inboxBoardTrackedFolderLabel}"" (threshold: {loadThreshold})." & vbCrLf &
-                        "How many should be loaded?",
-                        $"{AN} - Inbox Board")
-                    If chosen = 0 Then Return Nothing
-                    maxToLoad = chosen
-                End If
-            End If
-
-            _inboxBoardLastMaxToLoad = maxToLoad
+    Private Shared Async Function ReadBoardPropertyAsync(Of T)(read As System.Func(Of T), token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of T)
+        For attempt As System.Int32 = 1 To 4
+            token.ThrowIfCancellationRequested()
             Try
-                My.Settings.InboxBoardLastLoadCount = maxToLoad
-                My.Settings.Save()
-            Catch
+                Return read.Invoke()
+            Catch ex As System.Runtime.InteropServices.COMException When attempt < 4 AndAlso
+                (ex.ErrorCode = &H80010001 OrElse ex.ErrorCode = &H8001010A OrElse ex.ErrorCode = &H80004005)
+                ' Match the host's busy-call retry policy while giving its message loop the wait time.
             End Try
+            Await System.Threading.Tasks.Task.Delay(150, token)
+        Next
+        Throw New System.InvalidOperationException("Outlook did not complete the requested mailbox read.")
+    End Function
 
-            ' Stage 2: build board entries
-            Dim buildStageMax As Integer = Math.Max(1, allMailItems.Count + 4)
+    Private Sub EnsureInboxBoardUiContext()
+        If System.Threading.Thread.CurrentThread.ManagedThreadId <> UiThreadId Then
+            Throw New System.InvalidOperationException("Inbox Board mailbox reads require the Outlook UI thread.")
+        End If
+        If System.Threading.SynchronizationContext.Current Is Nothing OrElse
+            System.Threading.SynchronizationContext.Current.GetType() Is GetType(System.Threading.SynchronizationContext) Then
+            System.Threading.SynchronizationContext.SetSynchronizationContext(UiSyncContext)
+        End If
+    End Sub
 
-            ReportInboxBoardProgress(progress, 0, buildStageMax, "Loading Outlook categories…")
+    Private Shared Function OptionalTableValue(value As System.Object) As System.Object
+        If value Is System.DBNull.Value Then Return Nothing
+        If TypeOf value Is System.Int32 AndAlso CInt(value) = &H8004010F Then Return Nothing
+        Dim failure = TryCast(value, System.Runtime.InteropServices.ErrorWrapper)
+        If failure Is Nothing Then Return value
+        If failure.ErrorCode = &H8004010F Then Return Nothing ' MAPI_E_NOT_FOUND (property absent)
+        Throw New System.Runtime.InteropServices.COMException("Outlook could not read a table property.", failure.ErrorCode)
+    End Function
 
-            Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-            Dim ns As Outlook.NameSpace = outlookApp.GetNamespace("MAPI")
-            Dim categoryColors As Dictionary(Of String, String) = GetOutlookCategoryColors(ns)
+    Private Shared Function BoardCandidate(entryId As System.String, storeId As System.String, received As System.DateTime,
+                                          categories As System.String, flag As System.Int32,
+                                          includeFlagged As System.Boolean, hideDone As System.Boolean, scan As InboxBoardScan) As InboxBoardCandidate
+        Dim hasCategories = Not System.String.IsNullOrWhiteSpace(categories)
+        Dim hasFlag = flag = 2 OrElse (flag = 1 AndAlso Not hideDone)
+        Dim supplemental = scan.ExtraLimit > 0 AndAlso Not hasCategories AndAlso Not (includeFlagged AndAlso hasFlag)
+        If Not hasCategories AndAlso Not hasFlag AndAlso Not supplemental Then Return Nothing
+        Return New InboxBoardCandidate With {.EntryId = entryId, .StoreId = storeId, .Received = received,
+            .Categories = If(scan.CollectTopics, categories, Nothing), .Supplemental = supplemental,
+            .Visible = hasCategories OrElse (includeFlagged AndAlso hasFlag)}
+    End Function
 
-            Dim entries As New List(Of InboxBoardEntry)()
-            Dim extractIndex As Integer = 0
+    Private Async Function CandidateFromItemAsync(item As System.Object, storeId As System.String, includeFlagged As System.Boolean,
+                                       hideDone As System.Boolean, scan As InboxBoardScan) As System.Threading.Tasks.Task(Of InboxBoardCandidate)
+        Dim token = scan.Token
+        Dim mail = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+        If mail Is Nothing Then Return Nothing
+        Dim cats As System.String = Nothing
+        Try
+            cats = Await ReadBoardPropertyAsync(Function() mail.Categories, token)
+        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+        End Try
+        Dim flag As System.Int32 = 0
+        If System.String.IsNullOrWhiteSpace(cats) Then
+            Try
+                flag = Await ReadBoardPropertyAsync(Function() CInt(mail.FlagStatus), token)
+            Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+            End Try
+        End If
+        If scan.ExtraLimit = 0 AndAlso System.String.IsNullOrWhiteSpace(cats) AndAlso flag <> 2 AndAlso (flag <> 1 OrElse hideDone) Then Return Nothing
+        Dim row = BoardCandidate(mail.EntryID, storeId, mail.ReceivedTime, cats, flag, includeFlagged, hideDone, scan)
+        If scan.CollectTopics AndAlso Not System.String.IsNullOrWhiteSpace(cats) Then
+            Try
+                row.Topic = Await ReadBoardPropertyAsync(Function() mail.ConversationTopic, token)
+            Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+                ' This mail has no conversation topic.
+            End Try
+        End If
+        Return row
+    End Function
 
-            For Each mi In allMailItems
-                If progress.CancelRequested Then Return Nothing
-
-                extractIndex += 1
-
-                Try
-                    Dim entry As InboxBoardEntry = BuildInboxBoardEntry(mi, categoryColors, includeFlagged, hideDoneFlags)
-                    If entry IsNot Nothing Then entries.Add(entry)
-                Catch
-                End Try
-
-                If ShouldReportInboxBoardProgress(extractIndex, allMailItems.Count) Then
-                    ReportInboxBoardProgress(
-                        progress,
-                        extractIndex,
-                        buildStageMax,
-                        $"Building inbox board… {extractIndex:N0}/{allMailItems.Count:N0}")
-                End If
+    Private Async Function ReadBoardTableAsync(folder As Microsoft.Office.Interop.Outlook.MAPIFolder, storeId As System.String,
+                                               includeFlagged As System.Boolean, hideDone As System.Boolean, scan As InboxBoardScan,
+                                               ns As Microsoft.Office.Interop.Outlook.NameSpace) As System.Threading.Tasks.Task(Of InboxBoardCandidates)
+        Dim found As New InboxBoardCandidates(scan.ExtraLimit)
+        Dim table As Microsoft.Office.Interop.Outlook.Table = Nothing
+        Dim fields As Microsoft.Office.Interop.Outlook.Columns = Nothing
+        Try
+            table = folder.GetTable()
+            fields = table.Columns
+            fields.RemoveAll()
+            For Each name In {"EntryID", "MessageClass", "Categories", "http://schemas.microsoft.com/mapi/proptag/0x10900003", "ReceivedTime"}
+                ReleaseInboxBoardReference(fields.Add(name))
             Next
-
-            If progress.CancelRequested Then Return Nothing
-
-            ReportInboxBoardProgress(progress, allMailItems.Count + 1, buildStageMax, "Sorting mails…")
-            entries.Sort(Function(a, b) b.ReceivedTime.CompareTo(a.ReceivedTime))
-
-            If entries.Count > maxToLoad Then
-                entries.RemoveRange(maxToLoad, entries.Count - maxToLoad)
-            End If
-
-            If progress.CancelRequested Then Return Nothing
-
-            ReportInboxBoardProgress(progress, allMailItems.Count + 2, buildStageMax, "Grouping conversations…")
-
-            Dim groupConversations As Boolean = False
-            Try : groupConversations = My.Settings.InboxBoardGroupConversations : Catch : End Try
-            If groupConversations Then
-                entries = GroupByConversation(entries)
-            End If
-
-            If progress.CancelRequested Then Return Nothing
-
-            ReportInboxBoardProgress(progress, allMailItems.Count + 3, buildStageMax, "Applying cached summaries…")
-
-            For Each entry In entries
-                If progress.CancelRequested Then Return Nothing
-
-                Dim cached As String = GetCachedSummary(entry.EntryID)
-                If Not String.IsNullOrEmpty(cached) Then
-                    entry.Summary = cached
+            If scan.CollectTopics Then ReleaseInboxBoardReference(fields.Add("ConversationTopic"))
+            Dim columnCount = If(scan.CollectTopics, 6, 5)
+            Dim scanned As System.Int32 = 0
+            Dim folderLabel = GetFolderDisplayLabel(folder)
+            While Not table.EndOfTable
+                Await scan.YieldIfDueAsync()
+                Dim block = TryCast(table.GetArray(64), System.Array)
+                If block Is Nothing OrElse block.Rank <> 2 Then Throw New System.IO.InvalidDataException("Invalid Outlook table dimensions.")
+                ' The Outlook automation array is indexed by column and row. Some interop
+                ' marshaling paths expose the transposed SAFEARRAY. Validate the layout.
+                Dim columnFirst = block.GetLength(0) = columnCount
+                If columnFirst AndAlso block.GetLength(1) = columnCount Then
+                    columnFirst = TypeOf block.GetValue(1, 0) Is System.String AndAlso
+                                  CStr(block.GetValue(1, 0)).Contains(".")
                 End If
-            Next
-
-            If progress.CancelRequested Then Return Nothing
-
-            ReportInboxBoardProgress(progress, allMailItems.Count + 4, buildStageMax, "Finalizing inbox board…")
-
-            Dim knownFolders = GetBoardFolderNames()
-            Dim foldersChanged As Boolean = False
-            For Each entry In entries
-                If progress.CancelRequested Then Return Nothing
-
-                If Not String.IsNullOrEmpty(entry.BoardFolder) Then
-                    If Not knownFolders.Any(Function(f) f.Equals(entry.BoardFolder, StringComparison.OrdinalIgnoreCase)) Then
-                        knownFolders.Add(entry.BoardFolder)
-                        foldersChanged = True
+                Dim rows = block.GetLength(If(columnFirst, 1, 0))
+                If rows = 0 OrElse block.GetLength(If(columnFirst, 0, 1)) <> columnCount Then Throw New System.IO.InvalidDataException("Incomplete Outlook table page.")
+                For row As System.Int32 = 0 To rows - 1
+                    Await scan.YieldIfDueAsync()
+                    Dim index = row
+                    Dim cell As System.Func(Of System.Int32, System.Object) =
+                        Function(column) If(columnFirst, block.GetValue(column, index), block.GetValue(index, column))
+                    Dim rawId = cell(0)
+                    Dim id = TryCast(rawId, System.String)
+                    If TypeOf rawId Is System.Byte() Then id = System.BitConverter.ToString(DirectCast(rawId, System.Byte())).Replace("-", "")
+                    If System.String.IsNullOrWhiteSpace(id) OrElse Not id.All(AddressOf System.Uri.IsHexDigit) Then Throw New System.IO.InvalidDataException("Outlook returned an invalid table item ID.")
+                    Dim rawCats = OptionalTableValue(cell(2))
+                    Dim cats = TryCast(rawCats, System.String)
+                    If TypeOf rawCats Is System.String() Then
+                        cats = System.String.Join(", ", DirectCast(rawCats, System.String()))
+                    ElseIf rawCats IsNot Nothing AndAlso cats Is Nothing Then
+                        Throw New System.IO.InvalidDataException("Unsupported Outlook categories value.")
                     End If
-                End If
-            Next
-            If foldersChanged Then SaveBoardFolderNames(knownFolders)
-
-            Return entries
-
+                    Dim rawFlag = OptionalTableValue(cell(3))
+                    If rawFlag IsNot Nothing AndAlso Not TypeOf rawFlag Is System.Int32 Then Throw New System.IO.InvalidDataException("Unsupported Outlook flag type.")
+                    Dim flag = If(rawFlag Is Nothing, 0, CInt(rawFlag))
+                    If flag < 0 OrElse flag > 2 Then Throw New System.IO.InvalidDataException("Unsupported Outlook flag value.")
+                    If scan.ExtraLimit = 0 AndAlso System.String.IsNullOrWhiteSpace(cats) AndAlso flag <> 2 AndAlso (flag <> 1 OrElse hideDone) Then Continue For
+                    Dim received = OptionalTableValue(cell(4))
+                    Dim candidate As InboxBoardCandidate
+                    If System.String.Equals(TryCast(cell(1), System.String), "IPM.Note", System.StringComparison.OrdinalIgnoreCase) AndAlso TypeOf received Is System.DateTime Then
+                        candidate = BoardCandidate(id, storeId, CDate(received), cats, flag, includeFlagged, hideDone, scan)
+                        If scan.CollectTopics AndAlso Not System.String.IsNullOrWhiteSpace(cats) Then
+                            candidate.Topic = DirectCast(OptionalTableValue(cell(5)), System.String)
+                        End If
+                    Else
+                        ' Meeting, report and custom message classes need Outlook's actual item type.
+                        Dim item As System.Object = Nothing
+                        Try
+                            item = ns.GetItemFromID(id, storeId)
+                            candidate = Await CandidateFromItemAsync(item, storeId, includeFlagged, hideDone, scan)
+                        Finally
+                            ReleaseInboxBoardReference(item)
+                        End Try
+                    End If
+                    If candidate IsNot Nothing Then found.Add(candidate)
+                Next
+                scanned += rows
+                scan.Dialog.UpdateStatus($"Scanning {folderLabel}… {scanned:N0} items checked")
+            End While
+            Return found
         Finally
-            If ownsProgress AndAlso progress IsNot Nothing Then
-                progress.Dispose()
-            End If
+            ReleaseInboxBoardReference(fields)
+            ReleaseInboxBoardReference(table)
         End Try
     End Function
+
+    Private Async Function ScanBoardFolderAsync(folder As Microsoft.Office.Interop.Outlook.MAPIFolder, includeChildren As System.Boolean,
+                                                includeFlagged As System.Boolean, hideDone As System.Boolean, scan As InboxBoardScan,
+                                                ns As Microsoft.Office.Interop.Outlook.NameSpace, found As InboxBoardCandidates) As System.Threading.Tasks.Task
+        Await scan.YieldIfDueAsync()
+        Dim storeId = folder.StoreID
+        Dim label = GetFolderDisplayLabel(folder)
+        scan.Dialog.UpdateStatus("Scanning " & label & "…")
+        Dim rows As InboxBoardCandidates = Nothing
+        Try
+            rows = Await ReadBoardTableAsync(folder, storeId, includeFlagged, hideDone, scan, ns)
+        Catch ex As System.OperationCanceledException
+            Throw
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.TraceWarning("Inbox Board used item enumeration for {0}. {1}", label, ex.Message)
+        End Try
+        If rows IsNot Nothing Then
+            For Each row In rows.Regular
+                Await scan.YieldIfDueAsync()
+                found.Add(row)
+            Next
+            For Each row In rows.Newest
+                found.Add(row)
+            Next
+            rows = Nothing
+        Else
+            ' A store may not implement GetTable or one of its columns. Restart this
+            ' folder from the beginning. No rows from its incomplete table are committed.
+            Dim items = folder.Items
+            Try
+                Dim count = items.Count
+                For i As System.Int32 = 1 To count
+                    Await scan.YieldIfDueAsync()
+                    Dim item As System.Object = Nothing
+                    Dim index = i
+                    Try
+                        item = Await ReadBoardPropertyAsync(Function() items.Item(index), scan.Token)
+                        Dim candidate = Await CandidateFromItemAsync(item, storeId, includeFlagged, hideDone, scan)
+                        If candidate IsNot Nothing Then found.Add(candidate)
+                    Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+                        ' The user can move or delete messages during a scan.
+                    Catch ex As System.Runtime.InteropServices.COMException
+                        scan.UnreadableItems += 1
+                        System.Diagnostics.Trace.TraceWarning("Inbox Board skipped an unreadable item in {0}. {1}", label, ex.Message)
+                    Finally
+                        ReleaseInboxBoardReference(item)
+                    End Try
+                    If i Mod 32 = 0 Then scan.Dialog.UpdateStatus($"Scanning {label}… {i:N0}/{count:N0}")
+                Next
+            Finally
+                ReleaseInboxBoardReference(items)
+            End Try
+        End If
+        If Not includeChildren Then Return
+        Dim children = folder.Folders
+        Try
+            For i As System.Int32 = 1 To children.Count
+                Await scan.YieldIfDueAsync()
+                Dim child = children.Item(i)
+                Try
+                    Await ScanBoardFolderAsync(child, True, includeFlagged, hideDone, scan, ns, found)
+                Finally
+                    ReleaseInboxBoardReference(child)
+                End Try
+            Next
+        Finally
+            ReleaseInboxBoardReference(children)
+        End Try
+    End Function
+
+    Private Function ChooseInboxBoardLimit(totalQualifying As System.Int32, folderLabel As System.String) As System.Int32
+        Dim loadThreshold As System.Int32 = My.Settings.InboxBoardLoadThreshold
+        If loadThreshold <= 0 Then loadThreshold = InboxBoard_DefaultLoadThreshold
+        Dim maxToLoad As Integer = totalQualifying
+
+        ' Prompt user if qualifying mails exceed the threshold.
+        ' Keep the existing behavior: reuse the remembered choice if available.
+        If totalQualifying > loadThreshold Then
+            If _inboxBoardLastMaxToLoad > 0 Then
+                maxToLoad = _inboxBoardLastMaxToLoad
+            Else
+                Dim items As New List(Of SelectionItem)()
+                items.Add(New SelectionItem($"{loadThreshold} mails", loadThreshold))
+                If loadThreshold * 2 < totalQualifying Then
+                    items.Add(New SelectionItem($"{loadThreshold * 2} mails", loadThreshold * 2))
+                End If
+                If loadThreshold * 5 < totalQualifying Then
+                    items.Add(New SelectionItem($"{loadThreshold * 5} mails", loadThreshold * 5))
+                End If
+                If loadThreshold * 10 < totalQualifying Then
+                    items.Add(New SelectionItem($"{loadThreshold * 10} mails", loadThreshold * 10))
+                End If
+                items.Add(New SelectionItem($"All ({totalQualifying} mails)", totalQualifying))
+
+                Dim chosen As Integer = SelectValue(items, loadThreshold,
+                    $"Found {totalQualifying} qualifying mails in ""{folderLabel}"" (threshold: {loadThreshold})." & vbCrLf &
+                    "How many should be loaded?",
+                    $"{AN} - Inbox Board")
+                If chosen = 0 Then Return 0
+                maxToLoad = chosen
+            End If
+        End If
+
+        Return maxToLoad
+    End Function
+
+    Private Async Function RunInboxBoardScanAsync(lifetime As System.Threading.CancellationToken,
+                                                 publish As System.Action(Of InboxBoardSnapshot), Optional reload As System.Boolean = False) As System.Threading.Tasks.Task(Of System.Boolean)
+        EnsureInboxBoardUiContext()
+        Using progress As New SLib.OcrChunkStatusDialog("Inbox Board", System.String.Empty, allowMinimize:=True),
+              run As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(lifetime, progress.CancellationToken)
+            Dim token = run.Token
+            Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
+            Try
+                Await progress.ShowAsync("Preparing Inbox Board…", token)
+                Await System.Threading.Tasks.Task.Delay(1, token)
+                Dim scan As New InboxBoardScan(progress, token)
+                Dim target = GetInboxBoardTargetFolder()
+                If target Is Nothing Then Throw New System.InvalidOperationException("Outlook could not open the selected folder.")
+                Dim name As System.String
+                Dim candidates As New InboxBoardCandidates(scan.ExtraLimit)
+                ns = Globals.ThisAddIn.Application.Session
+                Dim includeFlagged As System.Boolean = My.Settings.InboxBoardIncludeFlagged
+                Dim hideDone As System.Boolean = My.Settings.InboxBoardHideDoneFlags
+                Dim groupByDate = My.Settings.InboxBoardGroupFlagsByDate
+                Try
+                    name = GetFolderDisplayLabel(target)
+                    Await ScanBoardFolderAsync(target, My.Settings.InboxBoardIncludeSubfolders, includeFlagged, hideDone, scan, ns, candidates)
+                Finally
+                    ReleaseInboxBoardReference(target)
+                End Try
+                token.ThrowIfCancellationRequested()
+                Dim totalQualifying = candidates.Regular.Count
+                If totalQualifying = 0 AndAlso candidates.Newest.Count = 0 AndAlso scan.UnreadableItems > 0 Then
+                    Throw New System.InvalidOperationException($"Outlook could not read {scan.UnreadableItems:N0} items. No board was loaded.")
+                End If
+                ' Open even an empty board so the user can enable the optional column in Settings.
+                Dim limit = ChooseInboxBoardLimit(totalQualifying, name)
+                If totalQualifying > 0 AndAlso limit <= 0 Then Return False
+                token.ThrowIfCancellationRequested()
+                progress.SetPhase("Loading board cards")
+                Dim ordered = Await System.Threading.Tasks.Task.Run(
+                    Function() candidates.Regular.Where(Function(row) row.Visible).OrderByDescending(Function(row) row.Received).ToList(), token)
+                Dim colors = GetOutlookCategoryColors(ns)
+                Dim mails As New System.Collections.Generic.List(Of InboxBoardEntry)()
+                Dim regularGoal = System.Math.Min(limit, ordered.Count)
+                Dim goal = regularGoal + candidates.Newest.Count
+                Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+                Dim extraTopics As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+                Dim batches As System.Collections.Generic.IEnumerable(Of InboxBoardCandidate)() = {ordered, candidates.Newest}
+                For Each batch In batches
+                    For Each row In batch
+                        If Not row.Supplemental AndAlso mails.Count >= regularGoal Then Exit For
+                        Await scan.YieldIfDueAsync()
+                        If Not seen.Add(row.StoreId & ":" & row.EntryId) Then Continue For
+                        Dim item As System.Object = Nothing
+                        Try
+                            item = Await ReadBoardPropertyAsync(Function() ns.GetItemFromID(row.EntryId, row.StoreId), token)
+                            Dim mail = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+                            If mail Is Nothing Then Continue For
+                            Dim entry = Await BuildInboxBoardEntryAsync(mail, colors, includeFlagged, hideDone, token, supplemental:=row.Supplemental)
+                            If entry Is Nothing Then Continue For
+                            entry.StoreId = row.StoreId
+                            mails.Add(entry)
+                            If row.Supplemental AndAlso scan.CollectTopics AndAlso Not System.String.IsNullOrWhiteSpace(entry.ConversationTopic) Then
+                                extraTopics.Add(entry.ConversationTopic.Trim())
+                            End If
+                        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+                            ' Backfill the selected count when a mail disappears between discovery and opening it.
+                            Continue For
+                        Catch ex As System.Runtime.InteropServices.COMException
+                            scan.UnreadableItems += 1
+                            System.Diagnostics.Trace.TraceWarning("Inbox Board skipped an unreadable card. {0}", ex.Message)
+                            Continue For
+                        Finally
+                            ReleaseInboxBoardReference(item)
+                        End Try
+                        If mails.Count = 1 OrElse mails.Count Mod 16 = 0 OrElse mails.Count = goal Then
+                            progress.UpdateStatus($"Loading cards… {mails.Count:N0}/{goal:N0}")
+                            progress.SetProgress(mails.Count, goal)
+                        End If
+                    Next
+                Next
+
+                token.ThrowIfCancellationRequested()
+                If goal > 0 AndAlso mails.Count = 0 AndAlso scan.UnreadableItems > 0 Then
+                    Throw New System.InvalidOperationException("Outlook could not read any of the selected cards.")
+                End If
+                progress.SetPhase("Preparing board")
+                LoadSummaryCache()
+                Dim cache As New System.Collections.Generic.Dictionary(Of System.String, System.String)(_inboxBoardSummaryCache, System.StringComparer.Ordinal)
+                Dim group = scan.GroupConversations
+                Dim stage = mails
+                mails = Await System.Threading.Tasks.Task.Run(
+                    Function()
+                        stage.Sort(Function(left, right) right.ReceivedTime.CompareTo(left.ReceivedTime))
+                        Dim display = If(group, GroupByConversation(stage, cache, token), stage)
+                        If group AndAlso extraTopics.Count > 0 Then MergeBoardConversationCategories(display, candidates.Regular, extraTopics, seen, colors, token)
+                        For Each entry In display
+                            token.ThrowIfCancellationRequested()
+                            Dim summary As System.String = Nothing
+                            If cache.TryGetValue(entry.EntryID, summary) AndAlso Not System.String.IsNullOrEmpty(summary) Then entry.Summary = summary
+                        Next
+                        Return display
+                    End Function, token)
+                token.ThrowIfCancellationRequested()
+                Dim pinned = My.Settings.InboxBoardColumns
+                Dim pinnedFlags = My.Settings.InboxBoardPinnedFlagColumns
+                Dim savedOrder = My.Settings.InboxBoardColumnOrder
+                Dim displayMails = mails
+                Dim showUncategorized = scan.ExtraLimit > 0
+                Dim columns = Await System.Threading.Tasks.Task.Run(
+                    Function() BuildBoardColumns(displayMails, colors, showUncategorized, includeFlagged, hideDone, groupByDate,
+                                                 pinned, pinnedFlags, savedOrder, token), token)
+                Dim knownFolders = GetBoardFolderNames()
+                Dim discovered = mails.Select(Function(m) m.BoardFolder).Where(Function(f) Not System.String.IsNullOrEmpty(f)).
+                    Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+                Dim folders = knownFolders.Union(discovered, System.StringComparer.OrdinalIgnoreCase).ToList()
+                Dim expanded = GetExpandedFolders()
+                Dim unreadable = scan.UnreadableItems
+                Dim snapshot As New InboxBoardSnapshot With {.Label = name, .Mails = mails, .Columns = columns}
+                Await System.Threading.Tasks.Task.Run(
+                    Sub()
+                        snapshot.Json = SerializeBoardData(snapshot.Mails, columns, name, colors, folders, expanded, token, unreadable)
+                        If reload Then snapshot.ReloadMessage = JsonConvert.SerializeObject(New With {.action = "reloadData", .data = snapshot.Json})
+                    End Sub, token)
+                token.ThrowIfCancellationRequested()
+                publish(snapshot)
+                If limit > 0 Then
+                    _inboxBoardLastMaxToLoad = limit
+                    Try
+                        My.Settings.InboxBoardLastLoadCount = limit
+                        My.Settings.Save()
+                    Catch ex As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Inbox Board could not save the load limit. {0}", ex.Message)
+                    End Try
+                End If
+                ' Merge with current preferences in case another open board changed them during the scan.
+                knownFolders = GetBoardFolderNames()
+                folders = knownFolders.Union(discovered, System.StringComparer.OrdinalIgnoreCase).ToList()
+                If folders.Count <> knownFolders.Count Then SaveBoardFolderNames(folders)
+                Return True
+            Catch ex As System.OperationCanceledException When token.IsCancellationRequested
+                Return False
+            Finally
+                ReleaseInboxBoardReference(ns)
+            End Try
+        End Using
+    End Function
+
+    Private Shared Sub MergeBoardConversationCategories(display As System.Collections.Generic.List(Of InboxBoardEntry),
+            regular As System.Collections.Generic.List(Of InboxBoardCandidate), topics As System.Collections.Generic.HashSet(Of System.String),
+            visitedIds As System.Collections.Generic.HashSet(Of System.String), colors As System.Collections.Generic.Dictionary(Of System.String, System.String),
+            token As System.Threading.CancellationToken)
+        Dim byTopic = display.Where(Function(m) Not System.String.IsNullOrWhiteSpace(m.ConversationTopic) AndAlso topics.Contains(m.ConversationTopic.Trim())).
+            ToDictionary(Function(m) m.ConversationTopic.Trim(), System.StringComparer.OrdinalIgnoreCase)
+        Dim merged As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.HashSet(Of System.String))(System.StringComparer.OrdinalIgnoreCase)
+        For Each row In regular
+            token.ThrowIfCancellationRequested()
+            If System.String.IsNullOrWhiteSpace(row.Topic) Then Continue For
+            Dim topic = row.Topic.Trim()
+            Dim entry As InboxBoardEntry = Nothing
+            If Not byTopic.TryGetValue(topic, entry) OrElse Not visitedIds.Add(row.StoreId & ":" & row.EntryId) Then Continue For
+            Dim names As System.Collections.Generic.HashSet(Of System.String) = Nothing
+            If Not merged.TryGetValue(topic, names) Then
+                names = New System.Collections.Generic.HashSet(Of System.String)(
+                    If(entry.AllCategories, "").Split({","c, ";"c}, System.StringSplitOptions.RemoveEmptyEntries).Select(Function(part) part.Trim()), System.StringComparer.OrdinalIgnoreCase)
+                merged.Add(topic, names)
+            End If
+            For Each part In row.Categories.Split({","c, ";"c}, System.StringSplitOptions.RemoveEmptyEntries)
+                If Not System.String.IsNullOrWhiteSpace(part) Then names.Add(part.Trim())
+            Next
+            entry.ConversationEntryIDs.Add(row.EntryId)
+            entry.MessageCount = entry.ConversationEntryIDs.Count
+            entry.IsGrouped = True
+        Next
+        For Each pair In merged
+            Dim entry = byTopic(pair.Key)
+            entry.AllCategories = System.String.Join(", ", pair.Value)
+            entry.Categories = pair.Value.FirstOrDefault()
+            If entry.Categories IsNot Nothing Then entry.CategoryColor = If(colors.ContainsKey(entry.Categories), colors(entry.Categories), "#6b7280")
+        Next
+    End Sub
 
     ''' <summary>
     ''' Groups entries by ConversationTopic. For each conversation with 2+ mails,
     ''' keeps the latest mail as the representative card. Single-topic and no-topic
     ''' entries are preserved as individual ungrouped cards.
     ''' </summary>
-    Private Function GroupByConversation(entries As List(Of InboxBoardEntry)) As List(Of InboxBoardEntry)
+    Private Shared Function GroupByConversation(entries As List(Of InboxBoardEntry),
+                                                cache As System.Collections.Generic.Dictionary(Of System.String, System.String),
+                                                token As System.Threading.CancellationToken) As List(Of InboxBoardEntry)
         ' Group by ConversationTopic (case-insensitive). Mails without a topic stay ungrouped.
         Dim grouped As New Dictionary(Of String, List(Of InboxBoardEntry))(StringComparer.OrdinalIgnoreCase)
         Dim ungrouped As New List(Of InboxBoardEntry)()
 
         For Each entry In entries
+            token.ThrowIfCancellationRequested()
             If String.IsNullOrWhiteSpace(entry.ConversationTopic) Then
                 entry.IsGrouped = False
                 ungrouped.Add(entry)
@@ -946,6 +1101,7 @@ Partial Public Class ThisAddIn
         Dim result As New List(Of InboxBoardEntry)()
 
         For Each kvp In grouped
+            token.ThrowIfCancellationRequested()
             Dim convMails As List(Of InboxBoardEntry) = kvp.Value
 
             ' If only one mail shares this topic, treat it as ungrouped
@@ -969,19 +1125,16 @@ Partial Public Class ThisAddIn
             End If
 
             ' If any mail in the conversation is flagged, mark the card as flagged
-            If convMails.Any(Function(m) m.IsFlagged) Then
+            Dim firstFlagged = convMails.FirstOrDefault(Function(m) m.IsFlagged)
+            If firstFlagged IsNot Nothing Then
                 representative.IsFlagged = True
                 ' Use the flag request from the first flagged mail
-                Dim firstFlagged = convMails.FirstOrDefault(Function(m) m.IsFlagged)
-                If firstFlagged IsNot Nothing Then
-                    If String.IsNullOrEmpty(representative.FlagRequest) Then
-                        representative.FlagRequest = firstFlagged.FlagRequest
-                    End If
-                    If Not representative.FlagDueDate.HasValue AndAlso firstFlagged.FlagDueDate.HasValue Then
-                        representative.FlagDueDate = firstFlagged.FlagDueDate
-                    End If
-                End If
+                representative.IsCompleted = False
+                representative.FlagRequest = firstFlagged.FlagRequest
+                representative.FlagDueDate = firstFlagged.FlagDueDate
             End If
+
+            If firstFlagged Is Nothing Then representative.IsCompleted = convMails.Any(Function(m) m.IsCompleted)
 
             ' Recompute flag bucket for the representative card
             representative.FlagBucket = GetFlagBucket(representative)
@@ -1012,8 +1165,8 @@ Partial Public Class ThisAddIn
             ' Check if any mail in the conversation has a cached summary
             If String.IsNullOrEmpty(representative.Summary) Then
                 For Each m In convMails
-                    Dim cached As String = GetCachedSummary(m.EntryID)
-                    If Not String.IsNullOrEmpty(cached) Then
+                    Dim cached As System.String = Nothing
+                    If cache.TryGetValue(m.EntryID, cached) AndAlso Not System.String.IsNullOrEmpty(cached) Then
                         representative.Summary = cached
                         Exit For
                     End If
@@ -1036,61 +1189,84 @@ Partial Public Class ThisAddIn
     ''' Builds an InboxBoardEntry from a MailItem.
     ''' Returns Nothing if the mail does not qualify for the board.
     ''' </summary>
-    Private Function BuildInboxBoardEntry(mi As MailItem, categoryColors As Dictionary(Of String, String),
-                                          includeFlagged As Boolean, hideDoneFlags As Boolean) As InboxBoardEntry
+    Private Async Function BuildInboxBoardEntryAsync(mi As MailItem, categoryColors As Dictionary(Of String, String),
+                                          includeFlagged As Boolean, hideDoneFlags As Boolean, token As System.Threading.CancellationToken,
+                                          supplemental As System.Boolean) As System.Threading.Tasks.Task(Of InboxBoardEntry)
+        token.ThrowIfCancellationRequested()
         Dim entry As New InboxBoardEntry()
 
-        entry.EntryID = ComRetry(Of String)(Function() mi.EntryID)
-        entry.Subject = ComRetry(Of String)(Function() If(mi.Subject, "(no subject)"))
-        entry.SenderName = ComRetry(Of String)(Function() If(mi.SenderName, ""))
+        entry.EntryID = Await ReadBoardPropertyAsync(Of String)(Function() mi.EntryID, token)
+        entry.Subject = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.Subject, "(no subject)"), token)
+        entry.SenderName = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.SenderName, ""), token)
         entry.SenderEmail = ""
-        Try : entry.SenderEmail = ComRetry(Of String)(Function() If(mi.SenderEmailAddress, "")) : Catch : End Try
+        Try
+            entry.SenderEmail = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.SenderEmailAddress, ""), token)
+        Catch ex As System.Exception When Not token.IsCancellationRequested
+        End Try
         entry.Recipients = ""
-        Try : entry.Recipients = ComRetry(Of String)(Function() CStr(mi.To)) : Catch : End Try
-        entry.ReceivedTime = ComRetry(Of Date)(Function() mi.ReceivedTime)
-        entry.IsRead = ComRetry(Of Boolean)(Function() Not mi.UnRead)
+        Try
+            entry.Recipients = Await ReadBoardPropertyAsync(Of String)(Function() CStr(mi.To), token)
+        Catch ex As System.Exception When Not token.IsCancellationRequested
+        End Try
+        entry.ReceivedTime = Await ReadBoardPropertyAsync(Of Date)(Function() mi.ReceivedTime, token)
+        entry.IsRead = Await ReadBoardPropertyAsync(Of Boolean)(Function() Not mi.UnRead, token)
 
         ' MessageCount = 1 for ungrouped cards; GroupByConversation overwrites it for grouped cards.
         entry.MessageCount = 1
         entry.IsGrouped = False
 
+        token.ThrowIfCancellationRequested()
         ' ConversationTopic for grouping
         entry.ConversationTopic = ""
-        Try : entry.ConversationTopic = ComRetry(Of String)(Function() If(mi.ConversationTopic, "")) : Catch : End Try
+        Try
+            entry.ConversationTopic = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.ConversationTopic, ""), token)
+        Catch ex As System.Exception When Not token.IsCancellationRequested
+        End Try
         entry.ConversationEntryIDs = New List(Of String)() From {entry.EntryID}
 
+        token.ThrowIfCancellationRequested()
         ' Flag properties
         entry.IsFlagged = False
         entry.IsCompleted = False
         entry.FlagRequest = ""
         entry.FlagDueDate = Nothing
         Try
-            Dim flagStatus As Integer = ComRetry(Of Integer)(Function() CInt(mi.FlagStatus))
+            Dim flagStatus As Integer = Await ReadBoardPropertyAsync(Of Integer)(Function() CInt(mi.FlagStatus), token)
             ' olFlagMarked = 2, olFlagComplete = 1, olNoFlag = 0
             If flagStatus = 2 Then
                 entry.IsFlagged = True
             ElseIf flagStatus = 1 Then
                 entry.IsCompleted = True
             End If
-        Catch
+        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+        Catch ex As System.Exception When Not token.IsCancellationRequested AndAlso Not supplemental
         End Try
         If entry.IsFlagged OrElse entry.IsCompleted Then
-            Try : entry.FlagRequest = ComRetry(Of String)(Function() If(mi.FlagRequest, "")) : Catch : End Try
             Try
-                Dim dueDate As DateTime = ComRetry(Of Date)(Function() mi.TaskDueDate)
+                entry.FlagRequest = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.FlagRequest, ""), token)
+            Catch ex As System.Exception When Not token.IsCancellationRequested
+            End Try
+            Try
+                Dim dueDate As DateTime = Await ReadBoardPropertyAsync(Of Date)(Function() mi.TaskDueDate, token)
                 ' Outlook uses 1/1/4501 as "no date"
                 If dueDate.Year < 4000 Then entry.FlagDueDate = dueDate
-            Catch
+            Catch ex As System.Exception When Not token.IsCancellationRequested
             End Try
         End If
 
+        token.ThrowIfCancellationRequested()
         ' Categories
         Dim cats As String = ""
-        Try : cats = ComRetry(Of String)(Function() If(mi.Categories, "")) : Catch : End Try
+        Try
+            cats = Await ReadBoardPropertyAsync(Of String)(Function() If(mi.Categories, ""), token)
+        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H8004010F
+        Catch ex As System.Exception When Not token.IsCancellationRequested AndAlso Not supplemental
+        End Try
         entry.AllCategories = cats
 
-        Dim hasCats As Boolean = Not String.IsNullOrEmpty(cats)
+        Dim hasCats As Boolean = Not System.String.IsNullOrWhiteSpace(cats)
 
+        If supplemental AndAlso (hasCats OrElse (includeFlagged AndAlso (entry.IsFlagged OrElse (entry.IsCompleted AndAlso Not hideDoneFlags)))) Then Return Nothing
         If hasCats Then
             Dim firstCat As String = cats.Split({","c, ";"c})(0).Trim()
             entry.Categories = firstCat
@@ -1106,28 +1282,16 @@ Partial Public Class ThisAddIn
             ElseIf includeFlagged AndAlso entry.IsCompleted AndAlso Not hideDoneFlags Then
                 entry.Categories = ""
                 entry.CategoryColor = "#9ca3af" ' muted gray for completed
+            ElseIf supplemental Then
+                entry.Categories = ""
+                entry.CategoryColor = InboxBoard_UncategorizedColor
             Else
                 Return Nothing ' Does not qualify
             End If
         End If
 
-        ' Body excerpt for AI summarization
-        entry.BodyExcerpt = ""
-        Try
-            Dim body As String = GetMailBody(mi)
-            If Not String.IsNullOrEmpty(body) Then
-                body = GetLatestMailBody(body)
-                If body.Length > InboxBoard_SummaryBodyCap Then
-                    body = body.Substring(0, InboxBoard_SummaryBodyCap)
-                End If
-                entry.BodyExcerpt = body
-            End If
-        Catch
-        End Try
-
-        ' Compute flag bucket for date-grouped flag columns
-        entry.FlagBucket = GetFlagBucket(entry)
-
+        ' Summaries read the body lazily after the board is visible.
+        token.ThrowIfCancellationRequested()
         ' Board folder assignment (UserProperty)
         entry.BoardFolder = GetMailBoardFolder(mi)
 
@@ -1238,14 +1402,15 @@ Partial Public Class ThisAddIn
     ''' Builds the list of board columns from found categories + always-present columns from settings.
     ''' If flagged mails are included, adds a synthetic "⚑ Flagged" column.
     ''' </summary>
-    Private Function BuildBoardColumns(mails As List(Of InboxBoardEntry)) As List(Of InboxBoardColumn)
-        Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-        Dim ns As Outlook.NameSpace = outlookApp.GetNamespace("MAPI")
-        Dim categoryColors As Dictionary(Of String, String) = GetOutlookCategoryColors(ns)
+    Private Shared Function BuildBoardColumns(mails As List(Of InboxBoardEntry), categoryColors As Dictionary(Of String, String),
+                    showUncategorized As System.Boolean, includeFlagged As System.Boolean, hideDoneFlags As System.Boolean, groupByDate As System.Boolean,
+                    alwaysPresent As System.String, pinnedFlagCols As System.String, savedOrder As System.String,
+                    token As System.Threading.CancellationToken) As List(Of InboxBoardColumn)
 
         ' Collect unique categories from ALL categories on every mail (not just the first)
         Dim usedCats As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         For Each m In mails
+            token.ThrowIfCancellationRequested()
             If Not String.IsNullOrEmpty(m.AllCategories) Then
                 For Each catPart In m.AllCategories.Split({","c, ";"c}, StringSplitOptions.RemoveEmptyEntries)
                     Dim catName As String = catPart.Trim()
@@ -1255,12 +1420,10 @@ Partial Public Class ThisAddIn
         Next
 
         ' Add always-present columns from settings
-        Dim alwaysPresent As String = ""
-        Try : alwaysPresent = If(My.Settings.InboxBoardColumns, "") : Catch : End Try
         If Not String.IsNullOrEmpty(alwaysPresent) Then
             For Each col In alwaysPresent.Split({";"c}, StringSplitOptions.RemoveEmptyEntries)
                 Dim trimmed As String = col.Trim()
-                If Not String.IsNullOrEmpty(trimmed) Then usedCats.Add(trimmed)
+                If trimmed <> InboxBoard_UncategorizedId AndAlso Not String.IsNullOrEmpty(trimmed) Then usedCats.Add(trimmed)
             Next
         End If
 
@@ -1279,13 +1442,7 @@ Partial Public Class ThisAddIn
         Next
 
         ' Add flagged column(s) when the setting is on
-        Dim includeFlagged As Boolean = False
-        Try : includeFlagged = My.Settings.InboxBoardIncludeFlagged : Catch : End Try
         If includeFlagged Then
-            Dim groupByDate As Boolean = False
-            Try : groupByDate = My.Settings.InboxBoardGroupFlagsByDate : Catch : End Try
-            Dim hideDoneFlags As Boolean = True
-            Try : hideDoneFlags = My.Settings.InboxBoardHideDoneFlags : Catch : End Try
 
             If groupByDate Then
                 ' Add one column per date bucket that has at least one mail, plus pinned buckets
@@ -1302,8 +1459,6 @@ Partial Public Class ThisAddIn
                 'usedBuckets.Add(InboxBoard_FlagBucket_Tomorrow)
 
                 ' Add pinned flag columns from settings (user-chosen always-visible buckets)
-                Dim pinnedFlagCols As String = ""
-                Try : pinnedFlagCols = If(My.Settings.InboxBoardPinnedFlagColumns, "") : Catch : End Try
                 If Not String.IsNullOrEmpty(pinnedFlagCols) Then
                     For Each part In pinnedFlagCols.Split({";"c}, StringSplitOptions.RemoveEmptyEntries)
                         Dim t = part.Trim()
@@ -1333,6 +1488,8 @@ Partial Public Class ThisAddIn
                 ' Single "⚑ Flagged" column (original behavior)
                 columns.Insert(0, New InboxBoardColumn With {
                     .CategoryName = InboxBoard_FlaggedColumnId,
+                    .AllFlags = True,
+                    .IncludeCompleted = Not hideDoneFlags,
                     .Color = InboxBoard_FlaggedColumnColor,
                     .Tag = InboxBoard_FlaggedColumnId,
                     .IsFlaggedColumn = True
@@ -1340,9 +1497,12 @@ Partial Public Class ThisAddIn
             End If
         End If
 
+        If showUncategorized Then
+            columns.Add(New InboxBoardColumn With {.CategoryName = InboxBoard_UncategorizedId,
+                .Color = InboxBoard_UncategorizedColor, .Tag = InboxBoardUncategorizedTitle()})
+        End If
+
         ' Apply saved column order from My.Settings
-        Dim savedOrder As String = ""
-        Try : savedOrder = If(My.Settings.InboxBoardColumnOrder, "") : Catch : End Try
         If Not String.IsNullOrEmpty(savedOrder) Then
             Dim orderList As New List(Of String)()
             For Each part In savedOrder.Split({";"c}, StringSplitOptions.RemoveEmptyEntries)
@@ -1350,14 +1510,11 @@ Partial Public Class ThisAddIn
                 If Not String.IsNullOrEmpty(t) Then orderList.Add(t)
             Next
             If orderList.Count > 0 Then
-                columns.Sort(Function(a, b)
-                                 Dim idxA As Integer = orderList.FindIndex(Function(o) o.Equals(a.CategoryName, StringComparison.OrdinalIgnoreCase))
-                                 Dim idxB As Integer = orderList.FindIndex(Function(o) o.Equals(b.CategoryName, StringComparison.OrdinalIgnoreCase))
-                                 ' Columns not in the saved order go to the end, preserving their relative position
-                                 If idxA < 0 Then idxA = Integer.MaxValue
-                                 If idxB < 0 Then idxB = Integer.MaxValue
-                                 Return idxA.CompareTo(idxB)
-                             End Function)
+                ' OrderBy is stable: newly discovered columns and the optional trailing column keep their order.
+                columns = columns.OrderBy(Function(col)
+                                              Dim index = orderList.FindIndex(Function(id) id.Equals(col.CategoryName, System.StringComparison.OrdinalIgnoreCase))
+                                              Return If(index < 0, System.Int32.MaxValue, index)
+                                          End Function).ToList()
             End If
         End If
 
@@ -1371,7 +1528,6 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Resolves the target MAPI folder for the board based on persisted
     ''' My.Settings (StoreId + FolderPath). Falls back to the default Inbox.
-    ''' Also sets <see cref="_inboxBoardTrackedFolderLabel"/> for UI display.
     ''' </summary>
     ''' <returns>The resolved MAPIFolder, or Nothing if unreachable.</returns>
     Private Function GetInboxBoardTargetFolder() As MAPIFolder
@@ -1398,7 +1554,6 @@ Partial Public Class ThisAddIn
                 explorerFolder = ComRetry(Of MAPIFolder)(Function() ns.GetDefaultFolder(OlDefaultFolders.olFolderInbox))
             End If
 
-            _inboxBoardTrackedFolderLabel = GetFolderDisplayLabel(explorerFolder)
             Return explorerFolder
         End If
 
@@ -1425,7 +1580,6 @@ Partial Public Class ThisAddIn
                 Try
                     Dim storeInbox As MAPIFolder = ComRetry(Of MAPIFolder)(Function() targetStore.GetDefaultFolder(OlDefaultFolders.olFolderInbox))
                     If storeInbox IsNot Nothing Then
-                        _inboxBoardTrackedFolderLabel = GetFolderDisplayLabel(storeInbox)
                         Return storeInbox
                     End If
                 Catch
@@ -1434,7 +1588,6 @@ Partial Public Class ThisAddIn
 
             ' Fallback
             Dim fallback As MAPIFolder = ComRetry(Of MAPIFolder)(Function() ns.GetDefaultFolder(OlDefaultFolders.olFolderInbox))
-            _inboxBoardTrackedFolderLabel = GetFolderDisplayLabel(fallback)
             Return fallback
         End If
 
@@ -1456,14 +1609,12 @@ Partial Public Class ThisAddIn
         End If
 
         If targetFolder IsNot Nothing Then
-            _inboxBoardTrackedFolderLabel = GetFolderDisplayLabel(targetFolder)
             Return targetFolder
         End If
 
         ' Final fallback
         Debug.WriteLine($"[InboxBoard] Could not resolve saved folder StoreId={savedStoreId}, Path={savedFolderPath}. Falling back to default Inbox.")
         Dim defaultInbox As MAPIFolder = ComRetry(Of MAPIFolder)(Function() ns.GetDefaultFolder(OlDefaultFolders.olFolderInbox))
-        _inboxBoardTrackedFolderLabel = GetFolderDisplayLabel(defaultInbox)
         Return defaultInbox
     End Function
 
@@ -1702,75 +1853,6 @@ Partial Public Class ThisAddIn
     End Sub
 
     ''' <summary>
-    ''' Collects all MailItems from a folder, optionally including subfolders.
-    ''' Reports progress and supports cancellation while scanning.
-    ''' </summary>
-    Private Function CollectMailItemsFromFolder(folder As MAPIFolder,
-                                            includeSubfolders As Boolean,
-                                            progress As InboxBoardProgressScope,
-                                            state As InboxBoardScanProgressState) As List(Of MailItem)
-
-        Dim result As New List(Of MailItem)()
-        If folder Is Nothing Then Return result
-        If progress IsNot Nothing AndAlso progress.CancelRequested Then Return result
-
-        Dim folderLabel As String = GetFolderDisplayLabel(folder)
-
-        Try
-            Dim folderItems As Outlook.Items = ComRetry(Of Outlook.Items)(Function() folder.Items)
-            Dim totalItems As Integer = 0
-            Try : totalItems = ComRetry(Of Integer)(Function() folderItems.Count) : Catch : End Try
-
-            If totalItems > 0 Then
-                state.ExpectedItems += totalItems
-                ReportInboxBoardProgress(
-                    progress,
-                    state.ProcessedItems,
-                    state.ExpectedItems,
-                    $"Scanning {folderLabel}…")
-            End If
-
-            For i As Integer = 1 To totalItems
-                If progress IsNot Nothing AndAlso progress.CancelRequested Then Exit For
-
-                Try
-                    Dim idx As Integer = i
-                    Dim item As Object = ComRetry(Function() folderItems.Item(idx))
-                    Dim mi As MailItem = TryCast(item, MailItem)
-                    If mi IsNot Nothing Then result.Add(mi)
-                Catch
-                End Try
-
-                state.ProcessedItems += 1
-
-                If ShouldReportInboxBoardProgress(state.ProcessedItems, state.ExpectedItems) Then
-                    ReportInboxBoardProgress(
-                        progress,
-                        state.ProcessedItems,
-                        state.ExpectedItems,
-                        $"Scanning {folderLabel}… {state.ProcessedItems:N0}/{state.ExpectedItems:N0}")
-                End If
-            Next
-        Catch
-        End Try
-
-        If progress IsNot Nothing AndAlso progress.CancelRequested Then Return result
-
-        If includeSubfolders Then
-            Try
-                Dim subFolders As Outlook.Folders = folder.Folders
-                For Each subF As MAPIFolder In subFolders
-                    If progress IsNot Nothing AndAlso progress.CancelRequested Then Exit For
-                    result.AddRange(CollectMailItemsFromFolder(subF, True, progress, state))
-                Next
-            Catch
-            End Try
-        End If
-
-        Return result
-    End Function
-
-    ''' <summary>
     ''' Resets the tracked folder to the default Inbox and clears persisted settings.
     ''' </summary>
     Private Sub ResetInboxBoardTargetFolder()
@@ -1781,7 +1863,6 @@ Partial Public Class ThisAddIn
         Catch
         End Try
         _inboxBoardLastMaxToLoad = 0
-        _inboxBoardTrackedFolderLabel = "Inbox"
     End Sub
 
 #End Region
@@ -1791,7 +1872,7 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Shows the board in a WebView2-hosted WinForms dialog.
     ''' </summary>
-    Private Sub ShowInboxBoardForm(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn))
+    Private Sub ShowInboxBoardForm(snapshot As InboxBoardSnapshot)
         Dim frm As New Global.SharedLibrary.SharedLibrary.WebView2HostForm()
         frm.Text = $"{AN} - Inbox Board"
         frm.MinimumSize = New Drawing.Size(900, 500)
@@ -1848,15 +1929,15 @@ Partial Public Class ThisAddIn
         frm.Controls.Add(webView)
 
         ' Track mails + columns for callbacks
-        Dim boardMails As List(Of InboxBoardEntry) = mails
-        Dim boardColumns As List(Of InboxBoardColumn) = columns
-        Dim summaryCts As New CancellationTokenSource()
+        Dim boardMails = snapshot.Mails
+        Dim boardColumns = snapshot.Columns
+        Dim state As New InboxBoardWindowState(HostWindowLifetimeToken, snapshot.Label)
 
         ' Temp file path for the board HTML (gives a real origin so localStorage works)
         Dim tempHtmlPath As String = ""
 
         AddHandler frm.FormClosing, Sub(s, e)
-                                        summaryCts.Cancel()
+                                        state.Lifetime.Cancel()
 
                                         ' Persist summary cache on close
                                         SaveSummaryCache()
@@ -1889,8 +1970,13 @@ Partial Public Class ThisAddIn
                                         End Try
                                     End Sub
 
+        AddHandler frm.FormClosed, Sub()
+                                       state.Summaries.Dispose()
+                                       state.Lifetime.Dispose()
+                                   End Sub
         AddHandler frm.Shown, Async Sub(s, e)
                                   Try
+                                      EnsureInboxBoardUiContext()
                                       Dim userDataFolder As String = SharedLibrary.SharedLibrary.SharedMethods.GetWebView2UserDataFolder()
                                       Dim env As CoreWebView2Environment = Await CoreWebView2Environment.CreateAsync(Nothing, userDataFolder, Nothing)
                                       If frm.IsDisposed OrElse webView.IsDisposed Then Return
@@ -1912,27 +1998,28 @@ Partial Public Class ThisAddIn
                                       ' because JS sends JSON.stringify(...) which is a string,
                                       ' not a raw JSON object. WebMessageAsJson would double-encode it.
                                       AddHandler webView.CoreWebView2.WebMessageReceived,
-                                          Sub(sender, args)
+                                          Async Sub(sender, args)
                                               Dim raw As String = args.TryGetWebMessageAsString()
                                               If Not String.IsNullOrEmpty(raw) Then
-                                                  HandleBoardMessage(raw, boardMails, boardColumns, webView, frm, summaryCts)
+                                                  Await HandleBoardMessageAsync(raw, boardMails, boardColumns, webView, frm, state)
                                               End If
                                           End Sub
 
                                       ' Build HTML and write to a temp file so the page has a real
                                       ' file:// origin (about:blank blocks localStorage/sessionStorage).
-                                      Dim html As String = BuildInboxBoardHtml(boardMails, boardColumns)
+                                      Dim html As String = BuildInboxBoardHtml(snapshot.Json, snapshot.Label)
                                       tempHtmlPath = System.IO.Path.Combine(
                                           System.IO.Path.GetTempPath(),
                                           "RedInk_InboxBoard_" & Guid.NewGuid().ToString("N") & ".html")
-                                      System.IO.File.WriteAllText(tempHtmlPath, html, Encoding.UTF8)
+                                      Dim pagePath = tempHtmlPath
+                                      Await System.Threading.Tasks.Task.Run(Sub() System.IO.File.WriteAllText(pagePath, html, System.Text.Encoding.UTF8))
+                                      If frm.IsDisposed OrElse webView.IsDisposed OrElse state.Token.IsCancellationRequested Then
+                                          System.IO.File.Delete(pagePath)
+                                          Return
+                                      End If
                                       webView.CoreWebView2.Navigate("file:///" & tempHtmlPath.Replace("\"c, "/"c))
 
-                                      ' Start async summary generation after a short delay
-                                      Await System.Threading.Tasks.Task.Delay(2000)
-                                      If Not summaryCts.IsCancellationRequested Then
-                                          Await GenerateSummariesAsync(boardMails, webView, summaryCts.Token)
-                                      End If
+                                      Await StartBoardSummariesAsync(boardMails, webView, state.Summaries.Token, 2000)
                                   Catch ex As System.Exception
                                       Debug.WriteLine($"[InboxBoard] WebView2 init error: {ex.Message}")
                                   End Try
@@ -1944,17 +2031,28 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Handles messages sent from the board's JavaScript via postMessage.
     ''' </summary>
-    Private Sub HandleBoardMessage(
+    Private Async Function HandleBoardMessageAsync(
     jsonMessage As String,
     mails As List(Of InboxBoardEntry),
     columns As List(Of InboxBoardColumn),
     webView As WebView2,
     frm As Form,
-    ByRef summaryCts As CancellationTokenSource)
+    state As InboxBoardWindowState) As System.Threading.Tasks.Task
 
+        If state.Reloading OrElse state.Editing OrElse state.Token.IsCancellationRequested Then Return
+        Dim editClock As System.Diagnostics.Stopwatch = Nothing
+        Dim refreshAfterEdit As System.Boolean = False
         Try
+            EnsureInboxBoardUiContext()
             Dim msg As JObject = JObject.Parse(jsonMessage)
             Dim action As String = If(CStr(msg("action")), "")
+
+            Select Case action
+                Case "move", "moveAdd", "unmark", "moveToFolder", "removeFromFolder", "renameFolder", "deleteFolder"
+                    editClock = System.Diagnostics.Stopwatch.StartNew()
+                    state.Editing = True
+                    webView.Enabled = False
+            End Select
 
             Select Case action
                 Case "move"
@@ -1962,6 +2060,16 @@ Partial Public Class ThisAddIn
                     ' For grouped conversations, update ALL mails in the group
                     Dim entryId As String = CStr(msg("entryId"))
                     Dim newCategory As String = CStr(msg("newCategory"))
+
+                    Dim sourceColumn = CStr(msg("sourceColumn"))
+                    If newCategory = InboxBoard_UncategorizedId Then
+                        Dim source = columns.FirstOrDefault(Function(col) col.CategoryName = sourceColumn)
+                        Dim entry = mails.FirstOrDefault(Function(m) m.EntryID = entryId)
+                        If entry Is Nothing OrElse source Is Nothing OrElse sourceColumn = newCategory OrElse
+                            Not columns.Any(Function(col) col.CategoryName = InboxBoard_UncategorizedId) Then Return
+                        Await SetBoardClassificationAsync(entry, "", source.IsFlaggedColumn, mails, webView, editClock, state.Token)
+                        Return
+                    End If
 
                     ' If moving to any Flagged bucket column, set the flag + update due date
                     If InboxBoard_FlagBucketColors.ContainsKey(newCategory) OrElse newCategory = InboxBoard_FlaggedColumnId Then
@@ -1981,35 +2089,36 @@ Partial Public Class ThisAddIn
                             End If
                             Dim newDueDate As DateTime? = GetDueDateForBucket(newCategory)
                             For Each id In idsToUpdate
+                                Await YieldBoardUiAsync(editClock, state.Token)
+                                Dim nsFlag As Microsoft.Office.Interop.Outlook.NameSpace = Globals.ThisAddIn.Application.Session
+                                Dim flagItem As System.Object = Nothing
                                 Try
-                                    Dim outlookAppFlag As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-                                    Dim nsFlag As Outlook.NameSpace = outlookAppFlag.GetNamespace("MAPI")
-                                    Dim miFlag As MailItem = TryCast(ComRetry(Of Object)(Function() nsFlag.GetItemFromID(id)), MailItem)
-                                    If miFlag IsNot Nothing Then
-                                        ' Only clear categories when entry actually had categories before
-                                        ' (don't wipe categories when just moving between flag buckets)
-                                        If Not String.IsNullOrEmpty(entry.AllCategories) Then
-                                            miFlag.Categories = ""
-                                        End If
-                                        If newCategory = InboxBoard_FlagBucket_Done Then
-                                            miFlag.FlagStatus = OlFlagStatus.olFlagComplete
-                                        Else
-                                            ' Always (re-)establish the flag and dates. Outlook needs
-                                            ' FlagStatus set before dates, and TaskStartDate before
-                                            ' TaskDueDate when the new start is after the current due.
-                                            miFlag.FlagStatus = OlFlagStatus.olFlagMarked
-                                            If newDueDate.HasValue Then
-                                                miFlag.TaskStartDate = newDueDate.Value
-                                                miFlag.TaskDueDate = newDueDate.Value
-                                            Else
-                                                miFlag.TaskStartDate = #1/1/4501#
-                                                miFlag.TaskDueDate = #1/1/4501#
-                                            End If
-                                        End If
-                                        miFlag.Save()
+                                    flagItem = Await ReadBoardPropertyAsync(Function() nsFlag.GetItemFromID(id, entry.StoreId), state.Token)
+                                    Dim miFlag = DirectCast(flagItem, Microsoft.Office.Interop.Outlook.MailItem)
+                                    ' Only clear categories when entry actually had categories before
+                                    ' (don't wipe categories when just moving between flag buckets)
+                                    If Not String.IsNullOrEmpty(entry.AllCategories) Then
+                                        miFlag.Categories = ""
                                     End If
-                                Catch ex As System.Exception
-                                    Debug.WriteLine($"[InboxBoard] move-to-flag error: {ex.Message}")
+                                    If newCategory = InboxBoard_FlagBucket_Done Then
+                                        miFlag.FlagStatus = OlFlagStatus.olFlagComplete
+                                    Else
+                                        ' Always (re-)establish the flag and dates. Outlook needs
+                                        ' FlagStatus set before dates, and TaskStartDate before
+                                        ' TaskDueDate when the new start is after the current due.
+                                        miFlag.FlagStatus = OlFlagStatus.olFlagMarked
+                                        If newDueDate.HasValue Then
+                                            miFlag.TaskStartDate = newDueDate.Value
+                                            miFlag.TaskDueDate = newDueDate.Value
+                                        Else
+                                            miFlag.TaskStartDate = #1/1/4501#
+                                            miFlag.TaskDueDate = #1/1/4501#
+                                        End If
+                                    End If
+                                    miFlag.Save()
+                                Finally
+                                    ReleaseInboxBoardReference(flagItem)
+                                    ReleaseInboxBoardReference(nsFlag)
                                 End Try
                             Next
                             ' Only blank categories in local state if they were actually cleared in Outlook
@@ -2034,11 +2143,17 @@ Partial Public Class ThisAddIn
 
                     Dim entryMove = mails.FirstOrDefault(Function(m) m.EntryID = entryId)
                     If entryMove IsNot Nothing Then
+                        If sourceColumn = InboxBoard_UncategorizedId Then
+                            If Not columns.Any(Function(col) col.CategoryName = newCategory) Then Return
+                            Await SetBoardClassificationAsync(entryMove, newCategory, False, mails, webView, editClock, state.Token)
+                            Return
+                        End If
                         ' Update all mails in the conversation group (or just the single mail)
                         Dim idsToUpdate As List(Of String) = If(entryMove.IsGrouped AndAlso entryMove.ConversationEntryIDs IsNot Nothing AndAlso entryMove.ConversationEntryIDs.Count > 1,
                                                                  entryMove.ConversationEntryIDs,
                                                                  New List(Of String) From {entryId})
                         For Each id In idsToUpdate
+                            Await YieldBoardUiAsync(editClock, state.Token)
                             UpdateMailCategory(id, newCategory)
                             ' If moving out of Flagged column, clear the flag
                             If entryMove.IsFlagged Then SetMailFlag(id, False)
@@ -2066,6 +2181,8 @@ Partial Public Class ThisAddIn
                     Dim entryId As String = CStr(msg("entryId"))
                     Dim addCategory As String = CStr(msg("newCategory"))
 
+                    If addCategory = InboxBoard_UncategorizedId Then Return
+
                     ' If adding to any Flagged bucket column, set the flag + update due date
                     If InboxBoard_FlagBucketColors.ContainsKey(addCategory) OrElse addCategory = InboxBoard_FlaggedColumnId Then
                         Dim entry = mails.FirstOrDefault(Function(m) m.EntryID = entryId)
@@ -2075,27 +2192,28 @@ Partial Public Class ThisAddIn
                                                                      New List(Of String) From {entryId})
                             Dim newDueDate As DateTime? = GetDueDateForBucket(addCategory)
                             For Each id In idsToUpdate
+                                Await YieldBoardUiAsync(editClock, state.Token)
+                                Dim nsFlag As Microsoft.Office.Interop.Outlook.NameSpace = Globals.ThisAddIn.Application.Session
+                                Dim flagItem As System.Object = Nothing
                                 Try
-                                    Dim outlookAppFlag As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-                                    Dim nsFlag As Outlook.NameSpace = outlookAppFlag.GetNamespace("MAPI")
-                                    Dim miFlag As MailItem = TryCast(ComRetry(Of Object)(Function() nsFlag.GetItemFromID(id)), MailItem)
-                                    If miFlag IsNot Nothing Then
-                                        If addCategory = InboxBoard_FlagBucket_Done Then
-                                            miFlag.FlagStatus = OlFlagStatus.olFlagComplete
+                                    flagItem = Await ReadBoardPropertyAsync(Function() nsFlag.GetItemFromID(id, entry.StoreId), state.Token)
+                                    Dim miFlag = DirectCast(flagItem, Microsoft.Office.Interop.Outlook.MailItem)
+                                    If addCategory = InboxBoard_FlagBucket_Done Then
+                                        miFlag.FlagStatus = OlFlagStatus.olFlagComplete
+                                    Else
+                                        miFlag.FlagStatus = OlFlagStatus.olFlagMarked
+                                        If newDueDate.HasValue Then
+                                            miFlag.TaskStartDate = newDueDate.Value
+                                            miFlag.TaskDueDate = newDueDate.Value
                                         Else
-                                            miFlag.FlagStatus = OlFlagStatus.olFlagMarked
-                                            If newDueDate.HasValue Then
-                                                miFlag.TaskStartDate = newDueDate.Value
-                                                miFlag.TaskDueDate = newDueDate.Value
-                                            Else
-                                                miFlag.TaskStartDate = #1/1/4501#
-                                                miFlag.TaskDueDate = #1/1/4501#
-                                            End If
+                                            miFlag.TaskStartDate = #1/1/4501#
+                                            miFlag.TaskDueDate = #1/1/4501#
                                         End If
-                                        miFlag.Save()
                                     End If
-                                Catch ex As System.Exception
-                                    Debug.WriteLine($"[InboxBoard] moveAdd-to-flag error: {ex.Message}")
+                                    miFlag.Save()
+                                Finally
+                                    ReleaseInboxBoardReference(flagItem)
+                                    ReleaseInboxBoardReference(nsFlag)
                                 End Try
                             Next
                             If addCategory = InboxBoard_FlagBucket_Done Then
@@ -2119,7 +2237,8 @@ Partial Public Class ThisAddIn
                                                                  entryAdd.ConversationEntryIDs,
                                                                  New List(Of String) From {entryId})
                         For Each id In idsToUpdate
-                            AddMailCategory(id, addCategory)
+                            Await YieldBoardUiAsync(editClock, state.Token)
+                            AddMailCategory(id, addCategory, entryAdd.StoreId)
                         Next
 
                         ' Update local state
@@ -2155,18 +2274,26 @@ Partial Public Class ThisAddIn
                     Dim entry = mails.FirstOrDefault(Function(m) m.EntryID = entryId)
                     If entry Is Nothing Then Return
 
+                    If categoryToRemove = InboxBoard_UncategorizedId Then Return
+                    Dim keepUncategorized = columns.Any(Function(col) col.CategoryName = InboxBoard_UncategorizedId)
+
                     ' If unmarking from any Flagged bucket column, clear the flag
                     If InboxBoard_FlagBucketColors.ContainsKey(categoryToRemove) OrElse categoryToRemove = InboxBoard_FlaggedColumnId Then
+                        If keepUncategorized Then
+                            Await SetBoardClassificationAsync(entry, Nothing, True, mails, webView, editClock, state.Token)
+                            Return
+                        End If
                         Dim idsToUpdate As List(Of String) = If(entry.IsGrouped AndAlso entry.ConversationEntryIDs IsNot Nothing AndAlso entry.ConversationEntryIDs.Count > 1,
                                                                  entry.ConversationEntryIDs,
                                                                  New List(Of String) From {entryId})
                         For Each id In idsToUpdate
+                            Await YieldBoardUiAsync(editClock, state.Token)
                             SetMailFlag(id, False)
                         Next
                         entry.IsFlagged = False
                         entry.IsCompleted = False
 
-                        ' If the card has no categories either, remove it from the board
+                        entry.FlagBucket = Nothing
                         If String.IsNullOrEmpty(entry.AllCategories) Then
                             mails.RemoveAll(Function(m) m.EntryID = entryId)
                             Try
@@ -2198,9 +2325,14 @@ Partial Public Class ThisAddIn
                                                      String.IsNullOrEmpty(categoryToRemove)
 
                     If isLastCategory Then
+                        If keepUncategorized Then
+                            Await SetBoardClassificationAsync(entry, "", False, mails, webView, editClock, state.Token)
+                            Return
+                        End If
                         ' If flagged, keep on board (in Flagged column) but remove categories
                         If entry.IsFlagged Then
                             For Each id In idsToProcess
+                                Await YieldBoardUiAsync(editClock, state.Token)
                                 ClearMailCategories(id)
                             Next
                             entry.Categories = ""
@@ -2210,6 +2342,7 @@ Partial Public Class ThisAddIn
                         Else
                             ' Last (or only) category: clear all categories from all mails, remove card
                             For Each id In idsToProcess
+                                Await YieldBoardUiAsync(editClock, state.Token)
                                 ClearMailCategories(id)
                                 ' Also clear any flag so it doesn't linger in Outlook
                                 If entry.IsFlagged OrElse entry.IsCompleted Then
@@ -2230,6 +2363,7 @@ Partial Public Class ThisAddIn
                     Else
                         ' Multiple categories: remove only the clicked category from all mails
                         For Each id In idsToProcess
+                            Await YieldBoardUiAsync(editClock, state.Token)
                             RemoveMailCategory(id, categoryToRemove)
                         Next
 
@@ -2253,38 +2387,7 @@ Partial Public Class ThisAddIn
                     OpenMailInInspector(entryId)
 
                 Case "reload"
-                    ' Re-scan inbox and push new data, reusing the user's last load-count choice
-                    summaryCts.Cancel()
-                    Dim newCts As New CancellationTokenSource()
-                    summaryCts = newCts
-
-                    Dim reloadMax As Integer = 0
-                    Dim newMails = CollectCategorizedInboxMails(reloadMax)
-                    If newMails IsNot Nothing Then
-                        mails.Clear()
-                        mails.AddRange(newMails)
-                        Dim newColumns = BuildBoardColumns(mails)
-                        columns.Clear()
-                        columns.AddRange(newColumns)
-
-                        Dim dataJson As String = BuildBoardDataJson(mails, columns)
-                        Try
-                            webView.CoreWebView2.PostWebMessageAsJson(
-                                JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJson}))
-                        Catch
-                        End Try
-
-                        ' Re-generate summaries
-                        Dim capturedMails As List(Of InboxBoardEntry) = mails
-                        Dim capturedWebView As WebView2 = webView
-                        Dim capturedToken As CancellationToken = newCts.Token
-                        System.Threading.Tasks.Task.Run(Async Function() As System.Threading.Tasks.Task
-                                                            Await System.Threading.Tasks.Task.Delay(500)
-                                                            frm.BeginInvoke(CType(Async Sub()
-                                                                                      Await GenerateSummariesAsync(capturedMails, capturedWebView, capturedToken)
-                                                                                  End Sub, System.Windows.Forms.MethodInvoker))
-                                                        End Function)
-                    End If
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setPinnedColumns"
                     ' Save pinned column names to My.Settings
@@ -2321,7 +2424,7 @@ Partial Public Class ThisAddIn
                     End Try
 
                     ' Trigger a reload to apply the change
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setColumnOrder"
                     ' Save user's column order to My.Settings
@@ -2396,7 +2499,17 @@ Partial Public Class ThisAddIn
                     End Try
 
                     ' Trigger a reload to apply the grouping change
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
+
+                Case "setUncategorized"
+                    Dim maximum As System.Int32
+                    If Not System.Int32.TryParse(CStr(msg("maximum")), maximum) OrElse maximum < 1 OrElse maximum > InboxBoard_UncategorizedCeiling Then Return
+                    Dim enabled = CBool(msg("enabled"))
+                    Dim reload = enabled <> My.Settings.InboxBoardShowUncategorized OrElse (enabled AndAlso maximum <> InboxBoardUncategorizedLimit())
+                    My.Settings.InboxBoardShowUncategorized = enabled
+                    My.Settings.InboxBoardUncategorizedMax = maximum
+                    My.Settings.Save()
+                    If reload Then Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setIncludeFlagged"
                     ' Persist include-flagged toggle and reload
@@ -2408,7 +2521,7 @@ Partial Public Class ThisAddIn
                     End Try
 
                     ' Trigger a reload to apply the change
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setHideDoneFlags"
                     ' Persist hide-done-flags toggle and reload
@@ -2420,7 +2533,7 @@ Partial Public Class ThisAddIn
                     End Try
 
                     ' Trigger a reload to apply the change
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setGroupFlagsByDate"
                     ' Persist group-flags-by-date toggle and reload
@@ -2432,7 +2545,7 @@ Partial Public Class ThisAddIn
                     End Try
 
                     ' Trigger a reload to apply the change
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setSummaryLanguage"
                     ' Persist summary language selection; clear cache if language changed
@@ -2466,20 +2579,7 @@ Partial Public Class ThisAddIn
                                 End Try
                             Next
 
-                            ' Restart summary generation with the new language
-                            summaryCts.Cancel()
-                            Dim newCtsLang As New CancellationTokenSource()
-                            summaryCts = newCtsLang
-
-                            Dim capturedMailsLang As List(Of InboxBoardEntry) = mails
-                            Dim capturedWebViewLang As WebView2 = webView
-                            Dim capturedTokenLang As CancellationToken = newCtsLang.Token
-                            System.Threading.Tasks.Task.Run(Async Function() As System.Threading.Tasks.Task
-                                                                Await System.Threading.Tasks.Task.Delay(500)
-                                                                frm.BeginInvoke(CType(Async Sub()
-                                                                                          Await GenerateSummariesAsync(capturedMailsLang, capturedWebViewLang, capturedTokenLang)
-                                                                                      End Sub, System.Windows.Forms.MethodInvoker))
-                                                            End Function)
+                            Await StartBoardSummariesAsync(mails, webView, state.RestartSummaries(), 500)
                         End If
                     Catch
                     End Try
@@ -2495,13 +2595,14 @@ Partial Public Class ThisAddIn
                                                                  entry.ConversationEntryIDs,
                                                                  New List(Of String) From {entryId})
                         For Each id In idsToUpdate
+                            Await YieldBoardUiAsync(editClock, state.Token)
                             SetMailBoardFolder(id, folderName)
                         Next
                         entry.BoardFolder = folderName
                     End If
 
                     ' Push full reload so folder tile counts update and card moves
-                    Dim dataJsonFolder As String = BuildBoardDataJson(mails, columns)
+                    Dim dataJsonFolder As String = BuildBoardDataJson(mails, columns, state.FolderLabel)
                     Try
                         webView.CoreWebView2.PostWebMessageAsJson(
                             JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJsonFolder}))
@@ -2518,12 +2619,13 @@ Partial Public Class ThisAddIn
                                                                  entry.ConversationEntryIDs,
                                                                  New List(Of String) From {entryId})
                         For Each id In idsToUpdate
+                            Await YieldBoardUiAsync(editClock, state.Token)
                             SetMailBoardFolder(id, "")
                         Next
                         entry.BoardFolder = ""
                     End If
 
-                    Dim dataJsonUnfolder As String = BuildBoardDataJson(mails, columns)
+                    Dim dataJsonUnfolder As String = BuildBoardDataJson(mails, columns, state.FolderLabel)
                     Try
                         webView.CoreWebView2.PostWebMessageAsJson(
                             JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJsonUnfolder}))
@@ -2541,7 +2643,7 @@ Partial Public Class ThisAddIn
                     folders.Add(folderName)
                     SaveBoardFolderNames(folders)
 
-                    Dim dataJsonCreate As String = BuildBoardDataJson(mails, columns)
+                    Dim dataJsonCreate As String = BuildBoardDataJson(mails, columns, state.FolderLabel)
                     Try
                         webView.CoreWebView2.PostWebMessageAsJson(
                             JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJsonCreate}))
@@ -2553,9 +2655,9 @@ Partial Public Class ThisAddIn
                     Dim newName As String = If(CStr(msg("newName")), "").Trim()
                     If String.IsNullOrWhiteSpace(oldName) OrElse String.IsNullOrWhiteSpace(newName) Then Return
 
-                    RenameBoardFolder(oldName, newName, mails)
+                    Await RenameBoardFolderAsync(oldName, newName, mails, editClock, state.Token)
 
-                    Dim dataJsonRename As String = BuildBoardDataJson(mails, columns)
+                    Dim dataJsonRename As String = BuildBoardDataJson(mails, columns, state.FolderLabel)
                     Try
                         webView.CoreWebView2.PostWebMessageAsJson(
                             JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJsonRename}))
@@ -2566,9 +2668,9 @@ Partial Public Class ThisAddIn
                     Dim folderName As String = If(CStr(msg("name")), "").Trim()
                     If String.IsNullOrWhiteSpace(folderName) Then Return
 
-                    DeleteBoardFolder(folderName, mails)
+                    Await DeleteBoardFolderAsync(folderName, mails, editClock, state.Token)
 
-                    Dim dataJsonDelete As String = BuildBoardDataJson(mails, columns)
+                    Dim dataJsonDelete As String = BuildBoardDataJson(mails, columns, state.FolderLabel)
                     Try
                         webView.CoreWebView2.PostWebMessageAsJson(
                             JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJsonDelete}))
@@ -2603,30 +2705,13 @@ Partial Public Class ThisAddIn
                     Dim changed As Boolean = PromptSelectTargetFolder()
                     If changed Then
                         ' Trigger a full reload with the new folder
-                        HandleBoardReload(mails, columns, webView, frm, summaryCts)
-                        ' Push the updated folder label to JS
-                        Try
-                            webView.CoreWebView2.PostWebMessageAsJson(
-                                JsonConvert.SerializeObject(New With {
-                                    .action = "updateFolderLabel",
-                                    .label = _inboxBoardTrackedFolderLabel
-                                }))
-                        Catch
-                        End Try
+                        Await HandleBoardReloadAsync(mails, columns, webView, state)
                     End If
 
                 Case "resetTargetFolder"
                     ' Reset to default Inbox
                     ResetInboxBoardTargetFolder()
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
-                    Try
-                        webView.CoreWebView2.PostWebMessageAsJson(
-                            JsonConvert.SerializeObject(New With {
-                                .action = "updateFolderLabel",
-                                .label = _inboxBoardTrackedFolderLabel
-                            }))
-                    Catch
-                    End Try
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
                 Case "setIncludeSubfolders"
                     ' Persist include-subfolders toggle and reload
@@ -2636,58 +2721,128 @@ Partial Public Class ThisAddIn
                         My.Settings.Save()
                     Catch
                     End Try
-                    HandleBoardReload(mails, columns, webView, frm, summaryCts)
+                    Await HandleBoardReloadAsync(mails, columns, webView, state)
 
             End Select
 
+        Catch ex As System.OperationCanceledException When state.Token.IsCancellationRequested
+            Return
         Catch ex As System.Exception
             Debug.WriteLine($"[InboxBoard] HandleBoardMessage error: {ex.Message}")
+            If editClock IsNot Nothing AndAlso Not state.Token.IsCancellationRequested Then
+                ShowCustomMessageBox("Outlook could not update every message. Saved changes will appear on refresh. " & ex.Message, AN & " - Inbox Board")
+                refreshAfterEdit = True
+            End If
+        Finally
+            If editClock IsNot Nothing Then
+                state.Editing = False
+                If Not state.Token.IsCancellationRequested AndAlso Not webView.IsDisposed Then webView.Enabled = True
+            End If
         End Try
-    End Sub
+        If refreshAfterEdit Then Await HandleBoardReloadAsync(mails, columns, webView, state)
+    End Function
 
     ''' <summary>
-    ''' Helper to trigger a full board reload (used by multiple settings toggles).
+    ''' Holds the lifetime, summary generation and last published folder for one board.
     ''' </summary>
-    Private Sub HandleBoardReload(
-        mails As List(Of InboxBoardEntry),
-        columns As List(Of InboxBoardColumn),
-        webView As WebView2,
-        frm As Form,
-        ByRef summaryCts As CancellationTokenSource)
+    Private NotInheritable Class InboxBoardWindowState
+        Public ReadOnly Lifetime As System.Threading.CancellationTokenSource
+        Public ReadOnly Token As System.Threading.CancellationToken
+        Public Summaries As System.Threading.CancellationTokenSource
+        Public FolderLabel As System.String
+        Public Reloading As System.Boolean
+        Public Editing As System.Boolean
 
-        summaryCts.Cancel()
-        Dim newCts As New CancellationTokenSource()
-        summaryCts = newCts
+        Public Sub New(hostToken As System.Threading.CancellationToken, label As System.String)
+            Lifetime = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(hostToken)
+            Token = Lifetime.Token
+            Summaries = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(Token)
+            FolderLabel = label
+        End Sub
 
-        Dim reloadMax As Integer = 0
-        Dim newMails = CollectCategorizedInboxMails(reloadMax)
-        If newMails IsNot Nothing Then
-            mails.Clear()
-            mails.AddRange(newMails)
-            Dim newColumns = BuildBoardColumns(mails)
-            columns.Clear()
-            columns.AddRange(newColumns)
-            Dim dataJson As String = BuildBoardDataJson(mails, columns)
-            Try
-                webView.CoreWebView2.PostWebMessageAsJson(
-                    JsonConvert.SerializeObject(New With {.action = "reloadData", .data = dataJson}))
-            Catch
-            End Try
-            Dim capturedMails As List(Of InboxBoardEntry) = mails
-            Dim capturedWebView As WebView2 = webView
-            Dim capturedToken As CancellationToken = newCts.Token
-            System.Threading.Tasks.Task.Run(Async Function() As System.Threading.Tasks.Task
-                                                Await System.Threading.Tasks.Task.Delay(500)
-                                                frm.BeginInvoke(CType(Async Sub()
-                                                                          Await GenerateSummariesAsync(capturedMails, capturedWebView, capturedToken)
-                                                                      End Sub, System.Windows.Forms.MethodInvoker))
-                                            End Function)
-        End If
-    End Sub
+        Public Function RestartSummaries() As System.Threading.CancellationToken
+            Summaries.Cancel()
+            Summaries.Dispose()
+            Summaries = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(Token)
+            Return Summaries.Token
+        End Function
+    End Class
+
+    Private Async Function HandleBoardReloadAsync(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn),
+                                                 webView As WebView2, state As InboxBoardWindowState) As System.Threading.Tasks.Task
+        If state.Reloading OrElse state.Editing OrElse state.Token.IsCancellationRequested Then Return
+        state.Reloading = True
+        Dim summaries = state.RestartSummaries()
+        Try
+            webView.Enabled = False
+            Dim applied = Await RunInboxBoardScanAsync(state.Token,
+                Sub(nextBoard)
+                    webView.CoreWebView2.PostWebMessageAsJson(nextBoard.ReloadMessage)
+                    mails.Clear()
+                    mails.AddRange(nextBoard.Mails)
+                    columns.Clear()
+                    columns.AddRange(nextBoard.Columns)
+                    state.FolderLabel = nextBoard.Label
+                End Sub, reload:=True)
+            If Not applied AndAlso Not state.Token.IsCancellationRequested AndAlso Not webView.IsDisposed Then
+                webView.CoreWebView2.PostWebMessageAsJson(JsonConvert.SerializeObject(New With {.action = "scanUnchanged"}))
+            End If
+        Catch ex As System.Exception
+            If Not state.Token.IsCancellationRequested Then ShowCustomMessageBox("Could not refresh Inbox Board. " & ex.Message, AN & " - Inbox Board")
+        Finally
+            state.Reloading = False
+            If Not state.Token.IsCancellationRequested AndAlso Not webView.IsDisposed Then webView.Enabled = True
+        End Try
+        Await StartBoardSummariesAsync(mails, webView, summaries, 500)
+    End Function
 
     ''' <summary>
-    ''' Pushes updated card data (allCategories, category, color, flag info) to JS after a move/moveAdd.
+    ''' Updates every member of the displayed card and publishes only after the writes have succeeded.
     ''' </summary>
+    Private Async Function SetBoardClassificationAsync(entry As InboxBoardEntry, category As System.String, clearFlag As System.Boolean,
+                mails As System.Collections.Generic.List(Of InboxBoardEntry), webView As Microsoft.Web.WebView2.WinForms.WebView2,
+                clock As System.Diagnostics.Stopwatch, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        Dim session As Microsoft.Office.Interop.Outlook.NameSpace = Globals.ThisAddIn.Application.Session
+        Try
+            For Each id In entry.ConversationEntryIDs
+                Await YieldBoardUiAsync(clock, token)
+                Dim item As System.Object = Nothing
+                Try
+                    item = Await ReadBoardPropertyAsync(Function() session.GetItemFromID(id, entry.StoreId), token)
+                    Dim mail = DirectCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+                    If category IsNot Nothing Then mail.Categories = category
+                    If clearFlag Then mail.ClearTaskFlag()
+                    mail.Save()
+                Finally
+                    ReleaseInboxBoardReference(item)
+                End Try
+            Next
+            If category IsNot Nothing Then
+                entry.Categories = category
+                entry.AllCategories = category
+                entry.CategoryColor = InboxBoard_UncategorizedColor
+                If category.Length > 0 Then
+                    Dim colors = GetOutlookCategoryColors(session)
+                    entry.CategoryColor = If(colors.ContainsKey(category), colors(category), "#6b7280")
+                End If
+            End If
+            If clearFlag Then
+                entry.IsFlagged = False
+                entry.IsCompleted = False
+                entry.FlagBucket = Nothing
+                entry.FlagRequest = ""
+                entry.FlagDueDate = Nothing
+            End If
+            If System.String.IsNullOrEmpty(entry.Categories) Then
+                entry.CategoryColor = If(entry.IsFlagged, InboxBoard_FlaggedColumnColor, InboxBoard_UncategorizedColor)
+            End If
+            PushUpdatedCardToJs(entry.EntryID, mails, webView)
+        Finally
+            ReleaseInboxBoardReference(session)
+        End Try
+    End Function
+
+    ''' <summary>Push the current category and flag data after a board edit.</summary>
     Private Sub PushUpdatedCardToJs(entryId As String, mails As List(Of InboxBoardEntry), webView As WebView2)
         Try
             Dim entry = mails.FirstOrDefault(Function(m) m.EntryID = entryId)
@@ -2814,28 +2969,28 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Adds a category to a mail item, keeping existing categories.
     ''' </summary>
-    Private Sub AddMailCategory(entryId As String, categoryToAdd As String)
+    Private Sub AddMailCategory(entryId As String, categoryToAdd As String, storeId As System.String)
+        Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Globals.ThisAddIn.Application.Session
+        Dim item As System.Object = Nothing
         Try
-            Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-            Dim ns As Outlook.NameSpace = outlookApp.GetNamespace("MAPI")
-            Dim mi As MailItem = TryCast(ComRetry(Of Object)(Function() ns.GetItemFromID(entryId)), MailItem)
-            If mi IsNot Nothing Then
-                Dim existing As String = ComRetry(Of String)(Function() If(mi.Categories, ""))
-                Dim cats As New List(Of String)()
-                If Not String.IsNullOrEmpty(existing) Then
-                    For Each part In existing.Split({","c, ";"c}, StringSplitOptions.RemoveEmptyEntries)
-                        Dim t = part.Trim()
-                        If Not String.IsNullOrEmpty(t) Then cats.Add(t)
-                    Next
-                End If
-                If Not cats.Any(Function(c) c.Equals(categoryToAdd, StringComparison.OrdinalIgnoreCase)) Then
-                    cats.Add(categoryToAdd)
-                End If
-                mi.Categories = String.Join(", ", cats)
-                mi.Save()
+            item = ComRetry(Of System.Object)(Function() ns.GetItemFromID(entryId, storeId))
+            Dim mi = DirectCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+            Dim existing As String = ComRetry(Of String)(Function() If(mi.Categories, ""))
+            Dim cats As New List(Of String)()
+            If Not String.IsNullOrEmpty(existing) Then
+                For Each part In existing.Split({","c, ";"c}, StringSplitOptions.RemoveEmptyEntries)
+                    Dim t = part.Trim()
+                    If Not String.IsNullOrEmpty(t) Then cats.Add(t)
+                Next
             End If
-        Catch ex As System.Exception
-            Debug.WriteLine($"[InboxBoard] AddMailCategory error: {ex.Message}")
+            If Not cats.Any(Function(c) c.Equals(categoryToAdd, StringComparison.OrdinalIgnoreCase)) Then
+                cats.Add(categoryToAdd)
+            End If
+            mi.Categories = String.Join(", ", cats)
+            mi.Save()
+        Finally
+            ReleaseInboxBoardReference(item)
+            ReleaseInboxBoardReference(ns)
         End Try
     End Sub
 
@@ -2963,28 +3118,78 @@ Partial Public Class ThisAddIn
     ''' Generates AI summaries for mails in batches and pushes them to the board.
     ''' Skips mails that already have a cached summary.
     ''' </summary>
+    Private Async Function StartBoardSummariesAsync(mails As List(Of InboxBoardEntry), webView As WebView2,
+                                                    token As System.Threading.CancellationToken, delay As System.Int32) As System.Threading.Tasks.Task
+        Try
+            token.ThrowIfCancellationRequested()
+            EnsureInboxBoardUiContext()
+            Await System.Threading.Tasks.Task.Delay(delay, token)
+            If Not webView.IsDisposed Then Await GenerateSummariesAsync(mails, webView, token)
+        Catch ex As System.OperationCanceledException When token.IsCancellationRequested
+            Return
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.TraceWarning("Inbox Board summary generation failed. {0}", ex.Message)
+        End Try
+    End Function
+
+    Private Async Function ReadBoardExcerptAsync(entry As InboxBoardEntry, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+        Dim item As System.Object = Nothing
+        Dim body As System.String
+        Try
+            item = Await ReadBoardPropertyAsync(Function() Globals.ThisAddIn.Application.Session.GetItemFromID(entry.EntryID, entry.StoreId), ct)
+            Dim mail = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+            If mail Is Nothing Then Return System.String.Empty
+            body = GetMailBody(mail)
+        Catch ex As System.Exception When Not ct.IsCancellationRequested
+            System.Diagnostics.Trace.TraceWarning("Inbox Board could not read a summary body. {0}", ex.Message)
+            Return System.String.Empty
+        Finally
+            ReleaseInboxBoardReference(item)
+        End Try
+        ct.ThrowIfCancellationRequested()
+        If System.String.IsNullOrEmpty(body) Then Return System.String.Empty
+        Return Await System.Threading.Tasks.Task.Run(
+            Function()
+                Dim latest = GetLatestMailBody(body)
+                Return latest.Substring(0, System.Math.Min(latest.Length, InboxBoard_SummaryBodyCap))
+            End Function, ct)
+    End Function
+
     Private Async Function GenerateSummariesAsync(
-        mails As List(Of InboxBoardEntry),
-        webView As WebView2,
-        ct As CancellationToken) As System.Threading.Tasks.Task
+        mails As List(Of InboxBoardEntry), webView As WebView2,
+        ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task
 
-        Dim unsummarized = mails.Where(Function(m) String.IsNullOrEmpty(m.Summary) AndAlso
-                                                    Not String.IsNullOrEmpty(m.BodyExcerpt)).ToList()
-        If unsummarized.Count = 0 Then Return
-
-        Dim langInstruction As String = GetSummaryLanguageInstruction()
-        Dim batchIndex As Integer = 0
-
-        While batchIndex < unsummarized.Count
-            If ct.IsCancellationRequested Then Return
-
-            Dim batchStart As Integer = batchIndex
-            Dim batchEnd As Integer = Math.Min(batchIndex + InboxBoard_SummaryBatchSize - 1, unsummarized.Count - 1)
-
+        Dim pending = mails.Where(Function(m) System.String.IsNullOrEmpty(m.Summary)).ToList()
+        If pending.Count = 0 Then Return
+        Dim langInstruction = GetSummaryLanguageInstruction()
+        Dim cursor As System.Int32 = 0
+        Dim clock = System.Diagnostics.Stopwatch.StartNew()
+        While cursor < pending.Count
+            Dim batch As New System.Collections.Generic.List(Of InboxBoardEntry)()
+            While cursor < pending.Count AndAlso batch.Count < InboxBoard_SummaryBatchSize
+                ct.ThrowIfCancellationRequested()
+                If clock.ElapsedMilliseconds >= 20 Then
+                    Await System.Threading.Tasks.Task.Delay(1, ct)
+                    clock.Restart()
+                End If
+                Dim entry = pending(cursor)
+                cursor += 1
+                Dim cached = GetCachedSummary(entry.EntryID)
+                If Not System.String.IsNullOrEmpty(cached) Then
+                    entry.Summary = cached
+                    webView.CoreWebView2.PostWebMessageAsJson(JsonConvert.SerializeObject(New With {.action = "updateSummary", .entryId = entry.EntryID, .summary = cached}))
+                    Continue While
+                End If
+                If entry.BodyExcerpt Is Nothing Then entry.BodyExcerpt = Await ReadBoardExcerptAsync(entry, ct)
+                ct.ThrowIfCancellationRequested()
+                If Not System.String.IsNullOrEmpty(entry.BodyExcerpt) Then batch.Add(entry)
+            End While
+            If batch.Count = 0 Then Continue While
+            ct.ThrowIfCancellationRequested()
             Dim userPrompt As New StringBuilder()
-            For i As Integer = batchStart To batchEnd
-                Dim mail As InboxBoardEntry = unsummarized(i)
-                Dim mailNum As Integer = i - batchStart + 1
+            For i As Integer = 0 To batch.Count - 1
+                Dim mail As InboxBoardEntry = batch(i)
+                Dim mailNum As Integer = i + 1
                 userPrompt.AppendLine($"<EMAIL id=""{mailNum}"">")
                 userPrompt.AppendLine($"Subject: {mail.Subject}")
                 userPrompt.AppendLine($"From: {mail.SenderName}")
@@ -2999,16 +3204,19 @@ Partial Public Class ThisAddIn
                 Dim systemPrompt As String = InterpolateAtRuntime(SP_InboxBoard) & langInstruction
                 Dim response As String = Await LLM(
                     systemPrompt, userPrompt.ToString(),
-                    "", "", 0, False, True)
+                    "", "", 0, False, True, cancellationToken:=ct)
 
-                If Not String.IsNullOrWhiteSpace(response) Then
-                    ParseAndApplySummaries(response, unsummarized, batchStart, batchEnd, webView)
+                ct.ThrowIfCancellationRequested()
+                If Not webView.IsDisposed AndAlso Not String.IsNullOrWhiteSpace(response) Then
+                    ParseAndApplySummaries(response, batch, 0, batch.Count - 1, webView)
                 End If
+            Catch ex As System.OperationCanceledException When ct.IsCancellationRequested
+                Throw
             Catch ex As System.Exception
                 Debug.WriteLine($"[InboxBoard] Summary batch error: {ex.Message}")
             End Try
 
-            batchIndex = batchEnd + 1
+            ct.ThrowIfCancellationRequested()
         End While
 
         ' Persist cache after all batches are done
@@ -3074,11 +3282,20 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Builds a JSON string with card and column data for JS initialization.
     ''' </summary>
-    Private Function BuildBoardDataJson(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn)) As String
-        Dim categoryColors As Dictionary(Of String, String) = Nothing
+    Private Function BuildBoardDataJson(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn), folderLabel As System.String) As String
+        Dim colors = GetOutlookCategoryColors(Globals.ThisAddIn.Application.Session)
+        Return SerializeBoardData(mails, columns, folderLabel, colors, GetBoardFolderNames(), GetExpandedFolders(), System.Threading.CancellationToken.None)
+    End Function
 
+    Private Shared Function SerializeBoardData(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn),
+                                               folderLabel As System.String, categoryColors As Dictionary(Of String, String),
+                                               folderNames As List(Of String), expandedFolders As HashSet(Of String),
+                                               token As System.Threading.CancellationToken, Optional unreadable As System.Int32 = 0) As System.String
+
+        Dim folderCounts As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)(System.StringComparer.OrdinalIgnoreCase)
         Dim cardsArr As New JArray()
         For i As Integer = 0 To mails.Count - 1
+            token.ThrowIfCancellationRequested()
             Dim m = mails(i)
             Dim card As New JObject()
             card("entryId") = m.EntryID
@@ -3100,15 +3317,15 @@ Partial Public Class ThisAddIn
             card("flagDueDate") = If(m.FlagDueDate.HasValue, m.FlagDueDate.Value.ToString("yyyy-MM-dd"), "")
             card("flagBucket") = If(m.FlagBucket, "")
             card("boardFolder") = If(m.BoardFolder, "")
+            If Not System.String.IsNullOrEmpty(m.BoardFolder) Then
+                Dim folderCount As System.Int32
+                folderCounts.TryGetValue(m.BoardFolder, folderCount)
+                folderCounts(m.BoardFolder) = folderCount + 1
+            End If
 
             ' Build array of all categories with colors for multi-category badges
             Dim allCatsArr As New JArray()
             If Not String.IsNullOrEmpty(m.AllCategories) Then
-                If categoryColors Is Nothing Then
-                    Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
-                    Dim ns As Outlook.NameSpace = outlookApp.GetNamespace("MAPI")
-                    categoryColors = GetOutlookCategoryColors(ns)
-                End If
                 For Each catPart In m.AllCategories.Split({","c, ";"c}, StringSplitOptions.RemoveEmptyEntries)
                     Dim catName As String = catPart.Trim()
                     If Not String.IsNullOrEmpty(catName) Then
@@ -3128,7 +3345,9 @@ Partial Public Class ThisAddIn
         For Each col In columns
             Dim c As New JObject()
             c("id") = col.CategoryName
-            c("title") = col.CategoryName
+            c("title") = If(col.Tag, col.CategoryName)
+            c("allFlags") = col.AllFlags
+            c("includeCompleted") = col.IncludeCompleted
             c("tag") = If(col.Tag, col.CategoryName)
             c("color") = If(col.Color, "#6b7280")
             c("isFlaggedColumn") = col.IsFlaggedColumn
@@ -3141,18 +3360,19 @@ Partial Public Class ThisAddIn
 
         ' Board folders
         Dim foldersArr As New JArray()
-        Dim folderNames = GetBoardFolderNames()
-        Dim expandedFolders = GetExpandedFolders()
         For Each fn In folderNames
             Dim fo As New JObject()
             fo("name") = fn
-            fo("count") = mails.Where(Function(m) Not String.IsNullOrEmpty(m.BoardFolder) AndAlso m.BoardFolder.Equals(fn, StringComparison.OrdinalIgnoreCase)).Count()
+            Dim folderCount As System.Int32
+            folderCounts.TryGetValue(fn, folderCount)
+            fo("count") = folderCount
             fo("expanded") = expandedFolders.Contains(fn)
             foldersArr.Add(fo)
         Next
         root("folders") = foldersArr
 
-        root("trackedFolder") = If(_inboxBoardTrackedFolderLabel, "Inbox")
+        root("trackedFolder") = If(folderLabel, "Inbox")
+        If unreadable > 0 Then root("unreadableItems") = unreadable
 
         Return root.ToString(Formatting.None)
     End Function
@@ -3164,8 +3384,7 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Builds the complete HTML page for the Inbox Board.
     ''' </summary>
-    Private Function BuildInboxBoardHtml(mails As List(Of InboxBoardEntry), columns As List(Of InboxBoardColumn)) As String
-        Dim dataJson As String = BuildBoardDataJson(mails, columns)
+    Private Function BuildInboxBoardHtml(dataJson As System.String, folderLabel As System.String) As System.String
 
         ' Read persisted settings to inject into JS as constants
         Dim savedTheme As String = ""
@@ -3242,10 +3461,11 @@ Partial Public Class ThisAddIn
         sb.AppendLine($"const SAVED_INCLUDE_FLAGGED = {If(savedIncludeFlagged, "true", "false")};")
         sb.AppendLine($"const SAVED_HIDE_DONE_FLAGS = {If(savedHideDoneFlags, "true", "false")};")
         sb.AppendLine($"const SAVED_GROUP_FLAGS_BY_DATE = {If(savedGroupFlagsByDate, "true", "false")};")
+        sb.AppendLine($"const UNCAT_COLUMN_ID = {JsonConvert.SerializeObject(InboxBoard_UncategorizedId)};")
         sb.AppendLine($"const FLAGGED_COLUMN_ID = {JsonConvert.SerializeObject(InboxBoard_FlaggedColumnId)};")
         sb.AppendLine($"const SAVED_FOLDERS = {savedFoldersJson};")
         sb.AppendLine($"const SAVED_INCLUDE_SUBFOLDERS = {If(savedIncludeSubfolders, "true", "false")};")
-        sb.AppendLine($"const SAVED_TRACKED_FOLDER = {JsonConvert.SerializeObject(_inboxBoardTrackedFolderLabel)};")
+        sb.AppendLine($"const SAVED_TRACKED_FOLDER = {JsonConvert.SerializeObject(folderLabel)};")
         sb.AppendLine(GetBoardJavaScript())
         sb.AppendLine("</script>")
         sb.AppendLine("</body>")
@@ -3496,6 +3716,9 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         Try : If My.Settings.InboxBoardGroupConversations Then groupChecked = " checked"
         Catch : End Try
 
+        Dim uncategorizedChecked = If(My.Settings.InboxBoardShowUncategorized, " checked", "")
+        Dim uncategorizedTitle = InboxBoardUncategorizedTitle()
+
         ' Include flagged checkbox
         Dim flaggedChecked As String = ""
         Try : If My.Settings.InboxBoardIncludeFlagged Then flaggedChecked = " checked"
@@ -3549,6 +3772,9 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         <label><input type=""checkbox"" data-field=""summary"" checked> AI Summary</label>
         <h3 class=""section-divider"">Grouping</h3>
         <label><input type=""checkbox"" id=""groupConversationsChk""{groupChecked}> Group conversations</label>
+        <h3 class=""section-divider"">Columns</h3>
+        <label><input type=""checkbox"" id=""showUncategorizedChk""{uncategorizedChecked}> Show column &quot;{uncategorizedTitle}&quot;</label>
+        <label>Newest mails <input type=""number"" id=""uncategorizedMax"" min=""1"" max=""{InboxBoard_UncategorizedCeiling}"" value=""{InboxBoardUncategorizedLimit()}"" title=""Separate from the regular load limit""></label>
         <h3 class=""section-divider"">Flags</h3>
         <label><input type=""checkbox"" id=""includeFlaggedChk""{flaggedChecked}> Include flagged mails</label>
         <label><input type=""checkbox"" id=""hideDoneFlagsChk""{hideDoneChecked}> Hide completed flags</label>
@@ -3640,6 +3866,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         Dim js As New StringBuilder(30000)
         js.AppendLine("// --- State ---")
         js.AppendLine("var cards = [];")
+        js.AppendLine("var cardsById = new Map();")
         js.AppendLine("var COLUMNS = [];")
         js.AppendLine("var fieldSettings = { sender: true, date: true, messageCount: true, summary: true };")
         js.AppendLine("var isDragging = false;")
@@ -3655,16 +3882,19 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("function init(data) {")
         js.AppendLine("  try {")
         js.AppendLine("    var d = (typeof data === 'string') ? JSON.parse(data) : data;")
+        js.AppendLine("    var previousFilter = COLUMNS.length ? document.getElementById('columnFilter').value : SAVED_COLUMN_FILTER;")
         js.AppendLine("    COLUMNS = d.columns || [];")
         js.AppendLine("    cards = (d.cards || []).map(function(c, i) { return Object.assign({}, c, { id: i + 1 }); });")
+        js.AppendLine("    cardsById = new Map(cards.map(function(card) { return [card.entryId, card]; }));")
         js.AppendLine("    if (d.folders) { boardFolders = d.folders; }")
+        js.AppendLine("    if (d.unreadableItems) showToast('Outlook could not read ' + d.unreadableItems + ' item(s).');")
         js.AppendLine("    if (d.trackedFolder) { var lbl = document.getElementById('trackedFolderLabel'); if (lbl) lbl.textContent = d.trackedFolder; }")
         js.AppendLine("    console.log('InboxBoard init: ' + cards.length + ' cards, ' + COLUMNS.length + ' columns');")
         js.AppendLine("    populateColumnFilter();")
         js.AppendLine("    renderBoard();")
         js.AppendLine("    loadFieldSettings();")
         js.AppendLine("    applyFieldVisibility();")
-        js.AppendLine("    restoreColumnFilter();")
+        js.AppendLine("    restoreColumnFilter(previousFilter);")
         js.AppendLine("  } catch(err) { document.body.innerHTML = '<pre style=""color:red;padding:20px"">' + err.message + '\n' + err.stack + '</pre>'; }")
         js.AppendLine("}")
         js.AppendLine()
@@ -3679,11 +3909,11 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  });")
         js.AppendLine("}")
         js.AppendLine()
-        js.AppendLine("function restoreColumnFilter() {")
-        js.AppendLine("  if (SAVED_COLUMN_FILTER) {")
+        js.AppendLine("function restoreColumnFilter(previousFilter) {")
+        js.AppendLine("  if (previousFilter) {")
         js.AppendLine("    var sel = document.getElementById('columnFilter');")
         js.AppendLine("    for (var i = 0; i < sel.options.length; i++) {")
-        js.AppendLine("      if (sel.options[i].value === SAVED_COLUMN_FILTER) { sel.selectedIndex = i; break; }")
+        js.AppendLine("      if (sel.options[i].value === previousFilter) { sel.selectedIndex = i; break; }")
         js.AppendLine("    }")
         js.AppendLine("    applySearchFilter();")
         js.AppendLine("  }")
@@ -3816,6 +4046,15 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine()
         ' --- Toggles ---
         js.AppendLine("document.getElementById('groupConversationsChk').addEventListener('change', function() { window.chrome.webview.postMessage(JSON.stringify({ action: 'setGroupConversations', enabled: this.checked })); });")
+        js.AppendLine("var uncatToggle = document.getElementById('showUncategorizedChk');")
+        js.AppendLine("var uncatLimit = document.getElementById('uncategorizedMax');")
+        js.AppendLine("function saveUncategorizedSettings() {")
+        js.AppendLine("  var max = Number(uncatLimit.value);")
+        js.AppendLine("  if (!uncatLimit.value || !Number.isInteger(max) || !uncatLimit.checkValidity()) { uncatLimit.reportValidity(); return; }")
+        js.AppendLine("  window.chrome.webview.postMessage(JSON.stringify({action:'setUncategorized', enabled:uncatToggle.checked, maximum:max}));")
+        js.AppendLine("}")
+        js.AppendLine("uncatToggle.addEventListener('change', saveUncategorizedSettings);")
+        js.AppendLine("uncatLimit.addEventListener('change', saveUncategorizedSettings);")
         js.AppendLine("document.getElementById('includeFlaggedChk').addEventListener('change', function() { window.chrome.webview.postMessage(JSON.stringify({ action: 'setIncludeFlagged', enabled: this.checked })); });")
         js.AppendLine("document.getElementById('hideDoneFlagsChk').addEventListener('change', function() { window.chrome.webview.postMessage(JSON.stringify({ action: 'setHideDoneFlags', enabled: this.checked })); });")
         js.AppendLine("document.getElementById('groupFlagsByDateChk').addEventListener('change', function() {")
@@ -3890,9 +4129,13 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine()
         ' --- Folder helpers (new: dedicated folder column + filter) ---
         js.AppendLine("function cardMatchesColumn(c, col) {")
+        js.AppendLine("  if (col.id === UNCAT_COLUMN_ID) {")
+        js.AppendLine("    if (c.category || (c.allCategories && c.allCategories.length)) return false;")
+        js.AppendLine("    return !COLUMNS.some(function(flagCol) { return flagCol.isFlaggedColumn && cardMatchesColumn(c, flagCol); });")
+        js.AppendLine("  }")
         js.AppendLine("  if (col.isFlaggedColumn) {")
         js.AppendLine("    if (!(c.isFlagged || c.isCompleted)) return false;")
-        js.AppendLine("    if (col.id === FLAGGED_COLUMN_ID) return true;")
+        js.AppendLine("    if (col.allFlags) return c.isFlagged || (col.includeCompleted && c.isCompleted);")
         js.AppendLine("    if (c.flagBucket) return c.flagBucket === col.id;")
         js.AppendLine("    return false;")
         js.AppendLine("  }")
@@ -3908,7 +4151,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine()
         js.AppendLine("function applyFolderFilter() {")
         js.AppendLine("  document.querySelectorAll('.card').forEach(function(cardEl) {")
-        js.AppendLine("    var card = cards.find(function(c) { return c.entryId === cardEl.dataset.entryId; });")
+        js.AppendLine("    var card = cardsById.get(cardEl.dataset.entryId);")
         js.AppendLine("    if (!card) return;")
         js.AppendLine("    if (selectedFolder) {")
         js.AppendLine("      if (card.boardFolder === selectedFolder) cardEl.classList.remove('folder-hidden');")
@@ -3958,7 +4201,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  tile.addEventListener('drop', function(e){")
         js.AppendLine("    e.preventDefault(); e.stopPropagation(); tile.classList.remove('drag-over');")
         js.AppendLine("    var entryId = e.dataTransfer.getData('text/plain'); if(!entryId) return;")
-        js.AppendLine("    var card = cards.find(function(c){ return c.entryId===entryId; });")
+        js.AppendLine("    var card = cardsById.get(entryId);")
         js.AppendLine("    if(card && card.boardFolder===folderName){ showToast('Already in '+folderName); return; }")
         js.AppendLine("    window.chrome.webview.postMessage(JSON.stringify({action:'moveToFolder',entryId:entryId,folderName:folderName}));")
         js.AppendLine("    showToast('\uD83D\uDCC1 Moved to '+folderName);")
@@ -4007,8 +4250,8 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  var list = colEl.querySelector('.card-list'); if (!list) return;")
         js.AppendLine("  var cardEls = Array.from(list.querySelectorAll('.card'));")
         js.AppendLine("  cardEls.sort(function(a, b) {")
-        js.AppendLine("    var ca = cards.find(function(c) { return c.entryId === a.dataset.entryId; });")
-        js.AppendLine("    var cb = cards.find(function(c) { return c.entryId === b.dataset.entryId; });")
+        js.AppendLine("    var ca = cardsById.get(a.dataset.entryId);")
+        js.AppendLine("    var cb = cardsById.get(b.dataset.entryId);")
         js.AppendLine("    if (!ca || !cb) return 0;")
         js.AppendLine("    switch (sortKey) {")
         js.AppendLine("      case 'date-desc': return (cb.date || '').localeCompare(ca.date || '');")
@@ -4194,7 +4437,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  var unmarkBtn = document.createElement('button'); unmarkBtn.className = 'card-btn'; unmarkBtn.dataset.action = 'unmark'; unmarkBtn.dataset.entryId = card.entryId; unmarkBtn.dataset.column = col.id;")
         js.AppendLine("  unmarkBtn.title = 'Remove from ' + col.title;")
         js.AppendLine("  unmarkBtn.innerHTML = '<svg class=""icon-svg"" viewBox=""0 0 24 24"" fill=""none"" stroke=""currentColor"" stroke-width=""2"" stroke-linecap=""round"" stroke-linejoin=""round""><line x1=""18"" y1=""6"" x2=""6"" y2=""18""/><line x1=""6"" y1=""6"" x2=""18"" y2=""18""/></svg><span class=""tip"">Remove from ' + escHtml(col.title) + '</span>';")
-        js.AppendLine("  footerDiv.appendChild(unmarkBtn);")
+        js.AppendLine("  if (col.id !== UNCAT_COLUMN_ID) footerDiv.appendChild(unmarkBtn);")
         ' Remove-from-folder button (only when card has a folder)
         js.AppendLine("  if (card.boardFolder) {")
         js.AppendLine("    var removeFolderBtn = document.createElement('button'); removeFolderBtn.className = 'card-btn folder-remove-btn';")
@@ -4207,7 +4450,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  el.appendChild(footerDiv);")
         js.AppendLine()
         ' Drag events
-        js.AppendLine("  el.addEventListener('dragstart', function(e) { isDragging = true; el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'copyMove'; e.dataTransfer.setData('text/plain', card.entryId); updateDragModeVisuals(); });")
+        js.AppendLine("  el.addEventListener('dragstart', function(e) { isDragging = true; el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'copyMove'; e.dataTransfer.setData('text/plain', card.entryId); e.dataTransfer.setData('application/x-redink-board-column', col.id); updateDragModeVisuals(); });")
         js.AppendLine("  el.addEventListener('dragend', function() { isDragging = false; el.classList.remove('dragging'); clearAllIndicators(); document.getElementById('dragModeLabel').classList.remove('visible'); });")
         js.AppendLine()
         ' Button click handler
@@ -4234,12 +4477,18 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("    var cardEl = document.querySelector('.card.dragging[data-entry-id=""' + CSS.escape(entryId) + '""]') || document.querySelector('.card[data-entry-id=""' + CSS.escape(entryId) + '""]');")
         js.AppendLine("    if (!cardEl) return;")
         js.AppendLine("    var oldList = cardEl.closest('.card-list');")
-        js.AppendLine("    var oldColumnId = oldList ? oldList.dataset.column : '';")
+        js.AppendLine("    var oldColumnId = e.dataTransfer.getData('application/x-redink-board-column') || (oldList ? oldList.dataset.column : '');")
         js.AppendLine("    var newColumnId = list.dataset.column;")
         js.AppendLine("    clearAllIndicators();")
+        js.AppendLine("    if (isAddMode && newColumnId === UNCAT_COLUMN_ID) { showToast('Drop without Ctrl to remove the categories.'); return; }")
+        js.AppendLine("    if (newColumnId === UNCAT_COLUMN_ID && oldColumnId !== newColumnId) {")
+        js.AppendLine("      rememberDropPosition(list, entryId, getDragAfterElement(list, e.clientY)); clearColumnSort(newColumnId); persistManualOrder();")
+        js.AppendLine("      window.chrome.webview.postMessage(JSON.stringify({action:'move', entryId:entryId, newCategory:newColumnId, sourceColumn:oldColumnId}));")
+        js.AppendLine("      return;")
+        js.AppendLine("    }")
         js.AppendLine("    if (oldColumnId === newColumnId && !isAddMode) { var after = getDragAfterElement(list, e.clientY); if (after) list.insertBefore(cardEl, after); else list.appendChild(cardEl); rememberDropPosition(list, entryId, after); clearColumnSort(newColumnId); saveState(); return; }")
         js.AppendLine("    if (isAddMode) {")
-        js.AppendLine("      var card = cards.find(function(c) { return c.entryId === entryId; });")
+        js.AppendLine("      var card = cardsById.get(entryId);")
         js.AppendLine("      if (card && (card.isFlagged || card.isCompleted)) { var targetCol = COLUMNS.find(function(cc) { return cc.id === newColumnId; }); if (targetCol && targetCol.isFlaggedColumn && card.flagBucket === newColumnId) { showToast('Already in ' + newColumnId); return; } }")
         js.AppendLine("      if (card && card.allCategories && card.allCategories.some(function(ac) { return ac.name === newColumnId; })) { showToast('Already in ' + newColumnId); return; }")
         js.AppendLine("      rememberDropPosition(list, entryId, getDragAfterElement(list, e.clientY)); clearColumnSort(newColumnId); saveState();")
@@ -4250,9 +4499,9 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("      var after = getDragAfterElement(list, e.clientY, entryId);")
         js.AppendLine("      list.querySelectorAll('.card').forEach(function(existing) { if (existing !== cardEl && existing.dataset.entryId === entryId) existing.remove(); });")
         js.AppendLine("      if (after) list.insertBefore(cardEl, after); else list.appendChild(cardEl);")
-        js.AppendLine("      var card = cards.find(function(c) { return c.entryId === entryId; }); if (card) card.category = newColumnId;")
+        js.AppendLine("      var card = cardsById.get(entryId); if (card) card.category = newColumnId;")
         js.AppendLine("      rememberDropPosition(list, entryId, after); clearColumnSort(newColumnId); updateCounts(); saveState();")
-        js.AppendLine("      window.chrome.webview.postMessage(JSON.stringify({ action: 'move', entryId: entryId, newCategory: newColumnId }));")
+        js.AppendLine("      window.chrome.webview.postMessage(JSON.stringify({ action: 'move', entryId: entryId, newCategory: newColumnId, sourceColumn: oldColumnId }));")
         js.AppendLine("      var newCol = COLUMNS.find(function(c) { return c.id === newColumnId; });")
         js.AppendLine("      showToast('Moved to ' + (newCol ? newCol.title : newColumnId));")
         js.AppendLine("    }")
@@ -4318,7 +4567,7 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("  var colFilter = document.getElementById('columnFilter').value;")
         js.AppendLine("  document.querySelectorAll('.column:not(.folder-column)').forEach(function(colEl) { var colId = colEl.dataset.column; colEl.style.display = (colFilter === 'all' || colFilter === colId) ? '' : 'none'; });")
         js.AppendLine("  document.querySelectorAll('.card').forEach(function(cardEl) {")
-        js.AppendLine("    var card = cards.find(function(c) { return c.entryId === cardEl.dataset.entryId; }); if (!card) return;")
+        js.AppendLine("    var card = cardsById.get(cardEl.dataset.entryId); if (!card) return;")
         js.AppendLine("    if (!query) { cardEl.classList.remove('hidden'); return; }")
         js.AppendLine("    var match = (card.subject || '').toLowerCase().indexOf(query) >= 0 || (card.senderName || '').toLowerCase().indexOf(query) >= 0 || (card.senderEmail || '').toLowerCase().indexOf(query) >= 0;")
         js.AppendLine("    if (match) cardEl.classList.remove('hidden'); else cardEl.classList.add('hidden');")
@@ -4332,14 +4581,16 @@ body { font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
         js.AppendLine("    var msg = (typeof event.data === 'string') ? JSON.parse(event.data) : event.data;")
         js.AppendLine("    if (msg.action === 'updateSummary') {")
         js.AppendLine("      document.querySelectorAll('.card-summary').forEach(function(el) { if (el.dataset.entryId === msg.entryId) { if (msg.summary) { el.textContent = msg.summary; el.classList.remove('loading'); } else { el.textContent = 'Generating summary\u2026'; el.classList.add('loading'); } } });")
-        js.AppendLine("      var card = cards.find(function(c) { return c.entryId === msg.entryId; }); if (card) card.summary = msg.summary;")
+        js.AppendLine("      var card = cardsById.get(msg.entryId); if (card) card.summary = msg.summary;")
         js.AppendLine("    } else if (msg.action === 'removeCard') {")
         js.AppendLine("      document.querySelectorAll('.card').forEach(function(el) { if (el.dataset.entryId === msg.entryId) el.remove(); });")
-        js.AppendLine("      updateCounts(); cards = cards.filter(function(c) { return c.entryId !== msg.entryId; }); showToast('Category removed');")
+        js.AppendLine("      updateCounts(); cardsById.delete(msg.entryId); cards = cards.filter(function(c) { return c.entryId !== msg.entryId; }); showToast('Category removed');")
+        js.AppendLine("    } else if (msg.action === 'scanUnchanged') {")
+        js.AppendLine("      showToast('Scan stopped. Showing the previous board. Reload to apply current settings.');")
         js.AppendLine("    } else if (msg.action === 'reloadData') {")
         js.AppendLine("      var d = (typeof msg.data === 'string') ? JSON.parse(msg.data) : msg.data; init(d); showToast('Board reloaded');")
         js.AppendLine("    } else if (msg.action === 'updateCard') {")
-        js.AppendLine("      var card = cards.find(function(c) { return c.entryId === msg.entryId; });")
+        js.AppendLine("      var card = cardsById.get(msg.entryId);")
         js.AppendLine("      if (card) { card.category = msg.category; card.categoryColor = msg.categoryColor; card.allCategories = msg.allCategories || [];")
         js.AppendLine("        card.isFlagged = msg.isFlagged || false; card.isCompleted = msg.isCompleted || false;")
         js.AppendLine("        card.flagRequest = msg.flagRequest || ''; card.flagDueDate = msg.flagDueDate || '';")

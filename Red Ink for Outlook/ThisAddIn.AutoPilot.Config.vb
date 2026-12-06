@@ -1042,10 +1042,43 @@ Partial Public Class ThisAddIn
     ''' Shows a 30-second countdown dialog allowing the user to cancel or configure manually.
     ''' Called from <see cref="DelayedStartupTasks"/> when <c>INI_AutoPilotAutoStart</c> is True.
     ''' </summary>
-    Public Sub TryAutoStartAutoPilot()
+    Private Function ChooseAutoPilotStartupAsync(message As System.String) As System.Threading.Tasks.Task(Of System.Int32)
+        Dim completion As New System.Threading.Tasks.TaskCompletionSource(Of System.Int32)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message)
+        Dim clock As New System.Windows.Forms.Timer With {.Interval = 250}
+        Dim choice As System.Int32 = 0
+        Try
+            AddHandler form.Disposed, Sub()
+                                          clock.Dispose()
+                                          completion.TrySetResult(choice)
+                                      End Sub
+            Dim finish As System.Action(Of System.Int32) = Sub(value)
+                                                               choice = value
+                                                               form.Close()
+                                                           End Sub
+            form.CancelButton = form.AddChoice("Cancel", Sub() finish(0))
+            form.AddChoice("Configure", Sub() finish(2))
+            Dim startButton = form.AddChoice("Start AutoPilot", Sub() finish(1))
+            Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
+            AddHandler clock.Tick, Sub()
+                                       Dim remaining = System.Math.Max(0, 30 - CInt(System.Math.Floor(elapsed.Elapsed.TotalSeconds)))
+                                       startButton.Text = $"Start AutoPilot ({remaining}s)"
+                                       If remaining = 0 Then finish(3)
+                                   End Sub
+            ShowHostModelessForm(form)
+            If Not form.IsDisposed Then clock.Start()
+            Return completion.Task
+        Catch
+            form.Dispose()
+            Throw
+        End Try
+    End Function
+
+    Public Async Sub TryAutoStartAutoPilot()
         Try
             ' Gate: INI flag must be enabled and user must be licensed/permitted
             If Not INI_AutoPilotAutoStart Then Return
+            Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             If Not IsAutoPilotLicenseValid() Then Return
             If Not IsAutoPilotPermitted() Then Return
             If _apActive Then Return
@@ -1082,12 +1115,10 @@ Partial Public Class ThisAddIn
             summary.AppendLine("Press 'Configure' to open the full setup dialog instead.")
 
             ' Show a 30-second auto-close dialog (returns 1=Start, 2=Configure, 3=auto-close)
-            Dim choice = ShowCustomYesNoBox(
-                summary.ToString().TrimEnd(),
-                $"Start {AN6} AutoPilot", "Configure",
-                header:=$"{AN6} AutoPilot — Auto Start",
-                autoCloseSeconds:=30,
-                Defaulttext:=$"AutoPilot will start automatically")
+            Dim choice = Await ChooseAutoPilotStartupAsync(summary.ToString().TrimEnd()).ConfigureAwait(False)
+            Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+            If startupStopping OrElse IsHostModelessClosing OrElse _apActive OrElse Not StartupCommandsAvailable Then Return
+            If Not IsAutoPilotLicenseValid() OrElse Not IsAutoPilotPermitted() Then Return
 
             If choice = 2 Then
                 ' User chose to configure manually — fall through to the normal dialog
@@ -1136,8 +1167,11 @@ Partial Public Class ThisAddIn
             SaveAutoPilotConfigToSettings(config)
             StartAutoPilotWithConfig(config)
 
+        Catch ex As System.OperationCanceledException When HostWindowLifetimeToken.IsCancellationRequested
+            Return
         Catch ex As System.Exception
             ' Auto-start is best-effort; do not block Outlook startup on failure
+            RecordOptionalStartupNotice("AutoPilot could not start. " & ex.Message)
             Debug.WriteLine($"AutoPilot auto-start failed: {ex.Message}")
         End Try
     End Sub

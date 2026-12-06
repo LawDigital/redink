@@ -29,6 +29,9 @@
 '  - Missing Mandatory Values:
 '     - `INIValuesMissing` checks required settings and can use `MissingSettingsWindow` to allow
 '       interactive completion and saving via `UpdateAppConfig(context)`.
+'  - Configuration Errors:
+'     - Unwraps .NET configuration failures for Office users and records safe
+'       technical metadata for IT support. Headless callers receive the exception.
 ' =============================================================================
 
 
@@ -60,8 +63,6 @@ Namespace SharedLibrary
                                                    Optional requireModelConfiguration As System.Boolean = True)
             If context Is Nothing Then Throw New System.ArgumentNullException(NameOf(context))
             Dim resolvedSource As System.String = If(configurationSource, "").Trim()
-            If System.String.IsNullOrWhiteSpace(resolvedSource) Then resolvedSource = GetActiveConfigSource(context)
-            If System.String.IsNullOrWhiteSpace(resolvedSource) Then Throw New System.InvalidOperationException("configuration_missing: Red Ink could not resolve its standard redink.ini source.")
             Using headless As HeadlessExecutionScope = BeginHeadlessExecution()
                 InitializeConfigCore(context, False, True, resolvedSource, requireModelConfiguration)
                 headless.ThrowIfInteractionRequested()
@@ -74,6 +75,8 @@ Namespace SharedLibrary
 
             If context.INIloaded AndAlso Not Reload Then Return
 
+            priorityConfigurations.Remove(context)
+
             ' Preserve the original loaded state for diagnostics if source resolution fails.
             Dim wasConfigLoaded As System.Boolean = context.INIloaded
 
@@ -81,7 +84,6 @@ Namespace SharedLibrary
 
             context.INIloaded = False
 
-            Dim IniFilePath As String = ""
             Dim RegFilePath As String = ""
             Dim DefaultPath As String = ""
             Dim DefaultPath2 As String = ""
@@ -89,13 +91,14 @@ Namespace SharedLibrary
             Try
 
                 ' An explicit unattended source never changes registry configuration.
-                ' Interactive calls retain the historic source priority rules.
+                ' Automatic loads use the effective registry and host preferences.
+                Dim iniContent As System.String = Nothing
                 Dim configSource As System.String = explicitSource
                 If System.String.IsNullOrWhiteSpace(configSource) Then
-                    RegFilePath = GetFromRegistry(RegPath_Base, RegPath_IniPath, True)
+                    RegFilePath = GetConfigurationRegistryValue(RegPath_IniPath)
                     DefaultPath = GetDefaultINIPath(context.RDV)
                     DefaultPath2 = GetDefaultINIPath("Word")
-                    configSource = GetActiveConfigSource(context)
+                    configSource = SelectConfigurationSource(context, True, iniContent)
                 End If
                 If System.String.IsNullOrWhiteSpace(configSource) Then
                     WritePathResolutionDiagnostic("config_source_empty",
@@ -115,7 +118,9 @@ Namespace SharedLibrary
                     Return
                 End If
 
-                If sourceKind = ConfigurationSourceKind.FileSystem AndAlso Not System.IO.File.Exists(ConfigurationResourceLoader.ResolveForRead(configSource, "redink.ini")) Then
+                If iniContent Is Nothing AndAlso sourceKind = ConfigurationSourceKind.FileSystem AndAlso Not System.IO.File.Exists(ConfigurationResourceLoader.ResolveForRead(configSource, "redink.ini")) Then
+                    If CaptureOfficeStartupNotice("The configuration file could not be found: " & ConfigurationResourceLoader.GetSafeSourceIdentifier(configSource) &
+                                                ". Choose Set up to configure Red Ink.", True) Then Return
                     If FirstTime AndAlso Not IsHeadlessExecution Then
                         Using frm As New InitialConfig(context)
                             Dim __safeDialogOwner92 As System.Windows.Forms.IWin32Window = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
@@ -141,7 +146,10 @@ Namespace SharedLibrary
                 End If
 
                 Try
-                    IniFilePath = ConfigurationResourceLoader.ResolveForRead(configSource, "redink.ini")
+                    If iniContent Is Nothing Then
+                        Dim readPath As System.String = ConfigurationResourceLoader.ResolveForRead(configSource, "redink.ini")
+                        iniContent = System.IO.File.ReadAllText(readPath)
+                    End If
                 Catch ex As System.Exception
                     WritePathResolutionDiagnostic("config_source_resolve_failed",
                                                   "sourceKind=" & sourceKind.ToString() &
@@ -153,13 +161,11 @@ Namespace SharedLibrary
                     Return
                 End Try
 
-                Dim iniContent As String = ""
                 Dim configDict As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
 
-                Debug.WriteLine("Config = " & IniFilePath)
+                Debug.WriteLine("Config = " & ConfigurationResourceLoader.GetSafeSourceIdentifier(configSource))
 
                 ' Read and parse the .ini file.
-                iniContent = System.IO.File.ReadAllText(IniFilePath)
                 Dim iniLines As String() = iniContent.Split({vbCrLf, vbCr, vbLf}, StringSplitOptions.RemoveEmptyEntries)
                 For Each line As String In iniLines
                     Dim trimmedLine = line.Trim()
@@ -172,7 +178,6 @@ Namespace SharedLibrary
                 Next
 
                 ' Read this before model and licence validation. Word installs the observer after configuration returns.
-                context.INI_WordCommentSelectionTracking = ParseBoolean(configDict, "WordCommentSelectionTracking", DEFAULT_BOOL_WORDCOMMENTSELECTIONTRACKING)
 
                 ' Assign and validate configuration values.
                 context.INI_APIKey = If(configDict.ContainsKey("APIKey"), configDict("APIKey"), "")
@@ -193,6 +198,16 @@ Namespace SharedLibrary
                 context.SP_Translate_Multi = If(configDict.ContainsKey("SP_Translate_Multi"), configDict("SP_Translate_Multi"), Default_SP_Translate_Multi)
                 context.SP_Translate_Multi_Source = If(configDict.ContainsKey("SP_Translate_Multi_Source"), configDict("SP_Translate_Multi_Source"), Default_SP_Translate_Multi_Source)
                 context.SP_Translate_Document = If(configDict.ContainsKey("SP_Translate_Document"), configDict("SP_Translate_Document"), Default_SP_Translate_Document)
+                context.SP_Translate_Style_Close = If(configDict.ContainsKey("SP_Translate_Style_Close"), configDict("SP_Translate_Style_Close"), Default_SP_Translate_Style_Close)
+                context.SP_Translate_Style_Natural = If(configDict.ContainsKey("SP_Translate_Style_Natural"), configDict("SP_Translate_Style_Natural"), Default_SP_Translate_Style_Natural)
+                context.SP_Translate_Style_Adapt = If(configDict.ContainsKey("SP_Translate_Style_Adapt"), configDict("SP_Translate_Style_Adapt"), Default_SP_Translate_Style_Adapt)
+                context.SP_Translate_Length_Flexible = If(configDict.ContainsKey("SP_Translate_Length_Flexible"), configDict("SP_Translate_Length_Flexible"), Default_SP_Translate_Length_Flexible)
+                context.SP_Translate_Length_Similar = If(configDict.ContainsKey("SP_Translate_Length_Similar"), configDict("SP_Translate_Length_Similar"), Default_SP_Translate_Length_Similar)
+                context.SP_Translate_Length_Fit = If(configDict.ContainsKey("SP_Translate_Length_Fit"), configDict("SP_Translate_Length_Fit"), Default_SP_Translate_Length_Fit)
+                context.SP_Translate_Pdf_Line = If(configDict.ContainsKey("SP_Translate_Pdf_Line"), configDict("SP_Translate_Pdf_Line"), Default_SP_Translate_Pdf_Line)
+                context.SP_Translate_Pdf_Group = If(configDict.ContainsKey("SP_Translate_Pdf_Group"), configDict("SP_Translate_Pdf_Group"), Default_SP_Translate_Pdf_Group)
+                context.SP_Translate_Pdf_Retry = If(configDict.ContainsKey("SP_Translate_Pdf_Retry"), configDict("SP_Translate_Pdf_Retry"), Default_SP_Translate_Pdf_Retry)
+                context.SP_Translate_Office_Retry = If(configDict.ContainsKey("SP_Translate_Office_Retry"), configDict("SP_Translate_Office_Retry"), Default_SP_Translate_Office_Retry)
                 context.SP_Correct = If(configDict.ContainsKey("SP_Correct"), configDict("SP_Correct"), Default_SP_Correct)
                 context.SP_Correct_Document = If(configDict.ContainsKey("SP_Correct_Document"), configDict("SP_Correct_Document"), Default_SP_Correct_Document)
                 context.SP_Improve = If(configDict.ContainsKey("SP_Improve"), configDict("SP_Improve"), Default_SP_Improve)
@@ -319,6 +334,7 @@ Namespace SharedLibrary
                 context.INI_InkyMemoryCap = If(configDict.ContainsKey("InkyMemoryCap"), CInt(configDict("InkyMemoryCap")), DEFAULT_INKY_MEMORY_CAP)
                 context.INI_SimpleMenuHide = If(configDict.ContainsKey("SimpleMenuHide"), configDict("SimpleMenuHide"), DEFAULT_SIMPLEMENUHIDE)
                 context.INI_MenuBlock = If(configDict.ContainsKey("MenuBlock"), configDict("MenuBlock"), "")
+                context.INI_LogRedactionTerms = If(configDict.ContainsKey("LogRedactionTerms"), configDict("LogRedactionTerms"), "")
                 context.INI_WebServerBlock = If(configDict.ContainsKey("WebServerBlock"), CInt(configDict("WebServerBlock")), DEFAULT_WEB_SERVER_BLOCK)
 
                 ' Restore shared user settings from the registry backup if My.Settings was lost.
@@ -418,6 +434,7 @@ Namespace SharedLibrary
                 ' Other parameters.
 
                 context.INI_MonitorLink = If(configDict.ContainsKey("MonitorLink"), configDict("MonitorLink"), "")
+                context.INI_AutoPilotQueueMessage = If(configDict.ContainsKey("AutoPilotQueueMessage"), configDict("AutoPilotQueueMessage"), "")
                 context.INI_NoHelperDownload = ParseBoolean(configDict, "NoHelperDownload")
                 context.INI_LicenseCounterPath = If(configDict.ContainsKey("LicenseCounterPath"), configDict("LicenseCounterPath"), "")
                 context.INI_LicenseCounterMethod = If(configDict.ContainsKey("LicenseCounterMethod"), configDict("LicenseCounterMethod"), DEFAULT_LICENSECOUNTERMETHOD)
@@ -610,7 +627,7 @@ Namespace SharedLibrary
                 ' Resolve Codebasis (used to decode encrypted API keys) if required.
                 If requireModelConfiguration AndAlso (context.INI_APIEncrypted OrElse context.INI_APIEncrypted_2) Then
                     If IsEmptyOrBlank(Int_CodeBasis) Then
-                        context.Codebasis = GetFromRegistry(RegPath_Base, RegPath_CodeBasis, False)
+                        context.Codebasis = GetConfigurationRegistryValue(RegPath_CodeBasis)
                     Else
                         context.Codebasis = Int_CodeBasis
                     End If
@@ -622,7 +639,7 @@ Namespace SharedLibrary
 
                 ' Enforce licensing before continuing setup.
                 If Not LicenseOK(context, configDict) Then
-                    ShowCustomMessageBox($"{AN} disabled due to invalid or expired license.")
+                    ReportOfficeLicenseDenial()
                     Return
                 End If
 
@@ -703,9 +720,80 @@ Namespace SharedLibrary
 
             Catch ex As System.Exception
                 If IsHeadlessExecution Then Throw
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox($"Error in InitializeConfig: {ex.Message}", "Error")
+                If Not TryShowConfigurationSettingsError(ex, context.RDV) Then
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox($"Error in InitializeConfig: {ex.Message}", "Error")
+                End If
             End Try
         End Sub
+
+        Private Shared Function TryShowConfigurationSettingsError(failure As System.Exception, host As System.String) As System.Boolean
+            Dim isConfigurationError As System.Boolean = False
+            Dim fileName As System.String = ""
+            Dim lineNumber As System.Int32 = 0
+            Dim reason As System.String = "unknown"
+            Dim errorChain As New System.Collections.Generic.List(Of System.String)()
+
+            Dim current As System.Exception = failure
+            While current IsNot Nothing
+                errorChain.Add($"{current.GetType().FullName} (0x{current.HResult:X8})")
+                Dim configError As System.Configuration.ConfigurationErrorsException =
+                    TryCast(current, System.Configuration.ConfigurationErrorsException)
+                If configError IsNot Nothing Then
+                    isConfigurationError = True
+                    ' Keep only a file name from the framework metadata. Exception messages
+                    ' can include configuration values and paths can contain private data.
+                    Dim match As System.Text.RegularExpressions.Match =
+                        System.Text.RegularExpressions.Regex.Match(If(configError.Filename, ""), "(?:^|[\\/])([\p{L}\p{N}_.() -]{1,120})\z")
+                    If match.Success Then
+                        fileName = match.Groups(1).Value
+                        lineNumber = configError.Line
+                    End If
+                ElseIf isConfigurationError Then
+                    If TypeOf current Is System.Xml.XmlException Then
+                        reason = "invalid_xml"
+                    ElseIf TypeOf current Is System.UnauthorizedAccessException OrElse TypeOf current Is System.Security.SecurityException Then
+                        reason = "access_denied"
+                    ElseIf TypeOf current Is System.IO.FileNotFoundException OrElse TypeOf current Is System.IO.DirectoryNotFoundException Then
+                        reason = "file_missing"
+                    End If
+                End If
+                current = current.InnerException
+            End While
+
+            If Not isConfigurationError Then Return False
+
+            Dim explanation As System.String = "The settings system could not be initialized."
+            Select Case reason
+                Case "invalid_xml"
+                    explanation = "A settings file contains invalid XML."
+                Case "access_denied"
+                    explanation = "Access to settings was denied."
+                Case "file_missing"
+                    explanation = "A file needed to load the settings is missing."
+            End Select
+
+            Dim fileDetails As System.String = ""
+            If fileName.Length > 0 Then
+                fileDetails = System.Environment.NewLine & "Affected file: " & fileName
+                If lineNumber > 0 Then fileDetails &= $" (line {lineNumber})"
+            End If
+
+            WritePathResolutionDiagnostic("config_settings_load_failed",
+                                          $"host={host};reason={reason};file={fileName};line={lineNumber};exceptionChain={System.String.Join(" -> ", errorChain)}",
+                                          failure)
+
+            Dim newLine As System.String = System.Environment.NewLine
+            If CaptureOfficeStartupNotice($"{AN} could not load its settings. " & explanation & fileDetails &
+                                        newLine & "Close and reopen Office after correcting the settings. See %LOCALAPPDATA%\RedInk\RI_ConfigurationPath.log for details.") Then Return True
+            ShowCustomMessageBox($"{AN} could not load its settings." & newLine & newLine &
+                                 "Save your work, close the affected Office application completely, then reopen it." & newLine &
+                                 "If the message returns, send it to your IT support." & newLine & newLine &
+                                 "For IT support" & newLine & explanation & fileDetails & newLine &
+                                 "Diagnostic log, if available" & newLine &
+                                 "%LOCALAPPDATA%\RedInk\RI_ConfigurationPath.log",
+                                 AN & " settings could not be loaded")
+            Return True
+        End Function
 
         ''' <summary>
         ''' Parses a boolean INI value from <paramref name="configDict"/>.
@@ -789,7 +877,7 @@ Namespace SharedLibrary
                 ' Check for missing values.
                 If String.IsNullOrEmpty(context.INI_APIKey) Then missingSettings.Add("APIKey", "APIKey (Model 1)")
                 ' If String.IsNullOrEmpty(context.INI_Temperature) Then missingSettings.Add("Temperature", "Temperature (Model 1)")
-                If context.INI_Timeout = 0 Then missingSettings.Add("Timeout", "Timeout (Model 1)")
+                If context.INI_Timeout = 0 Then missingSettings.Add("Timeout", "Timeout (Model 1, ms)")
                 If String.IsNullOrEmpty(context.INI_Model) Then missingSettings.Add("Model", "Model (Model 1)")
                 If String.IsNullOrEmpty(context.INI_Endpoint) Then missingSettings.Add("Endpoint", "Endpoint (Model 1)")
                 If String.IsNullOrEmpty(context.INI_APICall) Then missingSettings.Add("APICall", "APICall (Model 1)")
@@ -798,7 +886,7 @@ Namespace SharedLibrary
                 If context.INI_SecondAPI Then
                     If String.IsNullOrEmpty(context.INI_APIKey_2) Then missingSettings.Add("APIKey_2", "APIKey (Model 2)")
                     'If String.IsNullOrEmpty(context.INI_Temperature_2) Then missingSettings.Add("Temperature_2", "Temperature (Model 2)")
-                    If context.INI_Timeout_2 = 0 Then missingSettings.Add("Timeout_2", "Timeout (Model 2)")
+                    If context.INI_Timeout_2 = 0 Then missingSettings.Add("Timeout_2", "Timeout (Model 2, ms)")
                     If String.IsNullOrEmpty(context.INI_Model_2) Then missingSettings.Add("Model_2", "Model (Model 2)")
                     If String.IsNullOrEmpty(context.INI_Endpoint_2) Then missingSettings.Add("Endpoint_2", "Endpoint (Model 2)")
                     If String.IsNullOrEmpty(context.INI_APICall_2) Then missingSettings.Add("APICall_2", "APICall (Model 2)")
@@ -842,6 +930,36 @@ Namespace SharedLibrary
                 ' If there are missing settings, prompt user to complete them.
                 If missingSettings.Count > 0 Then
                     If IsHeadlessExecution Then Throw New System.InvalidOperationException("configuration_missing: " & System.String.Join(", ", missingSettings.Keys))
+                    Dim attempt As OfficeStartupAttempt = officeAttempt.Value
+                    If attempt IsNot Nothing Then
+                        Dim reason As System.String = "Required settings are missing: " & System.String.Join(", ", missingSettings.Keys) & "."
+                        Dim canEdit As System.Boolean = False
+                        Try
+                            ' The decryption basis comes from the registry or the application, never the INI.
+                            If missingSettings.ContainsKey("Codebasis") Then
+                                reason &= System.Environment.NewLine & "Ask your administrator to configure the decryption basis, then choose Retry."
+                            Else
+                                ConfigWizardEngine.GetEditableLocalIniPath(context)
+                                canEdit = True
+                                reason &= System.Environment.NewLine & "Choose Set up to enter the missing values, or Retry after correcting the configuration."
+                            End If
+                        Catch ex As System.Exception
+                            reason &= System.Environment.NewLine & ex.Message & " Correct the active configuration, then choose Retry."
+                        End Try
+                        If CaptureOfficeStartupNotice(reason, canEdit) Then Return True
+                        ' Earlier license prompts have finished. Only the remaining settings determine whether setup can help.
+                        attempt.InteractionRequested = canEdit
+                        If canEdit Then
+                            attempt.ConfigurationSaved = MissingSettingsWindow(missingSettings, context)
+                            If Not attempt.ConfigurationSaved Then
+                                attempt.NeedsSetup = True
+                                attempt.Note("Setup closed without saving.")
+                            End If
+                        End If
+                        If Not attempt.ConfigurationSaved Then attempt.Note(reason)
+                        ' The host validates a fresh context after a committed repair.
+                        Return True
+                    End If
                     usercompleted = MissingSettingsWindow(missingSettings, context)
                     If Not usercompleted Then
                         ShowCustomMessageBox($"You have not provided all required parameters, which is why {AN} will not operate properly. Update '{AN2}.ini' (all values are described in the manual) before you continue or retry and add the parameters.")
@@ -865,6 +983,7 @@ Namespace SharedLibrary
         ''' <returns><c>True</c> if the user saved values; otherwise <c>False</c>.</returns>
         Public Shared Function MissingSettingsWindow(Settings As Dictionary(Of String, String), context As ISharedContext) As Boolean
 
+            Dim startupRepair As System.Boolean = officeAttempt.Value IsNot Nothing AndAlso officeAttempt.Value.Interactive
             ' Create the form.
             Dim settingsForm As New System.Windows.Forms.Form()
             settingsForm.Text = $"{AN} Settings"
@@ -873,10 +992,10 @@ Namespace SharedLibrary
             settingsForm.MaximizeBox = False
             settingsForm.MinimizeBox = False
             settingsForm.ShowInTaskbar = False
-            settingsForm.TopMost = True
+            settingsForm.TopMost = Not startupRepair
 
             ' Set the icon.
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(settingsForm)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(settingsForm, embeddedOnly:=startupRepair)
 
             ' Set a predefined font for consistent layout.
             Dim standardFont As New System.Drawing.Font("Segoe UI", 9.0F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point)
@@ -930,6 +1049,7 @@ Namespace SharedLibrary
                 Else
                     Dim textBox As New System.Windows.Forms.TextBox()
                     textBox.Text = GetSettingValue(setting.Key, context)
+                    If startupRepair AndAlso (setting.Key = "APIKey" OrElse setting.Key = "APIKey_2") Then textBox.UseSystemPasswordChar = True
                     textBox.Size = New System.Drawing.Size(defaultControlWidth, 20)
                     textBox.Location = New System.Drawing.Point(controlXOffset, yPos)
                     settingsForm.Controls.Add(textBox)
@@ -951,7 +1071,8 @@ Namespace SharedLibrary
             settingsForm.Controls.Add(okButton)
 
             Dim okButtonToolTip As New System.Windows.Forms.ToolTip()
-            okButtonToolTip.SetToolTip(okButton, $"Will save the exisiting values and those you have entered into a local copy of '{AN2}.ini' (overwriting any existing such file).")
+            okButtonToolTip.SetToolTip(okButton, If(startupRepair, "Save the fields shown and check the active configuration again.",
+                $"Save the current values to the local copy of '{AN2}.ini'."))
 
             Dim cancelButton As New System.Windows.Forms.Button()
             cancelButton.Text = "Cancel"
@@ -968,6 +1089,33 @@ Namespace SharedLibrary
 
             ' Attach handlers to buttons.
             AddHandler okButton.Click, Sub(sender, e)
+                                           If startupRepair Then
+                                               Dim edits As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
+                                               For Each field In settingControls
+                                                   Dim check = TryCast(field.Value, System.Windows.Forms.CheckBox)
+                                                   Dim value As System.String = If(check Is Nothing, field.Value.Text.Trim(), check.Checked.ToString())
+                                                   Dim issue As System.String = RequiredSettingInputError(field.Key, value)
+                                                   If issue IsNot Nothing Then
+                                                       Using dialogOwner As System.IDisposable = PushDialogOwner(settingsForm)
+                                                           ShowCustomMessageBox(Settings(field.Key) & ": " & issue, "Red Ink settings")
+                                                       End Using
+                                                       field.Value.Focus()
+                                                       Return
+                                                   End If
+                                                   edits.Add(field.Key, value)
+                                               Next
+                                               Try
+                                                   ConfigWizardEngine.WriteLocalIniValues(context, edits)
+                                               Catch ex As System.Exception
+                                                   Using dialogOwner As System.IDisposable = PushDialogOwner(settingsForm)
+                                                       ShowCustomMessageBox("Red Ink could not save the configuration. " & ex.Message, "Red Ink settings")
+                                                   End Using
+                                                   Return
+                                               End Try
+                                               userCompleted = True
+                                               settingsForm.Close()
+                                               Return
+                                           End If
                                            For Each settingKey In settingControls.Keys
                                                Dim control = settingControls(settingKey)
                                                If TypeOf control Is System.Windows.Forms.TextBox Then
@@ -995,15 +1143,36 @@ Namespace SharedLibrary
             settingsForm.ClientSize = New System.Drawing.Size(controlXOffset + defaultControlWidth + 40, cancelButton.Bottom + 20)
 
             ' Show the form and wait for user input.
-            Dim __safeDialogOwner907 As System.Windows.Forms.IWin32Window = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
-            If __safeDialogOwner907 IsNot Nothing Then
-                settingsForm.ShowDialog(__safeDialogOwner907)
-            Else
-                settingsForm.ShowDialog()
-            End If
+            Try
+                Dim __safeDialogOwner907 As System.Windows.Forms.IWin32Window = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
+                If __safeDialogOwner907 IsNot Nothing Then
+                    settingsForm.ShowDialog(__safeDialogOwner907)
+                Else
+                    settingsForm.ShowDialog()
+                End If
 
-            ' Return whether the user completed the form.
-            Return userCompleted
+                ' Return whether the user completed the form.
+                Return userCompleted
+            Finally
+                settingsForm.Dispose()
+                standardFont.Dispose()
+                okButtonToolTip.Dispose()
+                cancelButtonToolTip.Dispose()
+            End Try
+        End Function
+
+        Private Shared Function RequiredSettingInputError(key As System.String, value As System.String) As System.String
+            If System.String.IsNullOrWhiteSpace(value) Then Return "Enter a value."
+            Select Case key
+                Case "Timeout", "Timeout_2", "ISearch_Tries", "ISearch_Results"
+                    Dim number As System.Int32
+                    If Not System.Int32.TryParse(value, number) Then Return "Enter a whole number."
+                    If number <= 0 Then Return "Enter a number greater than zero."
+                Case "OAuth2ATExpiry", "OAuth2ATExpiry_2"
+                    Dim expiry As System.Int64
+                    If Not System.Int64.TryParse(value, expiry) OrElse expiry < 0 Then Return "Enter zero or a positive whole number."
+            End Select
+            Return Nothing
         End Function
 
 
@@ -1108,7 +1277,7 @@ Namespace SharedLibrary
 
                 If String.IsNullOrWhiteSpace(codeBasis) Then
                     If IsEmptyOrBlank(Int_CodeBasis) Then
-                        codeBasis = GetFromRegistry(RegPath_Base, RegPath_CodeBasis, False)
+                        codeBasis = GetConfigurationRegistryValue(RegPath_CodeBasis)
                     Else
                         codeBasis = Int_CodeBasis
                     End If

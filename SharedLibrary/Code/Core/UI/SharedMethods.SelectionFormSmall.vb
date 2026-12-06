@@ -18,9 +18,9 @@
 '       - Escape cancels and resets the result to 0 (DialogResult.Cancel).
 '   - `SelectValue` validates input, shows the dialog, and returns `Result`.
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, SelectionItem (VB implementation).
-'   • Entry points/helpers: ToString, AcceptCurrentSelection, OnShown.
+' Architecture:
+'   - Surface: SharedMethods, SelectionItem (VB implementation).
+'   - Entry points/helpers: ToString, AcceptCurrentSelection, OnShown.
 ' =============================================================================
 
 Option Strict On

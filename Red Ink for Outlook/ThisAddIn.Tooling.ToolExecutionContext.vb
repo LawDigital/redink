@@ -94,6 +94,9 @@ Partial Public Class ThisAddIn
         ''' <summary>Parent tooling context for an isolated sub-agent run.</summary>
         Public Property ParentToolingContext As ToolExecutionContext
 
+        ' Set by the mail/voicemail entry point and inherited only by its own delegated calls.
+        Public Property CaptureOutcomeIncidents As System.Boolean
+
         ''' <summary>Requests cooperative cancellation through both the legacy flag and the live run token.</summary>
         Public Sub RequestCancellation()
             IsCancelled = True
@@ -294,7 +297,7 @@ Partial Public Class ThisAddIn
                 msg = _lastProgressText
             End If
 
-            msg = msg.Trim()
+            msg = ThisAddIn.RedactLogText(msg.Trim())
             If msg = "" Then Return
             If String.Equals(_lastEmittedProgress, msg, StringComparison.Ordinal) Then Return
             _lastEmittedProgress = msg
@@ -328,6 +331,7 @@ Partial Public Class ThisAddIn
         End Function
 
         Private Sub AppendVisibleLogInternal(message As String, level As String)
+            message = ThisAddIn.RedactLogText(message)
             If Not TryRegisterVisibleLog(message, level) Then
                 Return
             End If
@@ -377,7 +381,7 @@ Partial Public Class ThisAddIn
                     hostName:=HostKind,
                     leadingMarker:=leadingMarker)
 
-            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {fullMessage}"
+            Dim entry = $"[{DateTime.Now:HH:mm:ss}] {ThisAddIn.RedactLogText(fullMessage)}"
             LogEntries.Add(entry)
             Debug.WriteLine($"[Tooling] {entry}")
 

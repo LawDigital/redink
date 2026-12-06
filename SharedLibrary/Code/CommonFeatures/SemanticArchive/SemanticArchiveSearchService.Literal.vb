@@ -1,7 +1,6 @@
 ﻿' Part of "Red Ink" (SharedLibrary)
-' Optional explicit literal inspection, independent of metadata/semantic eligibility.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: SemanticArchiveSearchService.Literal.vb
 ' Purpose:
@@ -11,6 +10,8 @@
 '   Verifies source/representation association and coverage while keeping exact literal
 '   matching separate from semantic ranking.
 ' =============================================================================
+
+' Optional explicit literal inspection, independent of metadata/semantic eligibility.
 
 Option Strict On
 Option Explicit On

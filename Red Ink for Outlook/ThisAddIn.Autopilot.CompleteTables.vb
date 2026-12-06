@@ -1,9 +1,8 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.CompleteTables.vb
+' File: ThisAddIn.Autopilot.CompleteTables.vb
 ' Purpose:
 '   Headless AutoPilot / Local Chat port of the Word add-in's table-completion
 '   engine. Completes empty or incomplete Word tables, body placeholders, and
@@ -19,9 +18,9 @@
 '    in a temporary file before processing.
 '  - Produces `<name>_completed.docx` and, by default, a compare document.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn, AutoPilotTableCompletionEngine (host partial/UI).
-'   • Entry points/helpers: ExecuteCompleteWordTablesTool, ProcessDocumentAsync,
+' Architecture:
+'   - Surface: ThisAddIn, AutoPilotTableCompletionEngine (host partial/UI).
+'   - Entry points/helpers: ExecuteCompleteWordTablesTool, ProcessDocumentAsync,
 '     ConvertLegacyDocToDocxAsync.
 ' =============================================================================
 
@@ -103,14 +102,15 @@ Partial Public Class ThisAddIn
 
                 Dim baseName As String = Path.GetFileNameWithoutExtension(att.OriginalFileName)
                 Dim outputName As String = baseName & "_completed.docx"
-                Dim outputPath As String = Path.Combine(_apCurrentTempDir, outputName)
+                Dim outputPath As String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
 
                 Dim counter As Integer = 1
                 While File.Exists(outputPath)
                     outputName = $"{baseName}_completed_{counter}.docx"
-                    outputPath = Path.Combine(_apCurrentTempDir, outputName)
+                    outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
                     counter += 1
                 End While
+                outputName = System.IO.Path.GetFileName(outputPath)
 
                 context.Log($"Completing Word tables: {att.OriginalFileName}")
                 ApDashboardLog($"📋 Completing tables: {att.OriginalFileName}", "step")
@@ -566,7 +566,7 @@ Partial Public Class ThisAddIn
                 nameWithoutExt &= "_compare"
             End If
 
-            Return Path.Combine(dir, nameWithoutExt & ext)
+            Return Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(dir, nameWithoutExt & ext)
         End Function
 
 #End Region

@@ -147,8 +147,20 @@ Namespace SharedLibrary
                 ByRef readError As System.String,
                 ByRef extractionComplete As System.Nullable(Of System.Boolean)
             ) As System.String
+                Dim ignoredCount As System.Int32
+                Dim ignoredObjects As System.Int32
+                Return ReadDocxCore(docxPath, returnMarkdown, readError, extractionComplete, False, ignoredCount, ignoredObjects)
+            End Function
+
+            Public Shared Function ReadDocxCore(docxPath As System.String, returnMarkdown As System.Boolean,
+                                                ByRef readError As System.String,
+                                                ByRef extractionComplete As System.Nullable(Of System.Boolean),
+                                                measureEditableText As System.Boolean, ByRef bodyEditableCharacters As System.Int32,
+                                                ByRef drawingContainers As System.Int32) As System.String
                 readError = System.String.Empty
                 extractionComplete = Nothing
+                bodyEditableCharacters = 0
+                drawingContainers = 0
                 If System.String.IsNullOrWhiteSpace(docxPath) OrElse Not System.IO.File.Exists(docxPath) Then
                     Return ReportLegacyTextReaderError("Error: File not found.", readError)
                 End If
@@ -181,6 +193,14 @@ Namespace SharedLibrary
 
                     If bodyNode Is Nothing Then
                         Return ReportLegacyTextReaderError("Error: Not a valid .docx file (missing document body).", readError)
+                    End If
+
+                    ' Count native editable text before adding numbering, table or margin labels.
+                    If measureEditableText Then
+                        For Each value As System.Xml.XmlNode In bodyNode.SelectNodes(".//w:t", mainNamespaceManager)
+                            bodyEditableCharacters += value.InnerText.Count(Function(ch) System.Char.IsLetterOrDigit(ch))
+                        Next
+                        drawingContainers = bodyNode.SelectNodes(".//w:drawing | .//w:pict | .//w:object", mainNamespaceManager).Count
                     End If
 
                     Dim bodyStory As New StorySection()
@@ -310,6 +330,18 @@ Namespace SharedLibrary
                                                            context As ExtractionContext) As System.Xml.XmlDocument
                 Dim document As System.Xml.XmlDocument = LoadXmlDocument(filePath)
                 Dim namespaces As System.Xml.XmlNamespaceManager = CreateNamespaceManager(document)
+                ' Project one readable compatibility branch before enumerating paragraphs and text boxes.
+                For Each alternate As System.Xml.XmlNode In document.SelectNodes("//mc:AlternateContent", namespaces).Cast(Of System.Xml.XmlNode)().ToArray()
+                    Dim chosen = alternate.SelectSingleNode("mc:Choice[.//w:t or .//a:t or .//m:t][1]", namespaces)
+                    If chosen Is Nothing Then chosen = alternate.SelectSingleNode("mc:Fallback", namespaces)
+                    If chosen Is Nothing Then chosen = alternate.SelectSingleNode("mc:Choice", namespaces)
+                    If chosen IsNot Nothing Then
+                        While chosen.HasChildNodes
+                            alternate.ParentNode.InsertBefore(chosen.FirstChild, alternate)
+                        End While
+                    End If
+                    alternate.ParentNode.RemoveChild(alternate)
+                Next
                 Dim removed As System.Xml.XmlNodeList = document.SelectNodes(
                     "//w:del | //w:moveFrom | //w:delText | //w:delInstrText | //w:tr[w:trPr/w:del] | //w:tc[w:tcPr/w:cellDel]", namespaces)
                 Const noteReferences As System.String = ".//w:footnoteReference | .//w:endnoteReference"
@@ -329,6 +361,9 @@ Namespace SharedLibrary
             Private Shared Function CreateNamespaceManager(document As System.Xml.XmlDocument) As System.Xml.XmlNamespaceManager
                 Dim namespaceManager As New System.Xml.XmlNamespaceManager(document.NameTable)
                 namespaceManager.AddNamespace("w", SB_WordNs)
+                namespaceManager.AddNamespace("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006")
+                namespaceManager.AddNamespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+                namespaceManager.AddNamespace("m", "http://schemas.openxmlformats.org/officeDocument/2006/math")
                 Return namespaceManager
             End Function
 
@@ -1767,6 +1802,7 @@ Namespace SharedLibrary
             )
                 For Each childNode As System.Xml.XmlNode In parentNode.ChildNodes
                     If childNode.NamespaceURI <> SB_WordNs Then
+                        If childNode.LocalName = "oMath" OrElse childNode.LocalName = "oMathPara" Then AppendInlineText(parseContext, EmbeddedText(childNode))
                         Continue For
                     End If
 
@@ -1828,6 +1864,21 @@ Namespace SharedLibrary
                 AddInlineToken(parseContext, token)
             End Sub
 
+            Private Shared Function EmbeddedText(node As System.Xml.XmlNode) As System.String
+                Dim namespaces = CreateNamespaceManager(node.OwnerDocument)
+                Dim groups As New System.Collections.Generic.List(Of System.String)()
+                For Each part As System.Xml.XmlNode In node.SelectNodes("descendant-or-self::a:p | descendant-or-self::m:oMath", namespaces)
+                    Dim owner = part.SelectSingleNode("ancestor::w:txbxContent[1]", namespaces)
+                    If owner IsNot node.SelectSingleNode("ancestor::w:txbxContent[1]", namespaces) Then Continue For
+                    Dim line As New System.Text.StringBuilder()
+                    For Each value As System.Xml.XmlNode In part.SelectNodes(".//a:t | .//m:t", namespaces)
+                        If value.SelectSingleNode("ancestor::*[self::a:p or self::m:oMath][1]", namespaces) Is part Then line.Append(value.InnerText)
+                    Next
+                    If line.Length > 0 Then groups.Add(line.ToString())
+                Next
+                Return System.String.Join(System.Environment.NewLine, groups)
+            End Function
+
             Private Shared Sub ProcessRun(runNode As System.Xml.XmlNode, parseContext As InlineParseContext)
                 For Each runChild As System.Xml.XmlNode In runNode.ChildNodes
                     If runChild.NamespaceURI <> SB_WordNs Then
@@ -1835,6 +1886,8 @@ Namespace SharedLibrary
                     End If
 
                     Select Case runChild.LocalName
+                        Case "drawing", "pict", "object"
+                            AppendInlineText(parseContext, EmbeddedText(runChild))
                         Case "fldChar"
                             Dim fieldType As System.String = GetWordAttributeValue(runChild, "fldCharType")
                             Select Case fieldType.ToLowerInvariant()

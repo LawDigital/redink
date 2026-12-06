@@ -2,7 +2,8 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
-' File: Form1.vb (frmAIChat)
+' File: Form1.vb
+' Class: frmAIChat
 ' Part of: Red Ink for Excel
 ' Purpose: Provides a Windows Forms chat interface to an LLM for an Excel add-in.
 '          Supports sending user prompts, including worksheet content or a cell
@@ -247,7 +248,7 @@ Public Class frmAIChat
         ' 6) Configure the SplitContainer panels
         ' Panel1 = chat history (top), Panel2 = user input (bottom, resizable via splitter)
         splitChat.Panel1.Controls.Add(txtChatHistory)
-        splitChat.Panel2.Controls.Add(txtUserInput)
+        splitChat.Panel2.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(txtUserInput, context, smallIcon:=True))
         splitChat.SplitterDistance = 300 ' Default: generous space for chat history
 
         ' 7) Add controls to table

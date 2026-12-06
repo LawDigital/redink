@@ -60,6 +60,8 @@ Partial Public Class ThisAddIn
         Public ContentMutationCount As Integer
         Public FailedCount As Integer
         Public SkippedProtectedCount As Integer
+        Public SessionUnavailable As System.Boolean
+        Public AttemptedCount As System.Int32
         Public Issues As JArray
         Public MutatedWorksheets As System.Collections.Generic.HashSet(Of String)
     End Structure
@@ -160,13 +162,29 @@ Partial Public Class ThisAddIn
             context.Log($"Reading live Excel range: {fileName}")
             ApDashboardLog($"📊 Reading live Excel range: {fileName}", "step")
 
+            ' Only a literal, unformatted data request can have a portable read witness.
+            Dim dataOnly = Not GetArgBool(toolCall.Arguments, "include_color", True) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_formulas", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_font_properties", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_formatting", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_structure", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_protection_details", False) AndAlso
+                Not GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
+            Dim inputVersion = If(dataOnly, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), Nothing)
             response = Await SwitchToUi(Function()
                                             Return APExcelReadLiveRangeCore(toolCall, att)
                                         End Function)
 
             If response.Success Then
+                If inputVersion IsNot Nothing AndAlso System.String.Equals(inputVersion,
+                    Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), System.StringComparison.Ordinal) Then
+                    response.CompletedReadIdentity = Global.SharedLibrary.Agents.WorkbookReadEvidence.RequestIdentity(att.TempFilePath, inputVersion,
+                        GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
+                End If
                 ApDashboardLog($"✓ Live Excel range read: {fileName}", "info")
             Else
+                response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(att.TempFilePath, inputVersion,
+                    GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
                 ApDashboardLog($"⚠ Could not read live Excel range: {fileName}", "warn")
             End If
         Catch ex As OperationCanceledException
@@ -176,6 +194,7 @@ Partial Public Class ThisAddIn
         Catch ex As Exception
             response.Success = False
             response.ErrorMessage = ex.Message
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         End Try
 
@@ -237,6 +256,10 @@ Partial Public Class ThisAddIn
             ApDashboardLog($"📊 Completing live Excel workbook: {fileName}", "step")
 
             response = Await SwitchToUi(Function()
+                                            Dim first = APExcelCompleteLiveWorkbookCore(toolCall, att)
+                                            If first.ErrorCode <> "excel_session_unavailable" Then Return first
+                                            ct.ThrowIfCancellationRequested()
+                                            context.Log("Excel session unavailable before publication. Retrying once in a fresh session. " & first.ErrorMessage)
                                             Return APExcelCompleteLiveWorkbookCore(toolCall, att)
                                         End Function)
 
@@ -268,12 +291,14 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
 
         Try
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, True)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, True)
 
             Dim worksheets As New JArray()
             Dim defaultWorksheetName As String = Nothing
@@ -326,7 +351,7 @@ Partial Public Class ThisAddIn
             response.ErrorMessage = ex.Message
             response.Response = $"Error listing live Excel worksheets: {ex.Message}"
         Finally
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then APExcelCloseWithDiagnostics(session, wb, response)
         End Try
 
         Return response
@@ -342,6 +367,7 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
         Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
@@ -358,8 +384,9 @@ Partial Public Class ThisAddIn
             Dim includeProtectionDetails As Boolean = GetArgBool(toolCall.Arguments, "include_protection_details", False)
             Dim includeConditionalFormatting As Boolean = GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
 
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, True)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, True)
 
             ws = APExcelFindWorksheet(wb, worksheetName)
             If ws Is Nothing Then
@@ -423,7 +450,7 @@ Partial Public Class ThisAddIn
                 payload("non_writable_cells") = nonWritableCells
                 payload("non_writable_cell_addresses") = nonWritableCellAddresses
                 payload("content") = APExcelConvertRangeToString(
-                    targetRange,
+                    targetRange, ws, wb,
                     includeFormulas,
                     includeColor,
                     includeFontProperties,
@@ -441,11 +468,12 @@ Partial Public Class ThisAddIn
         Catch ex As Exception
             response.Success = False
             response.ErrorMessage = ex.Message
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         Finally
             APExcelReleaseComObject(targetRange)
             APExcelReleaseComObject(ws)
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then APExcelCloseWithDiagnostics(session, wb, response)
         End Try
 
         Return response
@@ -461,9 +489,11 @@ Partial Public Class ThisAddIn
             .Timestamp = DateTime.UtcNow
         }
 
+        Dim session As UnattendedExcel = Nothing
         Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
         Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
 
+        Dim applyingUpdates As System.Boolean = False
         Try
             Dim updates As JArray = DirectCast(toolCall.Arguments("updates"), JArray)
             Dim defaultWorksheetName As String = GetArgString(toolCall.Arguments, "worksheet_name")
@@ -476,8 +506,9 @@ Partial Public Class ThisAddIn
             Dim outputPath As String =
                 If(saveInPlace, att.TempFilePath, APExcelResolveOutputPath(requestedOutputName))
 
-            excelApp = APExcelCreateApplication()
-            wb = APExcelOpenWorkbook(excelApp, att.TempFilePath, False)
+            session = New UnattendedExcel(useAutomaticCalculation:=True)
+            excelApp = session.App
+            wb = session.OpenWorkbook(att.TempFilePath, False)
 
             If String.IsNullOrWhiteSpace(defaultWorksheetName) Then
                 Dim firstWs As Microsoft.Office.Interop.Excel.Worksheet = Nothing
@@ -491,18 +522,21 @@ Partial Public Class ThisAddIn
                 End Try
             End If
 
+            applyingUpdates = True
             Dim updateResult As APExcelApplyUpdatesResult =
                 APExcelApplyUpdates(wb, excelApp, updates, defaultWorksheetName)
 
-            Try
-                wb.Calculate()
-            Catch
-            End Try
+            If updateResult.AppliedCount > 0 Then
+                Try
+                    wb.Calculate()
+                Catch
+                End Try
 
-            Try
-                excelApp.CalculateFull()
-            Catch
-            End Try
+                Try
+                    excelApp.CalculateFull()
+                Catch
+                End Try
+            End If
 
             Dim payload As New JObject()
             payload("attachment_name") = att.OriginalFileName
@@ -520,10 +554,17 @@ Partial Public Class ThisAddIn
                  updateResult.FailedCount = 0 AndAlso
                  updateResult.SkippedProtectedCount > 0)
             payload("issues") = updateResult.Issues
+            payload("attempted_update_count") = updateResult.AttemptedCount
+            payload("unattempted_update_count") = updates.OfType(Of JObject)().Count() - updateResult.AttemptedCount
+            Dim reasons = updateResult.Issues.OfType(Of JObject)().
+                GroupBy(Function(entry) System.String.Join(" ", New System.String() {CStr(entry("hresult")), CStr(entry("message"))}).Trim()).
+                OrderByDescending(Function(group) group.Count()).Take(3).
+                Select(Function(group) $"{group.Count()}x {group.Key} ({group.First()("worksheet_name")}!{group.First()("cell")})")
+            Dim reasonText = System.String.Join(" | ", reasons)
 
             If updateResult.AppliedCount > 0 Then
-                Const xlOpenXMLWorkbook As Integer = 51
-                wb.SaveAs(outputPath, xlOpenXMLWorkbook)
+                Dim format = If(saveInPlace, wb.FileFormat, Microsoft.Office.Interop.Excel.XlFileFormat.xlOpenXMLWorkbook)
+                session.SaveWorkbook(wb, outputPath, format, saveInPlace)
 
                 Dim registrationTarget As AutoPilotAttachmentInfo = APExcelResolveRegistrationTarget(att)
                 If registrationTarget IsNot Nothing Then
@@ -546,6 +587,7 @@ Partial Public Class ThisAddIn
                        $"Workbook saved as '{Path.GetFileName(outputPath)}'. Applied {updateResult.AppliedCount} update(s), " &
                        $"{updateResult.FailedCount} failed, {updateResult.SkippedProtectedCount} skipped as non-writable.")
 
+                If reasonText.Length > 0 Then payload("message") = CStr(payload("message")) & " Reasons: " & reasonText
                 response.Success = True
                 If updateResult.ContentMutationCount > 0 Then
                     response.VerifiedArtifactEffects.Add("content_mutated")
@@ -565,57 +607,40 @@ Partial Public Class ThisAddIn
                     $"{updateResult.SkippedProtectedCount} were skipped as non-writable."
 
                 response.Success = False
+                If reasonText.Length > 0 Then payload("message") = CStr(payload("message")) & " Reasons: " & reasonText
+                If updateResult.SessionUnavailable Then
+                    response.ErrorCode = "excel_session_unavailable"
+                    payload("error_code") = response.ErrorCode
+                    payload("message") = CStr(payload("message")) & " Unattempted updates: " & CStr(payload("unattempted_update_count")) & "."
+                End If
                 response.ErrorMessage = CStr(payload("message"))
                 response.Response = payload.ToString(Formatting.None)
             End If
-        Catch ex As Exception
+        Catch ex As System.Exception
             response.Success = False
-            response.ErrorMessage = ex.Message
-            response.Response = $"Error completing live Excel workbook: {ex.Message}"
+            If Not applyingUpdates AndAlso (TypeOf ex Is System.TimeoutException OrElse
+               ex.HResult = &H80010001 OrElse ex.HResult = &H8001010A) Then response.ErrorCode = "excel_session_unavailable"
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+            response.ErrorMessage = ex.Message & " (" & ex.GetType().Name & ", 0x" & ex.HResult.ToString("X8") & ")"
+            response.Response = $"Error completing live Excel workbook: {response.ErrorMessage}"
         Finally
-            SafeCloseExcel(wb, excelApp, True)
+            If session IsNot Nothing Then APExcelCloseWithDiagnostics(session, wb, response)
         End Try
 
         Return response
     End Function
 
-    Private Function APExcelCreateApplication() As Microsoft.Office.Interop.Excel.Application
-        Dim app As New Microsoft.Office.Interop.Excel.Application()
-
-        app.Visible = False
-        app.DisplayAlerts = False
-        app.ScreenUpdating = False
-
+    Private Shared Sub APExcelCloseWithDiagnostics(session As UnattendedExcel, book As Microsoft.Office.Interop.Excel.Workbook, response As ToolResponse)
+        Dim warning = session.CloseWorkbook(book)
+        If System.String.IsNullOrEmpty(warning) Then Return
         Try
-            app.EnableEvents = False
-        Catch
+            Dim payload = JObject.Parse(response.Response)
+            payload("cleanup_warning") = warning
+            response.Response = payload.ToString(Formatting.None)
+        Catch ex As System.Exception
+            response.Response = If(response.Response, System.String.Empty) & " Cleanup: " & warning
         End Try
-
-        Try
-            app.AskToUpdateLinks = False
-        Catch
-        End Try
-
-        Try
-            app.Calculation = Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationAutomatic
-        Catch
-        End Try
-
-        Return app
-    End Function
-
-    Private Function APExcelOpenWorkbook(
-            app As Microsoft.Office.Interop.Excel.Application,
-            path As String,
-            isReadOnly As Boolean) As Microsoft.Office.Interop.Excel.Workbook
-
-        Return app.Workbooks.Open(
-            Filename:=path,
-            UpdateLinks:=0,
-            ReadOnly:=isReadOnly,
-            AddToMru:=False,
-            IgnoreReadOnlyRecommended:=True)
-    End Function
+    End Sub
 
     Private Function APExcelFindWorksheet(
             wb As Microsoft.Office.Interop.Excel.Workbook,
@@ -639,6 +664,8 @@ Partial Public Class ThisAddIn
                     Return ws
                 End If
             Catch
+                APExcelReleaseComObject(ws)
+                Throw
             End Try
 
             APExcelReleaseComObject(ws)
@@ -661,7 +688,7 @@ Partial Public Class ThisAddIn
 
         Try
             Return ws.Range(rangeAddress.Trim())
-        Catch
+        Catch ex As System.Runtime.InteropServices.COMException When ex.HResult = &H800A03EC
             Return Nothing
         End Try
     End Function
@@ -677,11 +704,11 @@ Partial Public Class ThisAddIn
         End If
 
         Dim baseName As String = Path.GetFileNameWithoutExtension(safeName)
-        Dim outputPath As String = Path.Combine(_apCurrentTempDir, safeName)
+        Dim outputPath As String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, safeName)
         Dim counter As Integer = 1
 
         While File.Exists(outputPath)
-            outputPath = Path.Combine(_apCurrentTempDir, $"{baseName}_{counter}.xlsx")
+            outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, $"{baseName}_{counter}.xlsx")
             counter += 1
         End While
 
@@ -757,6 +784,7 @@ Partial Public Class ThisAddIn
                 Continue For
             End If
 
+            result.AttemptedCount += 1
             Dim updateObj As JObject = DirectCast(token, JObject)
             Dim cellAddress As String = APExcelGetJsonString(updateObj, "cell")
             Dim worksheetName As String = APExcelGetJsonString(updateObj, "worksheet_name")
@@ -1056,6 +1084,8 @@ Partial Public Class ThisAddIn
                     issue("status") = "skipped_non_writable"
                     issue("message") =
         $"Excel rejected write to cell '{APExcelGetRangeAddress(anchorRange)}' on worksheet '{worksheetName}' while worksheet protection applies."
+                    issue("exception_type") = ex.GetType().FullName
+                    issue("hresult") = "0x" & ex.HResult.ToString("X8")
                     issue("excel_error") = ex.Message
                     issue("requested_cell") = cellAddress
                     issue("write_cell") = APExcelGetRangeAddress(anchorRange)
@@ -1090,9 +1120,18 @@ Partial Public Class ThisAddIn
                 issue("message") = ex.Message
                 result.FailedCount += 1
                 result.Issues.Add(issue)
+                issue("exception_type") = ex.GetType().FullName
+                Dim failureCode = "0x" & ex.HResult.ToString("X8")
+                issue("hresult") = failureCode
+                If result.AttemptedCount = 3 AndAlso result.FailedCount = 3 AndAlso
+                   (ex.HResult = &H80010001 OrElse ex.HResult = &H8001010A) AndAlso
+                   result.Issues.All(Function(entry) System.String.Equals(CStr(entry("hresult")), failureCode, System.StringComparison.Ordinal)) Then
+                    result.SessionUnavailable = True
+                    Exit For
+                End If
             Finally
                 APExcelReprotectWorksheet(ws, lockInfo)
-                APExcelReleaseComObject(anchorRange)
+                If mergeArea IsNot Nothing Then APExcelReleaseComObject(anchorRange)
                 APExcelReleaseComObject(mergeArea)
                 APExcelReleaseComObject(targetRange)
                 APExcelReleaseComObject(ws)
@@ -1155,6 +1194,8 @@ Partial Public Class ThisAddIn
 
     Private Function APExcelConvertRangeToString(
             cellRange As Microsoft.Office.Interop.Excel.Range,
+            ws As Microsoft.Office.Interop.Excel.Worksheet,
+            wb As Microsoft.Office.Interop.Excel.Workbook,
             includeFormulas As Boolean,
             doColor As Boolean,
             includeFontProperties As Boolean,
@@ -1169,13 +1210,10 @@ Partial Public Class ThisAddIn
         End If
 
         Dim sb As New StringBuilder()
-        Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
-        Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
 
+        Dim cells As Microsoft.Office.Interop.Excel.Range = Nothing
         Try
-            ws = CType(cellRange.Worksheet, Microsoft.Office.Interop.Excel.Worksheet)
-            wb = CType(ws.Parent, Microsoft.Office.Interop.Excel.Workbook)
-
+            cells = cellRange.Cells
             sb.AppendLine($"From Worksheet: {ws.Name}, File: {wb.FullName}")
 
             If sheetProtectedBeforeLift Then
@@ -1228,7 +1266,7 @@ Partial Public Class ThisAddIn
                     Dim cell As Microsoft.Office.Interop.Excel.Range = Nothing
 
                     Try
-                        cell = CType(cellRange.Cells(relativeRow, relativeCol), Microsoft.Office.Interop.Excel.Range)
+                        cell = CType(cells.Item(relativeRow, relativeCol), Microsoft.Office.Interop.Excel.Range)
 
                         Dim addr As String = cell.Address(False, False)
                         Dim shouldProcess As Boolean = (raw IsNot Nothing)
@@ -1396,7 +1434,7 @@ Partial Public Class ThisAddIn
                             Catch ex As COMException When ex.ErrorCode = &H800A03EC
                             End Try
 
-                            Dim options As List(Of String) = APExcelGetValidationOptions(cell)
+                            Dim options As List(Of String) = APExcelGetValidationOptions(cell, ws, wb)
                             If options.Count > 0 Then
                                 sb.AppendLine($"- Dropdown options {String.Join(" | ", options)}")
                             End If
@@ -1443,8 +1481,7 @@ Partial Public Class ThisAddIn
                 Next
             Next
         Finally
-            APExcelReleaseComObject(wb)
-            APExcelReleaseComObject(ws)
+            APExcelReleaseComObject(cells)
         End Try
 
         Return sb.ToString().TrimEnd()
@@ -3362,7 +3399,7 @@ Partial Public Class ThisAddIn
         End Select
     End Function
 
-    Private Function APExcelGetValidationOptions(cell As Microsoft.Office.Interop.Excel.Range) As List(Of String)
+    Private Function APExcelGetValidationOptions(cell As Microsoft.Office.Interop.Excel.Range, ws As Microsoft.Office.Interop.Excel.Worksheet, wb As Microsoft.Office.Interop.Excel.Workbook) As List(Of String)
         Dim options As New List(Of String)()
 
         If cell Is Nothing Then
@@ -3396,18 +3433,16 @@ Partial Public Class ThisAddIn
         Dim evaluated As Object = Nothing
 
         Try
-            evaluated = cell.Worksheet.Evaluate(formula1)
+            evaluated = ws.Evaluate(formula1)
             APExcelCollectValidationValues(evaluated, options)
         Catch
         End Try
 
         If options.Count = 0 Then
-            Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
             Dim nm As Microsoft.Office.Interop.Excel.Name = Nothing
             Dim refersToRange As Microsoft.Office.Interop.Excel.Range = Nothing
 
             Try
-                wb = CType(cell.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
                 nm = wb.Names.Item(formula1.Trim().TrimStart("="c))
                 refersToRange = nm.RefersToRange
                 APExcelCollectRangeValues(refersToRange, options)
@@ -3415,7 +3450,6 @@ Partial Public Class ThisAddIn
             Finally
                 APExcelReleaseComObject(refersToRange)
                 APExcelReleaseComObject(nm)
-                APExcelReleaseComObject(wb)
             End Try
         End If
 
@@ -3423,7 +3457,7 @@ Partial Public Class ThisAddIn
             Dim refRange As Microsoft.Office.Interop.Excel.Range = Nothing
 
             Try
-                refRange = cell.Worksheet.Range(formula1.Trim().TrimStart("="c))
+                refRange = ws.Range(formula1.Trim().TrimStart("="c))
                 APExcelCollectRangeValues(refRange, options)
             Catch
             Finally
@@ -3900,7 +3934,7 @@ Partial Public Class ThisAddIn
     Private Shared Sub APExcelReleaseComObject(obj As Object)
         Try
             If obj IsNot Nothing AndAlso Marshal.IsComObject(obj) Then
-                Marshal.FinalReleaseComObject(obj)
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(obj)
             End If
         Catch
         End Try

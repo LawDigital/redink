@@ -6,7 +6,7 @@
 ' Purpose: Provides a managed wrapper around a native window handle (HWND) by
 '          implementing `IWin32Window` for consumption by Windows Forms APIs.
 '
-' Architecture / How it works:
+' Architecture:
 '  - Stores an `IntPtr` window handle provided by the caller.
 '  - Exposes the handle via `IWin32Window.Handle` so WinForms dialogs/components
 '    can be parented to an existing native window.

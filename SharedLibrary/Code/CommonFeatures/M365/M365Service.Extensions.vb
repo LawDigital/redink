@@ -32,9 +32,9 @@
 '      - GetChannelThreadAsync(team,channel,rootMessageId)
 '                                            → channel post + replies
 '
-' KEY ARCHITECTURE
-'   • Surface: M365ExpandedAttachment, M365ExpandOptions (VB implementation).
-'   • Entry points/helpers: ExpandAttachmentsAsync, ExpandAttachmentsRecursive,
+' Architecture:
+'   - Surface: M365ExpandedAttachment, M365ExpandOptions (VB implementation).
+'   - Entry points/helpers: ExpandAttachmentsAsync, ExpandAttachmentsRecursive,
 '     DecodeInlineAttachmentAsync.
 ' =============================================================================
 

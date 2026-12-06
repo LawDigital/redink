@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
-' File: ThisAddIn.AutoPilot.Tools.Office.vb
+' File: ThisAddIn.AutoPIlot.Tools.Office.vb
 ' Purpose:
 '   Main AutoPilot Office-tool implementation layer for creating and converting Word,
 '   Excel and PowerPoint artifacts and for resolving configured Office design resources.
@@ -535,14 +535,15 @@ Partial Public Class ThisAddIn
             Next
             If Not fileName.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase) Then fileName &= ".pptx"
 
-            Dim outputPath As String = Path.Combine(_apCurrentTempDir, fileName)
+            Dim outputPath As String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
             Dim counter As Integer = 1
             While File.Exists(outputPath)
                 Dim baseName As String = Path.GetFileNameWithoutExtension(fileName)
                 fileName = baseName & $"_{counter}.pptx"
-                outputPath = Path.Combine(_apCurrentTempDir, fileName)
+                outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
                 counter += 1
             End While
+            fileName = System.IO.Path.GetFileName(outputPath)
 
             Dim presTitle As String = GetArgString(toolCall.Arguments, "title")
             If String.IsNullOrWhiteSpace(presTitle) Then
@@ -6267,14 +6268,15 @@ Partial Public Class ThisAddIn
                 fileName &= fileExt
             End If
 
-            Dim outputPath = Path.Combine(_apCurrentTempDir, fileName)
+            Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
             Dim counter = 1
             While File.Exists(outputPath)
                 Dim baseName = Path.GetFileNameWithoutExtension(fileName)
                 fileName = baseName & $"_{counter}{fileExt}"
-                outputPath = Path.Combine(_apCurrentTempDir, fileName)
+                outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
                 counter += 1
             End While
+            fileName = System.IO.Path.GetFileName(outputPath)
 
             ' ── Parse shared parameters ──
             Dim columnWidths As Dictionary(Of String, Double) = ParseColumnWidths(toolCall.Arguments)
@@ -6308,20 +6310,10 @@ Partial Public Class ThisAddIn
             Dim success = Await SwitchToUi(Function()
                                                Dim excelApp As Microsoft.Office.Interop.Excel.Application = Nothing
                                                Dim wb As Microsoft.Office.Interop.Excel.Workbook = Nothing
-                                               Dim weOwnApp As Boolean = False
+                                               Dim session As UnattendedExcel = Nothing
                                                Try
-                                                   ' Try to reuse an existing Excel instance
-                                                   Try
-                                                       excelApp = CType(System.Runtime.InteropServices.Marshal.GetActiveObject("Excel.Application"),
-                                                                        Microsoft.Office.Interop.Excel.Application)
-                                                   Catch ex As System.Runtime.InteropServices.COMException
-                                                       excelApp = New Microsoft.Office.Interop.Excel.Application()
-                                                       weOwnApp = True
-                                                   End Try
-
-                                                   excelApp.Visible = False
-                                                   excelApp.DisplayAlerts = False
-                                                   excelApp.ScreenUpdating = False
+                                                   session = New UnattendedExcel()
+                                                   excelApp = session.App
 
                                                    If design IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(design.TemplatePath) Then
                                                        wb = excelApp.Workbooks.Add(design.TemplatePath)
@@ -6523,14 +6515,14 @@ Partial Public Class ThisAddIn
 
                                                    ' ── Save ──
                                                    Dim fmt = If(hasVba, xlOpenXMLWorkbookMacroEnabled, xlOpenXMLWorkbook)
-                                                   wb.SaveAs(outputPath, fmt)
+                                                   session.SaveWorkbook(wb, outputPath, CType(fmt, Microsoft.Office.Interop.Excel.XlFileFormat))
                                                    Return True
 
                                                Catch ex As System.Exception
                                                    Debug.WriteLine($"CreateExcel error: {ex.Message}")
                                                    Return False
                                                Finally
-                                                   SafeCloseExcel(wb, excelApp, weOwnApp)
+                                                   If session IsNot Nothing Then session.CloseWorkbook(wb)
                                                End Try
                                            End Function)
 
@@ -11818,15 +11810,16 @@ Partial Public Class ThisAddIn
                 fileName &= ".docx"
             End If
 
-            Dim outputPath = Path.Combine(_apCurrentTempDir, fileName)
+            Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
 
             Dim counter = 1
             While File.Exists(outputPath)
                 Dim baseName = Path.GetFileNameWithoutExtension(fileName)
                 fileName = baseName & $"_{counter}.docx"
-                outputPath = Path.Combine(_apCurrentTempDir, fileName)
+                outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, fileName)
                 counter += 1
             End While
+            fileName = System.IO.Path.GetFileName(outputPath)
 
             context.Log($"Creating Word document: {fileName}")
             ApDashboardLog($"📝 Creating Word document: {fileName}", "step")
@@ -12240,7 +12233,8 @@ Partial Public Class ThisAddIn
                 End If
 
                 Dim outputName = Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_commented.docx"
-                Dim outputPath = Path.Combine(_apCurrentTempDir, outputName)
+                Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
+                outputName = System.IO.Path.GetFileName(outputPath)
 
                 Dim success = Await CommentDocxForAutoPilot(att.TempFilePath, outputPath, instruction, ct, author)
 
@@ -12332,8 +12326,9 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
-            Dim compareName = $"Comparison_{Path.GetFileNameWithoutExtension(originalFilename)}_vs_{Path.GetFileNameWithoutExtension(revisedFilename)}.docx"
-            Dim comparePath = Path.Combine(_apCurrentTempDir, compareName)
+            Dim compareName = $"Comparison_{Path.GetFileNameWithoutExtension(originalAtt.OriginalFileName)}_vs_{Path.GetFileNameWithoutExtension(revisedAtt.OriginalFileName)}.docx"
+            Dim comparePath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, compareName)
+            compareName = System.IO.Path.GetFileName(comparePath)
 
             context.Log($"Comparing: {originalFilename} (original) vs {revisedFilename} (revised)")
             ApDashboardLog($"📊 Comparing: {originalFilename} vs {revisedFilename}", "step")
@@ -12425,9 +12420,32 @@ Partial Public Class ThisAddIn
         Return response
     End Function
 
+    Private Shared Function ProcessedOutputExtension(extension As System.String) As System.String
+        Select Case If(extension, System.String.Empty).ToLowerInvariant()
+            Case ".pdf", ".pptx", ".xlsx"
+                Return extension.ToLowerInvariant()
+            Case Else
+                Return ".docx"
+        End Select
+    End Function
+
     ' ═══════════════════════════════════════════════════════════════════════════
     '  TOOL EXECUTION: process_word_document
     ' ═══════════════════════════════════════════════════════════════════════════
+
+    Private Function CreateAutoPilotPdfProgress(context As ToolExecutionContext, fileName As System.String) As System.Action(Of System.String)
+        Dim interval As New System.Diagnostics.Stopwatch()
+        Return Sub(message As System.String)
+                   context.Log(message)
+                   If Not _apActive Then Return
+                   Dim frequent As System.Boolean = message.StartsWith("Checking PDF layout:", System.StringComparison.Ordinal) OrElse
+                       (message.StartsWith("Page ", System.StringComparison.Ordinal) AndAlso
+                        message.IndexOf(", passage 1/", System.StringComparison.Ordinal) < 0)
+                   If frequent AndAlso interval.IsRunning AndAlso interval.ElapsedMilliseconds < 8000 Then Return
+                   ApDashboardLog(fileName & " — " & message, "step")
+                   interval.Restart()
+               End Sub
+    End Function
 
     Private Async Function ExecuteProcessWordDocTool(
             toolCall As ToolCall,
@@ -12463,8 +12481,10 @@ Partial Public Class ThisAddIn
             Dim taskType = If(GetArgString(toolCall.Arguments, "task_type"), "other").Trim().ToLowerInvariant()
             Dim useOfflineDocs As Boolean = (taskType = "translate" OrElse taskType = "correct")
 
-            If taskType.Equals("translate", System.StringComparison.OrdinalIgnoreCase) Then
-                Dim targetLanguage As System.String = If(GetArgString(toolCall.Arguments, "target_language"), System.String.Empty).Trim()
+            Dim translatePdf As System.Boolean = (taskType = "translate")
+            Dim targetLanguage As System.String = System.String.Empty
+            If translatePdf Then
+                targetLanguage = If(GetArgString(toolCall.Arguments, "target_language"), System.String.Empty).Trim()
                 If System.String.IsNullOrWhiteSpace(targetLanguage) Then
                     response.Success = False
                     response.ErrorMessage = "Missing required parameter for translation: target_language"
@@ -12479,12 +12499,15 @@ Partial Public Class ThisAddIn
                     Dim n As System.String = segmentName.Trim()
                     selectedKeys.Add(If(n.IndexOf(":"c) >= 0, n, targetLanguage & ":" & n))
                 Next
+                processorInstruction &= Global.SharedLibrary.SharedLibrary.SharedMethods.TranslationPreferencePrompt(_context, GetArgString(toolCall.Arguments, "translation_style"), GetArgString(toolCall.Arguments, "translation_length"))
                 Dim translationDictionary As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.GetTranslationDictionaryText(_context, targetLanguage, selectedKeys)
                 If Not System.String.IsNullOrWhiteSpace(translationDictionary) Then
                     processorInstruction &= vbCrLf & vbCrLf & "[TRANSLATION DICTIONARY - authoritative for " & targetLanguage & "]" & vbCrLf & translationDictionary & vbCrLf & "[/TRANSLATION DICTIONARY]"
                 End If
             End If
 
+            Dim resultMessages As New System.Collections.Generic.List(Of System.String)()
+            Dim processingFailed As System.Boolean = False
             Dim toProcess As List(Of AutoPilotAttachmentInfo)
             If targetNames.Count > 0 Then
                 ' Resolve each requested name via FindAttachment (supports output files)
@@ -12493,29 +12516,65 @@ Partial Public Class ThisAddIn
                     Dim att = FindAttachment(name)
                     If att IsNot Nothing AndAlso Not att.IsOverSizeLimit AndAlso att.TempFilePath IsNot Nothing Then
                         toProcess.Add(att)
+                    Else
+                        processingFailed = True
+                        resultMessages.Add($"✗ {name}: Attachment is unavailable or exceeds the size limit.")
                     End If
                 Next
             Else
                 toProcess = _apCurrentAttachments?.Where(
                     Function(a) (a.Extension = ".docx" OrElse a.Extension = ".doc" OrElse
-                                 a.Extension = ".pptx" OrElse a.Extension = ".xlsx") AndAlso
+                                 a.Extension = ".pptx" OrElse a.Extension = ".xlsx" OrElse
+                                 (translatePdf AndAlso System.String.Equals(a.Extension, ".pdf", System.StringComparison.OrdinalIgnoreCase))) AndAlso
                                 Not a.IsOverSizeLimit AndAlso a.TempFilePath IsNot Nothing
                 ).ToList()
             End If
 
             If toProcess Is Nothing OrElse toProcess.Count = 0 Then
                 response.Success = False
-                response.Response = "No processable Word, PowerPoint, or Excel attachments found."
+                response.Response = If(translatePdf, "No processable Word, PowerPoint, Excel or PDF attachments found.", "No processable Word, PowerPoint, or Excel attachments found.")
+                If processingFailed Then response.Response = System.String.Join(vbCrLf, resultMessages)
                 Return response
             End If
+
+            Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            toProcess = toProcess.Where(Function(item) seen.Add(item.TempFilePath)).ToList()
+            Dim singleInput As System.Boolean = toProcess.Count = 1
+            If Not singleInput AndAlso Global.SharedLibrary.Agents.ArtifactDelivery.HasExplicitArtifactIdentityArguments(toolCall.Arguments) Then
+                response.Success = False
+                response.ErrorCode = "explicit_artifact_not_supported_for_tool_cardinality"
+                response.ErrorMessage = "Select one source attachment per explicit output slot."
+                response.Response = response.ErrorMessage
+                Return response
+            End If
+            Dim metadataBySource As New System.Collections.Generic.Dictionary(Of System.String, Global.SharedLibrary.Agents.OptionalToolArtifactMetadata)(System.StringComparer.OrdinalIgnoreCase)
+            For Each item As AutoPilotAttachmentInfo In toProcess
+                Dim arguments As New System.Collections.Generic.Dictionary(Of System.String, System.Object)(toolCall.Arguments, System.StringComparer.OrdinalIgnoreCase)
+                If context.SequencingState IsNot Nothing Then
+                    context.SequencingState.BindSingleFileProducerToExpectedSlot(arguments, toolCall.CallId,
+                        System.IO.Path.GetFileName(item.TempFilePath), ProcessedOutputExtension(item.Extension), allowUnnamedSlot:=singleInput)
+                End If
+                Dim metadata As Global.SharedLibrary.Agents.OptionalToolArtifactMetadata = Nothing
+                Dim failureCode As System.String = Nothing
+                Dim failureMessage As System.String = Nothing
+                If Not Global.SharedLibrary.Agents.ArtifactDelivery.TryPrepareOptionalToolArtifactMetadata(
+                    arguments, Global.SharedLibrary.Agents.ArtifactStorageKind.SessionStaging, metadata, failureCode, failureMessage) Then
+                    response.Success = False
+                    response.ErrorCode = failureCode
+                    response.ErrorMessage = failureMessage
+                    response.Response = failureMessage
+                    Return response
+                End If
+                If metadata IsNot Nothing Then metadataBySource.Add(item.TempFilePath, metadata)
+            Next
+            Dim singleOutputPath As System.String = Nothing
+            Dim artifacts As New Newtonsoft.Json.Linq.JArray()
 
             ' Guard against recursive re-processing: warn if all targets are tool outputs
             Dim allAreOutputs = toProcess.All(Function(a) a.IsToolOutput)
             If allAreOutputs Then
                 ApDashboardLog($"⚠ process_word_document called on tool output file(s) — proceeding with caution", "warn")
             End If
-
-            Dim resultMessages As New List(Of String)()
 
             For Each att In toProcess
                 Dim truncatedInstruction = If(instruction.Length > 120, instruction.Substring(0, 117) & "...", instruction)
@@ -12525,21 +12584,64 @@ Partial Public Class ThisAddIn
                 Dim ext = att.Extension.ToLowerInvariant()
                 Dim isPptx As Boolean = ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
                 Dim isXlsx As Boolean = ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
-                Dim outputExt As String = If(isPptx, ".pptx", If(isXlsx, ".xlsx", ".docx"))
+                Dim isPdf As System.Boolean = (ext = ".pdf")
+                If isPdf AndAlso Not translatePdf Then
+                    processingFailed = True
+                    resultMessages.Add($"✗ {att.OriginalFileName}: PDF input supports task_type='translate'.")
+                    Continue For
+                End If
+                Dim outputExt As String = ProcessedOutputExtension(ext)
                 Dim outputName = Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_processed" & outputExt
-                Dim outputPath = Path.Combine(_apCurrentTempDir, outputName)
+                Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
 
                 ' Prevent filename collision when re-processing
                 Dim counter = 1
                 While File.Exists(outputPath)
                     outputName = Path.GetFileNameWithoutExtension(att.OriginalFileName) & $"_processed_{counter}" & outputExt
-                    outputPath = Path.Combine(_apCurrentTempDir, outputName)
+                    outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
                     counter += 1
                 End While
+                outputName = System.IO.Path.GetFileName(outputPath)
 
                 ' Pass sheet filter only for Excel files
                 Dim sheetFilter As List(Of String) = If(isXlsx AndAlso sheetNames.Count > 0, sheetNames, Nothing)
-                Dim success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs)
+                ' Only the producer can establish the source/primary-output relationship.
+                ' Preserve it for failure reconciliation even when physical creation fails.
+                If singleInput AndAlso Not processingFailed Then
+                    Dim bound As Global.SharedLibrary.Agents.OptionalToolArtifactMetadata = Nothing
+                    If metadataBySource.TryGetValue(inputPath, bound) AndAlso bound.ProducesUserDeliverable Then
+                        response.BoundOutputTarget = bound
+                    End If
+                End If
+                Dim success As System.Boolean
+                Dim pdfDetail As System.String = System.String.Empty
+                Try
+                    If isPdf Then
+                        If _apActive Then ApDashboardLog($"Translating {att.OriginalFileName} to {targetLanguage}", "step")
+                        pdfDetail = Await Global.SharedLibrary.Agents.PdfFileTranslation.TranslateWithModelAsync(inputPath, outputPath,
+                            "Translate to " & targetLanguage & ". " & processorInstruction, _context, _apUseSecondApi,
+                            Sub() ct.ThrowIfCancellationRequested(), CreateAutoPilotPdfProgress(context, att.OriginalFileName), ct, preferWording:=System.String.Equals(GetArgString(toolCall.Arguments, "translation_style"), "close", System.StringComparison.OrdinalIgnoreCase), targetLanguage:=targetLanguage)
+                        If Not System.IO.File.Exists(outputPath) Then Throw New System.IO.IOException("The translated PDF could not be found.")
+                        If _apActive Then ApDashboardLog($"Saved {outputName}", "info")
+                        success = True
+                    Else
+                        success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs)
+                    End If
+                Catch ex As System.Exception When isPdf AndAlso Not TypeOf ex Is System.OperationCanceledException
+                    processingFailed = True
+                    context.Log("PDF translation: " & ex.Message)
+                    If _apActive Then ApDashboardLog($"PDF translation failed for {att.OriginalFileName}: {ex.Message}", "warn")
+                    resultMessages.Add($"✗ {att.OriginalFileName}: {ex.Message}")
+                    Continue For
+                End Try
+
+                success = success AndAlso System.IO.File.Exists(outputPath) AndAlso New System.IO.FileInfo(outputPath).Length > 0
+                If success AndAlso translatePdf AndAlso Not isPdf AndAlso Not isXlsx AndAlso
+                    System.String.Equals(GetArgString(toolCall.Arguments, "translation_length"), "fit", System.StringComparison.OrdinalIgnoreCase) Then
+                    Dim fitDetail = Await Global.SharedLibrary.SharedLibrary.SharedMethods.CheckTranslationFit(outputPath, _context, processorInstruction, _apUseSecondApi, ct)
+                    context.Log(fitDetail)
+                    resultMessages.Add(outputName & " — " & fitDetail)
+                End If
 
                 If success Then
                     ' Register output on the original attachment (not on a transient object)
@@ -12550,36 +12652,64 @@ Partial Public Class ThisAddIn
                     If registrationTarget Is Nothing Then registrationTarget = _apCurrentAttachments(0)
 
                     registrationTarget.OutputFiles.Add(outputPath)
+                    Dim metadata As Global.SharedLibrary.Agents.OptionalToolArtifactMetadata = Nothing
+                    If metadataBySource.TryGetValue(inputPath, metadata) Then
+                        If singleInput Then
+                            singleOutputPath = outputPath
+                        Else
+                            artifacts.Add(metadata.BuildArtifact(outputPath))
+                        End If
+                    End If
 
                     ' Compare document only for Word files (not PPTX or XLSX)
-                    If Not isPptx AndAlso Not isXlsx Then
-                        Dim comparePath = Path.Combine(_apCurrentTempDir,
-                            Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_compare.docx")
+                    If Not isPdf AndAlso Not isPptx AndAlso Not isXlsx Then
+                        Dim comparePath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_compare.docx")
                         ' Prevent compare filename collision too
                         Dim cmpCounter = 1
                         While File.Exists(comparePath)
-                            comparePath = Path.Combine(_apCurrentTempDir,
-                                Path.GetFileNameWithoutExtension(att.OriginalFileName) & $"_compare_{cmpCounter}.docx")
+                            comparePath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, Path.GetFileNameWithoutExtension(att.OriginalFileName) & $"_compare_{cmpCounter}.docx")
                             cmpCounter += 1
                         End While
 
                         Dim compareSuccess = Await SwitchToUi(Function() CreateWordCompareDocumentForAutoPilot(inputPath, outputPath, comparePath))
                         If compareSuccess Then
                             registrationTarget.OutputFiles.Add(comparePath)
+                            If metadata IsNot Nothing AndAlso metadata.ProducesUserDeliverable Then
+                                registrationTarget.OutputCompanions.Add(New AutoPilotOutputCompanion With {
+                                    .PrimaryPath = outputPath, .CompanionPath = comparePath,
+                                    .PrimaryFingerprint = ComputeAutoPilotOutputFingerprint(outputPath),
+                                    .CompanionFingerprint = ComputeAutoPilotOutputFingerprint(comparePath)
+                                })
+                            End If
                             resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Created files: {outputName}; {Path.GetFileName(comparePath)} (tracked-changes compare).")
                         Else
                             resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName} (compare document creation failed).")
                         End If
                     Else
-                        resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName}")
+                        resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName}" & If(isPdf AndAlso Not System.String.IsNullOrWhiteSpace(pdfDetail), ". " & pdfDetail, ""))
                     End If
                 Else
-                    resultMessages.Add($"✗ {att.OriginalFileName}: Processing failed.")
+                    processingFailed = True
+                    resultMessages.Add($"✗ {att.OriginalFileName}: Processing failed or the primary output file is missing or empty.")
                 End If
             Next
 
-            response.Success = True
+            response.Success = Not processingFailed
             response.Response = String.Join(vbCrLf, resultMessages)
+            If processingFailed Then
+                response.ErrorMessage = response.Response
+            ElseIf singleOutputPath IsNot Nothing Then
+                response.Response = Global.SharedLibrary.Agents.ArtifactDelivery.AttachOptionalSingleFileArtifactToResult(
+                    response.Response, metadataBySource(toProcess(0).TempFilePath), singleOutputPath)
+            ElseIf artifacts.Count > 0 Then
+                Dim payload As New Newtonsoft.Json.Linq.JObject From {
+                    {"summary", response.Response},
+                    {"artifacts", artifacts},
+                    {"produces_user_deliverable", metadataBySource.Values.Any(Function(item) item.ProducesUserDeliverable)},
+                    {"produces_intermediate_data", metadataBySource.Values.Any(Function(item) item.ProducesIntermediateData)}
+                }
+                response.Response = payload.ToString(Newtonsoft.Json.Formatting.None)
+            End If
 
         Catch ex As System.Exception
             response.Success = False
@@ -13287,6 +13417,9 @@ Partial Public Class ThisAddIn
             .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = DateTime.UtcNow
         }
 
+        Dim inputPath As System.String = Nothing
+        Dim inputVersion As System.String = Nothing
+        Dim sheetFilter As System.String = Nothing
         Try
             Dim fileName = GetArgString(toolCall.Arguments, "attachment_name")
             If String.IsNullOrWhiteSpace(fileName) Then
@@ -13299,37 +13432,44 @@ Partial Public Class ThisAddIn
             If att Is Nothing Then response.Success = False : response.Response = $"Attachment '{fileName}' not found." : Return response
             If att.IsOverSizeLimit Then response.Success = False : response.Response = $"Attachment '{fileName}' exceeds the size limit." : Return response
 
-            Dim sheetFilter = GetArgString(toolCall.Arguments, "sheet_name")
+            sheetFilter = GetArgString(toolCall.Arguments, "sheet_name")
+            If System.String.IsNullOrWhiteSpace(sheetFilter) Then sheetFilter = Nothing
+            inputPath = System.IO.Path.GetFullPath(att.TempFilePath)
+            inputVersion = Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(inputPath)
+            Dim scope = Global.SharedLibrary.Agents.ToolCallSequencing.ResolveExplicitRecoveryScopeKey(toolCall.Arguments)
+            Dim pending = context.SequencingState?.PendingInputReads(inputPath, scope)
+            Dim observed As Newtonsoft.Json.Linq.JObject = Nothing
+            If pending IsNot Nothing AndAlso pending.Count > 0 Then observed = New Newtonsoft.Json.Linq.JObject()
 
             context.Log($"Extracting Excel data: {fileName}")
             ApDashboardLog($"📊 Extracting Excel data: {fileName}", "step")
 
             ' Use the existing ExtractExcelText which handles interop
-            Dim text = Await SharedMethods.PostToHostUiAsync(Of String)(Function() ExtractExcelText(att.TempFilePath)).ConfigureAwait(False)
+            Dim text = Await SharedMethods.PostToHostUiAsync(Of String)(Function() ExtractExcelText(inputPath, sheetFilter, observed)).ConfigureAwait(False)
 
             If String.IsNullOrWhiteSpace(text) OrElse text.StartsWith("Error") Then
                 response.Success = False
+                response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(inputPath, inputVersion, sheetFilter)
                 response.Response = $"Could not extract data from '{fileName}'."
                 Return response
             End If
 
-            ' Filter by sheet name if specified
-            If Not String.IsNullOrWhiteSpace(sheetFilter) Then
-                Dim sheetMarker = $"[Sheet: {sheetFilter}]"
-                Dim idx = text.IndexOf(sheetMarker, StringComparison.OrdinalIgnoreCase)
-                If idx >= 0 Then
-                    ' Find the next sheet marker or end
-                    Dim nextSheet = text.IndexOf("[Sheet: ", idx + sheetMarker.Length, StringComparison.OrdinalIgnoreCase)
-                    text = If(nextSheet >= 0, text.Substring(idx, nextSheet - idx).TrimEnd(), text.Substring(idx).TrimEnd())
+            If inputVersion IsNot Nothing AndAlso
+               System.String.Equals(inputVersion, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(inputPath), System.StringComparison.Ordinal) Then
+                response.CompletedReadIdentity = Global.SharedLibrary.Agents.WorkbookReadEvidence.RequestIdentity(inputPath, inputVersion, sheetFilter, Nothing)
+                If observed IsNot Nothing Then
+                    response.VerifiedReads = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.VerifyReturnedRead(
+                        pending, inputPath, inputVersion, New Newtonsoft.Json.Linq.JObject From {{"sheets", observed}})
                 End If
             End If
-
             response.Success = True
             response.Response = text
             ApDashboardLog($"✓ Excel data extracted: {fileName} ({text.Length:N0} chars)", "info")
 
         Catch ex As System.Exception
             response.Success = False
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+            response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(inputPath, inputVersion, sheetFilter)
             response.ErrorMessage = ex.Message
             response.Response = $"Error extracting Excel data: {ex.Message}"
         End Try
@@ -13410,7 +13550,8 @@ Partial Public Class ThisAddIn
             If extension <> ".doc" AndAlso extension <> ".docx" Then Throw New System.ArgumentException("The attachment is not a Word document: " & fileName)
             ct.ThrowIfCancellationRequested()
             Dim outputName As System.String = System.IO.Path.GetFileNameWithoutExtension(att.OriginalFileName) & ".pdf"
-            Dim outputPath As System.String = System.IO.Path.Combine(_apCurrentTempDir, outputName)
+            Dim outputPath As System.String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName, 37)
+            outputName = System.IO.Path.GetFileName(outputPath)
             attempt = New WordPdfConversionAttempt With {
                 .TemporaryPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "RedInkPdf-" & System.Guid.NewGuid().ToString("N") & ".pdf")
             }
@@ -13531,7 +13672,8 @@ Partial Public Class ThisAddIn
 
             Dim defaultOutput = Path.GetFileNameWithoutExtension(att.OriginalFileName) & ".docx"
             Dim outputName = If(GetArgString(toolCall.Arguments, "output_filename"), defaultOutput)
-            Dim outputPath = Path.Combine(_apCurrentTempDir, outputName)
+            Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
+            outputName = System.IO.Path.GetFileName(outputPath)
             Dim conversionMode As System.String = NormalizePdfWordConversionMode(GetArgString(toolCall.Arguments, "conversion_mode"))
             Dim requestedLayoutAdapterId As System.String = If(GetArgString(toolCall.Arguments, "layout_adapter_id"), System.String.Empty)
 
@@ -13569,6 +13711,7 @@ Partial Public Class ThisAddIn
             context.Log($"Converting PDF to Word through Microsoft Word using the user's configured Word conversion environment: {fileName}")
             ApDashboardLog($"📄 Converting PDF to Word through the configured Microsoft Word environment: {fileName}", "step")
 
+            Dim wordBuild As System.String = "build unavailable"
             Dim wordAutomationErrorCode As System.String = System.String.Empty
             Dim wordAutomationError As System.String = System.String.Empty
 
@@ -13582,7 +13725,7 @@ Partial Public Class ThisAddIn
                                             att.TempFilePath,
                                             outputPath,
                                             wordAutomationErrorCode,
-                                            wordAutomationError)
+                                            wordAutomationError, wordBuild)
                                     End Function)
 
             Dim timeoutTask = System.Threading.Tasks.Task.Delay(System.TimeSpan.FromSeconds(120), ct)
@@ -13645,8 +13788,26 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
-            Dim extractedTextCharacters As System.Int32 = GetDocxTextCharacterCount(outputPath)
-            Dim nativeImageOnly As System.Boolean = extractedTextCharacters < 20
+            Dim readError As System.String = Nothing
+            Dim editableCharacters As System.Int32
+            Dim coverage As System.Nullable(Of System.Boolean)
+            Dim drawingContainers As System.Int32
+            SharedMethods.DocxTextExtractor.ReadDocxCore(outputPath, False, readError, coverage, True, editableCharacters, drawingContainers)
+            Dim pdfCharacters As System.Int64 = 0
+            Try
+                Using pdf = UglyToad.PdfPig.PdfDocument.Open(att.TempFilePath)
+                    For Each page In pdf.GetPages()
+                        ct.ThrowIfCancellationRequested()
+                        pdfCharacters += page.Text.Count(Function(ch) System.Char.IsLetterOrDigit(ch))
+                    Next
+                End Using
+            Catch ex As System.Exception When Not TypeOf ex Is System.OperationCanceledException
+                pdfCharacters = 0
+                context.Log("PDF text-layer comparison unavailable: " & ex.Message)
+            End Try
+            Dim nativeImageOnly = Not System.String.IsNullOrEmpty(readError) OrElse editableCharacters < 20 OrElse
+                                  (pdfCharacters > 0 AndAlso CLng(editableCharacters) * 5 < pdfCharacters)
+            context.Log($"Word PDF reflow: {wordBuild}; Word.Documents.Open (automatic converter); editable DOCX characters={editableCharacters}, drawing/object containers={drawingContainers}, PDF text-layer characters={pdfCharacters}, reader detail={readError}")
 
             If nativeImageOnly AndAlso conversionMode = "layout_required" Then
                 Try
@@ -13716,7 +13877,8 @@ Partial Public Class ThisAddIn
             inputPath As System.String,
             outputPath As System.String,
             ByRef errorCode As System.String,
-            ByRef errorMessage As System.String) As System.Boolean
+            ByRef errorMessage As System.String,
+            ByRef wordBuild As System.String) As System.Boolean
 
         errorCode = System.String.Empty
         errorMessage = System.String.Empty
@@ -13733,6 +13895,11 @@ Partial Public Class ThisAddIn
                 Return False
             End If
 
+            Try
+                wordBuild = "Word " & wordApp.Version & " build " & wordApp.Build
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine(ex.Message)
+            End Try
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
@@ -13812,17 +13979,6 @@ Partial Public Class ThisAddIn
         End Select
     End Function
 
-    Private Shared Function GetDocxTextCharacterCount(path As System.String) As System.Int32
-        Try
-            Dim text As System.String = SharedMethods.DocxTextExtractor.ReadDocxSandboxed(path)
-            If text Is Nothing Then Return 0
-            Return text.Trim().Length
-        Catch ex As System.Exception
-            System.Diagnostics.Debug.WriteLine("PDF-to-Word text quality check failed: " & ex.Message)
-            Return 0
-        End Try
-    End Function
-
     Private Shared Function BuildPdfWordConversionResponse(sourceName As System.String,
                                                             outputName As System.String,
                                                             requestedMode As System.String,
@@ -13852,6 +14008,7 @@ Partial Public Class ThisAddIn
             .recommended_exact_anchor_revision_tool = If(usableConvertedBaseline, "word_markup", System.String.Empty),
             .ocr_role_after_successful_conversion = If(usableConvertedBaseline, "analysis_only", System.String.Empty),
             .reconstruction_fallback_allowed = Not usableConvertedBaseline,
+            .recommended_recovery = If(usableConvertedBaseline, System.String.Empty, "Use flatten_pdf or text_export_to_text with force_ocr=true, then reconstruct the DOCX explicitly."),
             .layout_adapter_id = System.String.Empty,
             .selected_adapter_id = System.String.Empty,
             .error_code = If(errorCode, System.String.Empty),

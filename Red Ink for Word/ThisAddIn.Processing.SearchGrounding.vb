@@ -5,7 +5,8 @@
 ' File: ThisAddIn.Processing.SearchGrounding.vb
 ' Purpose: Collects LLM-driven search terms, performs configured internet searches, and enriches prompts with crawled content.
 '
-' Workflow:
+' Architecture:
+'   Workflow:
 '  - ConsultInternet: Builds search prompts, optionally requests approval, runs searches, and prepares follow-up prompts.
 '  - PerformSearchGrounding: Executes the HTTP search, extracts unique URLs using response masks, retrieves qualifying content, and aggregates it.
 '  - RetrieveWebsiteContent/CrawlWebsite: Crawl discovered pages within bounded depth, timeout, cancellation/error limits, while harvesting paragraph text.

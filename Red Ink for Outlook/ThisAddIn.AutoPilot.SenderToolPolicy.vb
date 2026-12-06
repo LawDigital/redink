@@ -7,7 +7,7 @@
 '          Narrows the already-selected AutoPilot tool set for a specific sender
 '          BEFORE the tooling loop runs, fully in code (not under LLM control).
 '
-' Architecture / How it works:
+' Architecture:
 '  - A plain-text policy file (path configured at startup) maps sender patterns
 '    to a rule that limits which tools/skills/agents/sources that sender may use.
 '  - The policy is applied as a final, additive filter on top of the existing

@@ -6,7 +6,7 @@
 ' Purpose: Provides build-specific (fork/own-build) security-related constants for
 '          the `SharedMethods` partial class.
 '
-' Architecture / How it works:
+' Architecture:
 '  - This file is intentionally separated to simplify maintenance of private or
 '    forked builds without touching the main constants definitions.
 '  - It contains optional hard-coded values used by the library; when left empty,

@@ -33,7 +33,7 @@
 
 ## macOS feasibility
 
-- The present WinForms/.NET 8 Windows application **cannot** be published as a native macOS app. WinForms, Win32 `RegisterHotKey`/foreground APIs, WebView2, DPAPI, Windows clipboard formats, tray and code-signing targets are platform-specific.
+- The present WinForms/.NET 10 Windows application **cannot** be published as a native macOS app. WinForms, Win32 `RegisterHotKey`/foreground APIs, WebView2, DPAPI, Windows clipboard formats, tray and code-signing targets are platform-specific.
 - A macOS port should share the API/domain contracts and HTML/CSS/JS where possible, but use a macOS host (e.g. Swift/AppKit + WKWebView or a cross-platform desktop host), native global shortcut registration, selection capture through macOS Accessibility/clipboard with explicit permissions, Keychain credentials, and notarized macOS signing. Never promise universal selection access on either platform.
 - Keep backend contracts and licensing independent of OS and preserve the Office Web visual language; test model list, authentication, markdown, copy and history on both platforms.
 

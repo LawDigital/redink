@@ -1,5 +1,5 @@
 ' Part of "Red Ink" (Ask Inky)
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+' Copyright (c) LawDigital AG, Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: AssistantContext.vb
 ' Purpose: Manages tray lifecycle, VDI hotkey recovery and the assistant windows.
@@ -37,7 +37,10 @@ Public NotInheritable Class AssistantContext
     Private startupRegistrationFeedback As String = ""
     Private pendingAutoRegistered As ClientConfig
 
-    Public Sub New()
+    Private ReadOnly startedByAutostart As Boolean
+
+    Public Sub New(Optional autostart As Boolean = False)
+        startedByAutostart = autostart
         config = ConfigStore.Load()
         initialConfigurationNeeded = Not ConfigStore.LoadFailed AndAlso Not ConfigStore.HasSavedHelperHost AndAlso
             String.IsNullOrEmpty(config.ApiKeyProtected) AndAlso String.IsNullOrEmpty(config.DeviceTokenProtected)
@@ -70,10 +73,33 @@ Public NotInheritable Class AssistantContext
         AddHandler uiHeartbeatTimer.Tick, AddressOf PulseUi
         uiHeartbeatTimer.Start()
         uiStallMonitor = New System.Threading.Timer(AddressOf CheckUiHeartbeat, Nothing, 10000, 5000)
+        ' P18 W367 (DARO UID 569): start with Windows as set (first start: installer default, else on).
+        ApplyAutostartSetting()
+        ' P18 W367/W430: self-update check a minute after start, then every 5 minutes a cheap look whether a check
+        ' (20-hour rhythm), a retry (1 hour after an unreachable Helper) or a waiting install (idle moment) is due.
+        FinishUpdateBookkeeping()
+        Dim updateTimer As New System.Windows.Forms.Timer With {.Interval = 60000}
+        AddHandler updateTimer.Tick, Sub(sender As Object, e As System.EventArgs)
+                                         updateTimer.Interval = 300000
+                                         CheckForUpdateAsync()
+                                     End Sub
+        updateTimer.Start()
+        ' P18 W367: address handed over by the Helper's download page (redink-askinky://connect?helper=...).
+        Dim connectTimer As New System.Windows.Forms.Timer With {.Interval = 2000}
+        AddHandler connectTimer.Tick, Sub(sender As Object, e As System.EventArgs)
+                                          ApplyPendingConnect()
+                                          ApplyPendingSetup() ' P18 W625
+                                      End Sub
+        connectTimer.Start()
         If Not hotkeys.TryApply(config, False) Then WarnHotkeyUnavailable()
         If Not ocrHotkeys.TryApply(OcrShortcutConfig(config), False) Then WarnHotkeyUnavailable()
         If ConfigStore.LoadFailed Then tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.configLoadFailed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
         If initialConfigurationNeeded OrElse startupRegistryCheckNeeded Then AddHandler System.Windows.Forms.Application.Idle, AddressOf InitializeFirstRun
+        ' 2.0.4 (DARO UID 577): never stay silently in the tray when the person started Ask Inky or is not signed in.
+        AddHandler System.Windows.Forms.Application.Idle, AddressOf OpenOnStart
+        WatchExternalStarts()
+        ' P18 W415: Lesedienst (released folders) starts with the saved sign-in.
+        LesedienstHost.Apply(config)
     End Sub
 
     Private Async Sub InitializeFirstRun(sender As Object, e As System.EventArgs)
@@ -113,6 +139,10 @@ Public NotInheritable Class AssistantContext
                     ClientLog.Write("registry.registration.failed", ex)
                     startupRegistrationFeedback = UiStrings.GetText("desktop.registryRegistrationFailed", config.UiLanguage)
                 End Try
+            End If
+            ' P18 W625: personal set-up link of the downloaded installer (one confirmation, no typing).
+            If initialConfigurationNeeded AndAlso pendingAutoRegistered Is Nothing AndAlso Not exiting Then
+                If Await TrySetupFromDownloadAsync() Then initialConfigurationNeeded = False
             End If
         Catch ex As System.Exception
             ClientLog.Write("registry.registration.startup.failed", ex)
@@ -238,11 +268,11 @@ Public NotInheritable Class AssistantContext
             Dim process As UInteger
             Native.GetWindowThreadProcessId(source, process)
             Dim capture As Boolean = captureSelection AndAlso Not busy AndAlso source <> System.IntPtr.Zero AndAlso process <> CUInt(System.Environment.ProcessId)
-            Dim selected As String = Nothing
+            Dim selected As SelectionResult = Nothing
             If capture Then selected = Await SelectionService.CaptureAsync(source)
             If exiting Then Return
             If form Is Nothing OrElse form.IsDisposed Then form = New AssistantForm(Me)
-            If capture Then form.LoadSelection(selected)
+            If capture Then form.LoadSelection(selected.Text, selected)
             If form.WindowState = System.Windows.Forms.FormWindowState.Minimized Then form.WindowState = System.Windows.Forms.FormWindowState.Normal
             WindowPlacement.EnsureVisible(form)
             form.Show()
@@ -343,6 +373,10 @@ Public NotInheritable Class AssistantContext
     End Sub
 
     Friend Sub ShowSettings()
+        ShowSettings(NeedsSignIn())
+    End Sub
+
+    Friend Sub ShowSettings(welcome As Boolean)
         If exiting OrElse busy Then Return
         ' A tray or shortcut event can arrive before the first Application.Idle.
         ' Complete the very same startup attempt first, so a Settings save cannot
@@ -358,7 +392,7 @@ Public NotInheritable Class AssistantContext
         End If
         settingsForm = New SettingsForm(Me, If(pendingAutoRegistered, config),
                                         initialConfigurationNeeded AndAlso pendingAutoRegistered Is Nothing,
-                                        startupRegistrationFeedback, pendingAutoRegistered IsNot Nothing)
+                                        startupRegistrationFeedback, pendingAutoRegistered IsNot Nothing, welcome AndAlso pendingAutoRegistered Is Nothing)
         startupRegistrationFeedback = ""
         AddHandler settingsForm.FormClosed, Sub(sender As Object, e As System.Windows.Forms.FormClosedEventArgs)
                                                 settingsForm = Nothing
@@ -390,6 +424,79 @@ Public NotInheritable Class AssistantContext
         End If
     End Sub
 
+' P18 W367 2.0.4 (DARO UID 577): not signed in = no device token and no API key (a loopback Helper without
+    ' credentials, the classic local setup, counts as ready).
+    Friend Function NeedsSignIn() As Boolean
+        If Not String.IsNullOrEmpty(config.DeviceTokenProtected) OrElse Not String.IsNullOrEmpty(config.ApiKeyProtected) Then Return False
+        Try
+            If Not HelperModern.IsUnconfigured(config.HelperUrl) Then
+                Dim uri As New System.Uri(HelperClient.NormalizeHelperUrl(config.HelperUrl))
+                If uri.IsLoopback Then Return False
+            End If
+        Catch
+        End Try
+        Return True
+    End Function
+
+    ' Started by the person (Start menu, after the installation, second start while running): not signed in ->
+    ' guided sign-in; signed in -> the question window. Autostart at Windows sign-in stays quiet when signed in.
+    Friend Sub OpenForPerson()
+        If exiting Then Return
+        If NeedsSignIn() Then
+            ShowSettings(True)
+        Else
+            ShowInky(False)
+        End If
+    End Sub
+
+    Friend Sub ShowAfterSignIn()
+        If exiting Then Return
+        ShowInky(False)
+        Try
+            If form IsNot Nothing AndAlso Not form.IsDisposed Then
+                form.ShowStatus(UiStrings.GetText("desktop.readyAfterSignIn", config.UiLanguage).Replace("{hotkey}", HotkeyService.Format(config.HotkeyModifiers, config.HotkeyKey)))
+            End If
+        Catch ex As System.Exception
+            ClientLog.Write("assistant.after-signin.status.failed", ex)
+        End Try
+    End Sub
+
+    Private Sub OpenOnStart(sender As Object, e As System.EventArgs)
+        RemoveHandler System.Windows.Forms.Application.Idle, AddressOf OpenOnStart
+        If exiting Then Return
+        ' The startup registry check runs first (it may sign Ask Inky in, or opens the sign-in itself).
+        If startupRegistrationPending OrElse (startupRegistryCheckNeeded AndAlso startupInitializationStarted) Then
+            Dim retry As New System.Windows.Forms.Timer With {.Interval = 400}
+            AddHandler retry.Tick, Sub(s As Object, a As System.EventArgs)
+                                       retry.Stop() : retry.Dispose()
+                                       OpenOnStart(Me, System.EventArgs.Empty)
+                                   End Sub
+            retry.Start()
+            Return
+        End If
+        If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then Return ' first-run sign-in already open
+        If startedByAutostart AndAlso Not NeedsSignIn() Then Return
+        OpenForPerson()
+    End Sub
+
+    Private uiContext As System.Threading.SynchronizationContext
+
+    Private Sub WatchExternalStarts()
+        uiContext = System.Threading.SynchronizationContext.Current
+        Dim thread As New System.Threading.Thread(Sub()
+                                                      Try
+                                                          Using signal As New System.Threading.EventWaitHandle(False, System.Threading.EventResetMode.AutoReset, Program.ShowSignalName)
+                                                              Do While Not exiting
+                                                                  If signal.WaitOne(1000) AndAlso Not exiting AndAlso uiContext IsNot Nothing Then uiContext.Post(Sub(s As Object) OpenForPerson(), Nothing)
+                                                              Loop
+                                                          End Using
+                                                      Catch ex As System.Exception
+                                                          ClientLog.Write("instance.signal.failed", ex)
+                                                      End Try
+                                                  End Sub) With {.IsBackground = True, .Name = "AskInky.ShowSignal"}
+        thread.Start()
+    End Sub
+
     Friend Function TryCommit(candidate As ClientConfig) As Boolean
         If candidate.HotkeyModifiers = candidate.OcrHotkeyModifiers AndAlso candidate.HotkeyKey = candidate.OcrHotkeyKey Then Return False
         Dim previous As ClientConfig = ConfigStore.Clone(config)
@@ -415,6 +522,7 @@ Public NotInheritable Class AssistantContext
         End If
         ApplyMenuLanguage()
         If form IsNot Nothing AndAlso Not form.IsDisposed Then form.ApplySettings()
+        LesedienstHost.Apply(config)
         Return True
     End Function
 
@@ -434,11 +542,291 @@ Public NotInheritable Class AssistantContext
         ApplyMenuLanguage()
         initialConfigurationNeeded = False
         pendingAutoRegistered = Nothing
+        LesedienstHost.Apply(config)
     End Sub
 
     Friend Function Settings() As ClientConfig
         Return config
     End Function
+
+    ' P18 W367: mode switches of the assistant window (agent, thinking level, web search) only.
+    Friend Sub SaveOptions(candidate As ClientConfig)
+        Dim updated As ClientConfig = ConfigStore.Clone(config)
+        updated.AgentMode = candidate.AgentMode
+        updated.ThinkingLevel = candidate.ThinkingLevel
+        updated.WebSearch = candidate.WebSearch
+        Try
+            ConfigStore.Save(updated)
+            config = updated
+        Catch ex As System.Exception
+            ClientLog.Write("config.options.save.failed", ex)
+        End Try
+    End Sub
+
+    ' P18 W367: self-update from the Helper, at most once a day, only when the admin offers it
+    ' (/askinky/update.json answers 404 otherwise, also on every older Helper).
+    ' P18 W430 (DARO UID 651, BUG-4881..4883): fully automatic. No question to the user: a newer version that the
+    ' Helper offers and that passes size, SHA-256 and the Authenticode signer check is installed silently while Ask
+    ' Inky is idle (no open window, no running request); otherwise the install waits a few minutes. Ask Inky restarts
+    ' itself after the install (AUTOSTARTAFTERINSTALL=1). A version that does not install is tried at most 3 times.
+    Private updateCheckRunning As Boolean
+    Private nextUpdateTryUtc As System.DateTime = System.DateTime.MinValue
+    Private pendingUpdatePath As String = ""
+    Private pendingUpdateVersion As String = ""
+    Private Const MaxUpdateAttempts As Integer = 3
+
+    Private Function UserIsActive() As Boolean
+        If busy OrElse capturing Then Return True
+        If form IsNot Nothing AndAlso Not form.IsDisposed AndAlso form.Visible Then Return True
+        If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed AndAlso settingsForm.Visible Then Return True
+        Return False
+    End Function
+
+    Friend Async Sub CheckForUpdateAsync()
+        If exiting OrElse updateCheckRunning Then Return
+        If System.DateTime.UtcNow < nextUpdateTryUtc Then Return
+        If String.IsNullOrEmpty(config.DeviceTokenProtected) Then Return
+        updateCheckRunning = True
+        Try
+            ' A verified installer is already waiting for an idle moment.
+            If pendingUpdatePath.Length > 0 AndAlso System.IO.File.Exists(pendingUpdatePath) Then
+                TryInstallPending()
+                Return
+            End If
+            If System.DateTime.UtcNow - config.LastUpdateCheckUtc < System.TimeSpan.FromHours(20) Then Return
+            Dim snapshot As ClientConfig = ConfigStore.Clone(config)
+            Dim result As HelperModern.UpdateCheckResult = Await HelperModern.CheckUpdateDetailedAsync(snapshot, System.Threading.CancellationToken.None)
+            If Not result.Answered Then
+                ' Helper not reachable (offline, VPN off): try again within the hour, not only tomorrow.
+                nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(55)
+                Return
+            End If
+            Dim stamped As ClientConfig = ConfigStore.Clone(config)
+            stamped.LastUpdateCheckUtc = System.DateTime.UtcNow
+            ConfigStore.Save(stamped)
+            config = stamped
+            Dim info As ClientUpdateInfo = result.Info
+            If info Is Nothing OrElse Not HelperModern.IsNewer(info.Version, HelperModern.ClientVersion) Then
+                ClientLog.Write("update.none installed=" & HelperModern.ClientVersion)
+                Return
+            End If
+            If info.Version = config.UpdateAttemptVersion AndAlso config.UpdateAttemptCount >= MaxUpdateAttempts Then
+                ClientLog.Write("update.stopped.after-attempts version=" & info.Version)
+                Return
+            End If
+            ClientLog.Write("update.available version=" & info.Version & " installed=" & HelperModern.ClientVersion)
+            Dim path As String = Await HelperModern.DownloadUpdateAsync(snapshot, info, System.Threading.CancellationToken.None)
+            ClientLog.Write("update.verified version=" & info.Version)
+            pendingUpdatePath = path
+            pendingUpdateVersion = info.Version
+            TryInstallPending()
+        Catch ex As System.Exception
+            ' Refused package (signature/hash) or download failure: logged, no dialog, next try after the 20-hour pause.
+            ClientLog.Write("update.failed", ex)
+        Finally
+            updateCheckRunning = False
+        End Try
+    End Sub
+
+    Private Sub TryInstallPending()
+        If exiting Then Return
+        If UserIsActive() Then
+            ClientLog.Write("update.deferred.user-active version=" & pendingUpdateVersion)
+            nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(4)   ' next 5-minute tick tries again
+            Return
+        End If
+        Dim attempt As ClientConfig = ConfigStore.Clone(config)
+        attempt.UpdateAttemptCount = If(attempt.UpdateAttemptVersion = pendingUpdateVersion, attempt.UpdateAttemptCount + 1, 1)
+        attempt.UpdateAttemptVersion = pendingUpdateVersion
+        ConfigStore.Save(attempt)
+        config = attempt
+        ClientLog.Write("update.install.start version=" & pendingUpdateVersion & " attempt=" & attempt.UpdateAttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        Try
+            tray.ShowBalloonTip(4000, "Ask Inky", UiStrings.GetText("desktop.updateInstalling", config.UiLanguage).Replace("{version}", pendingUpdateVersion), System.Windows.Forms.ToolTipIcon.Info)
+        Catch ex As System.Exception
+            ClientLog.Write("update.balloon.failed", ex)
+        End Try
+        HelperModern.StartInstaller(pendingUpdatePath)
+        pendingUpdatePath = ""
+        ExitThread()
+    End Sub
+
+    ' Called once at start: a finished update clears its attempt counter, old installers are removed.
+    Private Sub FinishUpdateBookkeeping()
+        Try
+            If config.UpdateAttemptVersion.Length > 0 AndAlso Not HelperModern.IsNewer(config.UpdateAttemptVersion, HelperModern.ClientVersion) Then
+                Dim done As ClientConfig = ConfigStore.Clone(config)
+                ClientLog.Write("update.installed version=" & HelperModern.ClientVersion)
+                done.UpdateAttemptVersion = ""
+                done.UpdateAttemptCount = 0
+                ConfigStore.Save(done)
+                config = done
+            End If
+        Catch ex As System.Exception
+            ClientLog.Write("update.bookkeeping.failed", ex)
+        End Try
+        HelperModern.CleanupUpdates()
+    End Sub
+
+    Private Sub ApplyAutostartSetting()
+        Try
+            ' Not chosen yet: follow the installer default on every start without writing config.json
+            ' (an early config.json would end the first-run setup).
+            Autostart.Apply(If(config.StartWithWindows.HasValue, config.StartWithWindows.Value, Autostart.InstallerDefault()))
+        Catch ex As System.Exception
+            ClientLog.Write("autostart.startup.failed", ex)
+        End Try
+    End Sub
+
+    Private connectPromptOpen As Boolean
+    ' ---------------------------------------------------------------- P18 W625: personal set-up link
+
+    ' Set-up from the installer's download address (first start only). True when Ask Inky is now connected.
+    Private Async Function TrySetupFromDownloadAsync() As System.Threading.Tasks.Task(Of Boolean)
+        Dim source As String = ""
+        Try
+            Using key As Microsoft.Win32.RegistryKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software\Red Ink\AskInky\Install")
+                If key IsNot Nothing Then source = TryCast(key.GetValue("Source"), String)
+            End Using
+        Catch ex As System.Exception
+            ClientLog.Write("setup.download.source.failed", ex)
+        End Try
+        Dim helper As String = "", token As String = ""
+        If Not HelperModern.SetupFromDownloadMark(source, helper, token) Then Return False
+        Dim handled As String = System.IO.Path.Combine(StoragePaths.Root, "setup-mark-handled.txt")
+        Dim fingerprint As String = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)))
+        Try
+            If System.IO.File.Exists(handled) AndAlso System.IO.File.ReadAllText(handled).Trim() = fingerprint Then Return False
+            System.IO.Directory.CreateDirectory(StoragePaths.Root)
+            System.IO.File.WriteAllText(handled, fingerprint)
+        Catch ex As System.Exception
+            ClientLog.Write("setup.download.mark.failed", ex)
+        End Try
+        ClientLog.Write("setup.download.found")
+        Return Await RunSetupAsync(helper, token, True)
+    End Function
+
+    Private Async Sub ApplyPendingSetup()
+        If exiting OrElse connectPromptOpen OrElse busy OrElse startupRegistrationPending Then Return
+        If Not System.IO.File.Exists(Program.PendingSetupPath) Then Return
+        Dim pending As String = ""
+        Try
+            pending = ConfigStore.Reveal(System.IO.File.ReadAllText(Program.PendingSetupPath).Trim())
+        Catch ex As System.Exception
+            ClientLog.Write("setup.pending.invalid", ex)
+        Finally
+            Try
+                System.IO.File.Delete(Program.PendingSetupPath)
+            Catch
+            End Try
+        End Try
+        Dim parts As String() = If(pending, "").Split(vbLf.ToCharArray(), 2)
+        If parts.Length <> 2 Then Return
+        Await RunSetupAsync(parts(0), parts(1), False)
+    End Sub
+
+    ' One confirmation that names the server and the account, then the one-time device issue.
+    Private Async Function RunSetupAsync(helper As String, token As String, fromDownload As Boolean) As System.Threading.Tasks.Task(Of Boolean)
+        connectPromptOpen = True
+        Try
+            Dim root As String = HelperClient.NormalizeHelperUrl(helper)
+            If Not root.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Return False
+            Dim origin As String = HelperClient.GetOrigin(root)
+            Dim preview As HelperModern.SetupPreview
+            Using deadline As New System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(20))
+                preview = Await HelperModern.GetSetupPreviewAsync(root, token, deadline.Token)
+            End Using
+            If preview.Problem.Length > 0 Then
+                ClientLog.Write("setup.preview." & preview.Problem)
+                ' A re-installed Ask Inky meets its already used link: an ordinary first start, no message.
+                If fromDownload AndAlso preview.Problem = "used" Then Return False
+                tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup." & preview.Problem, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+                Return False
+            End If
+            If String.Equals(origin, config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               String.Equals(preview.Account, config.UserId, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
+                ClientLog.Write("setup.already-connected")
+                tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+                Return True
+            End If
+            Dim host As String = New System.Uri(root).Host
+            Dim account As String = If(String.IsNullOrWhiteSpace(preview.DisplayName), preview.Account, preview.DisplayName & " (" & preview.Account & ")")
+            Dim question As String = UiStrings.GetText("desktop.setup.confirm", config.UiLanguage).Replace("{host}", host).Replace("{account}", account)
+            Dim answer As System.Windows.Forms.DialogResult
+            Using owner As New System.Windows.Forms.Form With {.TopMost = True, .ShowInTaskbar = False, .FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                                                             .StartPosition = System.Windows.Forms.FormStartPosition.Manual, .Location = New System.Drawing.Point(-32000, -32000), .Size = New System.Drawing.Size(1, 1)}
+                owner.Show()
+                answer = System.Windows.Forms.MessageBox.Show(owner, question, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question)
+            End Using
+            If answer <> System.Windows.Forms.DialogResult.Yes Then
+                ClientLog.Write("setup.declined")
+                Return False
+            End If
+            If preview.SignIn = "microsoft" Then
+                ' The organisation wants Microsoft sign-in: the link only sets the server address.
+                CommitCredentials(HelperClient.ApplyConnectionLink(root, ConfigStore.Clone(config)))
+                ClientLog.Write("setup.server-only.applied")
+                ShowSettings()
+                Return True
+            End If
+            Dim connected As ClientConfig
+            Using deadline As New System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(60))
+                connected = Await HelperModern.RedeemSetupAsync(root, token, System.Environment.MachineName, ConfigStore.Clone(config), deadline.Token)
+            End Using
+            CommitCredentials(connected)
+            ClientLog.Write("setup.completed")
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+            Return True
+        Catch failure As HelperFailure
+            ClientLog.Write("setup.failed." & failure.ResourceKey)
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText(failure.ResourceKey, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            Return False
+        Catch ex As System.Exception
+            ClientLog.Write("setup.failed", ex)
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.failed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            Return False
+        Finally
+            connectPromptOpen = False
+        End Try
+    End Function
+
+    Private Sub ApplyPendingConnect()
+        If exiting OrElse connectPromptOpen OrElse busy OrElse startupRegistrationPending Then Return
+        If Not System.IO.File.Exists(Program.PendingConnectPath) Then Return
+        Dim target As String = ""
+        Try
+            target = System.IO.File.ReadAllText(Program.PendingConnectPath).Trim()
+            System.IO.File.Delete(Program.PendingConnectPath)
+            target = HelperClient.NormalizeHelperUrl(target)
+        Catch ex As System.Exception
+            ClientLog.Write("connect.pending.invalid", ex)
+            Return
+        End Try
+        If Not target.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Return
+        If String.Equals(HelperClient.GetOrigin(target), config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
+            ShowSettings() ' already connected to this server
+            Return
+        End If
+        connectPromptOpen = True
+        Try
+            Dim question As String = UiStrings.GetText("desktop.connectConfirm", config.UiLanguage).Replace("{url}", target)
+            If System.Windows.Forms.MessageBox.Show(question, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question) <> System.Windows.Forms.DialogResult.Yes Then Return
+            ' A configuration link without credentials: old credentials of another server are not forwarded.
+            Dim connected As ClientConfig = HelperClient.ApplyConnectionLink(target, ConfigStore.Clone(config))
+            CommitCredentials(connected)
+            ClientLog.Write("connect.helper-address.applied")
+            ShowSettings()
+        Catch ex As System.Exception
+            ClientLog.Write("connect.apply.failed", ex)
+        Finally
+            connectPromptOpen = False
+        End Try
+    End Sub
+
+    Private NotInheritable Class UpdateInfoHolder
+        Public Property Info As ClientUpdateInfo
+    End Class
 
     Private Sub HotkeyPressed(id As Integer)
         If Not hotkeys.IsActive(id) AndAlso Not ocrHotkeys.IsActive(id) Then Return
@@ -467,6 +855,7 @@ Public NotInheritable Class AssistantContext
                 ClientLog.Write("hotkey.session-events.cleanup.failed", ex)
             End Try
         End If
+        LesedienstHost.Stop()
         uiStallMonitor.Dispose()
         uiHeartbeatTimer.Stop()
         uiHeartbeatTimer.Dispose()

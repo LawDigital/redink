@@ -6,9 +6,9 @@
 ' Purpose: Central authority for host-internal tool names, host registration,
 '          deliverable-capable tool classification, and selector display suffixes.
 '
-' KEY ARCHITECTURE
-'   • Surface: HostToolRegistration (VB implementation).
-'   • Entry points/helpers: BuildToolNameSet, BuildAllInternalToolNameSet, RegisterSet.
+' Architecture:
+'   - Surface: HostToolRegistration (VB implementation).
+'   - Entry points/helpers: BuildToolNameSet, BuildAllInternalToolNameSet, RegisterSet.
 ' =============================================================================
 
 Option Explicit On
@@ -39,6 +39,7 @@ Namespace Agents
             TextTools.ToolRead,
             TextTools.ToolWrite,
             TextTools.ToolSearch,
+            TextTools.ToolFlattenPdf,
             TextTools.ToolExportToText,
             TextTools.ToolAnalyzeFile,
             TextTools.ToolSemanticIndexCreateFromFile,
@@ -60,6 +61,7 @@ Namespace Agents
             FileTools.ToolRemoveDir,
             JsRunTool.ToolName,
             PythonExecuteTool.ToolName,
+            WorkspaceTools.ToolTranslatePdf,
             SkillInvokeTool.ToolName,
             ContextExpandTool.ToolName,
             ContextCompactTool.ToolName,
@@ -207,10 +209,12 @@ Namespace Agents
         Private ReadOnly OutlookDeliverableToolNames As String() = New String() {
             "download_web_files",
             WorkspaceTools.ToolWrite,
+            WorkspaceTools.ToolTranslatePdf,
             WorkspaceTools.ToolCopy,
             WorkspaceTools.ToolMove,
             WorkspaceTools.ToolRename,
             TextTools.ToolWrite,
+            TextTools.ToolFlattenPdf,
             TextTools.ToolExportToText,
             FileTools.ToolCopy,
             FileTools.ToolMove,
@@ -232,6 +236,7 @@ Namespace Agents
             "add_pdf_watermark",
             "word_to_pdf",
             "pdf_to_word",
+            "process_word_document",
             "create_word_document",
             "complete_word_tables",
             "create_excel_spreadsheet",
@@ -256,10 +261,12 @@ Namespace Agents
         Private ReadOnly WordDeliverableToolNames As String() = New String() {
             "download_web_files",
             WorkspaceTools.ToolWrite,
+            WorkspaceTools.ToolTranslatePdf,
             WorkspaceTools.ToolCopy,
             WorkspaceTools.ToolMove,
             WorkspaceTools.ToolRename,
             TextTools.ToolWrite,
+            TextTools.ToolFlattenPdf,
             TextTools.ToolExportToText,
             FileTools.ToolCopy,
             FileTools.ToolMove,

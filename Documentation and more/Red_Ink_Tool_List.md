@@ -53,7 +53,8 @@ Notes:
 | `text_read` | Reads a UTF-8 text file within the allowed workspace boundary. | Yes | Yes | Yes |
 | `text_write` | Writes, replaces, or appends a UTF-8 text file. | Yes | Yes | Yes |
 | `text_search` | Searches text files for substring or regex matches. | Yes | Yes | Yes |
-| `text_export_to_text` | Silently extracts readable text from a supported file or from supported files in a directory and writes UTF-8 `.txt` outputs without host UI prompts. | Yes | Yes | Yes |
+| `flatten_pdf` | Rasterizes each physical page into a new image-only PDF. Supply `input_path`, a new `output_path` and optionally `dpi` (72–600, default 200). Returns page count and renderer details. | Yes | Yes | Yes |
+| `text_export_to_text` | Silently extracts readable text from a supported file or from supported files in a directory and writes UTF-8 `.txt` outputs without host UI prompts. For a single PDF, `force_ocr=true` requires fresh OCR evidence on every page. For a single DOCX/DOCM, `anchor_safe=true` exports editable paragraph text for matching. Both options require text output and a fresh destination or explicit overwrite. | Yes | Yes | Yes |
 | `text_analyze_file` | Reads one complete plain-text file (`input_path`) or workflow-owned stored result (`input_result_ref`) inside one isolated LLM call and returns the analysis without the source dump. Supply exactly one source. Optional `expected_snapshot_sha256` checks file bytes with `input_path`. Convert documents with `text_export_to_text` first; do not page a complete stored source through the parent just to send it to this analyzer. Nested incomplete source wrappers still require source retrieval; full-wrapper analysis is not full-document coverage. | Yes | Yes | Yes |
 | `semantic_index_create_from_file` | Creates a self-indexed semantic-search text file from an existing text file. | Yes | Yes | Yes |
 | `semantic_index_create_from_text` | Creates a self-indexed semantic-search text file from supplied in-memory text. | Yes | Yes | Yes |
@@ -79,8 +80,8 @@ Notes:
 | `m365_get_chat_thread` | Retrieves a Teams chat or channel thread. | Yes | Yes | No |
 | `m365_get_onenote_page` | Retrieves a OneNote page and returns readable content. | Yes | Yes | No |
 | `word_extract_text` | Extracts plain text from a `.docx` file on disk. | Yes | Yes | Yes |
-| `word_search` | Searches a `.docx` file on disk for text or regex matches. | Yes | Yes | Yes |
-| `word_write` | Inserts, replaces, appends, or deletes a paragraph in a `.docx` file on disk while preserving footnotes, endnotes, fields, images, comments, existing revision content, and run formatting. Supports batch `tasks`; matching is resilient within a single paragraph and results report `complete` / `partial` / `none` plus unmatched-anchor suggestions. | Yes | Yes | Yes |
+| `word_search` | Searches a `.docx` file on disk and returns the literal match, exact paragraph text, story and original UTF-16 offsets. | Yes | Yes | Yes |
+| `word_write` | Inserts, replaces, appends, or deletes a paragraph in a `.docx` file on disk while preserving footnotes, endnotes, fields, images, comments, existing revision content, and run formatting. Also applies native highlight colors to individual verified `word_search` hits with `op=highlight`. Supports batch `tasks`; matching is resilient within a single paragraph and results report `complete` / `partial` / `none` plus unmatched-anchor suggestions. | Yes | Yes | Yes |
 | `word_markup` | Edits a `.docx` file on disk with tracked changes while preserving footnotes, endnotes, fields, images, comments, existing revision content, and run formatting. Uses word-level markup by default, collapses large rewrites, supports batch `tasks`, supports `delete_paragraph`, and reports `complete` / `partial` / `none` plus unmatched-anchor suggestions. | Yes | Yes | Yes |
 | `word_verify_revisions` | Read-only verification of a tracked-changes DOCX: reject supported new text revisions and compare with a clean baseline; optionally accept and compare with an expected target. Returns `not_applicable` for pre-existing/unsupported revisions rather than mutating semantics. | Yes | No | No |
 | `word_comment_add` | Adds one or more Word comments to matched spans in a `.docx` file on disk while preserving footnotes, endnotes, fields, images, existing revision content, and formatting. Supports batch `tasks`, resilient single-paragraph matching, and reports `complete` / `partial` / `none` plus unmatched-anchor suggestions. | Yes | Yes | Yes |
@@ -121,6 +122,7 @@ These binary-safe tools operate across the PathPolicy-governed roots (the agent 
 | `workspace_rename` | Renames a file or folder within the workspace. | Yes | Yes | Yes |
 | `workspace_delete` | Deletes a file or folder from the workspace. | Yes | Yes | Yes |
 | `workspace_make_dir` | Creates a folder in the workspace. | Yes | Yes | Yes |
+| `workspace_translate_pdf` | Creates a translated PDF copy in a writable workspace while retaining native page layout. | Yes | Yes | Yes |
 | `workspace_extract_text` | Extracts readable text from a supported workspace file such as PDF, Word, or Excel. | Yes | Yes | Yes |
 | `workspace_extract_text_many` | Extracts readable text from multiple supported workspace files. | Yes | Yes | Yes |
 
@@ -128,7 +130,7 @@ These binary-safe tools operate across the PathPolicy-governed roots (the agent 
 
 | Tool | Description | Word | Outlook | AutoPilot |
 |---|---|---:|---:|---:|
-| `process_word_document` | Transforms an existing DOCX, PPTX or XLSX while preserving native formatting and structure; preferred for translating, correcting, shortening or applying one textual instruction across a whole presentation. | No | Yes | Yes |
+| `process_word_document` | Translates editable PDF page text directly into a PDF copy. Transforms an existing DOCX, PPTX or XLSX while preserving native formatting and structure; preferred for translating, correcting, shortening or applying one textual instruction across a whole presentation. | No | Yes | Yes |
 | `comment_word_document` | Adds comment bubbles to a Word document. | No | Yes | Yes |
 | `extract_pdf_text` | Extracts readable text from a PDF file. | No | Yes | Yes |
 | `merge_pdfs` | Merges multiple PDFs into one output PDF. | No | Yes | Yes |

@@ -148,6 +148,7 @@ Namespace SharedLibrary
         ''' differs from the stored version.
         ''' </remarks>
         Private Shared Function HandlePrivateReconfirmation(context As ISharedContext) As Boolean
+            If CaptureOfficeStartupNotice("Your private license requires your confirmation.", True) Then Return False
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(Function() HandlePrivateReconfirmation(context), "Red Ink license confirmation", alwaysUseWorker:=True)
             End If
@@ -252,6 +253,7 @@ Namespace SharedLibrary
         ''' <param name="context">Shared execution context used for UI.</param>
         ''' <returns><see langword="True"/> when a subsequent license flow succeeds; otherwise <see langword="False"/>.</returns>
         Private Shared Function HandleExpiredPrivateLicense(context As ISharedContext) As Boolean
+            If CaptureOfficeStartupNotice("Your private license has expired. Open setup to review your licensing options.", True) Then Return False
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(Function() HandleExpiredPrivateLicense(context), "Red Ink license confirmation", alwaysUseWorker:=True)
             End If
@@ -339,7 +341,7 @@ Namespace SharedLibrary
 
                 LogLicenseEvent("Private License", "Confirmed and saved", alwaysLog:=True)
 
-                ShowCustomMessageBox(
+                ReportActivationSuccess(
                     $"Thank you! Your Private License has been activated. You will be asked to reconfirm your private use status periodically." & vbCrLf & vbCrLf &
                     $"Valid until: {My.Settings.License_ValidUntil:d}",
                     $"{AN} - License Activated")
@@ -358,6 +360,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <returns><see langword="True"/> when the user confirms; otherwise <see langword="False"/>.</returns>
         Private Shared Function ShowPrivateUseConfirmation() As Boolean
+            If CaptureOfficeStartupNotice("Please confirm eligibility for a private license.", True) Then Return False
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(Function() ShowPrivateUseConfirmation(), "Red Ink license confirmation", alwaysUseWorker:=True)
             End If

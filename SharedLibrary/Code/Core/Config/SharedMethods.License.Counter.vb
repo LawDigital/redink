@@ -12,9 +12,9 @@
 '  - Stores lightweight delivery state and pending error events.
 '  - Provides a simple evaluator UI for Word via the "licensecounter" freestyle command.
 '
-' KEY ARCHITECTURE
-'   • Surface: SharedMethods, LicenseCounterRuntimeOptions (VB implementation).
-'   • Entry points/helpers: ScheduleNextCheck, GetLicenseCounterNextCheckDelay,
+' Architecture:
+'   - Surface: SharedMethods, LicenseCounterRuntimeOptions (VB implementation).
+'   - Entry points/helpers: ScheduleNextCheck, GetLicenseCounterNextCheckDelay,
 '     StartLicenseCounterReporting.
 ' =============================================================================
 

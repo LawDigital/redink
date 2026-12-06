@@ -1,4 +1,4 @@
-/* Part of Red Ink (Ask Inky). Copyright (c) LawDigital Ltd., Switzerland.
+/* Part of Red Ink (Ask Inky). Copyright (c) LawDigital AG, Switzerland.
  * File: settings.js
  * Purpose: Embedded desktop web user interface behavior.
  * License: Red Ink License; third-party attribution in embedded LICENSE.txt.
@@ -104,6 +104,7 @@
         $('settings-registry-managed-hint').hidden = !locked;
         document.body.classList.toggle('is-busy', busy);
         document.querySelector('main').setAttribute('aria-busy', String(busy));
+        signInState();
     }
     function licenseText() {
         return probe && probe.licenseKey ? ui.t(probe.licenseKey).replace('{product}', probe.licenseProduct || '') : ui.t('desktop.licenseUnknown');
@@ -144,7 +145,7 @@
             licenseUser: $('settings-license-user').value, language: $('language-select').value,
             ignoreRegistryHelperLink: $('settings-ignore-registry-link').checked,
             darkMode: $('dark-mode-toggle').checked, fontSize: Number($('font-size').value), temperature: Number($('temperature').value) / 100,
-            model: modelValue(), systemPrompt: $('system-prompt').value, showLlmDebug: $('settings-show-llm-debug').checked,
+            model: modelValue(), systemPrompt: $('system-prompt').value, showLlmDebug: $('settings-show-llm-debug').checked, enableReplace: $('settings-enable-replace').checked, startWithWindows: $('settings-start-with-windows').checked,
             hotkeyModifiers: key.modifiers, hotkeyKey: key.key, ocrHotkeyModifiers: ocrShortcut().modifiers, ocrHotkeyKey: ocrShortcut().key
         };
     }
@@ -163,6 +164,56 @@
         ui.status(action === 'test' ? ui.t('desktop.testing') : action === 'register' ? ui.t('settings.registrationInProgress') : '');
         ui.post(action, { values: candidate, ...(action === 'register' ? { link: $('settings-registration-link').value.trim() } : {}) });
     }
+
+    // P18 W415: Lesedienst (released folders). Changes apply at once; the host shows the native folder dialog.
+    function renderLesedienst(view) {
+        const section = document.getElementById('lesedienst-section');
+        if (!section || !view) return;
+        document.getElementById('lesedienst-enabled').checked = view.enabled !== false;
+        document.getElementById('lesedienst-state').textContent = view.stateText || '';
+        document.getElementById('lesedienst-state').title = view.detail || '';
+        renderLesedienstShares(view);
+        const list = document.getElementById('lesedienst-folders');
+        list.replaceChildren();
+        if (!view.folders || !view.folders.length) { const li = document.createElement('li'); li.textContent = ui.t('lesedienst.none'); list.append(li); return; }
+        for (const f of view.folders) {
+            const li = document.createElement('li');
+            const name = document.createElement('span'); name.className = 'lesedienst-name'; name.textContent = f.label;
+            const write = document.createElement('label'); const box = document.createElement('input'); box.type = 'checkbox'; box.checked = !!f.writable;
+            box.addEventListener('change', () => ui.post('lesedienstWritable', { id: f.id, value: box.checked }));
+            write.append(box, ' ', ui.t('lesedienst.writable'));
+            const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'action-btn-link'; remove.textContent = ui.t('lesedienst.remove');
+            remove.addEventListener('click', () => ui.post('lesedienstRemove', { id: f.id }));
+            const path = document.createElement('span'); path.className = 'lesedienst-path'; path.textContent = f.path;
+            li.append(name, write, remove, path); list.append(li);
+        }
+    }
+    // P18 W418: who else may use this PC (shares set up in the online chat or by the administration).
+    function renderLesedienstShares(view) {
+        const others = document.getElementById('lesedienst-others');
+        if (!others) return;
+        others.checked = view.allowOthers !== false;
+        const list = document.getElementById('lesedienst-shares');
+        list.replaceChildren();
+        const shares = view.shares || [];
+        if (!shares.length) { const li = document.createElement('li'); li.textContent = ui.t('lesedienst.shareNone'); list.append(li); return; }
+        for (const s of shares) {
+            const li = document.createElement('li');
+            const name = document.createElement('span'); name.className = 'lesedienst-name';
+            name.textContent = (s.kind === 'group' ? ui.t('lesedienst.shareGroup') + ' ' : '') + (s.name || '?');
+            const info = document.createElement('span'); info.className = 'lesedienst-path';
+            info.textContent = ui.t(s.mode === 'READ_WRITE' ? 'lesedienst.shareRW' : 'lesedienst.shareRO') + ' · ' + ui.t(s.state === 'ACTIVE' ? 'lesedienst.shareActive' : 'lesedienst.sharePending') + (s.by === 'admin' ? ' · ' + ui.t('lesedienst.shareByAdmin') : '');
+            li.append(name);
+            if (s.state !== 'ACTIVE') { const ok = document.createElement('button'); ok.type = 'button'; ok.className = 'action-btn-small'; ok.textContent = ui.t('lesedienst.shareApprove'); ok.addEventListener('click', () => ui.post('lesedienstShareApprove', { id: s.id })); li.append(ok); }
+            const no = document.createElement('button'); no.type = 'button'; no.className = 'action-btn-link'; no.textContent = ui.t('lesedienst.shareRemove');
+            no.addEventListener('click', () => ui.post('lesedienstShareRefuse', { id: s.id }));
+            li.append(no, info); list.append(li);
+        }
+    }
+    document.getElementById('lesedienst-others').addEventListener('change', e => ui.post('lesedienstAllowOthers', { value: e.target.checked }));
+    document.getElementById('lesedienst-enabled').addEventListener('change', e => ui.post('lesedienstEnabled', { value: e.target.checked }));
+    document.getElementById('btn-lesedienst-add-write').addEventListener('click', () => ui.post('lesedienstAdd', { value: true }));
+    document.getElementById('btn-lesedienst-add-read').addEventListener('click', () => ui.post('lesedienstAdd', { value: false }));
     ui.on(message => {
         switch (message.type) {
             case 'settings': {
@@ -182,6 +233,8 @@
                 rebuildModels([], false);
                 if (savedModel) { $('settings-model').value = '__custom__'; $('settings-model-custom').value = savedModel; showCustomModel(); }
                 $('settings-show-llm-debug').checked = v.showLlmDebug;
+                $('settings-enable-replace').checked = !!v.enableReplace;
+                $('settings-start-with-windows').checked = v.startWithWindows !== false;
                 $('settings-ignore-registry-link').checked = !!v.ignoreRegistryHelperLink;
                 registryManaged = !!v.registryManaged;
                 $('debug-sent').textContent = message.debugSent || '';
@@ -190,7 +243,11 @@
                 apiChanged = false; recording = false; probe = null;
                 setShortcut(v.hotkeyModifiers, v.hotkeyKey);
                 setOcrShortcut(v.ocrHotkeyModifiers, v.ocrHotkeyKey);
+                renderLesedienst(message.lesedienst);
                 ready = true; preview(); state();
+                // 2.0.4 (DARO UID 577): guided first-run sign-in shows only the sign-in steps.
+                welcome = !!message.welcome; document.body.classList.toggle('welcome', welcome);
+                if (welcome) { $('cancel-settings').textContent = ui.t('welcome.later'); $('signin-email').focus(); }
                 $('registration-setup-help').hidden = !message.needsRegistration;
                 $('settings-registration-link').classList.toggle('registration-needs-input', !!message.needsRegistration);
                 if (message.needsRegistration) {
@@ -198,14 +255,43 @@
                     linkField.scrollIntoView({ block: 'center' });
                     linkField.focus({ preventScroll: true });
                 } else ui.post('loadModels', { values: values() });
+                requestSignInOffer();
                 ui.status(message.feedback || (message.needsRegistration ? ui.t('settings.initialSetupInstruction') : ''), !!message.failure);
                 break;
             }
+            case 'lesedienst': renderLesedienst(message.lesedienst); break;
             case 'busy': busy = !!message.busy; state(); break;
-            case 'error': busy = false; ui.status(message.message, true); state(); break;
+            case 'error': busy = false; ui.status(message.message, true); $('status').classList.remove('important'); if (offer.discover || (!offer.mailPairing && !offer.microsoft)) { linkFallback = true; signInState(); } state(); break;
+            case 'requestOffer': requestSignInOffer(); break;
+            case 'signInSucceeded': {
+                // 2.0.4: clear success state; the host saves everything and opens the question window by itself.
+                signing = false; succeeded = true; $('signin-code').hidden = true;
+                const box = $('signin-success'); box.textContent = '';
+                const head = document.createElement('strong'); head.textContent = ui.t('welcome.successTitle');
+                const sub = document.createElement('span'); sub.textContent = ui.t('welcome.successText').replace('{user}', message.user || '');
+                box.append(head, sub); box.hidden = false; signInState();
+                box.scrollIntoView({ block: 'center' });
+                ui.status(ui.t('welcome.successTitle')); $('status').classList.add('important');
+                break;
+            }
             case 'probe': probe = message; connectionStatus(); ui.status(message.authorized ? ui.t('desktop.connected') : licenseText(), !message.authorized); break;
             case 'models': rebuildModels(message.models, !!message.error); break;
             case 'clearInvite': $('settings-registration-link').value = ''; state(); break;
+            case 'signInOffer': offer = message; signInState(); break;
+            case 'helperDiscovered': $('settings-helper-url').value = message.helperUrl || ''; savedOrigin = origin(message.helperUrl || ''); probe = null; connectionStatus(); ui.status(ui.t('desktop.helperFound').replace('{url}', message.helperUrl || '')); break;
+            case 'pairingCode': {
+                // P18 W367 2.0.3 (DARO UID 572): unmistakable - a mail is coming, may take a moment, must be clicked.
+                signing = true;
+                const box = $('signin-code'); box.textContent = '';
+                const head = document.createElement('span'); head.textContent = ui.t('settings.signInWaitTitle');
+                const sub = document.createElement('span'); sub.className = 'signin-wait-sub'; sub.textContent = ui.t('settings.signInCode').replace('{code}', message.code || '');
+                box.append(head, sub); box.hidden = false; signInState();
+                $('signin-section').scrollIntoView({ block: 'center' });
+                ui.status(ui.t('settings.signInWaitStatus')); $('status').classList.add('important');
+                break;
+            }
+            case 'pairingDone': signing = false; $('signin-code').hidden = true; $('status').classList.remove('important'); signInState(); requestSignInOffer(); break;
+            case 'status': ui.status(message.message || ''); break;
             case 'hotkey': if (message.ocr) { setOcrShortcut(message.modifiers, message.key); recordingOcr = false; $('ocr-hotkey-display').blur(); } else { setShortcut(message.modifiers, message.key); setRecording(false); $('hotkey-display').blur(); } break;
         }
     });
@@ -254,6 +340,39 @@
     $('settings-registration-link').addEventListener('input', state);
     $('settings-ignore-registry-link').addEventListener('change', () => { state(); connectionStatus(); registrationStatus(); });
     $('settings-helper-url').addEventListener('change', () => { if (ready && !busy) ui.post('loadModels', { values: values() }); });
+    // P18 W367: sign-in without a link (mail confirmation) and Microsoft sign-in, when the Helper offers them.
+    let offer = { mailPairing: false, microsoft: false }, signing = false, offerTimer = 0, welcome = false, linkFallback = false, succeeded = false;
+    function requestSignInOffer() { clearTimeout(offerTimer); offerTimer = setTimeout(() => { if (ready) ui.post('signInOffer', { helperUrl: $('settings-helper-url').value }); }, 400); }
+    function signInState() {
+        const locked = registryManaged && !$('settings-ignore-registry-link').checked;
+        const any = offer.mailPairing || offer.microsoft || offer.discover;
+        const mailOk = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test($('signin-email').value.trim());
+        $('signin-section').hidden = !(any || signing || welcome || succeeded);
+        // 2.0.4 (DARO UID 577): no e-mail sign-in on this server (or none found) -> the sign-in/config link is accepted instead.
+        const showLink = linkFallback || (!any && !signing && ready);
+        $('registration-section').classList.toggle('welcome-visible', showLink);
+        document.querySelector('#signin-section .signin-hint').hidden = !any && !signing && !succeeded;
+        $('btn-signin-link').hidden = signing || succeeded || showLink;
+        if (succeeded) { $('signin-mail').hidden = true; $('btn-signin-cancel').hidden = true; return; }
+        $('signin-mail').hidden = !any || signing;
+        // 2.0.3 (DARO UID 572): without a server yet, the e-mail address finds it first ("Weiter"); then Microsoft
+        // sign-in is offered first, the confirmation mail second.
+        $('signin-email').hidden = !(offer.discover || offer.mailPairing);
+        $('btn-signin-discover').hidden = !offer.discover;
+        $('btn-signin-microsoft').hidden = !!offer.discover || !offer.microsoft;
+        $('btn-signin-mail').hidden = !!offer.discover || !offer.mailPairing;
+        $('btn-signin-cancel').hidden = !signing;
+        $('btn-signin-cancel').disabled = false;
+        $('btn-signin-discover').disabled = !ready || busy || locked || !mailOk;
+        $('btn-signin-mail').disabled = !ready || busy || locked || !mailOk;
+        $('btn-signin-microsoft').disabled = !ready || busy || locked;
+    }    $('signin-email').addEventListener('input', signInState);
+    $('settings-helper-url').addEventListener('input', () => { offer = { mailPairing: false, microsoft: false }; signInState(); requestSignInOffer(); });
+    $('btn-signin-mail').addEventListener('click', () => { if (!ready || busy) return; signing = true; signInState(); ui.status(ui.t('settings.signInMailSent')); ui.post('pairStart', { values: values(), email: $('signin-email').value.trim() }); });
+    $('btn-signin-microsoft').addEventListener('click', () => { if (!ready || busy) return; signing = true; signInState(); ui.post('microsoft', { values: values() }); });
+    $('btn-signin-cancel').addEventListener('click', () => ui.post('pairCancel'));
+    $('btn-signin-link').addEventListener('click', () => { linkFallback = true; signInState(); $('registration-section').scrollIntoView({ block: 'center' }); $('settings-registration-link').focus(); });
+    $('btn-signin-discover').addEventListener('click', () => { if (!ready || busy) return; ui.status(ui.t('desktop.helperSearching')); ui.post('discover', { values: values(), email: $('signin-email').value.trim() }); });
     $('save-settings').addEventListener('click', () => commit('save'));
     $('btn-test-connection').addEventListener('click', () => commit('test'));
     $('btn-register-device').addEventListener('click', () => commit('register'));

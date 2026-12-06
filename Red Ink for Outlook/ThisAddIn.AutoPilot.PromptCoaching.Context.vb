@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.AutoPilot.PromptCoaching.Context.vb
-' PURPOSE
+' Purpose:
 '   Captures bounded, read-only parent-run evidence and authorized guidance for Inky request coaching.
 '
-' KEY ARCHITECTURE
-'   • Evidence: Builds bounded excerpts from the authorized parent-run context.
-'   • Trust: Documentation is supplemental and never authorizes or executes resources.
+' Architecture:
+'   - Evidence: Builds bounded excerpts from the authorized parent-run context.
+'   - Trust: Documentation is supplemental and never authorizes or executes resources.
 ' =============================================================================
 
 '

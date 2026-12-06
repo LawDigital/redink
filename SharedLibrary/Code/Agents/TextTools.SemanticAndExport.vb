@@ -23,9 +23,9 @@
 '   - No WinForms interactive APIs are used here.
 '   - LLM-dependent operations require an ISharedContext supplied by the host.
 '
-' KEY ARCHITECTURE
-'   • Surface: TextTools, SemanticConversationStateItem (VB implementation).
-'   • Entry points/helpers: IsExtendedTextTool, BuildExtendedTools, BuildToolConfig.
+' Architecture:
+'   - Surface: TextTools, SemanticConversationStateItem (VB implementation).
+'   - Entry points/helpers: IsExtendedTextTool, BuildExtendedTools, BuildToolConfig.
 ' =============================================================================
 
 Option Strict On
@@ -45,6 +45,9 @@ Imports SharedLibrary.SharedLibrary.SharedContext
 Namespace Agents
 
     Partial Public NotInheritable Class TextTools
+
+        Public Const ToolFlattenPdf As System.String = "flatten_pdf"
+        Public Shared Property PdfPageRenderer As System.Func(Of System.String, System.String, System.Int32, System.Threading.CancellationToken, System.Action(Of System.String), System.Int32)
 
         Public Const ToolExportToText As String = "text_export_to_text"
 
@@ -166,7 +169,7 @@ Namespace Agents
             End If
 
             Select Case name.Trim()
-                Case ToolExportToText,
+                Case ToolFlattenPdf, ToolExportToText,
                      ToolSemanticIndexCreateFromFile,
                      ToolSemanticIndexCreateFromText,
                      ToolSemanticIndexValidate,
@@ -187,6 +190,11 @@ Namespace Agents
         Friend Shared Function BuildExtendedTools() As List(Of ModelConfig)
             Return New List(Of ModelConfig) From {
                 BuildToolConfig(
+                    ToolFlattenPdf,
+                    "Render every page of a PDF to an image-only PDF. Use a new output path. To recover from a broken text layer, run text_export_to_text with force_ocr=true on the returned output_path.",
+                    "{""type"":""object"",""properties"":{""input_path"":{""type"":""string""},""output_path"":{""type"":""string""},""dpi"":{""type"":""integer"",""minimum"":72,""maximum"":600,""default"":200}},""required"":[""input_path"",""output_path""]}",
+                    957, "PDF (flatten pages)"),
+                BuildToolConfig(
                     ToolExportToText,
                     "Silently extracts readable text to UTF-8 .txt files by default. Optional output_format=markdown writes PDF/DOCX/DOCM/MD to .md through existing structured readers without model copying; other formats retain .txt and their actual content_format. Markdown PDF extraction is text-only: ocr_pdf=true is rejected for this combination, scanned PDFs fail explicitly. No plain-text fallback is silently labelled Markdown. Items retain source_path/output_path/status and add char_count (UTF-16), byte_count, snapshot_sha256 (exact output bytes/BOM), source_sha256, resource_id/resource_reuse, secret-free adapter/config fingerprints and observed PDF page/OCR fields. Successful extraction uses an immutable captured source and a session-scoped single-flight resource: identical source bytes plus identical effective adapter/options reuse the same successful extraction instead of rerunning OCR. Failed/cancelled extraction is never cached. overwrite=false still checks an existing output before extraction; an output published by this session is provenance-verified against its resource, while an unrelated pre-existing .txt remains reuse_validation=not_verified. processed_ranges are host-known ranges only and do not claim paragraph-to-page mapping. Null metadata means unknown, not false or complete. output_path can feed create_word_document.markdown_path when explicitly interpreted as Markdown. Newly written exports are published atomically. Hashes prove byte identity, not OCR accuracy. For directories, structure is preserved.",
                     "{""type"":""object"",""properties"":{" &
@@ -195,7 +203,10 @@ Namespace Agents
                         """output_format"":{""type"":""string"",""enum"":[""text"",""markdown""],""description"":""Default text. Markdown for PDF/DOCX/DOCM/MD; other formats retain text outputs. PDF Markdown does not support OCR.""}," &
                         """recursive"":{""type"":""boolean"",""description"":""For directory input, include subdirectories. Default true.""}," &
                         """overwrite"":{""type"":""boolean"",""description"":""Overwrite existing outputs only when true. Default false.""}," &
-                        """ocr_pdf"":{""type"":""boolean"",""description"":""Enable silent OCR heuristics for PDFs when a suitable model is configured. Default false.""}}," &
+                        """force_ocr"":{""type"":""boolean"",""description"":""For one PDF and text output, require fresh OCR on every physical page. Implies ocr_pdf=true. Choose a new output directory or explicitly allow overwrite.""}," &
+                        """anchor_safe"":{""type"":""boolean"",""description"":""For one DOCX/DOCM and text output, export the editable paragraphs used by word_search without generated labels. Use word_search to verify exact coordinates before editing.""}," &
+                        SharedMethods.AgentPdfOcrSchema & "," &
+                        """ocr_pdf"":{""type"":""boolean"",""description"":""Enable silent OCR heuristics for PDFs when an engine is available. Default false, or true if ocr_engine or ocr_batch_pages or ocr_language is supplied.""}}," &
                         """required"":[""input_path""]}",
                     923,
                     "Text (export to text)",
@@ -366,6 +377,9 @@ Namespace Agents
                                                           context As ISharedContext,
                                                           cancellationToken As CancellationToken) As Task(Of String)
             Select Case toolName
+                Case ToolFlattenPdf
+                    Return Await System.Threading.Tasks.Task.Run(Function() FlattenPdf(arguments, cancellationToken), cancellationToken).ConfigureAwait(False)
+
                 Case ToolExportToText
                     Return Await ExecuteExportToTextAsync(arguments, context, cancellationToken).ConfigureAwait(False)
 
@@ -815,6 +829,50 @@ Namespace Agents
             })
         End Function
 
+        Private Shared Function FlattenPdf(args As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                           token As System.Threading.CancellationToken) As System.String
+            Dim source = PathPolicy.Resolve(GetStr(args, "input_path"), PathAccess.Read)
+            Dim output = PathPolicy.Resolve(GetStr(args, "output_path"), PathAccess.Write)
+            If Not System.IO.Path.GetExtension(source).Equals(".pdf", System.StringComparison.OrdinalIgnoreCase) OrElse
+               Not System.IO.Path.GetExtension(output).Equals(".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+                Return BuildError("invalid_pdf_path", "Use PDF paths for both input and output.")
+            End If
+            If System.IO.File.Exists(output) Then Return BuildError("output_exists", "Choose a new output PDF path.")
+            Dim dpi As System.Int32 = 200
+            If args.ContainsKey("dpi") AndAlso (Not System.Int32.TryParse(GetStr(args, "dpi"), dpi) OrElse dpi < 72 OrElse dpi > 600) Then
+                Return BuildError("invalid_dpi", "Specify an integer DPI from 72 to 600.")
+            End If
+            Dim render = PdfPageRenderer
+            If render Is Nothing Then Return BuildError("renderer_unavailable", "The current host has no PDF page renderer.")
+            Dim stage = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(output), System.IO.Path.GetRandomFileName())
+            Dim details As New System.Collections.Generic.List(Of System.String)()
+            Dim ownsStage As System.Boolean = False
+            Try
+                token.ThrowIfCancellationRequested()
+                Using reservation = New System.IO.FileStream(stage, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                    ownsStage = True
+                End Using
+                Dim pages = render.Invoke(source, stage, dpi, token, AddressOf details.Add)
+                Using check = PdfSharp.Pdf.IO.PdfReader.Open(stage, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+                    If pages < 1 OrElse check.PageCount <> pages Then Throw New System.IO.InvalidDataException("Flattened PDF page count verification failed.")
+                End Using
+                token.ThrowIfCancellationRequested()
+                System.IO.File.Move(stage, output)
+                ownsStage = False
+                Return Newtonsoft.Json.JsonConvert.SerializeObject(New With {.input_path = source, .output_path = output, .page_count = pages, .dpi = dpi, .image_only = True, .render_details = details})
+            Finally
+                If ownsStage Then
+                    Try
+                        System.IO.File.Delete(stage)
+                    Catch ex As System.IO.IOException
+                        System.Diagnostics.Trace.WriteLine("PDF staging cleanup: " & ex.Message)
+                    Catch ex As System.UnauthorizedAccessException
+                        System.Diagnostics.Trace.WriteLine("PDF staging cleanup: " & ex.Message)
+                    End Try
+                End If
+            End Try
+        End Function
+
         Private Shared Async Function ExecuteExportToTextAsync(args As IDictionary(Of String, Object),
                                                                context As ISharedContext,
                                                                cancellationToken As CancellationToken) As Task(Of String)
@@ -830,7 +888,18 @@ Namespace Agents
             Dim inputPath As String = PathPolicy.Resolve(requestedPath, PathAccess.Read)
             Dim recursive As Boolean = GetBool(args, "recursive", True)
             Dim overwrite As Boolean = GetBool(args, "overwrite", False)
-            Dim ocrPdf As Boolean = GetBool(args, "ocr_pdf", False)
+            Dim policy As SharedMethods.AgentPdfOcrPolicy
+            Try
+                policy = SharedMethods.AgentPdfOcrPolicy.Parse(args)
+            Catch ex As System.ArgumentException
+                Return BuildError("invalid_ocr_policy", ex.Message)
+            End Try
+            Dim hasOcrOptions As System.Boolean = args.ContainsKey("ocr_engine") OrElse args.ContainsKey("ocr_batch_pages") OrElse args.ContainsKey("ocr_language")
+            Dim forceOcr = GetBool(args, "force_ocr", False)
+            Dim anchorSafe = GetBool(args, "anchor_safe", False)
+            Dim ocrPdf As Boolean = GetBool(args, "ocr_pdf", hasOcrOptions OrElse forceOcr)
+            If forceOcr AndAlso Not ocrPdf Then Return BuildError("invalid_ocr_policy", "force_ocr requires ocr_pdf=true.")
+            If Not ocrPdf AndAlso hasOcrOptions Then Return BuildError("invalid_ocr_policy", "Explicit OCR options conflict with ocr_pdf=false.")
             Dim outputDirectoryArg As String = GetStr(args, "output_directory")
             Dim outputFormat As System.String = GetStr(args, "output_format").Trim().ToLowerInvariant()
             If outputFormat = "" Then outputFormat = "text"
@@ -845,6 +914,14 @@ Namespace Agents
                 Return BuildError("not_found", "The input path was not found.", inputPath)
             End If
 
+            Dim extension = System.IO.Path.GetExtension(inputPath).ToLowerInvariant()
+            If forceOcr AndAlso (Not inputIsFile OrElse extension <> ".pdf" OrElse outputFormat <> "text") Then
+                Return BuildError("invalid_ocr_policy", "force_ocr requires one PDF and output_format=text.")
+            End If
+            If anchorSafe AndAlso (Not inputIsFile OrElse (extension <> ".docx" AndAlso extension <> ".docm") OrElse outputFormat <> "text") Then
+                Return BuildError("invalid_anchor_mode", "anchor_safe requires one DOCX or DOCM and output_format=text.")
+            End If
+
             Dim items As New List(Of Object)()
             Dim convertedCount As Integer = 0
             Dim skippedCount As Integer = 0
@@ -854,7 +931,7 @@ Namespace Agents
                 cancellationToken.ThrowIfCancellationRequested()
                 Dim outputPath As System.String = ResolveSingleFileTextOutputPath(inputPath, outputDirectoryArg, outputFormat)
                 Dim item As Newtonsoft.Json.Linq.JObject = Await ExportSingleTextFileAsync(
-                    inputPath, outputPath, overwrite, ocrPdf, context, cancellationToken, outputFormat).ConfigureAwait(False)
+                    inputPath, outputPath, overwrite, ocrPdf, context, cancellationToken, outputFormat, policy, forceOcr, anchorSafe).ConfigureAwait(False)
                 items.Add(item)
                 CountTextExportItem(item, convertedCount, skippedCount, failedCount)
                 Return JsonConvert.SerializeObject(New With {
@@ -888,10 +965,11 @@ Namespace Agents
                 End If
 
                 Dim relativePath As String = sourcePath.Substring(inputPath.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                Dim outputPath As String = PathPolicy.Resolve(Path.Combine(outputRoot, relativePath & TextExportOutputExtension(sourcePath, outputFormat)), PathAccess.Write)
+                Dim outputParent As System.String = System.IO.Path.Combine(outputRoot, If(System.IO.Path.GetDirectoryName(relativePath), ""))
+                Dim outputPath As System.String = DefaultTextExportPath(outputParent, sourcePath, outputFormat)
 
                 Dim item As Newtonsoft.Json.Linq.JObject = Await ExportSingleTextFileAsync(
-                    sourcePath, outputPath, overwrite, ocrPdf, context, cancellationToken, outputFormat).ConfigureAwait(False)
+                    sourcePath, outputPath, overwrite, ocrPdf, context, cancellationToken, outputFormat, policy).ConfigureAwait(False)
                 items.Add(item)
                 CountTextExportItem(item, convertedCount, skippedCount, failedCount)
             Next
@@ -924,10 +1002,16 @@ Namespace Agents
                                                                  ocrPdf As System.Boolean,
                                                                  context As ISharedContext,
                                                                  cancellationToken As System.Threading.CancellationToken,
-                                                                 Optional outputFormat As System.String = "text") As System.Threading.Tasks.Task(Of Newtonsoft.Json.Linq.JObject)
+                                                                 outputFormat As System.String, policy As SharedMethods.AgentPdfOcrPolicy,
+                                                                 Optional forceOcr As System.Boolean = False,
+                                                                 Optional anchorSafe As System.Boolean = False) As System.Threading.Tasks.Task(Of Newtonsoft.Json.Linq.JObject)
+            Dim options As New TextExportOptions With {.Overwrite = overwrite, .OcrPdf = ocrPdf, .OutputFormat = outputFormat, .ForceOcr = forceOcr, .ForceFreshExtraction = forceOcr, .AnchorSafe = anchorSafe}
+            If ocrPdf AndAlso System.String.Equals(System.IO.Path.GetExtension(sourcePath), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+                options.OcrBatchPages = policy.BatchPages.GetValueOrDefault(options.OcrBatchPages)
+                If policy.Mode <> "settings" OrElse policy.LanguageTag.Length > 0 Then options.PdfOcrPolicy = policy
+            End If
             Dim result As TextExportResult = Await TextExportService.ExportFileAsync(
-                context, sourcePath, outputPath, New TextExportOptions With {.Overwrite = overwrite, .OcrPdf = ocrPdf, .OutputFormat = outputFormat},
-                cancellationToken).ConfigureAwait(False)
+                context, sourcePath, outputPath, options, cancellationToken).ConfigureAwait(False)
             Return result.LegacyItem
         End Function
 
@@ -941,6 +1025,8 @@ Namespace Agents
             If context Is Nothing Then Return Nothing
             Dim isolated As ISharedContext = SharedMethods.CreateIsolatedModelCallContext(context)
             Dim extension As System.String = System.IO.Path.GetExtension(sourcePath).ToLowerInvariant()
+            If options.PdfOcrPolicy IsNot Nothing Then Return isolated
+            If SharedMethods.UseWindowsOcrForBackground(isolated, extension, options.OcrPdf) Then Return Nothing
             Dim taskName As System.String = System.String.Empty
             If extension = ".pdf" AndAlso options.OcrPdf Then taskName = "OCR"
             If SharedMethods.IsBinaryMediaExtension(extension) Then taskName = SharedMethods.TaskFlagForExtension(extension)
@@ -954,7 +1040,7 @@ Namespace Agents
                                                                  options As TextExportOptions) As System.String
             Dim isolatedContext As ISharedContext = CreateTextExportCallContext(sourcePath, context, options)
             Return BuildTextExportProcessingSignature(GetExtractionAdapterId(sourcePath), TextExportAdapterVersion,
-                GetExtractionConfigurationFingerprint(sourcePath, isolatedContext, options.OcrPdf),
+                GetExtractionConfigurationFingerprint(sourcePath, isolatedContext, options.OcrPdf, options),
                 TextExportOptionsFingerprint(options, options.OcrPdf))
         End Function
 
@@ -989,6 +1075,9 @@ Namespace Agents
             Try
                 Dim outputFormat As System.String = NormalizeTextExportFormat(If(executionOptions, New TextExportOptions()).OutputFormat)
                 item("output_format") = outputFormat
+                Dim requested = If(executionOptions, New TextExportOptions())
+                item("ocr_forced") = requested.ForceOcr
+                item("anchor_safe") = requested.AnchorSafe
                 sourcePath = PathPolicy.Resolve(sourcePath, PathAccess.Read)
                 outputPath = PathPolicy.Resolve(outputPath, PathAccess.Write)
                 item("source_path") = sourcePath
@@ -996,6 +1085,11 @@ Namespace Agents
                 cancellationToken.ThrowIfCancellationRequested()
 
                 If System.IO.File.Exists(outputPath) AndAlso Not overwrite Then
+                    If requested.ForceOcr OrElse requested.AnchorSafe Then
+                        item("error") = "output_exists"
+                        item("message") = "Choose a new output directory or set overwrite=true to run this extraction."
+                        Return item
+                    End If
                     item("status") = "skipped_existing"
                     Try
                         Dim existing As TextFileSnapshot = TextFileSnapshot.Read(outputPath)
@@ -1006,7 +1100,7 @@ Namespace Agents
                             Dim currentSourceHash As System.String = TextFileSnapshot.ComputeFileHash(sourcePath)
                             Dim knownAdapterId As System.String = GetExtractionAdapterId(sourcePath)
                             Dim knownAdapterVersion As System.String = TextExportAdapterVersion
-                            Dim knownConfigurationFingerprint As System.String = GetExtractionConfigurationFingerprint(sourcePath, context, ocrPdf)
+                            Dim knownConfigurationFingerprint As System.String = GetExtractionConfigurationFingerprint(sourcePath, context, ocrPdf, executionOptions)
                             Dim knownOptionsFingerprint As System.String = TextExportOptionsFingerprint(executionOptions, ocrPdf)
                             If TextExtractionResourceRegistry.TryGetVerifiedPublishedOutput(
                                 outputPath, currentSourceHash, knownAdapterId, knownAdapterVersion,
@@ -1059,7 +1153,7 @@ Namespace Agents
                 context = CreateTextExportCallContext(sourcePath, context, If(executionOptions, New TextExportOptions With {.OcrPdf = ocrPdf}))
                 Dim adapterId As System.String = GetExtractionAdapterId(sourcePath)
                 Dim adapterVersion As System.String = TextExportAdapterVersion
-                Dim configurationFingerprint As System.String = GetExtractionConfigurationFingerprint(sourcePath, context, ocrPdf)
+                Dim configurationFingerprint As System.String = GetExtractionConfigurationFingerprint(sourcePath, context, ocrPdf, executionOptions)
                 Dim optionsFingerprint As System.String = TextExportOptionsFingerprint(executionOptions, ocrPdf)
 
                 Dim timer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
@@ -1219,22 +1313,36 @@ Namespace Agents
 
         Private Shared Function GetExtractionConfigurationFingerprint(sourcePath As System.String,
                                                                       context As ISharedContext,
-                                                                      ocrPdf As System.Boolean) As System.String
+                                                                      ocrPdf As System.Boolean, options As TextExportOptions) As System.String
             Dim extension As System.String = System.IO.Path.GetExtension(sourcePath).ToLowerInvariant()
+            If options IsNot Nothing AndAlso options.PdfOcrPolicy IsNot Nothing Then
+                If options.PdfOcrPolicy.LanguageTag.Length > 0 AndAlso options.PdfOcrPolicy.Mode <> "llm" Then
+                    Dim config As System.String = If(options.PdfOcrPolicy.Mode = "windows", SharedMethods.GetLocalOcrFingerprint(), SharedMethods.GetOcrConfigurationFingerprint(context))
+                    Return TextExtractionResourceRegistry.HashString(config & "|installed_ocr_languages=" & System.String.Join(",", SharedMethods.InstalledWindowsOcrLanguages()))
+                End If
+                If options.PdfOcrPolicy.Mode = "windows" Then Return TextExtractionResourceRegistry.HashString(SharedMethods.GetLocalOcrFingerprint())
+                Return SharedMethods.GetOcrConfigurationFingerprint(context)
+            End If
+            If SharedMethods.UseWindowsOcrForBackground(context, extension, ocrPdf) Then
+                Return TextExtractionResourceRegistry.HashString(extension & "|" & SharedMethods.GetLocalOcrFingerprint())
+            End If
             If extension = ".pdf" Then
                 ' Version the PDF extraction contract only. Existing non-PDF extracts
                 ' do not become stale merely because PDF reading/OCR was corrected.
                 Dim ocrFingerprint As System.String = "disabled"
                 If ocrPdf Then
-                    If context IsNot Nothing Then SharedMethods.ResolveIsolatedSpecialTaskModel(context, "OCR")
                     ocrFingerprint = SharedMethods.GetOcrConfigurationFingerprint(context)
                 End If
                 Return TextExtractionResourceRegistry.HashString("pdf-layout-and-page-ocr-v1|" & ocrFingerprint)
             End If
+            If SharedMethods.TaskFlagForExtension(extension) = "ImageExtraction" AndAlso context Is Nothing Then
+                Return TextExtractionResourceRegistry.HashString("media-no-model|" & SharedMethods.GetLocalOcrFingerprint())
+            End If
             If SharedMethods.IsBinaryMediaExtension(extension) AndAlso context IsNot Nothing Then
                 Dim resolved As SharedMethods.IsolatedSpecialTaskModel = SharedMethods.ResolveIsolatedSpecialTaskModel(
                     context, SharedMethods.TaskFlagForExtension(extension))
-                Return TextExtractionResourceRegistry.HashString("media-adapter-v1|" & resolved.Signature & "|" & If(context.SP_InsertClipboard, System.String.Empty))
+                Dim localFingerprint As System.String = If(SharedMethods.TaskFlagForExtension(extension) = "ImageExtraction", SharedMethods.GetLocalOcrFingerprint(), System.String.Empty)
+                Return TextExtractionResourceRegistry.HashString("media-adapter-v1|" & localFingerprint & resolved.Signature & "|" & If(context.SP_InsertClipboard, System.String.Empty))
             End If
             If extension = ".doc" Then
                 Return TextExtractionResourceRegistry.HashString("legacy-word|enabled=" &
@@ -1244,7 +1352,7 @@ Namespace Agents
                 ' The sandboxed DOCX reader either parses the complete declared Word
                 ' package successfully or returns a structured reader error. Version
                 ' this coverage contract without invalidating unrelated file formats.
-                Return TextExtractionResourceRegistry.HashString("openxml-word-full-coverage-v2")
+                Return TextExtractionResourceRegistry.HashString("openxml-word-full-coverage-v3")
             End If
             Return TextExtractionResourceRegistry.HashString(
                 "adapter=" & GetExtractionAdapterId(sourcePath) & "|ocr_pdf=" &
@@ -1330,6 +1438,14 @@ Namespace Agents
                     Return NormalizeLegacyExtractionResult(SharedMethods.ReadWordDocument(filePath, True, legacyError), "word", legacyError)
 
                 Case ".docx", ".docm"
+                    If executionOptions IsNot Nothing AndAlso executionOptions.AnchorSafe Then
+                        Dim anchors = NormalizeLegacyExtractionResult(WordTools.ReadAnchorText(filePath), "word", System.String.Empty)
+                        If System.String.IsNullOrWhiteSpace(anchors.Content) Then Return New TextExtractionOutcome With {
+                            .ErrorCode = "empty_extraction", .Message = "The Word file contains no editable paragraph text."}
+                        anchors.ContentFormat = "plain_text"
+                        anchors.ExtractionCoverageBasis = "editable_body_footnote_endnote_paragraphs"
+                        Return anchors
+                    End If
                     Dim docxError As System.String = Nothing
                     Dim docxCoverageComplete As System.Nullable(Of System.Boolean) = Nothing
                     Dim docxText As System.String = SharedMethods.ReadDocxSandboxed(filePath, markdown, docxError, docxCoverageComplete)
@@ -1371,15 +1487,25 @@ Namespace Agents
                         markdownResult.ExtractionCoverageBasis = "pdf_markdown_layout_heuristics_unverified"
                         Return markdownResult
                     End If
-                    Dim pdf As SharedMethods.PdfReadResult = Await SharedMethods.ReadPdfAsTextEx(
+                    Dim pdf As SharedMethods.PdfReadResult = Await SharedMethods.ReadPdfWithPagePolicyAsync(
                         pdfPath:=filePath,
                         ReturnErrorInsteadOfEmpty:=False,
-                        DoOCR:=ocrPdf AndAlso context IsNot Nothing,
+                        DoOCR:=ocrPdf,
                         AskUser:=False,
                         context:=context,
                         ShowOcrProgressWindow:=False,
+                        agentPolicy:=If(executionOptions, New TextExportOptions()).PdfOcrPolicy,
+                        forceOcr:=If(executionOptions, New TextExportOptions()).ForceOcr,
                         OcrBatchPages:=If(executionOptions, New TextExportOptions()).OcrBatchPages,
                         CancellationToken:=cancellationToken).ConfigureAwait(False)
+                    If executionOptions IsNot Nothing AndAlso executionOptions.ForceOcr AndAlso
+                       (Not pdf.OcrUsed OrElse Not pdf.ExtractionComplete.GetValueOrDefault() OrElse
+                        pdf.PageCount.GetValueOrDefault() < 1 OrElse Not System.String.IsNullOrEmpty(pdf.UnverifiedOcrPages)) Then
+                        If System.String.IsNullOrWhiteSpace(pdf.ErrorCode) Then
+                            pdf.ErrorCode = "forced_ocr_incomplete"
+                            pdf.ErrorMessage = "OCR did not verify every physical page. Unverified pages: " & pdf.UnverifiedOcrPages
+                        End If
+                    End If
                     Dim succeeded As System.Boolean = System.String.IsNullOrWhiteSpace(pdf.ErrorCode) AndAlso
                         Not System.String.IsNullOrWhiteSpace(pdf.Content)
                     Return New TextExtractionOutcome() With {
@@ -1395,7 +1521,7 @@ Namespace Agents
                         .ExtractionComplete = If(Not succeeded, CType(False, System.Nullable(Of System.Boolean)), pdf.ExtractionComplete),
                         .ExtractionCoverageBasis = pdf.ExtractionCoverageBasis,
                         .ExtractionWarnings = TextExtractionDiagnostics.CopyWarnings(pdf.ExtractionWarnings),
-                        .ContentFormat = If(pdf.OcrUsed, "ocr_model_text", "plain_text"),
+                        .ContentFormat = If(pdf.OcrUsed AndAlso pdf.UsedWindowsOcr, "plain_text", If(pdf.OcrUsed, "ocr_model_text", "plain_text")),
                         .ProcessedRanges = BuildPdfProcessedRanges(pdf)
                     }
 
@@ -1411,7 +1537,7 @@ Namespace Agents
 
                 Case Else
                     If SharedMethods.IsBinaryMediaExtension(ext) Then
-                        If context Is Nothing OrElse Not SharedMethods.IsModelCapableForExtension(context, ext) Then
+                        If Not SharedMethods.IsModelCapableForExtension(context, ext) Then
                             Return New TextExtractionOutcome() With {
                                 .Success = False,
                                 .ErrorCode = "unsupported_binary_media",
@@ -1736,6 +1862,12 @@ Namespace Agents
             ' representations are not invalidated by adding an opt-in output format.
             Dim value As System.String = "ocr_pdf=" & ocrPdf.ToString(System.Globalization.CultureInfo.InvariantCulture) &
                 "|ocr_batch_pages=" & effective.OcrBatchPages.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            If effective.ForceOcr Then value &= "|force_ocr=true"
+            If effective.AnchorSafe Then value &= "|anchor_safe=true"
+            If effective.PdfOcrPolicy IsNot Nothing Then
+                value &= "|ocr_engine=" & effective.PdfOcrPolicy.Mode & "|min_pages=" & effective.PdfOcrPolicy.MinimumPages.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                If effective.PdfOcrPolicy.LanguageTag.Length > 0 Then value &= "|ocr_language=" & effective.PdfOcrPolicy.LanguageTag.ToLowerInvariant()
+            End If
             If NormalizeTextExportFormat(effective.OutputFormat) = "markdown" Then value &= "|output_format=markdown"
             Return TextExtractionResourceRegistry.HashString(value)
         End Function
@@ -1744,11 +1876,28 @@ Namespace Agents
                                                                 outputDirectoryArg As String,
                                                                 Optional outputFormat As System.String = "text") As String
             If String.IsNullOrWhiteSpace(outputDirectoryArg) Then
-                Return PathPolicy.Resolve(inputPath & TextExportOutputExtension(inputPath, outputFormat), PathAccess.Write)
+                Return DefaultTextExportPath(System.IO.Path.GetDirectoryName(inputPath), inputPath, outputFormat)
             End If
 
             Dim outputRoot As String = ResolveRelativeOrAbsoluteOutputDirectory(inputPath, outputDirectoryArg, False)
-            Return PathPolicy.Resolve(Path.Combine(outputRoot, Path.GetFileName(inputPath) & TextExportOutputExtension(inputPath, outputFormat)), PathAccess.Write)
+            Return DefaultTextExportPath(outputRoot, inputPath, outputFormat)
+        End Function
+
+        Private Shared Function DefaultTextExportPath(directory As System.String, source As System.String, format As System.String) As System.String
+            Dim root As System.String = FilePathBudget.GetFullPath(directory)
+            Dim leaf As System.String = System.IO.Path.GetFileName(source) & TextExportOutputExtension(source, format)
+            Dim budget As System.Int32 = FilePathBudget.FileNameBudget(root)
+            If leaf.Length > budget Then
+                Dim fingerprint As System.String = TextExtractionResourceRegistry.HashString(leaf.ToUpperInvariant())
+                leaf = FilePathBudget.FitFileName(leaf, budget, "~" & fingerprint.Substring(0, 16))
+                Dim target As System.String = PathPolicy.Resolve(System.IO.Path.Combine(root, leaf), PathAccess.Write)
+                If System.IO.File.Exists(target) AndAlso Not TextExtractionResourceRegistry.HasPublishedOutput(target) Then
+                    target = PathPolicy.Resolve(FilePathBudget.UniqueCopyPath(root, leaf), PathAccess.Write)
+                End If
+                System.Diagnostics.Trace.TraceInformation("Bounded text export path for " & source & " -> " & target)
+                Return target
+            End If
+            Return PathPolicy.Resolve(System.IO.Path.Combine(root, leaf), PathAccess.Write)
         End Function
 
         Private Shared Function ResolveDirectoryTextOutputRoot(inputDirectory As String,

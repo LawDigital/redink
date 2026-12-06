@@ -6,7 +6,7 @@
 ' Purpose:
 '   Hosts Knowledge Store automatic maintenance for Word. Semantic Archive automatic maintenance is Outlook-only.
 '
-' Responsibilities:
+' Architecture:
 '   - Initialize and shut down the shared Knowledge Store idle service.
 '   - Drive periodic background indexing from a WinForms timer.
 '   - Register Word-specific host-idle logic with `KnowledgeStoreHostGate` so

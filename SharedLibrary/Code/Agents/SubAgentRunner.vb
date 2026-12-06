@@ -3,7 +3,7 @@
 '
 ' =============================================================================
 ' File: SubAgentRunner.vb
-' Purpose: Orchestrates invocation of a sub-agent (Claude-style AGENT.md):
+' Purpose:Orchestrates invocation of a sub-agent (Claude-style AGENT.md):
 '           1. Locks AgentGate as OWNER for the whole run (nested LLM/MCP calls
 '              are re-entrant against the same logical owner).
 '           2. Composes clean system prompt from AGENT.md body (no Inky.md,
@@ -17,9 +17,9 @@
 '
 ' Concurrency: Owner-scope on AgentGate ensures only one sub-agent runs globally.
 '
-' KEY ARCHITECTURE
-'   • Surface: SubAgentRunner (VB implementation).
-'   • Entry points/helpers: InvokeAsync, InvokeResolvedAsync,
+' Architecture:
+'   - Surface: SubAgentRunner (VB implementation).
+'   - Entry points/helpers: InvokeAsync, InvokeResolvedAsync,
 '     TryGetDeclaredCanonicalSourceTools.
 ' =============================================================================
 
@@ -40,8 +40,11 @@ Namespace Agents
         Private Sub New()
         End Sub
 
+        Private Const FinalJsonInstruction As System.String =
+            "Return one JSON object or array following the delegated task's output schema. Put requested prose or Markdown inside JSON string values. If the task cannot be completed, return resultKind=error, summary, a result containing the usable work, and an error object with code and message. Explain the specific action you could not perform. If a capability is unavailable in this run, include error.missing_capability as a short English action phrase for translation without tool identifiers, paths or diagnostic text. Set error.retryable=false only when repeating this same delegated task cannot help."
+
         Private Const RetryReminderText As String =
-            "Your previous response was empty or unusable. Return one usable final answer in the requested format. If you cannot complete the task, return a structured error object."
+            "Your preceding response could not be accepted. " & FinalJsonInstruction
 
         Public Shared Async Function InvokeAsync(host As ISubAgentHost,
                                          agentName As String,
@@ -176,7 +179,7 @@ Namespace Agents
                 sys.AppendLine()
             End If
 
-            sys.AppendLine("Output contract: your FINAL message MUST be one usable final answer in the requested format. If you cannot complete the task, return a structured error object.")
+            sys.AppendLine(FinalJsonInstruction)
             sys.AppendLine(Global.SharedLibrary.Agents.ToolingOrchestrator.SourceEvidenceInstruction)
             sys.AppendLine(Global.SharedLibrary.Agents.ToolingOrchestrator.ExistingArtifactTransformationInstruction)
 
@@ -310,6 +313,13 @@ Namespace Agents
                     If Not normalized.IsError AndAlso Not hasDeclaredContractFailure Then
                         Dim resp As JObject = normalized.ToJObject()
                         resp("agent") = ag.Name
+                        Dim outstanding = SubAgentRuntimeHardening.DeclaredOpenOperations(normalized.Result)
+                        If outstanding IsNot Nothing AndAlso outstanding.Count > 0 Then
+                            resp("completion_notice") = "Requested work remains open. Preserve the usable output. Only retry explicitly retryable unresolved steps with the same task and step identities. Otherwise describe the outstanding actions in the final answer. Set footer reason to partial_result and include delegated_limitations with agent, task_id, remaining and text (the exact visible limitation sentence) for every open task."
+                            resp("delegation_scope") = New Newtonsoft.Json.Linq.JObject(
+                                New Newtonsoft.Json.Linq.JProperty("agent", ag.Name), New Newtonsoft.Json.Linq.JProperty("task_id", subAgentTaskId),
+                                New Newtonsoft.Json.Linq.JProperty("remaining", outstanding.Count))
+                        End If
                         If retainedFailedAttempts.Count > 0 Then resp("retained_failed_attempts") = retainedFailedAttempts.DeepClone()
 
                         If storeResultInMemory Then
@@ -420,6 +430,7 @@ Namespace Agents
         Private Shared ReadOnly PhysicalSourceReaderToolNames As New System.Collections.Generic.HashSet(Of String)(
             New String() {
                 "read_attachment",
+                "read_word_document_details",
                 "search_in_attachments",
                 "extract_pdf_text",
                 "word_search",

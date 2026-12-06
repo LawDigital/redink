@@ -11,7 +11,7 @@
 '          with the project's historical `Extract*` helpers so downstream callers
 '          and LLM pipelines receive the same plain‑text layout.
 '
-' Key responsibilities:
+' Architecture:
 '  - DOCX: paragraph‑per‑line plain text, with optional headers/footers/notes and
 '          descriptive table sections for robust LL model consumption; old version is
 '          contained below, a new richer version with heading numbering is separate

@@ -1,6 +1,6 @@
 # Ask Inky – Windows-Desktopprojekt
 
-Eigenständiges VB.NET-Projekt für Visual Studio 2022, Windows x64 und .NET 8. Die vorhandenen Gen2-/VSTO-Projekte bleiben unabhängig. Die beiden Dialoge verwenden einen nativen Windows-Fensterrahmen und eine vollständig lokale WebView2-Oberfläche.
+Eigenständiges VB.NET-Projekt für Visual Studio 2022, Windows x64 und .NET 10 (ab 2.1.5; .NET 8 erhält seit 10.11.2026 keine Sicherheitskorrekturen mehr). Die vorhandenen Gen2-/VSTO-Projekte bleiben unabhängig. Die beiden Dialoge verwenden einen nativen Windows-Fensterrahmen und eine vollständig lokale WebView2-Oberfläche.
 
 ## Aktualisierung
 

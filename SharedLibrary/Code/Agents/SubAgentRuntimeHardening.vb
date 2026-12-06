@@ -18,9 +18,9 @@
 '  - ResultKind (envelope, json_object, json_array, text, error).
 '  - Error envelope (when IsError=true).
 '
-' KEY ARCHITECTURE
-'   • Surface: SubAgentRuntimeHardening, NormalizedEnvelope (VB implementation).
-'   • Entry points/helpers: GetErrorCode, ToJObject, ToJson.
+' Architecture:
+'   - Surface: SubAgentRuntimeHardening, NormalizedEnvelope (VB implementation).
+'   - Entry points/helpers: GetErrorCode, ToJObject, ToJson.
 ' =============================================================================
 
 Option Strict On
@@ -91,6 +91,16 @@ Namespace Agents
                 Return ToJObject().ToString(Formatting.None)
             End Function
         End Class
+
+        Public Shared Function DeclaredOpenOperations(result As Newtonsoft.Json.Linq.JToken) As Newtonsoft.Json.Linq.JArray
+            Dim outcome = TryCast(result, Newtonsoft.Json.Linq.JObject)
+            If outcome Is Nothing Then Return Nothing
+            Dim statusToken = outcome("status")
+            If statusToken Is Nothing OrElse statusToken.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Return Nothing
+            Dim status = statusToken.ToString().Trim().ToLowerInvariant()
+            If status <> "partial" AndAlso status <> "done" Then Return Nothing
+            Return TryCast(outcome("unresolved_operations"), Newtonsoft.Json.Linq.JArray)
+        End Function
 
         Public Shared Function NormalizeFinalOutput(text As String,
                                                     Optional jsonRequired As Boolean = False) As NormalizedEnvelope
@@ -170,6 +180,36 @@ Namespace Agents
                     .RawLength = rawLength
                 }
             End Try
+        End Function
+
+        ' The caller already proved that an expected final is missing. A declared
+        ' worker failure ends this attempt with its original explanation and evidence.
+        Public Shared Function TryNormalizeIncompleteArtifactFailure(text As System.String,
+                ByRef failureJson As System.String) As System.Boolean
+            failureJson = System.String.Empty
+            Dim root As JObject
+            Try
+                root = JObject.Parse(StripCodeFence(If(text, System.String.Empty)))
+            Catch ex As Newtonsoft.Json.JsonException
+                Return False
+            End Try
+
+            Dim normalized = NormalizeObject(root, If(text, System.String.Empty).Length)
+            If Not IsExplicitErrorObject(root) AndAlso normalized.GetErrorCode() = EmptyResultCode Then Return False
+            If Not normalized.IsError Then
+                Dim payload As JObject = root
+                Dim kind = ReadScalarText(root("resultKind")).ToLowerInvariant()
+                If IsProtocolEnvelope(root) Then
+                    If kind <> "" AndAlso kind <> "envelope" Then Return False
+                    payload = TryCast(root("result"), JObject)
+                End If
+                If payload Is Nothing OrElse Not System.String.Equals(ReadScalarText(payload("status")), "blocked", System.StringComparison.OrdinalIgnoreCase) Then Return False
+                If Not IsLegacyOutcomeObject(payload) AndAlso
+                   Not TypeOf payload("unresolved_operations") Is JArray AndAlso Not TypeOf payload("limitations") Is JArray Then Return False
+                normalized = NormalizeDeclaredFailureObject(root, payload, "blocked", text.Length)
+            End If
+            failureJson = normalized.ToJson()
+            Return True
         End Function
 
         Public Shared Function BuildEmptyResultEnvelope(Optional rawLength As Integer = 0) As NormalizedEnvelope

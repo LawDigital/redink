@@ -64,7 +64,7 @@ Partial Public Class ThisAddIn
         If INILoadFail() OrElse Not IsDocumentEditable() Then Return
         TranslateLanguage = INI_Language1
         Dim dictionarySelectionCancelled As System.Boolean = False
-        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=False)
         If dictionarySelectionCancelled Then Return
         Dim result As String = Await ProcessSelectedText(translatePrompt, True, INI_KeepFormat1, INI_KeepParaFormatInline, INI_ReplaceText1, False, 0, False, False, True, False, INI_KeepFormatCap, NoFormatAndFieldSaving:=Not INI_ReplaceText1)
     End Sub
@@ -78,7 +78,7 @@ Partial Public Class ThisAddIn
         If INILoadFail() OrElse Not IsDocumentEditable() Then Return
         TranslateLanguage = INI_Language2
         Dim dictionarySelectionCancelled As System.Boolean = False
-        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+        Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=False)
         If dictionarySelectionCancelled Then Return
         Dim result As String = Await ProcessSelectedText(translatePrompt, True, INI_KeepFormat1, INI_KeepParaFormatInline, INI_ReplaceText1, False, 0, False, False, True, False, INI_KeepFormatCap, NoFormatAndFieldSaving:=Not INI_ReplaceText1)
     End Sub
@@ -105,7 +105,7 @@ Partial Public Class ThisAddIn
             _context)
         If Not String.IsNullOrEmpty(TranslateLanguage) Then
             Dim dictionarySelectionCancelled As System.Boolean = False
-            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled)
+            Dim translatePrompt As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.BuildInteractiveTranslationPrompt(_context, SP_Translate, $"{AN} Translate", TranslateLanguage, AddressOf InterpolateAtRuntime, dictionarySelectionCancelled, choosePreferences:=True)
             If dictionarySelectionCancelled Then Return
             Dim result As String = Await ProcessSelectedText(translatePrompt, True, INI_KeepFormat1, INI_KeepParaFormatInline, INI_ReplaceText1, False, 0, False, False, True, False, INI_KeepFormatCap, NoFormatAndFieldSaving:=Not INI_ReplaceText1)
         End If
@@ -471,14 +471,9 @@ Partial Public Class ThisAddIn
     End Sub
 
     ''' <summary>
-    ''' Sends clipboard content to the SP_InsertClipboard prompt (requires INI_APICall_Object) and inserts the LLM response beneath the caret.
+    ''' Extracts clipboard content and inserts the result beneath the caret.
     ''' </summary>
     Public Async Sub InsertClipboard()
-
-        If String.IsNullOrWhiteSpace(INI_APICall_Object) Then
-            ShowCustomMessageBox($"Your model ({INI_Model}) is not configured to process clipboard data (i.e. binary objects).")
-            Return
-        End If
 
         With Globals.ThisAddIn.Application.Selection
             If .Start <> .End Then
@@ -488,7 +483,22 @@ Partial Public Class ThisAddIn
 
         If INILoadFail() OrElse Not IsDocumentEditable() Then Return
 
-        Dim result As String = Await ProcessSelectedText(InterpolateAtRuntime(SP_InsertClipboard), False, False, False, False, False, 0, False, False, False, False, 0, False, "", False, "clipboard")
+        Dim result As System.String
+        Try
+            result = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context)
+        Catch ex As System.OperationCanceledException
+            Return
+        Catch ex As System.Exception
+            ShowCustomMessageBox("Clipboard OCR failed: " & ex.Message)
+            Return
+        End Try
+        If result Is Nothing Then
+            If String.IsNullOrWhiteSpace(INI_APICall_Object) Then
+                ShowCustomMessageBox($"Your model ({INI_Model}) is not configured to process clipboard data (i.e. binary objects).")
+                Return
+            End If
+            result = Await ProcessSelectedText(InterpolateAtRuntime(SP_InsertClipboard), False, False, False, False, False, 0, False, False, False, False, 0, False, "", False, "clipboard")
+        End If
 
         If result <> "" Then
             Globals.ThisAddIn.Application.Selection.TypeParagraph()
@@ -736,9 +746,13 @@ Partial Public Class ThisAddIn
             End If
         End If
 
-        ' Show and bring the form to the front
-        ShowHostModelessForm(chatForm)
-        chatForm.BringToFront()
+        RegisterHostModelessForm(chatForm)
+        If chatForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then
+            chatForm.WindowState = System.Windows.Forms.FormWindowState.Normal
+        End If
+        Global.SharedLibrary.SharedLibrary.SharedMethods.EnsureVisibleOnScreen(chatForm)
+        If Not chatForm.Visible Then chatForm.Show()
+        chatForm.Activate()
     End Sub
 
 
@@ -1053,7 +1067,8 @@ Partial Public Class ThisAddIn
             _win2 = New DiscussInky(_context)
         End If
         ' Track this Red Ink window across the Word host lifetime.
-        _win2.ShowRaised(RegisterHostModelessForm(_win2))
+        RegisterHostModelessForm(_win2)
+        _win2.ShowRaised()
     End Sub
 
     Public Shared Sub SelectModel(modelNumber As Integer)

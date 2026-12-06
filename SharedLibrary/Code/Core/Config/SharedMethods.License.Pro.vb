@@ -53,6 +53,7 @@ Namespace SharedLibrary
                                                          prefilledProductId As String,
                                                          prefilledUserId As String,
                                                          prefilled As Boolean) As Boolean
+            If CaptureOfficeStartupNotice("License activation requires your input. Choose Set up to continue.", True) Then Return False
             RequireInteractiveExecution("license_activation")
             If Not IsOnHostUiThread AndAlso Not IsOnHostNeutralSta Then
                 Return RunOnStaThread(
@@ -548,7 +549,7 @@ Namespace SharedLibrary
                                                           lastVerifiedKey = key
                                                           dialogResult = True
 
-                                                          ShowCustomMessageBox($"License is already activated for this User ID." & vbCrLf & vbCrLf & $"Product: {statusResponse.ProductTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License")
+                                                          ReportActivationSuccess($"License is already activated for this User ID." & vbCrLf & vbCrLf & $"Product: {statusResponse.ProductTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License")
                                                           Return
                                                       End If
 
@@ -585,7 +586,7 @@ Namespace SharedLibrary
                                                           lastVerifiedKey = key
                                                           dialogResult = True
 
-                                                          ShowCustomMessageBox($"License activated successfully!" & vbCrLf & vbCrLf & $"Product: {productTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License Activated")
+                                                          ReportActivationSuccess($"License activated successfully!" & vbCrLf & vbCrLf & $"Product: {productTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License Activated")
                                                       Else
                                                           Dim recheckResponse = CallLicenseApi("status", productId, key, userId)
 
@@ -600,7 +601,7 @@ Namespace SharedLibrary
                                                               lastVerifiedKey = key
                                                               dialogResult = True
 
-                                                              ShowCustomMessageBox($"License is activated for this User ID." & vbCrLf & vbCrLf & $"Product: {recheckResponse.ProductTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License")
+                                                              ReportActivationSuccess($"License is activated for this User ID." & vbCrLf & vbCrLf & $"Product: {recheckResponse.ProductTitle}" & vbCrLf & $"User ID: {userId}", $"{AN} - License")
                                                           ElseIf recheckResponse.Success AndAlso recheckResponse.ActivationsRemaining <= 0 Then
                                                               updateStatusDisplay(recheckResponse, False)
                                                               showStatusMessage($"Activation failed: No activation slots remaining.{vbCrLf}{vbCrLf}Product: {recheckResponse.ProductTitle}{vbCrLf}Activations: {recheckResponse.TotalActivations} / {recheckResponse.TotalActivationsPurchased}{vbCrLf}{vbCrLf}Please deactivate another User ID first, or contact your administrator.", Color.DarkRed)

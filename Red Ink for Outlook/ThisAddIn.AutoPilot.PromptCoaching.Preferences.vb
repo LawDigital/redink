@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.AutoPilot.PromptCoaching.Preferences.vb
-' PURPOSE
+' Purpose:
 '   Stores per-sender recommendation preferences and enforces deterministic eligibility and opt-out.
 '
-' KEY ARCHITECTURE
-'   • Identity: Normalized per-sender preferences are separate from deletable user memory.
-'   • Eligibility: Explicit opt-out and sender-bound controls do not trust model recipients.
+' Architecture:
+'   - Identity: Normalized per-sender preferences are separate from deletable user memory.
+'   - Eligibility: Explicit opt-out and sender-bound controls do not trust model recipients.
 ' =============================================================================
 
 '

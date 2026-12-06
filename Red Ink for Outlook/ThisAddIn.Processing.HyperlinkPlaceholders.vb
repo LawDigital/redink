@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 
 ' =============================================================================
 ' File: ThisAddIn.Processing.HyperlinkPlaceholders.vb
@@ -13,9 +12,9 @@
 '          SLib.InsertTextWithMarkdown via Markdig. No post-insert restore
 '          step is required for the Markdown insertion path.
 '
-' KEY ARCHITECTURE
-'   • Surface: ThisAddIn (host partial/UI).
-'   • Entry points/helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
+' Architecture:
+'   - Surface: ThisAddIn (host partial/UI).
+'   - Entry points/helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
 '     EscapeMarkdownLinkLabel.
 ' =============================================================================
 

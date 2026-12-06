@@ -1,8 +1,6 @@
 ' Part of "Red Ink" (SharedLibrary)
-' Cached source-menu snapshots. Library provisioning is a separate background service.
-' No model calls, document traversal or UI-thread I/O during menu enumeration.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: RetrievalSourceDiscovery.vb
 ' Purpose:
@@ -13,6 +11,9 @@
 '   Loads descriptors in background without menu-time model calls, document traversal or
 '   UI-thread source I/O; library provisioning is separate.
 ' =============================================================================
+
+' Cached source-menu snapshots. Library provisioning is a separate background service.
+' No model calls, document traversal or UI-thread I/O during menu enumeration.
 
 Option Strict On
 Option Explicit On

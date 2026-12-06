@@ -6,7 +6,7 @@
 ' Purpose: Completes Word document tables using AI by extracting table structure
 '          to JSON, having the LLM fill/expand them, then patching OpenXML.
 '
-' Architecture / Key Ideas:
+' Architecture:
 '  - OpenXML Processing: Operates directly on DOCX XML, modifying only <w:t>
 '    nodes within <w:tc> cells and cloning <w:tr> rows for insertions.
 '  - JSON Round-Trip: Extracts table structure (headings, row labels, cell text,

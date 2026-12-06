@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 15.11.2026
+' 06.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -47,6 +47,9 @@
 ' Includes libgcc_s_seh-1.dll (GCC runtime support) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1 (where applicable); https://www.gnu.org/licenses/gcc-exception-3.1.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libstdc++-6.dll (GNU C++ runtime) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1; https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 '
 ' Licenses of Red Ink and of third-party components and further legal terms/notices are available in the installation folder and via https://redink.ai.
 '
@@ -80,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.151126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.061226" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20
@@ -239,6 +242,7 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Shared interval reporter for monthly licence usage in long-running Outlook sessions.
     ''' </summary>
+    Private Const startupCounterHostId As System.String = "OL"
     Private licenseCounterReporter As System.IDisposable
 
     ''' <summary>
@@ -302,8 +306,27 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private Shared Sub EnsureConversionPdfiumLoaded()
+        APRedactEnsurePdfiumLoaded()
+    End Sub
+
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Global.SharedLibrary.Agents.TextTools.PdfPageRenderer = AddressOf FlattenPdfToImageOnly
+        Try
+            InitializeOfficeHost()
+        Catch ex As System.Exception
+            System.Threading.Volatile.Write(startupAvailable, False)
+            startupServicesEntered = True
+            startupReason = "Red Ink could not initialize its Office integration. " & ex.Message & " Restart Office after correcting the problem."
+            UpdateStartupStatus()
+        End Try
+    End Sub
+
+    Private Sub InitializeOfficeHost()
+        System.Threading.Volatile.Write(startupAvailable, False)
         _hostModelessWindows = New Global.SharedLibrary.SharedLibrary.HostModelessFormRegistry()
+        _context.INIloaded = False
+        _context.GPTSetupError = True
 
 
         ' Crash diagnostics: enabled only when the user's My.Settings.CrashLog is True.
@@ -331,12 +354,7 @@ Partial Public Class ThisAddIn
         Dim dummy = mainThreadControl.Handle
 
         ' 2) Capture synchronization context & scheduler exactly once (after handle exists)
-        _uiContext = SynchronizationContext.Current
-        If _uiContext Is Nothing Then
-            _uiContext = New WindowsFormsSynchronizationContext()
-            SynchronizationContext.SetSynchronizationContext(_uiContext)
-        End If
-
+        _uiContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CaptureOfficeUiContext()
         UiSyncContext = _uiContext
         UiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
 
@@ -526,12 +544,16 @@ Partial Public Class ThisAddIn
     Private Sub DelayedStartupTasks()
         ' Run once even if scheduled twice (e.g., event + BeginInvoke)
         If System.Threading.Interlocked.CompareExchange(delayedStartupOnce, 1, 0) <> 0 Then Return
+        StartOfficeConfiguration("Outlook", AddressOf CompleteOfficeStartup)
+    End Sub
+
+    Private Sub CompleteOfficeStartup()
 
         Dim startupTimings As New System.Collections.Generic.List(Of String)()
         Dim totalStartupStopwatch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
 
         Try
-            MeasureOutlookStartupStep("InitializeConfig", Sub() InitializeConfig(True, True), startupTimings)
+
             MeasureOutlookStartupStep("ModelAndAgentWarmup.schedule", Sub() QueueModelAndAgentResourceWarmup(), startupTimings)
 
             ' Reconcile the persisted CrashLog switch with the INI parameter. Any change
@@ -551,7 +573,7 @@ Partial Public Class ThisAddIn
 
             MeasureOutlookStartupStep(
                 "UpdateCheck.schedule",
-                Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, "Outlook", INI_UpdatePath, _context),
+                Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, "Outlook", INI_UpdatePath, _context, CreateStartupUpdateReview()),
                 startupTimings)
 
             ' Valid licence evidence is independent of model setup readiness.
@@ -652,6 +674,7 @@ Partial Public Class ThisAddIn
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
                 startupTimings.Add("DelayedStartupTasks.ERROR=" & ex.GetType().FullName & ": " & ex.Message)
             End If
+            Throw
         Finally
             totalStartupStopwatch.Stop()
             If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
@@ -757,6 +780,8 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
+        startupStopping = True
+        System.Threading.Volatile.Write(startupAvailable, False)
         PrepareAutoPilotForHostExit()
         CancelActiveToolingForHostExit()
         CloseHostModelessWindows()
@@ -899,24 +924,65 @@ Partial Public Class ThisAddIn
 
         ' Keep a reference to the filter that Outlook installed before ours,
         ' so we can forward to it and restore it later.
-        Private Shared prevFilter As IOleMessageFilter = Nothing
-        Private Shared registered As Boolean
+        <System.ThreadStatic> Private Shared current As Filter
+        <System.ThreadStatic> Private Shared timerActive As System.Boolean
+
+        Private Shared Function CurrentFilter() As Filter
+            If current Is Nothing Then
+                Dim nextFilter As New Filter()
+                Dim previous As IOleMessageFilter = Nothing
+                System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(CoRegisterMessageFilter(nextFilter, previous))
+                nextFilter.Previous = previous
+                current = nextFilter
+            End If
+            Return current
+        End Function
+
+        Private Shared Sub RestoreIfIdle()
+            If current Is Nothing OrElse current.ExcelDepth > 0 OrElse timerActive Then Return
+            Dim removed As IOleMessageFilter = Nothing
+            System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(CoRegisterMessageFilter(current.Previous, removed))
+            current = Nothing
+        End Sub
+
+        ' Excel and the Outlook UI timer may overlap on the same STA.
+        Public Shared Function BeginExcelRetry() As System.IDisposable
+            If System.Threading.Thread.CurrentThread.GetApartmentState() <> System.Threading.ApartmentState.STA Then Return Nothing
+            Return New ExcelFilterScope()
+        End Function
+
+        Private NotInheritable Class ExcelFilterScope
+            Implements System.IDisposable
+            Public Sub New()
+                Dim active = CurrentFilter()
+                active.ExcelDepth += 1
+            End Sub
+            Public Sub Dispose() Implements System.IDisposable.Dispose
+                current.ExcelDepth -= 1
+                RestoreIfIdle()
+            End Sub
+        End Class
 
         Private Class Filter
             Implements IOleMessageFilter
+            Friend Previous As IOleMessageFilter
+            Friend ExcelDepth As System.Int32
 
             Public Function HandleInComingCall(dwCallType As Integer, hTaskCaller As IntPtr, dwTickCount As Integer, lpInterfaceInfo As IntPtr) As Integer Implements IOleMessageFilter.HandleInComingCall
-                If prevFilter IsNot Nothing Then
-                    Try : Return prevFilter.HandleInComingCall(dwCallType, hTaskCaller, dwTickCount, lpInterfaceInfo) : Catch : End Try
+                If Previous IsNot Nothing Then
+                    Try : Return Previous.HandleInComingCall(dwCallType, hTaskCaller, dwTickCount, lpInterfaceInfo) : Catch : End Try
                 End If
                 Return 0 ' SERVERCALL_ISHANDLED
             End Function
 
             Public Function RetryRejectedCall(hTaskCallee As IntPtr, dwTickCount As Integer, dwRejectType As Integer) As Integer Implements IOleMessageFilter.RetryRejectedCall
+                If ExcelDepth > 0 AndAlso (dwRejectType = 1 OrElse dwRejectType = 2) Then
+                    Return If(dwTickCount >= 0 AndAlso dwTickCount < 30000, 150, -1)
+                End If
                 ' Ask Outlook’s filter first
                 Dim prevRet As Integer = -1
-                If prevFilter IsNot Nothing Then
-                    Try : prevRet = prevFilter.RetryRejectedCall(hTaskCallee, dwTickCount, dwRejectType) : Catch : prevRet = -1 : End Try
+                If Previous IsNot Nothing Then
+                    Try : prevRet = Previous.RetryRejectedCall(hTaskCallee, dwTickCount, dwRejectType) : Catch : prevRet = -1 : End Try
                 End If
 
                 ' Only adjust RETRYLATER if Outlook would cancel (-1)
@@ -930,8 +996,8 @@ Partial Public Class ThisAddIn
             End Function
 
             Public Function MessagePending(hTaskCallee As IntPtr, dwTickCount As Integer, dwPendingType As Integer) As Integer Implements IOleMessageFilter.MessagePending
-                If prevFilter IsNot Nothing Then
-                    Try : Return prevFilter.MessagePending(hTaskCallee, dwTickCount, dwPendingType) : Catch : End Try
+                If Previous IsNot Nothing Then
+                    Try : Return Previous.MessagePending(hTaskCallee, dwTickCount, dwPendingType) : Catch : End Try
                 End If
                 Return 2 ' PENDINGMSG_WAITDEFPROCESS
             End Function
@@ -941,24 +1007,16 @@ Partial Public Class ThisAddIn
         ''' Registers the custom message filter and stores any existing filter (single registration guard).
         ''' </summary>
         Public Shared Sub Register()
-            If registered Then Return
-            Dim oldF As IOleMessageFilter = Nothing
-            ' Register our filter and capture the previous (Outlook’s) filter
-            CoRegisterMessageFilter(New Filter(), oldF)
-            prevFilter = oldF
-            registered = True
+            CurrentFilter()
+            timerActive = True
         End Sub
 
         ''' <summary>
         ''' Restores the previously registered Outlook filter and clears internal references.
         ''' </summary>
         Public Shared Sub Revoke()
-            If Not registered Then Return
-            Dim oldF As IOleMessageFilter = Nothing
-            ' Restore Outlook’s original filter (do NOT set Nothing here)
-            CoRegisterMessageFilter(prevFilter, oldF)
-            prevFilter = Nothing
-            registered = False
+            timerActive = False
+            RestoreIfIdle()
         End Sub
     End Class
 
@@ -1074,15 +1132,18 @@ Partial Public Class ThisAddIn
     ''' Initializes shared configuration state via SharedMethods and sets descriptive version identifier.
     ''' </summary>
     Public Sub InitializeConfig(FirstTime As Boolean, Reload As Boolean)
+        If Not StartupCommandsAvailable Then Return
         _context.InitialConfigFailed = False
         _context.RDV = "Outlook (" & Version & ")"
         SharedMethods.InitializeConfig(_context, FirstTime, Reload)
+        SharedMethods.RegisterDictationHost(_context)
     End Sub
 
     ''' <summary>
     ''' Returns True if required INI values are missing according to SharedMethods.
     ''' </summary>
     Private Function INIValuesMissing() As Boolean
+        If Not StartupCommandsAvailable Then Return True
         Return SharedMethods.INIValuesMissing(_context)
     End Function
 

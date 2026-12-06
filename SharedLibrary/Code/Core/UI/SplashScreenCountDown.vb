@@ -20,9 +20,9 @@
 '  - The splash is deliberately ownerless/modeless: never attach an Office
 '    window from another thread. SharedMethods.DialogOwner remains unchanged.
 '
-' KEY ARCHITECTURE
-'   • Surface: SplashScreenCountDown, SplashDisplayException (VB implementation).
-'   • Entry points/helpers: ThrowIfFailed, ShowAsync, StartThreadIfNeeded.
+' Architecture:
+'   - Surface: SplashScreenCountDown, SplashDisplayException (VB implementation).
+'   - Entry points/helpers: ThrowIfFailed, ShowAsync, StartThreadIfNeeded.
 ' =============================================================================
 
 Option Strict On

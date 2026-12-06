@@ -1,6 +1,5 @@
 ﻿' Part of "Red Ink for Outlook"
-' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved.
-' For license to use see https://redink.ai.
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 '
 ' =============================================================================
 ' File: ThisAddIn.Commands.PSTConverter.vb
@@ -896,7 +895,7 @@ Partial Public Class ThisAddIn
     End Function
 
 
-    Private Function ReadMsgAttachmentText(filePath As String) As String
+    Private Function ReadMsgAttachmentText(filePath As String, Optional ByRef readError As System.String = Nothing) As String
         Return SharedMethods.ReadMsgSandboxed(
             filePath,
             Function(msgPath As String, tempDir As String, ByRef nestedFiles As List(Of String)) As String
@@ -987,7 +986,7 @@ Partial Public Class ThisAddIn
                     ReleaseComObjectIfNeeded(attachments)
                     ReleaseComObjectIfNeeded(sharedItem)
                 End Try
-            End Function)
+            End Function, readError:=readError)
     End Function
 
     Private Async Function ExtractTextFromSavedAttachmentAsync(

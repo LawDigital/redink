@@ -7,7 +7,7 @@
 '   Manages the per-store manifest file `.redink\manifest.json`, which tracks
 '   indexed documents and their metadata within a single Knowledge Store.
 '
-' Responsibilities:
+' Architecture:
 '   - Load manifest entries for a specific store.
 '   - Tolerate missing, empty, locked, or malformed manifest files safely.
 '   - Add, update, remove, and locate manifest entries by normalized file path.

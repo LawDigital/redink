@@ -8,7 +8,7 @@
 '          validates user input, supports remote configuration updates, and generates
 '          INI files for Word/Excel/Outlook add-ins.
 '
-' Architecture Overview:
+' Architecture:
 ' ----------------------
 ' InitialConfig is a modal WinForms wizard dialog typically shown when no Red Ink INI
 ' configuration file exists for the host application.

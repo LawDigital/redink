@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: ThisAddIn.AutoPilot.PromptCoaching.Tool.vb
-' PURPOSE
+' Purpose:
 '   Exposes sender-owned recommendation controls through AutoPilot and exact mail commands.
 '
-' KEY ARCHITECTURE
-'   • Interface: Exposes manage_prompt_coaching and an exact-mail control surface.
-'   • Authorization: Controls apply to the current sender, not a supplied recipient.
+' Architecture:
+'   - Interface: Exposes manage_prompt_coaching and an exact-mail control surface.
+'   - Authorization: Controls apply to the current sender, not a supplied recipient.
 ' =============================================================================
 
 '

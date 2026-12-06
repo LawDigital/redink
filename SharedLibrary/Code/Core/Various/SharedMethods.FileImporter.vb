@@ -16,8 +16,12 @@
 '    otherwise creates an invisible instance; opens the document read-only and
 '    returns `doc.Content.Text`.
 '  - PDF: Uses UglyToad.PdfPig to iterate pages and extract text with multiple
-'    fallback strategies; optionally runs OCR via an LLM call when heuristics
-'    indicate that the PDF likely contains scanned images / poor text layer.
+'    fallback strategies. Selective OCR accepts a Windows recognizer and language
+'    or the configured model route for pages with unavailable or poor native text.
+'    An explicit mixed route preserves local readings and retries only unresolved pages.
+'  - The shared progress window keeps its measured status text, progress bar
+'    and right-aligned Cancel button in separate rows. Phase estimates use timed
+'    windows of completed work and exclude verified checkpoint reuse.
 '  - Binary/media files (images, audio, video, etc.): Sent as binary objects
 '    directly to the LLM when the configured model supports the file's MIME type.
 '
@@ -30,6 +34,12 @@
 '    `LLM`, `GetSpecialTaskModel`, `RestoreDefaults`, and related configuration
 '    fields (`originalConfigLoaded`, `originalConfig`).
 ' =============================================================================
+
+' The compiled version of Red Ink also ...
+'
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -48,6 +58,8 @@ Namespace SharedLibrary
         ''' Result from reading a file, including content and metadata about potential incompleteness.
         ''' </summary>
         Public Class FileReadResult
+            Public Property PdfPageCoverage As System.String = System.String.Empty
+            Public Property ReadError As System.String
             ' Populated only after an explicitly requested OCR cleanup. Never used by default.
             Public Property OcrCleanupRawContent As System.String = System.String.Empty
             Public Property OcrCleanupReport As System.String = System.String.Empty
@@ -90,8 +102,11 @@ Namespace SharedLibrary
 
             ' Additive observations. No success/completeness claim is inferred from text length.
             Public Property PageCount As System.Nullable(Of System.Int32) = Nothing
+            Public Property UnverifiedOcrPages As System.String = System.String.Empty
+            Public Property OcrCandidatePageCount As System.Int32
             Public Property OcrAttempted As System.Boolean = False
             Public Property OcrUsed As System.Boolean = False
+            Public Property UsedWindowsOcr As System.Boolean
             Public Property OcrDurationMilliseconds As System.Int64 = 0
             Public Property ErrorCode As System.String = System.String.Empty
             Public Property ErrorMessage As System.String = System.String.Empty
@@ -218,6 +233,25 @@ Namespace SharedLibrary
         Public Shared Function IsBinaryMediaSupported(context As ISharedContext,
                                                       extension As String,
                                                       Optional taskFlag As String = Nothing) As Boolean
+            Return (IsWindowsOcrImage(extension) AndAlso WindowsOcrLanguage().Length > 0) OrElse
+                IsModelMediaSupported(context, extension, taskFlag)
+        End Function
+
+        Private Shared Function MediaObjectAcceptsExtension(variants As System.String, extension As System.String) As System.Boolean
+            If IsWindowsOcrImage(extension) Then
+                Dim mime = FixMimeType(System.Web.MimeMapping.GetMimeMapping("file" & extension))
+                Return Not System.String.IsNullOrWhiteSpace(ResolveBinaryObjectCall(variants, mime))
+            End If
+            Return IsApiCallObjectMimeCapable(variants, MimePrefixForExtension(extension))
+        End Function
+
+        Friend Shared Function CanInspectTranslationScan(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext, secondApi As System.Boolean) As System.Boolean
+            If context Is Nothing OrElse PreferWindowsOcr() Then Return False
+            Return MediaObjectAcceptsExtension(If(secondApi, context.INI_APICall_Object_2, context.INI_APICall_Object), ".png")
+        End Function
+
+        Private Shared Function IsModelMediaSupported(context As ISharedContext, extension As System.String,
+                                                      taskFlag As System.String) As System.Boolean
             If context Is Nothing Then Return False
 
             Dim mimePrefix As String = MimePrefixForExtension(extension)
@@ -226,19 +260,17 @@ Namespace SharedLibrary
             If Not String.IsNullOrWhiteSpace(taskFlag) AndAlso
                Not String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) Then
 
-                Dim scope = CaptureModelConfigScope(context)
-
                 Try
-                    If GetSpecialTaskModel(context, context.INI_AlternateModelPath, taskFlag) Then
-                        Return True
-                    End If
-                Catch
-                Finally
-                    RestoreModelConfigScope(context, scope)
+                    Dim probe = CreateIsolatedModelCallContext(context)
+                    If GetSpecialTaskModel(probe, probe.INI_AlternateModelPath, taskFlag) AndAlso
+                        MediaObjectAcceptsExtension(probe.INI_APICall_Object_2, extension) Then Return True
+                Catch ex As System.Exception
+                    System.Diagnostics.Debug.WriteLine("Alternate media configuration unavailable: " & ex.Message)
                 End Try
             End If
 
-            Return IsApiCallObjectMimeCapable(context.INI_APICall_Object, mimePrefix)
+            Return MediaObjectAcceptsExtension(context.INI_APICall_Object, extension) AndAlso
+                (Not IsWindowsOcrImage(extension) OrElse IsPrimaryOcrModelUsable(context))
         End Function
 
         ''' <summary>
@@ -259,17 +291,24 @@ Namespace SharedLibrary
                                                           Optional systemPrompt As String = "",
                                                           Optional askUser As Boolean = True,
                                                           Optional taskFlag As String = Nothing,
-                                                          Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of String)
+                                                          Optional cancellationToken As System.Threading.CancellationToken = Nothing,
+                                                          Optional allowOcrEngineChoice As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
-            Dim scope = CaptureModelConfigScope(context)
+            askUser = askUser AndAlso Not IsHeadlessExecution
+            If System.String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then Return System.String.Empty
+            Dim ext As System.String = System.IO.Path.GetExtension(filePath).ToLowerInvariant()
+            Dim localImage As System.Boolean = System.String.IsNullOrWhiteSpace(systemPrompt) AndAlso IsWindowsOcrImage(ext) AndAlso WindowsOcrLanguage().Length > 0
+            Dim hasModel As System.Boolean = Not (localImage AndAlso PreferWindowsOcr()) AndAlso IsModelMediaSupported(context, ext, taskFlag)
+#If PDF_LAYOUT_WINRT Then
+            If localImage Then
+                Dim localText = Await ReadWindowsImageOrSelectModelAsync(filePath, hasModel, askUser OrElse allowOcrEngineChoice, cancellationToken).ConfigureAwait(False)
+                If localText IsNot Nothing Then Return localText
+            End If
+#End If
+            Dim propagateFailure As System.Boolean = TypeOf context Is IsolatedModelCallContext
 
             Try
-                If String.IsNullOrWhiteSpace(filePath) OrElse Not IO.File.Exists(filePath) Then
-                    Return ""
-                End If
-
-                Dim ext As String = IO.Path.GetExtension(filePath).ToLowerInvariant()
-                If Not IsBinaryMediaSupported(context, ext, taskFlag) Then
+                If Not hasModel Then
                     If askUser Then
                         ShowCustomMessageBox($"The file type '{ext}' is not supported by your current model configuration.")
                     End If
@@ -279,12 +318,18 @@ Namespace SharedLibrary
                 Dim useSecondAPI As Boolean = False
                 Dim timeOut = context.INI_Timeout
 
-                If Not String.IsNullOrWhiteSpace(taskFlag) AndAlso
-                   Not String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) AndAlso
-                   GetSpecialTaskModel(context, context.INI_AlternateModelPath, taskFlag) Then
-
-                    useSecondAPI = True
-                    timeOut = context.INI_Timeout_2
+                If Not String.IsNullOrWhiteSpace(taskFlag) AndAlso Not String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) Then
+                    Dim alternate = CreateIsolatedModelCallContext(context)
+                    Try
+                        useSecondAPI = GetSpecialTaskModel(alternate, alternate.INI_AlternateModelPath, taskFlag) AndAlso
+                            MediaObjectAcceptsExtension(alternate.INI_APICall_Object_2, ext)
+                    Catch ex As System.Exception
+                        System.Diagnostics.Debug.WriteLine("Alternate media configuration unavailable: " & ex.Message)
+                    End Try
+                    If useSecondAPI Then
+                        context = alternate
+                        timeOut = alternate.INI_Timeout_2
+                    End If
                 End If
 
                 Dim sysPrompt As String =
@@ -298,11 +343,9 @@ Namespace SharedLibrary
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As System.Exception
-                If TypeOf context Is IsolatedModelCallContext Then Throw
+                If propagateFailure Then Throw
                 Debug.WriteLine("ReadBinaryFileViaLLM failed: " & ex.Message)
                 Return ""
-            Finally
-                RestoreModelConfigScope(context, scope)
             End Try
         End Function
 
@@ -523,7 +566,7 @@ Namespace SharedLibrary
         ''' <param name="context">Shared context used for OCR-capable model configuration and LLM invocation.</param>
         ''' <param name="ocrAdditionalInstruction">Additional instructions for OCR processing when reading PDF files.</param>
         ''' <returns>A PdfReadResult containing the extracted text and whether OCR was skipped despite being suggested.</returns>
-        Public Shared Async Function ReadPdfAsTextEx(ByVal pdfPath As String,
+        Public Shared Function ReadPdfAsTextEx(ByVal pdfPath As String,
                                                      Optional ByVal ReturnErrorInsteadOfEmpty As Boolean = True,
                                                      Optional ByVal DoOCR As Boolean = False,
                                                      Optional ByVal AskUser As Boolean = True,
@@ -534,8 +577,40 @@ Namespace SharedLibrary
                                                      Optional ByVal OcrBatchPages As System.Int32 = -1,
                                                      Optional ByVal CancellationToken As System.Threading.CancellationToken = Nothing,
                                                      Optional ByVal OcrCleanupMode As OcrMarkdownCleanupMode = OcrMarkdownCleanupMode.None,
-                                                     Optional ByVal MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+                                                     Optional ByVal MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing,
+                                                     Optional ByVal AllowOcrEngineChoice As System.Boolean = False,
+                                                     Optional ByVal selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
+                                                     Optional ByVal agentPolicy As AgentPdfOcrPolicy = Nothing,
+                                                     Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+            Return ReadPdfWithPagePolicyAsync(pdfPath, False, ReturnErrorInsteadOfEmpty, DoOCR, AskUser, context,
+                ocrAdditionalInstruction, ShowOcrProgressWindow, ReturnMarkdown, OcrBatchPages, CancellationToken,
+                OcrCleanupMode, MarkdownPreparation, AllowOcrEngineChoice, selectedRoute, agentPolicy, windowsOcrLanguageTag)
+        End Function
 
+        Friend Shared Async Function ReadPdfWithPagePolicyAsync(ByVal pdfPath As String, forceOcr As System.Boolean,
+                                                     Optional ByVal ReturnErrorInsteadOfEmpty As Boolean = True,
+                                                     Optional ByVal DoOCR As Boolean = False,
+                                                     Optional ByVal AskUser As Boolean = True,
+                                                     Optional ByVal context As ISharedContext = Nothing,
+                                                     Optional ByVal ocrAdditionalInstruction As String = Nothing,
+                                                     Optional ByVal ShowOcrProgressWindow As Boolean = False,
+                                                     Optional ByVal ReturnMarkdown As Boolean = False,
+                                                     Optional ByVal OcrBatchPages As System.Int32 = -1,
+                                                     Optional ByVal CancellationToken As System.Threading.CancellationToken = Nothing,
+                                                     Optional ByVal OcrCleanupMode As OcrMarkdownCleanupMode = OcrMarkdownCleanupMode.None,
+                                                     Optional ByVal MarkdownPreparation As PdfMarkdownPreparationOptions = Nothing,
+                                                     Optional ByVal AllowOcrEngineChoice As System.Boolean = False,
+                                                     Optional ByVal selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
+                                                     Optional ByVal agentPolicy As AgentPdfOcrPolicy = Nothing,
+                                                     Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+
+            If agentPolicy IsNot Nothing Then windowsOcrLanguageTag = agentPolicy.LanguageTag
+            If IsHeadlessExecution Then
+                AskUser = False
+                AllowOcrEngineChoice = False
+                ShowOcrProgressWindow = False
+            End If
+            AllowOcrEngineChoice = AllowOcrEngineChoice OrElse AskUser
             ' -1 inherits ChunkOCR; 0 sends each contiguous candidate range without chunking.
             ' Explicit batch sizes (e.g. Semantic Archives) retain their independent policy.
             If OcrBatchPages < -1 Then Throw New System.ArgumentOutOfRangeException(NameOf(OcrBatchPages))
@@ -648,7 +723,7 @@ Namespace SharedLibrary
                             End If
                         End If
 
-                        If pageNeedsOcr Then ocrCandidatePages.Add(pageNumber)
+                        If forceOcr OrElse pageNeedsOcr Then ocrCandidatePages.Add(pageNumber)
                     Next
                 End Using
 
@@ -716,6 +791,8 @@ Namespace SharedLibrary
                     End If
                 End If
 
+                result.UnverifiedOcrPages = FormatPageRanges(ocrCandidatePages)
+                result.OcrCandidatePageCount = ocrCandidatePages.Count
                 shouldSuggestOcr = (ocrCandidatePages.Count > 0)
                 If shouldSuggestOcr Then
                     reasons.Add("Selective OCR candidate pages: " & FormatPageRanges(ocrCandidatePages))
@@ -734,9 +811,13 @@ Namespace SharedLibrary
                     "all_pages_text_layer_checked", If(result.ExtractionComplete.HasValue,
                     "text_layer_gaps_or_ocr_required", "text_layer_coverage_unverified"))
 
-                ' Disable OCR if no OCR-capable call is configured or context missing
+                ' Probe capabilities only for files with actual OCR candidates.
                 Dim ocrUnavailable As Boolean = False
-                If DoOCR AndAlso (context Is Nothing OrElse Not IsOcrAvailable(context)) Then
+                If DoOCR AndAlso shouldSuggestOcr AndAlso agentPolicy IsNot Nothing Then
+                    selectedRoute = agentPolicy.Resolve(context, pageCount)
+                    If RejectAgentPdfOcrRoute(result, selectedRoute.Value, agentPolicy, ReturnMarkdown) Then Return result
+                End If
+                If DoOCR AndAlso shouldSuggestOcr AndAlso agentPolicy Is Nothing AndAlso Not IsOcrAvailable(context) Then
                     DoOCR = False
                     ocrUnavailable = True
                 End If
@@ -747,7 +828,7 @@ Namespace SharedLibrary
                     If shouldSuggestOcr Then
                         result.OcrWasSkippedDueToHeuristics = True
                         Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, If(ocrUnavailable,
-                            "OCR was requested but no OCR-capable configuration was available.",
+                            "Neither model OCR nor Windows OCR is available in this host.",
                             "OCR was suggested by the reader but is disabled for this extraction."))
 
                         If AskUser AndAlso ocrUnavailable Then
@@ -755,7 +836,7 @@ Namespace SharedLibrary
                             ShowCustomMessageBox(
                                 "The PDF appears to contain pages that may need OCR:" & Environment.NewLine & Environment.NewLine &
                                 formattedReasons & Environment.NewLine & Environment.NewLine &
-                                "OCR is not available with your current model configuration." & Environment.NewLine &
+                                "Neither a configured OCR model nor Windows OCR with an installed recognition language is available." & Environment.NewLine &
                                 "The extracted text may be incomplete.")
                         End If
                     End If
@@ -771,40 +852,14 @@ Namespace SharedLibrary
                 End If
 
                 If shouldSuggestOcr Then
-                    ' Check if OCR is actually available
-                    cancellationToken.ThrowIfCancellationRequested()
-
-                    If Not IsOcrAvailable(context) Then
-                        ' OCR would be suggested but is not available - warn user if allowed
-                        Debug.WriteLine("OCR suggested by heuristics but not available - skipping OCR prompt.")
-                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "OCR was requested but is unavailable in the current configuration.")
-                        result.OcrWasSkippedDueToHeuristics = True
-
-                        If AskUser Then
-                            Dim formattedReasons As String = String.Join(Environment.NewLine, reasons.ConvertAll(Function(r) "- " & r))
-                            ShowCustomMessageBox(
-                                "The PDF appears to contain pages that may need OCR:" & Environment.NewLine & Environment.NewLine &
-                                formattedReasons & Environment.NewLine & Environment.NewLine &
-                                "OCR is not available with your current model configuration." & Environment.NewLine &
-                                "The extracted text may be incomplete.")
-                        End If
-
-                        If ReturnMarkdown Then
-                            Await ReadPreparedPdfMarkdownAsync(pdfPath, result, MarkdownPreparation, context, CancellationToken).ConfigureAwait(False)
-                            result.ExtractionComplete = Nothing
-                            result.ExtractionCoverageBasis = "markdown_reader_coverage_unverified"
-                        Else
-                            result.Content = extractedText
-                        End If
-                        Return result
-                    End If
+                    CancellationToken.ThrowIfCancellationRequested()
 
                     If AskUser Then
                         Dim formattedReasons As String = String.Join(Environment.NewLine, reasons.ConvertAll(Function(r) "- " & r))
                         Dim msg As String = $"The PDF appears to contain little or no extractable text:" & Environment.NewLine & Environment.NewLine &
                                             formattedReasons & Environment.NewLine & Environment.NewLine &
                                             "It's likely that the document consists mainly of scanned images." & Environment.NewLine & Environment.NewLine &
-                                            "Would you like AI to perform OCR to extract text (if supported by your configured model)?"
+                                            "Would you like to use OCR to extract text from those pages?"
                         Dim userChoice As Integer = ShowCustomYesNoBox(msg, "Yes, try OCR", "No, use what you have")
                         If userChoice <> 1 Then
                             result.OcrWasSkippedDueToHeuristics = True
@@ -825,15 +880,18 @@ Namespace SharedLibrary
                     Dim ocrTimer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
                     Dim selectiveOcr As SelectivePdfOcrResult = Nothing
                     Try
-                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken)
+                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken, AllowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag)
                     Finally
                         ocrTimer.Stop()
                         result.OcrDurationMilliseconds = ocrTimer.ElapsedMilliseconds
                     End Try
                     CancellationToken.ThrowIfCancellationRequested()
                     If selectiveOcr IsNot Nothing Then
+                        result.UsedWindowsOcr = selectiveOcr.UsedWindowsOcr
                         result.OcrProcessedRanges.AddRange(selectiveOcr.ProcessedRanges)
+                        result.UnverifiedOcrPages = FormatPageRanges(ocrCandidatePages.Except(selectiveOcr.ProcessedRanges.Select(Function(item) item.StartPage)))
                         MergePdfOcrWarnings(result, selectiveOcr.Warnings)
+                        If SetPdfOcrLanguageError(result, selectiveOcr.LanguageError, ReturnErrorInsteadOfEmpty) Then Return result
                     End If
                     If selectiveOcr IsNot Nothing AndAlso selectiveOcr.Success Then
                         result.OcrUsed = True
@@ -847,7 +905,9 @@ Namespace SharedLibrary
                             result.ExtractionComplete = True
                             result.ExtractionCoverageBasis = "text_layer_plus_selective_ocr_all_pages_covered"
                         End If
-                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "Selective OCR completed for page(s): " & FormatPageRanges(ocrCandidatePages) & "; native text was retained for the remaining pages.")
+                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings,
+                            If(ocrCandidatePages.Count = pageCount, $"OCR completed for all {pageCount} pages.",
+                               "Selective OCR completed for page(s): " & FormatPageRanges(ocrCandidatePages) & "; native text was retained for the remaining pages."))
                         Return result
                     Else
                         ' OCR was attempted but did not cover every selected page. Preserve
@@ -862,16 +922,28 @@ Namespace SharedLibrary
                             Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "Selective OCR retained validated pages and the remaining native text; missing/unreadable pages keep the representation incomplete.")
                             Return result
                         End If
-                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings, "Selective OCR did not validate any requested page; the existing text layer was retained. Inspect the OCR page-contract/request diagnostics.")
+                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings,
+                            If(result.UsedWindowsOcr, "Windows OCR returned no readable pages. See the Windows OCR diagnostics.",
+                               "Selective OCR did not validate any requested page; the existing text layer was retained. Inspect the OCR page-contract/request diagnostics."))
                     End If
                 End If
 
                 If ReturnMarkdown Then
-                    Await ReadPreparedPdfMarkdownAsync(pdfPath, result, MarkdownPreparation, context, CancellationToken).ConfigureAwait(False)
-                    result.ExtractionComplete = Nothing
-                    result.ExtractionCoverageBasis = "markdown_reader_coverage_unverified"
+                    Dim markdownReadable = Await ReadPreparedPdfMarkdownAsync(pdfPath, result, MarkdownPreparation, context, CancellationToken).ConfigureAwait(False)
+                    If result.UsedWindowsOcr Then
+                        ' A native layout fallback cannot establish coverage for the failed OCR pages.
+                        If Not markdownReadable Then result.Content = extractedText
+                    Else
+                        result.ExtractionComplete = Nothing
+                        result.ExtractionCoverageBasis = "markdown_reader_coverage_unverified"
+                    End If
                 Else
                     result.Content = extractedText
+                End If
+                If result.UsedWindowsOcr AndAlso System.String.IsNullOrWhiteSpace(result.Content) Then
+                    result.ErrorCode = "windows_ocr_no_text"
+                    result.ErrorMessage = "Windows OCR returned no readable text. See the OCR diagnostics for details."
+                    result.Content = If(ReturnErrorInsteadOfEmpty, "Error reading PDF: " & result.ErrorMessage, System.String.Empty)
                 End If
                 Return result
 
@@ -894,7 +966,7 @@ Namespace SharedLibrary
             End Try
 
             Return Await ReadPdfParserFailureFallbackAsync(pdfPath, ReturnErrorInsteadOfEmpty, DoOCR, AskUser, context, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken,
-                New System.IO.InvalidDataException(result.ErrorMessage), OcrCleanupMode, MarkdownPreparation).ConfigureAwait(False)
+                New System.IO.InvalidDataException(result.ErrorMessage), OcrCleanupMode, MarkdownPreparation, AllowOcrEngineChoice, selectedRoute, agentPolicy, ReturnMarkdown, windowsOcrLanguageTag).ConfigureAwait(False)
         End Function
 
         Private Shared Function IsDeterministicPdfParserFailure(failure As System.Exception) As System.Boolean
@@ -909,6 +981,37 @@ Namespace SharedLibrary
             Return False
         End Function
 
+        Private Shared Function SetPdfOcrLanguageError(result As PdfReadResult, message As System.String, includeError As System.Boolean) As System.Boolean
+            If System.String.IsNullOrEmpty(message) Then Return False
+            result.ErrorCode = "ocr_language_unavailable"
+            result.ErrorMessage = message
+            result.Content = If(includeError, "Error: " & message, System.String.Empty)
+            result.ExtractionComplete = False
+            Return True
+        End Function
+
+        Private Shared Function RejectAgentPdfOcrRoute(result As PdfReadResult, route As OcrRoute,
+                                                      policy As AgentPdfOcrPolicy, markdown As System.Boolean) As System.Boolean
+            Dim engine As System.String = route.ToString()
+            Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.ExtractionWarnings,
+                $"PDF OCR policy={policy.Mode}, pages={result.PageCount}, selected={engine}.")
+            If route = OcrRoute.Unavailable Then
+                If policy.Mode = "windows" AndAlso policy.LanguageTag.Length > 0 Then
+                    Return SetPdfOcrLanguageError(result, MissingWindowsOcrLanguage(policy.LanguageTag), False)
+                End If
+                result.ErrorCode = "ocr_engine_unavailable"
+                result.ErrorMessage = $"No available PDF OCR engine satisfies ocr_engine={policy.Mode}."
+            ElseIf markdown AndAlso route = OcrRoute.Windows Then
+                result.ErrorCode = "ocr_format_unsupported"
+                result.ErrorMessage = "Windows OCR produces plain text. Use output_format=text."
+            Else
+                Return False
+            End If
+            result.ExtractionComplete = False
+            result.Content = System.String.Empty
+            Return True
+        End Function
+
         Private Shared Async Function ReadPdfParserFailureFallbackAsync(pdfPath As System.String,
                                                                          returnErrorInsteadOfEmpty As System.Boolean,
                                                                          doOcr As System.Boolean,
@@ -920,7 +1023,10 @@ Namespace SharedLibrary
                                                                          cancellationToken As System.Threading.CancellationToken,
                                                                          parserFailure As System.Exception,
                                                                          OcrCleanupMode As OcrMarkdownCleanupMode,
-                                                                         MarkdownPreparation As PdfMarkdownPreparationOptions) As System.Threading.Tasks.Task(Of PdfReadResult)
+                                                                         MarkdownPreparation As PdfMarkdownPreparationOptions,
+                                                                         allowOcrEngineChoice As System.Boolean,
+                                                                         selectedRoute As System.Nullable(Of OcrRoute),
+                                                                         agentPolicy As AgentPdfOcrPolicy, returnMarkdown As System.Boolean, windowsOcrLanguageTag As System.String) As System.Threading.Tasks.Task(Of PdfReadResult)
             Dim result As New PdfReadResult With {
                 .ExtractionComplete = False,
                 .ExtractionCoverageBasis = "pdf_parser_failure",
@@ -950,7 +1056,13 @@ Namespace SharedLibrary
                 result.Content = If(returnErrorInsteadOfEmpty, "Error reading PDF: " & result.ErrorMessage, System.String.Empty)
                 Return result
             End If
-            If Not doOcr OrElse context Is Nothing OrElse Not IsOcrAvailable(context) Then
+            result.UnverifiedOcrPages = If(pageCount = 1, "1", "1-" & pageCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            result.OcrCandidatePageCount = pageCount
+            If doOcr AndAlso agentPolicy IsNot Nothing Then
+                selectedRoute = agentPolicy.Resolve(context, pageCount)
+                If RejectAgentPdfOcrRoute(result, selectedRoute.Value, agentPolicy, returnMarkdown) Then Return result
+            End If
+            If Not doOcr OrElse (agentPolicy Is Nothing AndAlso Not IsOcrAvailable(context)) Then
                 result.ErrorCode = "pdf_parser_failure_requires_ocr"
                 result.ErrorMessage &= " OCR fallback is required but is disabled or unavailable."
                 result.OcrWasSkippedDueToHeuristics = True
@@ -974,14 +1086,16 @@ Namespace SharedLibrary
             Dim timer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
             Dim fallback As SelectivePdfOcrResult = Nothing
             Try
-                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken).ConfigureAwait(False)
+                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken, allowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag).ConfigureAwait(False)
             Finally
                 timer.Stop()
                 result.OcrDurationMilliseconds = timer.ElapsedMilliseconds
             End Try
             If fallback IsNot Nothing Then
+                result.UsedWindowsOcr = fallback.UsedWindowsOcr
                 result.OcrProcessedRanges.AddRange(fallback.ProcessedRanges)
                 MergePdfOcrWarnings(result, fallback.Warnings)
+                If SetPdfOcrLanguageError(result, fallback.LanguageError, returnErrorInsteadOfEmpty) Then Return result
             End If
             Dim covered As New System.Collections.Generic.HashSet(Of System.Int32)()
             Dim validRanges As System.Boolean = True
@@ -994,6 +1108,7 @@ Namespace SharedLibrary
                     covered.Add(pageNumber)
                 Next
             Next
+            result.UnverifiedOcrPages = FormatPageRanges(pages.Except(covered))
             If fallback IsNot Nothing AndAlso fallback.Success AndAlso validRanges AndAlso covered.Count = pageCount Then
                 result.OcrUsed = True
                 result.Content = fallback.MergedText
@@ -1058,7 +1173,7 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="page">The PDF page to extract text from.</param>
         ''' <returns>Extracted page text (may be empty).</returns>
-        Private Shared Function ExtractPageTextFromPdf(page As UglyToad.PdfPig.Content.Page) As String
+        Public Shared Function ExtractPageTextFromPdf(page As UglyToad.PdfPig.Content.Page) As String
             ' 1) Try PdfPig's content-order extractor (good spacing/reading order on many PDFs)
             Try
                 Dim t As String = UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor.ContentOrderTextExtractor.GetText(page)
@@ -1149,11 +1264,18 @@ Namespace SharedLibrary
         End Class
 
         Private NotInheritable Class SelectivePdfOcrResult
+            Public Property LanguageError As System.String
+            Public Property UsedWindowsOcr As System.Boolean
             Public Property Success As System.Boolean
             Public Property MergedText As System.String = System.String.Empty
             Public Property PageTexts As New System.Collections.Generic.List(Of System.String)()
             Public Property Warnings As New System.Collections.Generic.List(Of System.String)()
-            Public Property RetainedOcrPageCount As System.Int32
+            Public ReadOnly RetainedOcrPages As New System.Collections.Generic.HashSet(Of System.Int32)()
+            Public ReadOnly Property RetainedOcrPageCount As System.Int32
+                Get
+                    Return RetainedOcrPages.Count
+                End Get
+            End Property
             Public Property ProcessedRanges As New System.Collections.Generic.List(Of Agents.TextExtractionProcessedRange)()
         End Class
 
@@ -1165,7 +1287,7 @@ Namespace SharedLibrary
             result.ExtractionWarnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(ordered)
         End Sub
 
-        Private Shared Function FormatPageRanges(pages As System.Collections.Generic.IEnumerable(Of System.Int32)) As System.String
+        Public Shared Function FormatPageRanges(pages As System.Collections.Generic.IEnumerable(Of System.Int32)) As System.String
             If pages Is Nothing Then Return System.String.Empty
             Dim ordered As System.Collections.Generic.List(Of System.Int32) = pages.Distinct().OrderBy(Function(value As System.Int32) value).ToList()
             If ordered.Count = 0 Then Return System.String.Empty
@@ -1185,6 +1307,93 @@ Namespace SharedLibrary
             Return System.String.Join(", ", parts)
         End Function
 
+        ' For attended workflows that already mapped native pages and granted OCR consent.
+        Public Shared Async Function ReadSelectedPdfPagesAsync(path As System.String,
+                nativePages As System.Collections.Generic.IReadOnlyList(Of System.String),
+                candidates As System.Collections.Generic.IReadOnlyList(Of System.Int32), context As ISharedContext,
+                cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of PdfReadResult)
+            Return Await ReadSelectedPdfPagesWithRouteAsync(path, nativePages, candidates, context, cancellationToken,
+                Nothing, Nothing).ConfigureAwait(False)
+        End Function
+
+        ' An explicit route is used by callers with their own consent, progress, and fallback policy.
+        Public Shared Async Function ReadSelectedPdfPagesWithRouteAsync(path As System.String,
+                nativePages As System.Collections.Generic.IReadOnlyList(Of System.String),
+                candidates As System.Collections.Generic.IReadOnlyList(Of System.Int32), context As ISharedContext,
+                cancellationToken As System.Threading.CancellationToken, route As System.Nullable(Of OcrRoute),
+                languageTag As System.String) As System.Threading.Tasks.Task(Of PdfReadResult)
+            Dim output As New PdfReadResult()
+            Dim interactive As System.Boolean = Not route.HasValue AndAlso Not IsHeadlessExecution
+            Dim selected = Await PerformSelectivePdfOcr(path, nativePages, candidates, context, False,
+                showProgressWindow:=interactive, ocrBatchPages:=1, cancellationToken:=cancellationToken,
+                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag).ConfigureAwait(False)
+            output.PageTexts = selected.PageTexts
+            output.OcrUsed = selected.RetainedOcrPageCount > 0
+            output.UsedWindowsOcr = selected.UsedWindowsOcr
+            output.OcrProcessedRanges = selected.ProcessedRanges
+            output.ExtractionComplete = selected.Success
+            output.ExtractionWarnings = selected.Warnings
+            Return output
+        End Function
+
+        ' The converter supplies the source renderer's physical count. Reject a changed or truncated image PDF
+        ' before sending it to either engine. A native-text probe cannot grant coverage on this path.
+        Public Shared Async Function ReadFlattenedPdfForConversionAsync(path As System.String, sourcePageCount As System.Int32,
+                context As ISharedContext, route As OcrRoute, language As System.String, instruction As System.String,
+                showProgress As System.Boolean, batchPages As System.Int32, cleanupMode As OcrMarkdownCleanupMode,
+                preparation As PdfMarkdownPreparationOptions, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of FileReadResult)
+            token.ThrowIfCancellationRequested()
+            Using imagePdf = PdfSharp.Pdf.IO.PdfReader.Open(path, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+                If sourcePageCount <= 0 OrElse imagePdf.PageCount <> sourcePageCount Then
+                    Throw New System.IO.InvalidDataException($"Flattening page-count mismatch. Source {sourcePageCount}, image PDF {imagePdf.PageCount}.")
+                End If
+            End Using
+            If route = OcrRoute.Unavailable Then Throw New System.InvalidOperationException("The selected PDF OCR engine is unavailable.")
+            Dim pages = System.Linq.Enumerable.Range(1, sourcePageCount).ToList()
+            Dim emptyText = System.Linq.Enumerable.Repeat(System.String.Empty, sourcePageCount).ToList()
+            If batchPages = -1 Then batchPages = System.Math.Max(0, context.INI_ChunkOCR)
+            Dim recognized = Await PerformSelectivePdfOcr(path, emptyText, pages, context, False, instruction, showProgress,
+                batchPages, token, False, route, language).ConfigureAwait(False)
+            token.ThrowIfCancellationRequested()
+
+            Dim verified As New System.Collections.Generic.HashSet(Of System.Int32)()
+            Dim blanks As New System.Collections.Generic.List(Of System.Int32)()
+            Dim validMap = recognized.PageTexts.Count = sourcePageCount
+            For Each reading In recognized.ProcessedRanges
+                If reading Is Nothing OrElse reading.StartPage <> reading.EndPage OrElse reading.StartPage < 1 OrElse
+                        reading.StartPage > sourcePageCount OrElse reading.StartPage > recognized.PageTexts.Count Then
+                    validMap = False
+                    Continue For
+                End If
+                Dim number = reading.StartPage
+                Dim blank = reading.Association = "ocr_page_result_blank"
+                If (Not blank AndAlso reading.Association <> "ocr_page_result") OrElse
+                        blank <> System.String.IsNullOrWhiteSpace(recognized.PageTexts(number - 1)) OrElse Not verified.Add(number) Then
+                    validMap = False
+                ElseIf blank Then
+                    blanks.Add(number)
+                End If
+            Next
+            Dim complete = recognized.Success AndAlso validMap AndAlso verified.Count = sourcePageCount
+            Dim coverage = $"Flattened {sourcePageCount}/{sourcePageCount} pages. " &
+                If(validMap, $"OCR verified {verified.Count}/{sourcePageCount} pages.", "Could not validate the OCR page map.")
+            If verified.Count < sourcePageCount Then coverage &= " Unverified pages: " & FormatPageRanges(pages.Except(verified)) & "."
+            If blanks.Count > 0 Then coverage &= " OCR reported blank pages: " & FormatPageRanges(blanks) & "."
+            Dim result As New FileReadResult With {.PdfMayBeIncomplete = Not complete, .PdfPageCoverage = coverage,
+                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText}
+            If Not System.String.IsNullOrEmpty(recognized.LanguageError) Then result.ReadError = recognized.LanguageError
+            If complete AndAlso Not System.String.IsNullOrWhiteSpace(result.Content) Then
+                Dim pdf As New PdfReadResult With {.Content = result.Content, .PageCount = sourcePageCount, .OcrUsed = True,
+                    .PageTexts = recognized.PageTexts, .ExtractionWarnings = result.ExtractionWarnings}
+                Await ApplyOptionalPdfOcrCleanupAsync(pdf, recognized, cleanupMode, preparation, context, token).ConfigureAwait(False)
+                result.Content = pdf.Content
+                result.OcrCleanupRawContent = pdf.OcrCleanupRawContent
+                result.OcrCleanupReport = pdf.OcrCleanupReport
+                result.MarkdownPreparationSkipped = pdf.MarkdownPreparationSkipped
+            End If
+            Return result
+        End Function
+
         Private Shared Async Function PerformSelectivePdfOcr(ByVal pdfPath As System.String,
                                                               nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
                                                               candidatePages As System.Collections.Generic.IEnumerable(Of System.Int32),
@@ -1193,7 +1402,10 @@ Namespace SharedLibrary
                                                               Optional additionalInstruction As System.String = Nothing,
                                                               Optional showProgressWindow As System.Boolean = False,
                                                               Optional ocrBatchPages As System.Int32 = 1,
-                                                              Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+                                                              Optional cancellationToken As System.Threading.CancellationToken = Nothing,
+                                                              Optional allowOcrEngineChoice As System.Boolean = False,
+                                                              Optional selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
+                                                              Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
             Dim result As New SelectivePdfOcrResult()
             If nativePageTexts Is Nothing Then Throw New System.ArgumentNullException(NameOf(nativePageTexts))
             Dim candidates As System.Collections.Generic.List(Of System.Int32) = If(candidatePages, System.Linq.Enumerable.Empty(Of System.Int32)()).Distinct().OrderBy(Function(value As System.Int32) value).ToList()
@@ -1203,11 +1415,17 @@ Namespace SharedLibrary
                 Return result
             End If
             If candidates.Any(Function(page As System.Int32) page < 1 OrElse page > nativePageTexts.Count) Then Throw New System.ArgumentOutOfRangeException(NameOf(candidatePages))
-            If context Is Nothing Then Return result
-            ' OCR is source extraction, not answer presentation. Isolate all mutable
-            ' call settings, including formatting policy, from the Office host.
-            context = CreateIsolatedModelCallContext(context)
-            If Not IsOcrAvailable(context) Then Return result
+            Dim route As OcrRoute = If(selectedRoute, ChoosePdfOcrRoute(pdfPath, context, allowOcrEngineChoice, candidates.Count))
+            If route = OcrRoute.Model AndAlso context IsNot Nothing Then context = CreateIsolatedModelCallContext(context)
+#If PDF_LAYOUT_WINRT Then
+            If route = OcrRoute.Windows Then
+                Return Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, candidates, askUser OrElse showProgressWindow, additionalInstruction, cancellationToken, windowsOcrLanguageTag).ConfigureAwait(False)
+            ElseIf route = OcrRoute.WindowsThenModel Then
+                Return Await ReadWindowsThenModelAsync(pdfPath, nativePageTexts, candidates, context, additionalInstruction,
+                    askUser OrElse showProgressWindow, ocrBatchPages, cancellationToken, windowsOcrLanguageTag).ConfigureAwait(False)
+            End If
+#End If
+            If route <> OcrRoute.Model Then Return result
 
             Dim scope = CaptureModelConfigScope(context)
             Dim statusDialog As OcrChunkStatusDialog = Nothing
@@ -1216,9 +1434,17 @@ Namespace SharedLibrary
             Try
                 Dim useSecondAPI As System.Boolean = False
                 Dim timeOut As System.Int64 = context.INI_Timeout
-                If TrySelectAlternatePdfOcrModel(context) Then
-                    useSecondAPI = True
-                    timeOut = context.INI_Timeout_2
+                If Not System.String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) Then
+                    Dim alternate = CreateIsolatedModelCallContext(context)
+                    Try
+                        useSecondAPI = TrySelectAlternatePdfOcrModel(alternate)
+                    Catch ex As System.Exception
+                        Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddWarning(result.Warnings, "alternate_ocr_unavailable: " & ex.Message)
+                    End Try
+                    If useSecondAPI Then
+                        context = alternate
+                        timeOut = context.INI_Timeout_2
+                    End If
                 End If
                 ' Do not rewrite source spelling, dash characters or spacing after
                 ' receiving the page JSON. Ordinary answer formatting is unaffected.
@@ -1310,6 +1536,58 @@ Namespace SharedLibrary
             End Try
         End Function
 
+#If PDF_LAYOUT_WINRT Then
+        Private Shared Async Function ReadWindowsThenModelAsync(pdfPath As System.String, nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
+                candidates As System.Collections.Generic.List(Of System.Int32), context As ISharedContext, additionalInstruction As System.String,
+                showProgressWindow As System.Boolean, ocrBatchPages As System.Int32, cancellationToken As System.Threading.CancellationToken,
+                windowsOcrLanguageTag As System.String) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+            Dim local = Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, candidates, showProgressWindow, additionalInstruction,
+                cancellationToken, windowsOcrLanguageTag, reviewForModel:=True).ConfigureAwait(False)
+            If local.Success Then Return local
+            cancellationToken.ThrowIfCancellationRequested()
+            ' Each accepted Windows reading covers exactly one physical page. Model requests
+            ' are built only from the complement, including failed renders and weak readings.
+            Dim accepted As New System.Collections.Generic.HashSet(Of System.Int32)(local.ProcessedRanges.Select(Function(item) item.StartPage))
+            Dim retryPages = candidates.Where(Function(number) Not accepted.Contains(number)).ToList()
+            Dim baseline As System.Collections.Generic.IReadOnlyList(Of System.String) = nativePageTexts
+            If local.PageTexts.Count = nativePageTexts.Count Then baseline = local.PageTexts
+            Dim retryNote = "windows_ocr_model_retry_pages: " & FormatPageRanges(retryPages)
+            Dim recovered As SelectivePdfOcrResult
+            Try
+                recovered = Await PerformSelectivePdfOcr(pdfPath, baseline, retryPages, context, False, additionalInstruction,
+                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model).ConfigureAwait(False)
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As Global.SharedLibrary.SharedLibrary.SharedMethods.HeadlessInteractionRequiredException
+                Throw
+            Catch ex As System.Exception When Not (TypeOf ex Is System.OutOfMemoryException)
+                local.Warnings.Insert(0, retryNote)
+                Global.SharedLibrary.Agents.TextExtractionDiagnostics.AddExceptionDetails(local.Warnings, "ocr_recovery_failed", ex, "model_fallback")
+                Return local
+            End Try
+            cancellationToken.ThrowIfCancellationRequested()
+            ' The model merger retains its input for every unverified page and replaces
+            ' only the corresponding recovered pages. Keep that physical-page order.
+            If recovered.PageTexts.Count <> nativePageTexts.Count Then
+                local.Warnings.Insert(0, retryNote)
+                local.Warnings.Insert(1, "ocr_recovery_failed: model result did not preserve the PDF page sequence.")
+                local.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(local.Warnings.Concat(recovered.Warnings))
+                Return local
+            End If
+            If Not recovered.Success Then
+                Dim missing = retryPages.Except(recovered.ProcessedRanges.Select(Function(item) item.StartPage))
+                recovered.Warnings.Insert(0, "ocr_recovery_unverified_pages: " & FormatPageRanges(missing))
+            End If
+            recovered.UsedWindowsOcr = True
+            recovered.RetainedOcrPages.UnionWith(local.RetainedOcrPages)
+            recovered.ProcessedRanges.AddRange(local.ProcessedRanges)
+            recovered.ProcessedRanges.Sort(Function(left, right) left.StartPage.CompareTo(right.StartPage))
+            recovered.Warnings.Insert(0, retryNote)
+            recovered.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(recovered.Warnings.Concat(local.Warnings))
+            Return recovered
+        End Function
+#End If
+
         Private Shared Sub PreserveSelectivePdfOcrProgress(result As SelectivePdfOcrResult,
                                                             nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
                                                             chunks As System.Collections.Generic.List(Of SelectivePdfOcrRangeResult))
@@ -1320,7 +1598,8 @@ Namespace SharedLibrary
                                                                                                   Return chunk.IsComplete AndAlso range.StartPage >= chunk.StartPage AndAlso range.EndPage <= chunk.EndPage AndAlso range.EndPage >= range.StartPage
                                                                                               End Function)
                                              End Function)
-            result.RetainedOcrPageCount = chunks.Count
+            result.RetainedOcrPages.Clear()
+            result.RetainedOcrPages.UnionWith(chunks.Select(Function(chunk) chunk.StartPage))
             Dim byStart As System.Collections.Generic.Dictionary(Of System.Int32, SelectivePdfOcrRangeResult) = chunks.ToDictionary(Function(item As SelectivePdfOcrRangeResult) item.StartPage)
             Dim merged As New System.Text.StringBuilder()
             result.PageTexts.Clear()
@@ -1394,11 +1673,12 @@ Namespace SharedLibrary
                                                                    result As PdfReadResult,
                                                                    options As PdfMarkdownPreparationOptions,
                                                                    context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext,
-                                                                   cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+                                                                   cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
             cancellationToken.ThrowIfCancellationRequested()
+            Dim readError As System.String = System.String.Empty
             If options Is Nothing OrElse Not options.Enabled Then
-                result.Content = ReadPdfMarkdownSandboxed(pdfPath)
-                Return
+                result.Content = PdfMarkdownExtractor.ReadPdfAsMarkdown(pdfPath, Nothing, readError)
+                Return System.String.IsNullOrEmpty(readError)
             End If
             ' Keep the existing geometry/font/table engine. Apply the explicit policy there,
             ' before its page map is flattened into Markdown; do not re-infer its layout.
@@ -1412,9 +1692,8 @@ Namespace SharedLibrary
                 .JoinWrappedLines = options.JoinProseLines,
                 .JoinAcrossPageBreaks = options.JoinPageParagraphs,
                 .CollectFootnotesAtEnd = options.CollectFootnotes}
-            Dim readError As System.String = System.String.Empty
             result.Content = PdfMarkdownExtractor.ReadPdfAsMarkdown(pdfPath, nativeOptions, readError)
-            If Not System.String.IsNullOrEmpty(readError) Then Return
+            If Not System.String.IsNullOrEmpty(readError) Then Return False
             cancellationToken.ThrowIfCancellationRequested()
             Dim rawCopy As System.String = Nothing
             Dim rawWarning As System.String = System.String.Empty
@@ -1438,6 +1717,7 @@ Namespace SharedLibrary
             result.OcrCleanupReport = "Native PDF layout engine retained; explicit page-artifact/line/page-join options applied using source geometry. Side furniture and watermarks are retained." &
                 System.Environment.NewLine & result.OcrCleanupReport
             If rawWarning.Length > 0 Then result.OcrCleanupReport &= System.Environment.NewLine & rawWarning
+            Return True
         End Function
 
         Private Shared Async Function ApplyPdfMarkdownPreparationAsync(result As PdfReadResult,
@@ -1745,7 +2025,7 @@ Namespace SharedLibrary
             End Function
         End Class
 
-        Private NotInheritable Class OcrChunkStatusDialog
+        Public NotInheritable Class OcrChunkStatusDialog
             Implements System.IDisposable
 
             Private ReadOnly _syncRoot As New Object()
@@ -1759,6 +2039,9 @@ Namespace SharedLibrary
             Private _uiThread As System.Threading.Thread = Nothing
             Private ReadOnly _operationName As System.String
             Private ReadOnly _sourceName As System.String
+            Private ReadOnly _allowMinimize As System.Boolean
+            Private _lastProgressSeconds As System.Double
+            Private _phaseEstimate As New PhaseTimeEstimate()
             Private _progressMaximum As System.Int32 = 0
             Private _progressValue As System.Int32 = 0
             Private _statusText As String = "Starting OCR..."
@@ -1770,9 +2053,14 @@ Namespace SharedLibrary
             Private _form As System.Windows.Forms.Form = Nothing
 
             Public Sub New(Optional operationName As System.String = "OCR", Optional sourceName As System.String = "")
+                Me.New(operationName, sourceName, False)
+            End Sub
+
+            Public Sub New(operationName As System.String, sourceName As System.String, allowMinimize As System.Boolean)
                 _cancellationToken = _cancellation.Token
                 _operationName = operationName
                 _sourceName = sourceName
+                _allowMinimize = allowMinimize
                 _statusText = "Starting " & operationName & "..."
                 _phase = _statusText
             End Sub
@@ -1831,10 +2119,70 @@ Namespace SharedLibrary
                 End SyncLock
             End Sub
 
+            Private NotInheritable Class PhaseTimeEstimate
+                Private Const WindowSeconds As System.Double = 60
+                Private Const HistorySeconds As System.Double = 1200
+                Private _windowUnits As System.Int32
+                Private _windowSeconds As System.Double
+                Private ReadOnly _calibrationRates As New System.Collections.Generic.List(Of System.Double)(3)
+                Private _historyWeightSeconds As System.Double
+                Private _measuredRate As System.Double
+                Private _displayRate As System.Double
+
+                Public Sub RecordWork(units As System.Int32, seconds As System.Double)
+                    _windowUnits += units
+                    _windowSeconds += seconds
+                    Dim calibrating = _displayRate = 0
+                    If _windowSeconds < If(calibrating, WindowSeconds / 3, WindowSeconds) Then Return
+
+                    If calibrating Then
+                        ' Three separate observations keep a single startup cost out of the initial forecast.
+                        _calibrationRates.Add(_windowUnits / _windowSeconds)
+                        If _calibrationRates.Count = 3 Then
+                            _calibrationRates.Sort()
+                            _displayRate = _calibrationRates(1)
+                            _measuredRate = _displayRate
+                            _historyWeightSeconds = WindowSeconds
+                        End If
+                    Else
+                        ' Pool work and active time so a 120-page batch counts in full.
+                        ' Bound the old evidence so sustained changes can displace it.
+                        Dim totalSeconds = _historyWeightSeconds + _windowSeconds
+                        _measuredRate = (_measuredRate * _historyWeightSeconds + _windowUnits) / totalSeconds
+                        _historyWeightSeconds = System.Math.Min(HistorySeconds, totalSeconds)
+                        ' Limit each visible correction while retaining the full measured rate.
+                        Dim weight = _windowSeconds / (300.0R + _windowSeconds)
+                        Dim targetRate = _displayRate + weight * (_measuredRate - _displayRate)
+                        Dim factor = 1.0R + System.Math.Min(0.08R, 0.04R * _windowSeconds / WindowSeconds)
+                        _displayRate = System.Math.Max(_displayRate / factor, System.Math.Min(_displayRate * factor, targetRate))
+                    End If
+                    _windowUnits = 0
+                    _windowSeconds = 0
+                End Sub
+
+                Public Function RemainingSeconds(units As System.Int32) As System.Double
+                    If _displayRate <= 0 Then Return 0
+                    Return units / _displayRate
+                End Function
+            End Class
+
             Public Sub SetProgress(value As System.Int32, maximum As System.Int32)
+                SetProgress(value, maximum, False)
+            End Sub
+
+            Public Sub SetProgress(value As System.Int32, maximum As System.Int32, reused As System.Boolean)
                 SyncLock _syncRoot
+                    Dim nowSeconds = _totalClock.Elapsed.TotalSeconds
+                    Dim completed = System.Math.Max(0, System.Math.Min(value, maximum))
+                    If maximum <> _progressMaximum OrElse completed < _progressValue OrElse completed = 0 Then
+                        _phaseEstimate = New PhaseTimeEstimate()
+                        _lastProgressSeconds = nowSeconds
+                    ElseIf completed > _progressValue Then
+                        If Not reused Then _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                        _lastProgressSeconds = nowSeconds
+                    End If
                     _progressMaximum = System.Math.Max(0, maximum)
-                    _progressValue = System.Math.Max(0, System.Math.Min(value, _progressMaximum))
+                    _progressValue = completed
                 End SyncLock
             End Sub
 
@@ -1865,11 +2213,30 @@ Namespace SharedLibrary
                     elapsed.Seconds.ToString("00", System.Globalization.CultureInfo.InvariantCulture)
             End Function
 
+            Private Shared Function FormatRemaining(seconds As System.Double) As System.String
+                If seconds < 60 Then Return "less than 1 min"
+                Dim stepMinutes As System.Int32 = If(seconds >= 3600, 5, 1)
+                Dim minutes As System.Int64 = CLng(System.Math.Round(seconds / (60 * stepMinutes), System.MidpointRounding.AwayFromZero)) * stepMinutes
+                Dim hours As System.Int64 = minutes \ 60
+                If hours = 0 Then Return "about " & minutes.ToString(System.Globalization.CultureInfo.InvariantCulture) & " min"
+                Dim text = "about " & hours.ToString(System.Globalization.CultureInfo.InvariantCulture) & " h"
+                If minutes Mod 60 > 0 Then text &= " " & (minutes Mod 60).ToString(System.Globalization.CultureInfo.InvariantCulture) & " min"
+                Return text
+            End Function
+
             Private Function GetDisplayText() As System.String
                 SyncLock _syncRoot
                     Dim sourceHeading As System.String = If(System.String.IsNullOrWhiteSpace(_sourceName), System.String.Empty, _sourceName & System.Environment.NewLine & System.Environment.NewLine)
                     Dim text As System.String = sourceHeading & _statusText & System.Environment.NewLine & System.Environment.NewLine & _phase &
                         System.Environment.NewLine & "Total elapsed: " & FormatElapsed(_totalClock.Elapsed)
+                    If Not _cancelled AndAlso _progressMaximum > _progressValue Then
+                        Dim remaining = _phaseEstimate.RemainingSeconds(_progressMaximum - _progressValue)
+                        If remaining > 0 Then
+                            text &= System.Environment.NewLine & "Estimated time left in this phase: " & FormatRemaining(System.Math.Min(remaining, 3153600000.0R))
+                        Else
+                            text &= System.Environment.NewLine & "Estimating time left in this phase..."
+                        End If
+                    End If
                     If _requestClock.IsRunning Then
                         text &= System.Environment.NewLine & "Waiting this request: " & FormatElapsed(_requestClock.Elapsed) &
                             System.Environment.NewLine & "Progress updates after the response has been validated."
@@ -1945,9 +2312,9 @@ Namespace SharedLibrary
                         .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog,
                         .StartPosition = System.Windows.Forms.FormStartPosition.Manual,
                         .MaximizeBox = False,
-                        .MinimizeBox = False,
-                        .ShowInTaskbar = False,
-                        .TopMost = True,
+                        .MinimizeBox = _allowMinimize,
+                        .ShowInTaskbar = _allowMinimize,
+                        .TopMost = Not _allowMinimize,
                         .KeyPreview = True,
                         .AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font,
                         .AutoSize = False
@@ -1958,30 +2325,25 @@ Namespace SharedLibrary
                     localForm.Font = standardFont
 
                     Dim wa As System.Drawing.Rectangle = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea
-                    Dim paddingAll As Integer = 20
-                    Dim gapAboveButtons As Integer = 10
-                    Dim spacerExtra As Integer = 20
-                    Dim minContentWidth As Integer = 320
-                    Dim maxWindowWidth As Integer = System.Math.Min(wa.Width, System.Math.Max(420, CInt(System.Math.Floor(wa.Width * 0.4))))
-                    Dim maxWindowHeight As Integer = CInt(System.Math.Floor(wa.Height * 0.6))
+                    Dim lineHeight As System.Int32 = standardFont.Height
+                    Dim paddingAll As System.Int32 = System.Math.Max(16, lineHeight)
+                    Dim gapAboveBar As System.Int32 = System.Math.Max(10, CInt(lineHeight * 0.75R))
+                    Dim gapAboveButtons As System.Int32 = System.Math.Max(10, CInt(lineHeight * 0.75R))
+                    Dim barHeight As System.Int32 = System.Math.Max(14, lineHeight)
+                    Dim titleWidth = System.Windows.Forms.TextRenderer.MeasureText(localForm.Text, System.Drawing.SystemFonts.CaptionFont).Width +
+                        2 * System.Windows.Forms.SystemInformation.CaptionButtonSize.Width
+                    Dim minContentWidth As System.Int32 = System.Math.Max(32 * lineHeight, titleWidth)
+                    Dim maxWindowWidth As System.Int32 = System.Math.Min(wa.Width, System.Math.Max(minContentWidth + 2 * paddingAll, CInt(wa.Width * 0.4R)))
+                    Dim maxWindowHeight As System.Int32 = CInt(System.Math.Floor(wa.Height * 0.6R))
 
                     Dim cancelButton As New System.Windows.Forms.Button() With {
-                        .Text = "Cancel",
-                        .AutoSize = True,
-                        .Font = standardFont,
+                        .Text = "Cancel", .Font = standardFont, .AutoSize = True,
+                        .MinimumSize = New System.Drawing.Size(5 * lineHeight, CInt(1.8R * lineHeight)),
+                        .Anchor = System.Windows.Forms.AnchorStyles.Right,
                         .Margin = New System.Windows.Forms.Padding(0)
                     }
-
-                    Dim bottomFlow As New System.Windows.Forms.FlowLayoutPanel() With {
-                        .FlowDirection = System.Windows.Forms.FlowDirection.LeftToRight,
-                        .AutoSize = True,
-                        .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
-                    bottomFlow.Controls.Add(cancelButton)
-                    bottomFlow.PerformLayout()
-
-                    Dim reservedBottomHeight As Integer = bottomFlow.PreferredSize.Height + gapAboveButtons
+                    Dim buttonHeight As System.Int32 = System.Math.Max(cancelButton.MinimumSize.Height, cancelButton.PreferredSize.Height)
+                    Dim footerHeight As System.Int32 = gapAboveBar + barHeight + gapAboveButtons + buttonHeight
 
                     Dim statusLabel As New System.Windows.Forms.Label() With {
                         .Text = GetDisplayText(),
@@ -1996,12 +2358,12 @@ Namespace SharedLibrary
                             Return statusLabel.GetPreferredSize(New System.Drawing.Size(System.Math.Max(1, w), 0))
                         End Function
 
-                    Dim maxContentWidth As Integer = System.Math.Max(minContentWidth, maxWindowWidth - 2 * paddingAll)
+                    Dim maxContentWidth As Integer = System.Math.Max(1, maxWindowWidth - 2 * paddingAll)
                     Dim pref As System.Drawing.Size = getLabelPreferred(maxContentWidth)
-                    Dim contentWidth As Integer = System.Math.Max(minContentWidth, System.Math.Min(maxContentWidth, pref.Width))
+                    Dim contentWidth As Integer = System.Math.Min(maxContentWidth, System.Math.Max(minContentWidth, pref.Width))
                     pref = getLabelPreferred(contentWidth)
 
-                    Dim maxBodyHeightNoScroll As Integer = System.Math.Max(100, maxWindowHeight - reservedBottomHeight - spacerExtra - 2 * paddingAll)
+                    Dim maxBodyHeightNoScroll As Integer = System.Math.Max(lineHeight, maxWindowHeight - footerHeight - 2 * paddingAll)
 
                     While (pref.Height > maxBodyHeightNoScroll) AndAlso ((contentWidth + 2 * paddingAll) < maxWindowWidth)
                         Dim stepW As Integer = System.Math.Max(20, (maxWindowWidth - 2 * paddingAll - contentWidth) \ 3)
@@ -2009,7 +2371,7 @@ Namespace SharedLibrary
                         pref = getLabelPreferred(contentWidth)
                     End While
 
-                    Dim bodyPanelHeight As Integer = System.Math.Max(90, System.Math.Min(pref.Height, maxBodyHeightNoScroll))
+                    Dim bodyPanelHeight As Integer = System.Math.Min(maxBodyHeightNoScroll, System.Math.Max(7 * lineHeight, pref.Height))
 
                     Dim bodyPanel As New System.Windows.Forms.Panel() With {
                         .AutoSize = False,
@@ -2027,46 +2389,34 @@ Namespace SharedLibrary
                     Dim table As New System.Windows.Forms.TableLayoutPanel() With {
                         .Dock = System.Windows.Forms.DockStyle.Fill,
                         .ColumnCount = 1,
-                        .RowCount = 3,
+                        .RowCount = 5,
                         .Padding = New System.Windows.Forms.Padding(paddingAll),
                         .AutoSize = False,
                         .Margin = New System.Windows.Forms.Padding(0)
                     }
                     table.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, bodyPanelHeight))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, spacerExtra))
-                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
-
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, gapAboveBar))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, barHeight))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, gapAboveButtons))
+                    table.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Absolute, buttonHeight))
                     table.Controls.Add(bodyPanel, 0, 0)
 
-                    Dim spacer As New System.Windows.Forms.Panel() With {
-                        .Height = spacerExtra,
-                        .Dock = System.Windows.Forms.DockStyle.Fill,
-                        .Width = 1,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
                     Dim preparationProgress As New System.Windows.Forms.ProgressBar() With {
                         .Dock = System.Windows.Forms.DockStyle.Fill,
                         .Visible = System.String.Equals(_operationName, "Markdown", System.StringComparison.Ordinal),
                         .Style = System.Windows.Forms.ProgressBarStyle.Marquee,
+                        .Margin = New System.Windows.Forms.Padding(0),
                         .MarqueeAnimationSpeed = 30
                     }
-                    spacer.Controls.Add(preparationProgress)
-                    table.Controls.Add(spacer, 0, 1)
-
-                    Dim bottomHost As New System.Windows.Forms.Panel() With {
-                        .AutoSize = True,
-                        .Margin = New System.Windows.Forms.Padding(0)
-                    }
-                    bottomHost.Padding = New System.Windows.Forms.Padding(0, gapAboveButtons, 0, 0)
-                    bottomHost.Controls.Add(bottomFlow)
-                    table.Controls.Add(bottomHost, 0, 2)
+                    table.Controls.Add(preparationProgress, 0, 2)
+                    table.Controls.Add(cancelButton, 0, 4)
 
                     localForm.Controls.Clear()
                     localForm.Controls.Add(table)
 
                     Dim clientW As Integer = contentWidth + 2 * paddingAll
-                    Dim clientH As Integer = bodyPanelHeight + spacerExtra + reservedBottomHeight + 2 * paddingAll
+                    Dim clientH As Integer = bodyPanelHeight + footerHeight + 2 * paddingAll
                     clientW = System.Math.Min(clientW, maxWindowWidth)
                     clientH = System.Math.Min(clientH, maxWindowHeight)
                     localForm.ClientSize = New System.Drawing.Size(clientW, clientH)
@@ -2100,7 +2450,7 @@ Namespace SharedLibrary
 
                     AddHandler localForm.Shown,
                         Sub(sender As Object, e As System.EventArgs)
-                            SharedMethods.ForceDialogToForeground(localForm)
+                            If Not _allowMinimize Then SharedMethods.ForceDialogToForeground(localForm)
                             _ready.TrySetResult(True)
                         End Sub
 
@@ -2121,6 +2471,8 @@ Namespace SharedLibrary
                                 progressMaximum = _progressMaximum
                                 progressValue = _progressValue
                             End SyncLock
+                            If _allowMinimize AndAlso Not closeRequested AndAlso localForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then Return
+                            If progressMaximum > 0 Then preparationProgress.Visible = True
                             If preparationProgress.Visible Then
                                 If progressMaximum > 0 Then
                                     preparationProgress.Style = System.Windows.Forms.ProgressBarStyle.Blocks
@@ -2138,9 +2490,13 @@ Namespace SharedLibrary
                             If statusLabel.Text <> latestText Then
                                 statusLabel.Text = latestText
                                 Dim availableWidth As System.Int32 = System.Math.Max(1, bodyPanel.ClientSize.Width - System.Windows.Forms.SystemInformation.VerticalScrollBarWidth)
-                                Dim updatedHeight As System.Int32 = System.Math.Max(90, System.Math.Min(getLabelPreferred(availableWidth).Height, maxBodyHeightNoScroll))
-                                table.RowStyles(0).Height = updatedHeight
-                                localForm.ClientSize = New System.Drawing.Size(clientW, updatedHeight + spacerExtra + reservedBottomHeight + 2 * paddingAll)
+                                Dim updatedHeight As System.Int32 = System.Math.Min(maxBodyHeightNoScroll, System.Math.Max(7 * lineHeight, getLabelPreferred(availableWidth).Height + lineHeight))
+                                Dim newClientHeight As System.Int32 = updatedHeight + footerHeight + 2 * paddingAll
+                                If localForm.ClientSize.Height <> newClientHeight Then
+                                    localForm.ClientSize = New System.Drawing.Size(clientW, newClientHeight)
+                                    Dim available = System.Windows.Forms.Screen.FromControl(localForm).WorkingArea
+                                    If localForm.Bottom > available.Bottom Then localForm.Top = System.Math.Max(available.Top, available.Bottom - localForm.Height)
+                                End If
                                 table.PerformLayout()
                             End If
 
@@ -2160,6 +2516,11 @@ Namespace SharedLibrary
                     refreshTimer.Start()
                     localForm.Opacity = 1
 
+                    If _allowMinimize Then
+                        ' An independent modeless window can stay minimized across the entire batch.
+                        System.Windows.Forms.Application.Run(localForm)
+                        Return
+                    End If
                     Dim owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
                     Dim ownerScope As System.IDisposable = Nothing
 
@@ -2293,7 +2654,9 @@ Namespace SharedLibrary
         ''' extraction caching does not need provider/model-specific knowledge.
         ''' </summary>
         Public Shared Function GetOcrConfigurationFingerprint(context As ISharedContext) As System.String
-            If context Is Nothing Then Return Agents.TextExtractionResourceRegistry.HashString("ocr:none")
+            Dim localFingerprint = GetLocalOcrFingerprint()
+            If context Is Nothing Then Return Agents.TextExtractionResourceRegistry.HashString(localFingerprint)
+            context = CreateIsolatedModelCallContext(context)
 
             Dim scope = CaptureModelConfigScope(context)
             Try
@@ -2307,7 +2670,7 @@ Namespace SharedLibrary
                 End If
 
                 Dim parts As New System.Collections.Generic.List(Of System.String) From {
-                    "ocr-page-contract-v1",
+                    "ocr-page-contract-v1", localFingerprint,
                     "postprocess=verbatim",
                     "prompt=" & If(context.SP_InsertClipboard, System.String.Empty),
                     "second=" & useSecondApi.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -2332,23 +2695,33 @@ Namespace SharedLibrary
                 GetSpecialTaskModel(context, context.INI_AlternateModelPath, "OCR") AndAlso IsApiCallObjectOcrCapable(context.INI_APICall_Object_2)
         End Function
 
-        Public Shared Function IsOcrAvailable(context As ISharedContext) As Boolean
+        Public Shared Function IsOcrAvailable(context As ISharedContext) As System.Boolean
+            Return WindowsOcrLanguage().Length > 0 OrElse IsLlmPdfOcrAvailable(context)
+        End Function
+
+        Private Shared Function IsPrimaryOcrModelUsable(context As ISharedContext) As System.Boolean
+            Try
+                ValidateIsolatedModelConfiguration(context, False)
+                Return True
+            Catch ex As System.InvalidOperationException
+                System.Diagnostics.Debug.WriteLine("Primary OCR model unavailable: " & ex.Message)
+                Return False
+            End Try
+        End Function
+
+        Public Shared Function IsLlmPdfOcrAvailable(context As ISharedContext) As System.Boolean
             If context Is Nothing Then Return False
 
             If Not String.IsNullOrWhiteSpace(context.INI_AlternateModelPath) Then
-                Dim scope = CaptureModelConfigScope(context)
-
                 Try
-                    If TrySelectAlternatePdfOcrModel(context) Then
-                        Return True
-                    End If
-                Catch
-                Finally
-                    RestoreModelConfigScope(context, scope)
+                    Dim probe = CreateIsolatedModelCallContext(context)
+                    If TrySelectAlternatePdfOcrModel(probe) Then Return True
+                Catch ex As System.Exception
+                    System.Diagnostics.Debug.WriteLine("Alternate PDF OCR configuration unavailable: " & ex.Message)
                 End Try
             End If
 
-            Return IsApiCallObjectOcrCapable(context.INI_APICall_Object)
+            Return IsApiCallObjectOcrCapable(context.INI_APICall_Object) AndAlso IsPrimaryOcrModelUsable(context)
         End Function
 
 
@@ -2358,63 +2731,7 @@ Namespace SharedLibrary
         ''' <param name="apiCallObject">The INI_APICall_Object or INI_APICall_Object_2 string.</param>
         ''' <returns>True if OCR/PDF is supported, False otherwise.</returns>
         Private Shared Function IsApiCallObjectOcrCapable(apiCallObject As String) As Boolean
-            ' If null or empty, OCR is not available
-            If String.IsNullOrWhiteSpace(apiCallObject) Then
-                Return False
-            End If
-
-            ' Check if the string contains segment separators (¦)
-            Dim segments As String() = apiCallObject.Split(New Char() {"¦"c}, StringSplitOptions.RemoveEmptyEntries)
-
-            ' Track if we found any segment without a filter (means all types supported)
-            ' or any segment with a filter that includes PDF
-            Dim hasUnfilteredSegment As Boolean = False
-            Dim hasPdfFilter As Boolean = False
-            Dim allSegmentsHaveFilters As Boolean = True
-
-            For Each segment As String In segments
-                Dim trimmedSegment As String = segment.Trim()
-
-                ' Check if this segment has a filter (starts with [...])
-                If trimmedSegment.StartsWith("[") Then
-                    ' Extract the filter content between [ and ]
-                    Dim closeBracketIdx As Integer = trimmedSegment.IndexOf("]"c)
-                    If closeBracketIdx > 1 Then
-                        Dim filterContent As String = trimmedSegment.Substring(1, closeBracketIdx - 1)
-
-                        ' Check if the filter contains application/pdf or pdf
-                        If filterContent.IndexOf("application/pdf", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
-                           filterContent.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
-                           filterContent.IndexOf("*/*", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
-                           filterContent.IndexOf("application/*", StringComparison.OrdinalIgnoreCase) >= 0 Then
-                            hasPdfFilter = True
-                        End If
-                    End If
-                Else
-                    ' No filter on this segment - means it accepts all types
-                    hasUnfilteredSegment = True
-                    allSegmentsHaveFilters = False
-                End If
-            Next
-
-            ' OCR is available if:
-            ' 1. There's at least one segment without a filter (accepts all), OR
-            ' 2. There's a segment with a filter that includes PDF
-            If hasUnfilteredSegment Then
-                Return True
-            End If
-
-            If hasPdfFilter Then
-                Return True
-            End If
-
-            ' If all segments have filters and none include PDF, OCR is not available
-            If allSegmentsHaveFilters Then
-                Return False
-            End If
-
-            ' Default: if we have content but couldn't parse filters, assume capable
-            Return True
+            Return Not System.String.IsNullOrWhiteSpace(ResolveBinaryObjectCall(apiCallObject, "application/pdf"))
         End Function
 
 

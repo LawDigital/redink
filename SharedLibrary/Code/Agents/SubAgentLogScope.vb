@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: SubAgentLogScope.vb
-' PURPOSE
+' Purpose:
 '   Maintains nested, async-flow-local sub-agent log identities without altering workflow state.
 '
-' KEY ARCHITECTURE
-'   • Identity: AsyncLocal immutable frames label nested agent logs by logical flow.
-'   • Lifecycle: Enter and Dispose restore the parent scope without touching workflow state.
+' Architecture:
+'   - Identity: AsyncLocal immutable frames label nested agent logs by logical flow.
+'   - Lifecycle: Enter and Dispose restore the parent scope without touching workflow state.
 ' =============================================================================
 
 Option Explicit On

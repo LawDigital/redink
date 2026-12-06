@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: PromptCoachingAdvice.vb
-' PURPOSE
+' Purpose:
 '   Validates evidence-bound structured request-coaching advice and renders safe host-owned HTML.
 '
-' KEY ARCHITECTURE
-'   • Contract: Parses and reviews constrained structured advice against input evidence.
-'   • Rendering: Escaped HTML and output layout belong to deterministic host code.
+' Architecture:
+'   - Contract: Parses and reviews constrained structured advice against input evidence.
+'   - Rendering: Escaped HTML and output layout belong to deterministic host code.
 ' =============================================================================
 
 '

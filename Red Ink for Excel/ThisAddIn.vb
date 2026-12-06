@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 15.11.2026
+' 06.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -46,6 +46,9 @@
 ' Includes libgcc_s_seh-1.dll (GCC runtime support) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1 (where applicable); https://www.gnu.org/licenses/gcc-exception-3.1.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libstdc++-6.dll (GNU C++ runtime) from Vosk 0.3.38 for Windows x64; upstream licensing: GNU GPLv3 with GCC Runtime Library Exception 3.1; https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html; source code: https://sources.debian.org/src/gcc-8/8.3.0-6/
 ' Includes libwinpthread-1.dll (MinGW-w64 winpthreads runtime) from Vosk 0.3.38 for Windows x64; upstream copyright/license notices: MIT and BSD-3-Clause; https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-libraries/winpthreads/COPYING; source code: https://sources.debian.org/src/mingw-w64/6.0.0-3/
+' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
+' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
+' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 '
 ' Licenses of Red Ink and of third-party components and further legal terms/notices are available in the installation folder and via https://redink.ai.
 '
@@ -74,7 +77,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.151126" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.061226" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
@@ -189,6 +192,12 @@ Partial Public Class ThisAddIn
         _hostModelessWindows.Show(form)
     End Sub
 
+    Friend ReadOnly Property IsHostModelessClosing As System.Boolean
+        Get
+            Return _hostModelessWindows IsNot Nothing AndAlso _hostModelessWindows.IsClosing
+        End Get
+    End Property
+
     Private Sub CloseHostModelessWindows()
         Try
             Global.SharedLibrary.SharedLibrary.LogWindow.Shutdown()
@@ -207,7 +216,21 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ThisAddIn_Startup() Handles Me.Startup
+        Try
+            InitializeOfficeHost()
+        Catch ex As System.Exception
+            System.Threading.Volatile.Write(startupAvailable, False)
+            startupServicesEntered = True
+            startupReason = "Red Ink could not initialize its Office integration. " & ex.Message & " Restart Office after correcting the problem."
+            UpdateStartupStatus()
+        End Try
+    End Sub
+
+    Private Sub InitializeOfficeHost()
+        System.Threading.Volatile.Write(startupAvailable, False)
         _hostModelessWindows = New Global.SharedLibrary.SharedLibrary.HostModelessFormRegistry()
+        _context.INIloaded = False
+        _context.GPTSetupError = True
 
 
         ' Crash diagnostics: enabled only when the user's My.Settings.CrashLog is True.
@@ -230,12 +253,7 @@ Partial Public Class ThisAddIn
 
         ' 2) Capture synchronization context & scheduler exactly once.
         _uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
-        _uiContext = SynchronizationContext.Current
-        If _uiContext Is Nothing Then
-            ' Fallback: install a WindowsFormsSynchronizationContext explicitly.
-            _uiContext = New WindowsFormsSynchronizationContext()
-            SynchronizationContext.SetSynchronizationContext(_uiContext)
-        End If
+        _uiContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CaptureOfficeUiContext()
         _uiScheduler = TaskScheduler.FromCurrentSynchronizationContext()
         Global.SharedLibrary.SharedLibrary.LogWindow.InitializeUiDispatcher(_uiContext, _hostModelessWindows)
 
@@ -281,6 +299,10 @@ Partial Public Class ThisAddIn
             ' URL import will report "sandbox_uninitialized" if this failed.
         End Try
 
+        StartOfficeConfiguration("Excel", AddressOf CompleteOfficeStartup)
+    End Sub
+
+    Private Sub CompleteOfficeStartup()
         Dim startupTimings As New System.Collections.Generic.List(Of String)()
         Dim totalStartupStopwatch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Try
@@ -298,9 +320,12 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private Const startupCounterHostId As System.String = "EX"
     Private licenseCounterReporter As System.IDisposable
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
+        startupStopping = True
+        System.Threading.Volatile.Write(startupAvailable, False)
         If licenseCounterReporter IsNot Nothing Then
             licenseCounterReporter.Dispose()
             licenseCounterReporter = Nothing
@@ -314,7 +339,8 @@ Partial Public Class ThisAddIn
     End Sub
 
     Public Sub InitializeAddInFeatures(Optional startupTimings As System.Collections.Generic.List(Of String) = Nothing)
-        MeasureExcelStartupStep("InitializeConfig", Sub() InitializeConfig(True, True), startupTimings)
+        If Not StartupCommandsAvailable Then Return
+
 
         ' Reconcile the persisted CrashLog switch with the INI parameter. Any change
         ' takes effect on the next host launch (the INI is read after ThisAddIn_Startup).
@@ -366,7 +392,7 @@ Partial Public Class ThisAddIn
 
         MeasureExcelStartupStep(
             "UpdateCheck.schedule",
-            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context),
+            Sub() UpdateHandler.PeriodicCheckForUpdates(INI_UpdateCheckInterval, RDV, INI_UpdatePath, _context, CreateStartupUpdateReview()),
             startupTimings)
 
         ' Initialize model menu buttons on the ribbon
@@ -453,11 +479,14 @@ Partial Public Class ThisAddIn
     ' Bridge to SharedLibrary
 
     Public Sub InitializeConfig(FirstTime As Boolean, Reload As Boolean)
+        If Not StartupCommandsAvailable Then Return
         _context.InitialConfigFailed = False
         _context.RDV = "Excel (" & Version & ")"
         SharedMethods.InitializeConfig(_context, FirstTime, Reload)
+        SharedMethods.RegisterDictationHost(_context)
     End Sub
     Private Function INIValuesMissing() As Boolean
+        If Not StartupCommandsAvailable Then Return True
         Return SharedMethods.INIValuesMissing(_context)
     End Function
     Public Shared Async Function PostCorrection(inputText As String, Optional ByVal UseSecondAPI As Boolean = False) As Task(Of String)

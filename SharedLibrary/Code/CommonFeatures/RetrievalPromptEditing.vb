@@ -1,7 +1,6 @@
 ' Part of "Red Ink" (SharedLibrary)
-' Deterministic edits of user-authored source controls; never parses retrieved content.
-
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
 ' =============================================================================
 ' File: RetrievalPromptEditing.vb
 ' Purpose:
@@ -12,6 +11,8 @@
 '   Edits prompt control syntax only; retrieved document content is never interpreted as
 '   a user scope instruction.
 ' =============================================================================
+
+' Deterministic edits of user-authored source controls; never parses retrieved content.
 
 Option Strict On
 Option Explicit On

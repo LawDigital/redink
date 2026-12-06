@@ -535,7 +535,7 @@ Public Class frmAIChat
         ' Configure the SplitContainer panels
         ' Panel1 = chat history (top), Panel2 = user input (bottom, resizable via splitter)
         splitChat.Panel1.Controls.Add(txtChatHistory)
-        splitChat.Panel2.Controls.Add(txtUserInput)
+        splitChat.Panel2.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(txtUserInput, context, smallIcon:=True))
         splitChat.SplitterDistance = 300 ' Default: generous space for chat history
 
         ' Add controls to layout (column 0, respective rows)
@@ -622,7 +622,7 @@ Public Class frmAIChat
         Me.Font = New System.Drawing.Font("Segoe UI", 9)
         Me.FormBorderStyle = FormBorderStyle.Sizable
         Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(Me)
-        Me.TopMost = True
+        Me.TopMost = Not chkStayOnTop.Checked
         Me.MinimumSize = New Size(830, 521)
 
         ' Restore window position and size from settings
@@ -872,11 +872,11 @@ Public Class frmAIChat
     ''' </summary>
     ''' <remarks>
     ''' Execution flow:
-    ''' 1. Validate user input (non-empty)
+    ''' 1. Validate user input and paint the request status before reading Word context.
     ''' 2. Build SystemPrompt with conditional capability declarations
     ''' 3. Gather document context (active doc, selection, other docs, conversation history)
     ''' 4. Construct fullPrompt with all context elements
-    ''' 5. Display "Thinking..." placeholder
+    ''' 5. Show the user turn and update the status if the request uses tools.
     ''' 6. Call LLM asynchronously
     ''' 7. Process response (strip Markdown for commands, render HTML for display)
     ''' 8. Execute bot commands if permitted and present
@@ -884,17 +884,9 @@ Public Class frmAIChat
     ''' 10. Report any errors via ReportCommandExecutionError
     ''' </remarks>
     Private Async Sub btnSend_Click(sender As Object, e As EventArgs)
-        If ChatLifetimeEnded Then Return
+        If ChatLifetimeEnded OrElse Not btnSend.Enabled Then Return
         Dim userPrompt As String = txtUserInput.Text.Trim()
         If userPrompt = "" Then Return
-
-        SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
-            "WordChat",
-            "btnSend_Click start (promptLength=" &
-            userPrompt.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")")
-
-        Dim errorOccurred As Boolean = False
-        Dim errorMessage As String = ""
 
         ' ──────────────────────────────────────────────────────────────
         ' STEP 0: Detect and strip explicit ToolTrigger "(t)" from user prompt
@@ -911,6 +903,27 @@ Public Class frmAIChat
             End If
         End If
 
+        Try
+            btnSend.Enabled = False
+            ShowAssistantThinking()
+            Await SendChatRequestAsync(userPrompt, explicitToolTriggerDetected)
+        Finally
+            If Not ChatLifetimeEnded Then
+                RemoveAssistantThinking()
+                btnSend.Enabled = True
+            End If
+        End Try
+    End Sub
+
+    Private Async Function SendChatRequestAsync(userPrompt As System.String, explicitToolTriggerDetected As System.Boolean) As System.Threading.Tasks.Task
+        SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
+            "WordChat",
+            "btnSend_Click start (promptLength=" &
+            userPrompt.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")")
+
+        Dim errorOccurred As Boolean = False
+        Dim errorMessage As String = ""
+
         Dim promptToRestore As String = If(explicitToolTriggerDetected, $"{ToolTrigger} {userPrompt}".Trim(), userPrompt)
 
         ' Pin the Word document/selection that was active when the user submitted this
@@ -924,6 +937,21 @@ Public Class frmAIChat
         Dim pinnedSource As System.String = Nothing
         Dim selectionCaptureFailed As System.Boolean = False
         Dim requestDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim acceptProgress As System.Boolean = True
+        Dim reportProgress As System.Action(Of System.String) =
+            Sub(status)
+                Try
+                    Me.BeginInvoke(New System.Windows.Forms.MethodInvoker(
+                        Sub()
+                            If acceptProgress AndAlso Not ChatLifetimeEnded Then UpdateAssistantThinking(status)
+                        End Sub))
+                Catch ex As System.ObjectDisposedException
+                    ' Closing the form cancels its pending updates.
+                Catch ex As System.InvalidOperationException
+                    ' Handle recreation can also interrupt a progress update.
+                    System.Diagnostics.Debug.WriteLine("WordChat progress unavailable: " & ex.Message)
+                End Try
+            End Sub
 
         Try
             requestDoc = Globals.ThisAddIn.Application.ActiveDocument
@@ -1071,23 +1099,20 @@ Public Class frmAIChat
             ' ──────────────────────────────────────────────────────────────
             ' Only the current input box text can request an archive or select scope.
             ' Source documents and stored conversation text are appended afterwards.
+            Dim conversationSoFar As System.String = BuildConversationString(_chatHistory)
+            If Not System.String.IsNullOrWhiteSpace(OldChat) Then
+                conversationSoFar = OldChat & System.Environment.NewLine & conversationSoFar
+            End If
             Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
             If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
                 archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True)
+                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=conversationSoFar)
                 If ChatLifetimeEnded Then Return
                 SystemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
             End If
             If ChatLifetimeEnded Then Return
+            OldChat = ""
             Dim retrievalUserPrompt As System.String = If(archivePrepared Is Nothing, userPrompt, archivePrepared.CleanPrompt)
-
-            Dim conversationSoFar As String = BuildConversationString(_chatHistory)
-
-            ' Append OldChat if present (preserved from model switch or previous session)
-            If Not String.IsNullOrWhiteSpace(OldChat) Then
-                conversationSoFar += "\n" & OldChat
-                OldChat = ""  ' Clear after use to prevent duplication
-            End If
 
             ' ──────────────────────────────────────────────────────────────
             ' STEP 3: Validate Word Application State
@@ -1149,10 +1174,10 @@ Public Class frmAIChat
             If chkIncludeDocText.Checked Then
                 ' "Include document": the full document is always included (handled via docText above).
                 ' In addition, include the selection and the current cursor position (if available).
-                selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource)
-
                 If pinnedSelection Is Nothing AndAlso sel IsNot Nothing AndAlso sel.Start = sel.End Then
                     selectionText = GetCursorContext(CursorPositionCount)
+                Else
+                    selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource)
                 End If
             ElseIf chkIncludeselection.Checked Then
                 ' "Include selection": include only the selection, nothing more.
@@ -1284,56 +1309,31 @@ Public Class frmAIChat
 
             ' Check if tooling should be used
             Dim useTooling As Boolean = False
-            Dim currentConfig As ModelConfig = Nothing
             Dim toolTriggerConfig As ModelConfig = Nothing
-
-            If _alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing Then
-                currentConfig = _alternateModelConfig
-            Else
-                currentConfig = SharedMethods.GetCurrentConfig(_context)
+            Dim toolTriggerDetected As System.Boolean = explicitToolTriggerDetected
+            If chkEnableTooling.Checked AndAlso Not explicitToolTriggerDetected Then
+                Dim currentConfig As ModelConfig = If(_alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing,
+                                                      _alternateModelConfig, SharedMethods.GetCurrentConfig(_context))
+                useTooling = SharedMethods.ModelSupportsTooling(currentConfig)
             End If
 
-            Dim supportsCurrentModelTooling As Boolean = SharedMethods.ModelSupportsTooling(currentConfig)
-            Dim supportsToolTrigger As Boolean =
-                SharedMethods.HasToolingCapableSpecialTaskModel(_context, _context.INI_AlternateModelPath, "ToolDefaultModel")
-
-            Dim autoToolTriggerFromCheckbox As Boolean =
-                chkEnableTooling.Checked AndAlso
-                Not supportsCurrentModelTooling AndAlso
-                supportsToolTrigger
-
-            Dim toolTriggerDetected As Boolean = explicitToolTriggerDetected OrElse autoToolTriggerFromCheckbox
-
-            If toolTriggerDetected Then
-                If Not SharedMethods.TryGetSpecialTaskModelConfig(
-                    _context,
-                    _context.INI_AlternateModelPath,
-                    "ToolDefaultModel",
-                    toolTriggerConfig) Then
-
+            If explicitToolTriggerDetected OrElse (chkEnableTooling.Checked AndAlso Not useTooling) Then
+                Dim foundToolModel As System.Boolean = SharedMethods.TryGetSpecialTaskModelConfig(
+                    _context, _context.INI_AlternateModelPath, "ToolDefaultModel", toolTriggerConfig)
+                Dim supportsTools As System.Boolean = foundToolModel AndAlso SharedMethods.ModelSupportsTooling(toolTriggerConfig)
+                If explicitToolTriggerDetected AndAlso Not supportsTools Then
+                    Dim message As System.String = If(foundToolModel,
+                        "The configured AI model cannot use the tools required for this request. Please choose a tool-enabled model or ask your administrator to check the model settings.",
+                        "No AI model is configured for the requested tools. Please choose a model that supports tools or ask your administrator to check the model settings.")
                     Await UpdateUIAsync(Sub()
-                                            ReportCommandExecutionError(
-                                                "No AI model is configured for the requested tools. Please choose a model that supports tools or ask your administrator to check the model settings.")
+                                            ReportCommandExecutionError(message)
                                             txtUserInput.Text = promptToRestore
                                         End Sub)
                     Return
                 End If
 
-                If Not SharedMethods.ModelSupportsTooling(toolTriggerConfig) Then
-                    Await UpdateUIAsync(Sub()
-                                            ReportCommandExecutionError(
-                                                "The configured AI model cannot use the tools required for this request. Please choose a tool-enabled model or ask your administrator to check the model settings.")
-                                            txtUserInput.Text = promptToRestore
-                                        End Sub)
-                    Return
-                End If
-
-                useTooling = True
-                currentConfig = toolTriggerConfig
-
-            ElseIf chkEnableTooling.Checked AndAlso supportsCurrentModelTooling Then
-                ' Standard tooling path with the currently selected model
-                useTooling = True
+                toolTriggerDetected = supportsTools
+                useTooling = supportsTools
             End If
 
             If useTooling Then
@@ -1363,19 +1363,9 @@ Public Class frmAIChat
             End If
 
             ' ──────────────────────────────────────────────────────────────
-            ' STEP 8: Display "Thinking..." Placeholder
+            ' STEP 8: Apply the tooling caption once the request has its final route.
             ' ──────────────────────────────────────────────────────────────
-            Dim thinkingMessage As String = If(useTooling,
-                $"{AN5}: Thinking (using {Globals.ThisAddIn.ToolFriendlyName.ToLower})...",
-                $"{AN5}: Thinking...")
-
-            Await UpdateUIAsync(Sub()
-                                    AppendToChatHistory(thinkingMessage)
-                                End Sub)
-
-            Await UpdateUIAsync(Sub()
-                                    ShowAssistantThinking(useTooling)
-                                End Sub)
+            If useTooling Then ShowAssistantThinking(True)
 
             ' ──────────────────────────────────────────────────────────────
             ' STEP 8b: Query the loaded semantic index (if any) with live progress
@@ -1384,12 +1374,7 @@ Public Class frmAIChat
                 Dim indexExcerpt As String = Await BuildIndexExcerptAsync(
                     retrievalUserPrompt,
                     conversationSoFar,
-                    Sub(status)
-                        Try
-                            Me.BeginInvoke(New MethodInvoker(Sub() UpdateAssistantThinking(status)))
-                        Catch
-                        End Try
-                    End Sub)
+                    reportProgress)
 
                 If ChatLifetimeEnded Then Return
                 If Not String.IsNullOrWhiteSpace(indexExcerpt) Then
@@ -1451,12 +1436,7 @@ Public Class frmAIChat
                         fullPromptOverride:=fullPrompt.ToString(),
                         hideSplash:=True,
                         hideLogWindow:=Not chkShowToolingLog.Checked,
-                        progressSink:=Sub(status)
-                                          Try
-                                              Me.BeginInvoke(New MethodInvoker(Sub() UpdateAssistantThinking(status)))
-                                          Catch
-                                          End Try
-                                      End Sub,
+                        progressSink:=reportProgress,
                         pinnedWordDocumentName:=requestTargetDocumentName,
                         pinnedWordDocumentFullName:=requestTargetDocumentFullName,
                         pinnedWordSelectionStart:=requestTargetSelectionStart,
@@ -1494,7 +1474,6 @@ Public Class frmAIChat
             ' the prompt so the user can resend without retyping.
             If String.IsNullOrWhiteSpace(aiResponseOriginal) Then
                 Await UpdateUIAsync(Sub()
-                                        RemoveLastLineFromChatHistory()
                                         RemoveAssistantThinking()
                                         ReportCommandExecutionError("The model returned an empty response. Please try again.")
                                         txtUserInput.Text = promptToRestore
@@ -1611,7 +1590,6 @@ Public Class frmAIChat
 
             If Not System.String.IsNullOrWhiteSpace(replacementPlanConflict) Then
                 Await UpdateUIAsync(Sub()
-                                        RemoveLastLineFromChatHistory()
                                         RemoveAssistantThinking()
                                         ReportCommandExecutionError("Word could not safely validate the replacement plan: " & replacementPlanConflict & " " &
                                             "No Word chat replacement command was executed; any earlier tool actions are unaffected. " &
@@ -1625,7 +1603,6 @@ Public Class frmAIChat
             ' perform the asynchronous UI recovery only after the exception handler has exited.
             If commandParseException IsNot Nothing Then
                 Await UpdateUIAsync(Sub()
-                                        RemoveLastLineFromChatHistory()
                                         RemoveAssistantThinking()
                                         ReportCommandExecutionError(
                                             InvalidWordCommandUserMessage)
@@ -1658,8 +1635,7 @@ Public Class frmAIChat
             Dim verifiedForReply As System.Int32 = 0
             Dim publishModelReply As System.Boolean = True
             Await UpdateUIAsync(Sub()
-                                    ' Remove "Thinking..." placeholder from both views
-                                    RemoveLastLineFromChatHistory()
+                                    ' Hide progress before applying Word commands and showing the reply.
                                     RemoveAssistantThinking()
 
                                     ' Execute bot commands if present and permitted
@@ -1737,6 +1713,7 @@ Public Class frmAIChat
                 "If the issue continues, check your connection or try another AI model. " &
                 "If you requested document changes, review the document before retrying because some changes may already have been applied."
         Finally
+            acceptProgress = False
             ReleaseWordRange(pinnedSelection)
         End Try
 
@@ -1750,8 +1727,7 @@ Public Class frmAIChat
                                     txtUserInput.Text = userPrompt
                                 End Sub)
         End If
-
-    End Sub
+    End Function
 
     ''' <summary>
     ''' Reports command execution or LLM error to chat in both plain text and HTML formats.
@@ -1997,27 +1973,6 @@ Public Class frmAIChat
         End If
     End Sub
 
-    ''' <summary>
-    ''' Removes the last line from plain text chat history control.
-    ''' Used to remove "Thinking..." placeholder after LLM responds.
-    ''' Thread-safe: uses Control.Invoke if called from non-UI thread.
-    ''' </summary>
-    ''' <remarks>
-    ''' Recursively calls itself via Invoke if on wrong thread.
-    ''' Splits text into lines array, removes last entry, and reassigns.
-    ''' Safe to call when Lines array is empty (no operation performed).
-    ''' </remarks>
-    Private Sub RemoveLastLineFromChatHistory()
-        If txtChatHistory.InvokeRequired Then
-            txtChatHistory.Invoke(Sub() RemoveLastLineFromChatHistory())
-        Else
-            Dim lines As String() = txtChatHistory.Lines
-            If lines.Length > 0 Then
-                txtChatHistory.Lines = lines.Take(lines.Length - 1).ToArray()
-            End If
-        End If
-    End Sub
-
     ' =========================================================================
     ' Checkbox Event Handlers - User Preferences
     ' =========================================================================
@@ -2031,8 +1986,8 @@ Public Class frmAIChat
     ''' Setting persisted to My.Settings.NotAlwaysOnTop.
     ''' </remarks>
     Private Sub chkStayontop_Click(sender As Object, e As EventArgs)
-        Me.TopMost = Not Me.TopMost
-        My.Settings.NotAlwaysOnTop = Me.TopMost
+        Me.TopMost = Not chkStayOnTop.Checked
+        My.Settings.NotAlwaysOnTop = chkStayOnTop.Checked
         My.Settings.Save()
     End Sub
 
@@ -2809,6 +2764,12 @@ Public Class frmAIChat
     End Function
 
     Private Function ReadChatBubbles(sourceRange As Microsoft.Office.Interop.Word.Range) As System.String
+        Try
+            If sourceRange.Document.Comments.Count = 0 Then Return System.String.Empty
+        Catch ex As System.Exception
+            ' Word may deny the count while still allowing the existing extractor to enumerate comments.
+            SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Comment count unavailable: " & ex.GetType().Name)
+        End Try
         Try
             Return ThisAddIn.BubblesExtract(sourceRange, Silent:=True, ReadRangeText:=AddressOf ReadOnlyChatSource)
         Catch ex As System.Exception
@@ -6081,6 +6042,7 @@ Public Class frmAIChat
         FailedCommandsList.Clear()
         _verifiedChatBlocksInBatch = 0
         Dim LastCommandsList As String = ""
+        Dim completedCommands As System.Int32 = 0
         Dim activateDocumentAfterCommands As Boolean = False
 
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
@@ -6365,6 +6327,7 @@ Public Class frmAIChat
                 _lastRecentWordChangeId = ""
             End If
 
+            If commandSuccess Then completedCommands += 1
             If commandSuccess AndAlso changedRangeCount = 1 Then
                 CommitRecentWordChange(pc.Command, actionSerialBeforeCommand)
             End If
@@ -6376,12 +6339,14 @@ Public Class frmAIChat
                         _lastRecentWordChangeId = ""
                 End Select
                 If System.String.Equals(pc.Command, "replace", System.StringComparison.OrdinalIgnoreCase) Then
-                    ' The replace routine already knows the result cardinality and failure phase.
-                    ' Do not report the same unsuccessful command twice or print full paragraphs.
-                    FailedCommandsList.Add(If(
-                        System.String.IsNullOrWhiteSpace(_lastReplaceFailureMessage),
-                        "Replacement could not be completed for '" & PreviewForLog(pc.Argument1, 90) & "'. Review the passage before retrying.",
-                        _lastReplaceFailureMessage))
+                    Dim reason As System.String = If(System.String.IsNullOrWhiteSpace(_lastReplaceFailureMessage),
+                        "Replacement could not be completed. Review the affected passage.", _lastReplaceFailureMessage)
+                    Dim intendedEdit As System.String = If(System.String.IsNullOrEmpty(pc.Argument2),
+                        "Requested action: Delete the text above.",
+                        "Requested replacement:" & System.Environment.NewLine & pc.Argument2)
+                    FailedCommandsList.Add(reason & System.Environment.NewLine &
+                        "Text sought:" & System.Environment.NewLine & pc.Argument1 & System.Environment.NewLine &
+                        intendedEdit)
                 Else
                     FailedCommandsList.Add($"Failed or incomplete: {commandDescription}. Check the affected passage before retrying; other commands may already have succeeded.")
                 End If
@@ -6463,7 +6428,7 @@ Public Class frmAIChat
         End If
 
         If FailedCommandsList.Count > 0 Then
-            ReportFailedCommands()
+            ReportFailedCommands(noChangesMade:=(commands.Count = 0), completedCommands:=completedCommands, plannedCommands:=commands.Count)
         End If
 
     End Sub
@@ -6520,13 +6485,18 @@ Public Class frmAIChat
     ''' Error rendered with red styling (#d93025) to distinguish from warnings (orange).
     ''' Failures formatted as bulleted list in HTML view.
     ''' </remarks>
-    Private Sub ReportFailedCommands(Optional noChangesMade As Boolean = False)
+    Private Sub ReportFailedCommands(Optional noChangesMade As Boolean = False,
+                                     Optional completedCommands As System.Int32 = 0,
+                                     Optional plannedCommands As System.Int32 = 0)
         If FailedCommandsList Is Nothing OrElse FailedCommandsList.Count = 0 Then Return
 
         Dim userSummary As String = If(
             noChangesMade,
             "The requested Word actions could not start. No changes were made. Please check the document and try again.",
             "Not all requested Word actions could be completed. Some changes may already have been applied. Please review the document before trying again.")
+        If plannedCommands > 0 Then
+            userSummary = $"Word actions completed: {completedCommands} of {plannedCommands}. Review the details below before retrying."
+        End If
         Dim errorMessage As New System.Text.StringBuilder()
         errorMessage.AppendLine()
         errorMessage.AppendLine("─────────────────────────────────────")
@@ -6552,7 +6522,7 @@ Public Class frmAIChat
                 <ul style='margin: 8px 0;'>"
 
         For Each failedCmd In FailedCommandsList
-            htmlError += $"<li>{HtmlEncode(failedCmd)}</li>"
+            htmlError += $"<li style='white-space:pre-wrap;word-wrap:break-word;'>{HtmlEncode(failedCmd)}</li>"
         Next
 
         htmlError += "</ul><hr style='border: none; border-top: 1px solid #d93025; margin: 8px 0;' /></div></div>"
@@ -7581,6 +7551,8 @@ Public Class frmAIChat
                                    " iterations=" & iterationCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
 
             If matchPositions.Count = 0 Then
+                searchTraceOutcome = "no-match"
+                _lastReplaceFailureMessage = "Search text was not found in the requested scope. This command made no change."
                 CommandsList = $"Note: The search term '{oldText}' was not found." & System.Environment.NewLine & CommandsList
                 Try
                     doc.Application.Selection.SetRange(savedSelectionStart, savedSelectionEnd)
@@ -7593,6 +7565,8 @@ Public Class frmAIChat
                 SelectMatchPositions(matchPositions, matchSpec, System.Int32.MaxValue)
 
             If selectedMatchPositions.Count = 0 Then
+                searchTraceOutcome = "occurrence-not-found"
+                _lastReplaceFailureMessage = "The requested occurrence was not found. This command made no change."
                 CommandsList = $"Note: The requested occurrence(s) of '{oldText}' were not found." & System.Environment.NewLine & CommandsList
                 Try
                     doc.Application.Selection.SetRange(savedSelectionStart, savedSelectionEnd)
@@ -7690,14 +7664,14 @@ Public Class frmAIChat
                                 If tailChar = vbCr OrElse tailChar = vbLf Then
                                     mEnd -= 1
                                     LogReplaceDiag($"PASS2 shrunk match to avoid cell paragraph mark; new mEnd={mEnd}")
+                                    If adjustedNewText.EndsWith(vbCrLf, StringComparison.Ordinal) Then
+                                        adjustedNewText = adjustedNewText.Substring(0, adjustedNewText.Length - 2)
+                                    ElseIf adjustedNewText.EndsWith(vbCr, StringComparison.Ordinal) OrElse
+                                           adjustedNewText.EndsWith(vbLf, StringComparison.Ordinal) Then
+                                        adjustedNewText = adjustedNewText.Substring(0, adjustedNewText.Length - 1)
+                                    End If
+                                    LogReplaceDiag($"PASS2 trimmed trailing paragraph mark from newText; len={adjustedNewText.Length}")
                                 End If
-                                If adjustedNewText.EndsWith(vbCrLf, StringComparison.Ordinal) Then
-                                    adjustedNewText = adjustedNewText.Substring(0, adjustedNewText.Length - 2)
-                                ElseIf adjustedNewText.EndsWith(vbCr, StringComparison.Ordinal) OrElse
-                                       adjustedNewText.EndsWith(vbLf, StringComparison.Ordinal) Then
-                                    adjustedNewText = adjustedNewText.Substring(0, adjustedNewText.Length - 1)
-                                End If
-                                LogReplaceDiag($"PASS2 trimmed trailing paragraph mark from newText; len={adjustedNewText.Length}")
                             End If
                         End If
                     Catch ex As Exception
@@ -8599,8 +8573,16 @@ Partial Public Class frmAIChat
     Private ReadOnly _mdPipeline As MarkdownPipeline =
         Global.SharedLibrary.SharedLibrary.SharedMethods.CreateMarkdownHtmlPipeline(True)
 
-    ''' <summary>DOM ID of current "Thinking..." placeholder for removal when LLM responds</summary>
-    Private _lastThinkingId As String = Nothing
+    ''' <summary>Transient request status at the bottom of the transcript, outside both saved histories.</summary>
+    Private ReadOnly _thinkingStatus As New System.Windows.Forms.Label() With {
+        .AutoSize = True,
+        .Dock = System.Windows.Forms.DockStyle.Bottom,
+        .Padding = New System.Windows.Forms.Padding(8, 3, 8, 3),
+        .BackColor = System.Drawing.SystemColors.Window,
+        .ForeColor = System.Drawing.SystemColors.WindowText,
+        .UseMnemonic = False,
+        .Visible = False
+    }
 
     ' =========================================================================
     ' Link Click Handler
@@ -8896,8 +8878,7 @@ Partial Public Class frmAIChat
         Dim restoredDocuments As New System.Collections.Generic.List(Of ContextDocument)
 
         For Each sourcePath As String In documentPaths
-            If String.IsNullOrWhiteSpace(sourcePath) OrElse
-               Not System.IO.File.Exists(sourcePath) Then
+            If String.IsNullOrWhiteSpace(sourcePath) Then
                 Continue For
             End If
 
@@ -8906,10 +8887,8 @@ Partial Public Class frmAIChat
                     sourcePath,
                     False)
 
-            If String.IsNullOrWhiteSpace(result.Content) OrElse
-               result.Content.StartsWith(
-                   "Error:",
-                   System.StringComparison.OrdinalIgnoreCase) Then
+            If result.FailureMessage IsNot Nothing Then
+                AppendSystemMessage(System.IO.Path.GetFileName(sourcePath) & ": " & result.FailureMessage)
                 Continue For
             End If
 
@@ -9293,14 +9272,24 @@ Partial Public Class frmAIChat
         End Try
     End Function
 
-    Private Async Function LoadSingleContextFileAsync(filePath As String, askUser As Boolean) As Task(Of (Content As String, PdfMayBeIncomplete As Boolean))
+    Private Async Function LoadSingleContextFileAsync(filePath As String, askUser As Boolean) As System.Threading.Tasks.Task(Of (Content As String, PdfMayBeIncomplete As Boolean, FailureMessage As String))
         If String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
-            Return ("", False)
+            Return ("", False, "The source file is unavailable.")
         End If
 
         ' Silent suppresses per-file error boxes; AskUser lets GetFileContentEx handle the OCR prompt itself.
         Dim result = Await Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser, LegacyWordRangeReader:=AddressOf ReadOnlyChatSource)
-        Return (result.Content, result.PdfMayBeIncomplete)
+        Select Case System.IO.Path.GetExtension(filePath).ToLowerInvariant()
+            Case ".doc", ".docx", ".xlsx", ".pptx"
+                If Not System.String.IsNullOrWhiteSpace(result.ReadError) OrElse System.String.IsNullOrWhiteSpace(result.Content) Then
+                    Return ("", False, "Word Chat could not read text from this document. If it is open, save and close it, then add it again.")
+                End If
+            Case Else
+                If System.String.IsNullOrWhiteSpace(result.Content) OrElse result.Content.StartsWith("Error:", System.StringComparison.OrdinalIgnoreCase) Then
+                    Return ("", result.PdfMayBeIncomplete, "Word Chat could not load text from this file.")
+                End If
+        End Select
+        Return (result.Content, result.PdfMayBeIncomplete, Nothing)
     End Function
 
     Private Async Function LoadContextFromPathAsync(selectedPath As String, interactive As Boolean) As Task(Of (Documents As List(Of ContextDocument), DisplayPath As String, LoadedCount As Integer, Summary As String))
@@ -9376,8 +9365,8 @@ Partial Public Class frmAIChat
                 pdfsWithPossibleImages.Add(filePath)
             End If
 
-            If String.IsNullOrWhiteSpace(content) OrElse content.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) Then
-                failedFiles.Add(filePath)
+            If result.FailureMessage IsNot Nothing Then
+                failedFiles.Add(System.IO.Path.GetFileName(filePath) & ": " & result.FailureMessage)
                 Continue For
             End If
 
@@ -9401,7 +9390,8 @@ Partial Public Class frmAIChat
         If failedFiles.Count > 0 Then
             summary.AppendLine($"Failed to load ({failedFiles.Count} item(s)):")
             For Each item In failedFiles
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item)}")
+                summary.AppendLine("  • " & item)
+                If Not interactive Then AppendSystemMessage(item)
             Next
             summary.AppendLine()
         End If
@@ -9795,6 +9785,12 @@ Partial Public Class frmAIChat
                 Return
             End If
 
+            If Not hasLoadedDocuments Then
+                AppendSystemMessage(loaded.Summary)
+                ShowCustomMessageBox(loaded.Summary)
+                Return
+            End If
+
             If Not String.IsNullOrWhiteSpace(loaded.Summary) Then
                 Dim proceedAnswer = ShowCustomYesNoBox(
                     loaded.Summary & vbCrLf & vbCrLf & "Do you want to use this context?",
@@ -9805,11 +9801,6 @@ Partial Public Class frmAIChat
                     Await PromptForLoadedContextAsync(appendMode)
                     Return
                 End If
-            End If
-
-            If Not hasLoadedDocuments Then
-                AppendSystemMessage("Failed to load context or all files are empty.")
-                Return
             End If
 
             ' Loading a document context replaces any previously loaded index (either a document or an index).
@@ -9934,6 +9925,8 @@ Partial Public Class frmAIChat
         txtChatHistory.Visible = False
         splitChat.Panel1.Controls.Add(wbChat)
         wbChat.BringToFront()
+        splitChat.Panel1.Controls.Add(_thinkingStatus)
+        _thinkingStatus.SendToBack() ' Reserve the bottom edge before docking the fill controls.
 
         ' Expose COM bridge for JavaScript interaction
         wbChat.ObjectForScripting = New BrowserBridge()
@@ -10006,7 +9999,6 @@ Partial Public Class frmAIChat
     ''' Builds complete HTML document with:
     ''' - CSS: Segoe UI font, message styling, Markdown element formatting
     ''' - JavaScript: wireLinks() for link instrumentation, appendMessage() for adding chat items,
-    '''   removeById() for removing "Thinking..." placeholder
     ''' - Empty #chat div container for messages
     ''' 
     ''' Font size calculated from form font + 1pt (min 10pt).
@@ -10071,18 +10063,6 @@ function appendMessage(html) {{
   while (temp.firstChild) {{
     c.appendChild(temp.firstChild);
   }}
-  window.scrollTo(0, document.body.scrollHeight);
-}}
-function removeById(id) {{
-  var el = document.getElementById(id);
-  if (!el || !el.parentNode) return;
-  el.parentNode.removeChild(el);
-}}
-function setThinking(id, text) {{
-  var el = document.getElementById(id);
-  if (!el) return;
-  var parts = el.getElementsByClassName ? el.getElementsByClassName('content') : null;
-  if (parts && parts.length > 0) {{ parts[0].innerHTML = text; }}
   window.scrollTo(0, document.body.scrollHeight);
 }}
 </script>
@@ -10253,49 +10233,21 @@ function setThinking(id, text) {{
         PersistChatHtml()
     End Sub
 
-    ''' <summary>
-    ''' Shows "Thinking..." placeholder while waiting for LLM response.
-    ''' Generates unique DOM ID for later removal.
-    ''' </summary>
-    ''' <param name="isTooling">When True, displays tooling-specific message.</param>
-    Public Sub ShowAssistantThinking(Optional isTooling As Boolean = False)
-        _lastThinkingId = "thinking-" & Guid.NewGuid().ToString("N")
-        Dim thinkingText As String = If(isTooling,
-            $"Thinking (using {Globals.ThisAddIn.ToolFriendlyName.ToLower})...",
-            "Thinking...")
-        AppendHtml($"<div id=""{_lastThinkingId}"" class='msg assistant thinking'><span class='who'>{HtmlEncode(AN5)}:</span><span class='content'>{thinkingText}</span></div>")
+    ''' <summary>Paint the native status even while Word is preparing context on its UI thread.</summary>
+    Public Sub ShowAssistantThinking(Optional isTooling As System.Boolean = False)
+        Dim caption As System.String = If(isTooling,
+            $"Thinking (using {Globals.ThisAddIn.ToolFriendlyName.ToLower})...", "Thinking...")
+        _thinkingStatus.Text = AN5 & ": " & caption
+        _thinkingStatus.Visible = True
+        _thinkingStatus.Refresh()
     End Sub
 
-    ''' <summary>
-    ''' Removes "Thinking..." placeholder from DOM after LLM responds.
-    ''' Uses JavaScript removeById() function.
-    ''' </summary>
     Public Sub RemoveAssistantThinking()
-        If String.IsNullOrEmpty(_lastThinkingId) Then Return
-        Try
-            If wbChat.Document IsNot Nothing Then
-                wbChat.Document.InvokeScript("removeById", New Object() {_lastThinkingId})
-            End If
-        Catch
-            ' Best-effort; ignore errors
-        Finally
-            _lastThinkingId = Nothing
-        End Try
+        _thinkingStatus.Visible = False
     End Sub
 
-    ''' <summary>
-    ''' Updates the text of the current "Thinking..." placeholder to show retrieval progress
-    ''' (used while the loaded semantic index is being searched).
-    ''' </summary>
-    Public Sub UpdateAssistantThinking(statusText As String)
-        If String.IsNullOrEmpty(_lastThinkingId) Then Return
-        Try
-            If wbChat IsNot Nothing AndAlso wbChat.Document IsNot Nothing Then
-                wbChat.Document.InvokeScript("setThinking", New Object() {_lastThinkingId, HtmlEncode(statusText)})
-            End If
-        Catch
-            ' Best-effort; ignore errors
-        End Try
+    Public Sub UpdateAssistantThinking(statusText As System.String)
+        If _thinkingStatus.Visible Then _thinkingStatus.Text = AN5 & ": " & statusText
     End Sub
 
     ''' <summary>

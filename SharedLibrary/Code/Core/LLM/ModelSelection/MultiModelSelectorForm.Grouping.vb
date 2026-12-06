@@ -3,12 +3,12 @@
 
 ' =============================================================================
 ' File: MultiModelSelectorForm.Grouping.vb
-' PURPOSE
+' Purpose:
 '   Adds opt-in group presentation to the existing multi-model selector without changing selection semantics.
 '
-' KEY ARCHITECTURE
-'   • Adapter: Opt-in grouped selector behavior wraps the existing flat form.
-'   • Compatibility: Legacy callers and ungrouped selections preserve existing semantics.
+' Architecture:
+'   - Adapter: Opt-in grouped selector behavior wraps the existing flat form.
+'   - Compatibility: Legacy callers and ungrouped selections preserve existing semantics.
 ' =============================================================================
 
 ' Opt-in adapter. The legacy flat selector and all callers that do not configure
