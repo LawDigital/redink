@@ -456,7 +456,7 @@
 '   ThisAddIn.ContextSearch.vb                  - Context-aware search with LLM, embedding, and bag-of-words modes.
 '   ThisAddIn.DocCheck.vb                       - DocCheck workflow, rule management, and comment output bound to the analyzed range.
 '   ThisAddIn.DocStyle.vb                       - Style-template extraction and application using JSON plus LLM mapping.
-'   ThisAddIn.FileHelpers.vb                    - File ingestion and text extraction for Word-side workflows. Supplies reader errors and unresolved PDF page numbers to the unified conversion report.
+'   ThisAddIn.FileHelpers.vb                    - File ingestion and text extraction for Word-side workflows. Passes Office reader failures to Word Chat for per-file warnings during import and source restore. Supplies reader errors and unresolved PDF page numbers to the unified conversion report.
 '   ThisAddIn.FindClause.vb                     - Clause library parsing, retrieval, maintenance, and duplicate checks.
 '   ThisAddIn.FindHiddenPrompt.vb               - Hidden or obfuscated prompt/text detection helpers.
 '   ThisAddIn.Helpers.vb                        - Shared Word helpers for undo, escaping, progress, VBA, and Win32 interop.
@@ -487,7 +487,7 @@
 '   ThisAddIn.Processing.Tooling.Tools.vb       - Word-specific tool catalog construction and registration helpers.
 '   ThisAddIn.Processing.Tooling.UserRequestResolution.vb - Word bootstrap preflight for authoritative request, language, memory grounding and initial capability route.
 '   ThisAddIn.Processing.Tooling.vb             - Word tooling orchestration, scoped transport diagnostics, completed-operation replay and preservation of blocked answers. Applies bounded empty-response replay and scoped text-read evidence. Applies the shared presentation filter to partial answers.
-'   ThisAddIn.CrossReferences.vb                - Improve command with DPI-aware per-occurrence review, native target binding and verified REF/PAGEREF insertion.
+'   ThisAddIn.CrossReferences.vb                - Improve command with DPI-aware per-occurrence review, optional Word revision tracking, native target binding and verified REF/PAGEREF insertion.
 '   ThisAddIn.Processing.vb                     - Main selection-processing pipeline and batch file processing.
 '   ThisAddIn.Properties.vb                     - SharedContext bridge and Word-side configuration properties.
 '   ThisAddIn.Redactions.vb                     - LLM-powered PDF redaction preparation and finalization.

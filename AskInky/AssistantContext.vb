@@ -86,7 +86,10 @@ Public NotInheritable Class AssistantContext
         updateTimer.Start()
         ' P18 W367: address handed over by the Helper's download page (redink-askinky://connect?helper=...).
         Dim connectTimer As New System.Windows.Forms.Timer With {.Interval = 2000}
-        AddHandler connectTimer.Tick, Sub(sender As Object, e As System.EventArgs) ApplyPendingConnect()
+        AddHandler connectTimer.Tick, Sub(sender As Object, e As System.EventArgs)
+                                          ApplyPendingConnect()
+                                          ApplyPendingSetup() ' P18 W625
+                                      End Sub
         connectTimer.Start()
         If Not hotkeys.TryApply(config, False) Then WarnHotkeyUnavailable()
         If Not ocrHotkeys.TryApply(OcrShortcutConfig(config), False) Then WarnHotkeyUnavailable()
@@ -136,6 +139,10 @@ Public NotInheritable Class AssistantContext
                     ClientLog.Write("registry.registration.failed", ex)
                     startupRegistrationFeedback = UiStrings.GetText("desktop.registryRegistrationFailed", config.UiLanguage)
                 End Try
+            End If
+            ' P18 W625: personal set-up link of the downloaded installer (one confirmation, no typing).
+            If initialConfigurationNeeded AndAlso pendingAutoRegistered Is Nothing AndAlso Not exiting Then
+                If Await TrySetupFromDownloadAsync() Then initialConfigurationNeeded = False
             End If
         Catch ex As System.Exception
             ClientLog.Write("registry.registration.startup.failed", ex)
@@ -672,6 +679,118 @@ Public NotInheritable Class AssistantContext
     End Sub
 
     Private connectPromptOpen As Boolean
+    ' ---------------------------------------------------------------- P18 W625: personal set-up link
+
+    ' Set-up from the installer's download address (first start only). True when Ask Inky is now connected.
+    Private Async Function TrySetupFromDownloadAsync() As System.Threading.Tasks.Task(Of Boolean)
+        Dim source As String = ""
+        Try
+            Using key As Microsoft.Win32.RegistryKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software\Red Ink\AskInky\Install")
+                If key IsNot Nothing Then source = TryCast(key.GetValue("Source"), String)
+            End Using
+        Catch ex As System.Exception
+            ClientLog.Write("setup.download.source.failed", ex)
+        End Try
+        Dim helper As String = "", token As String = ""
+        If Not HelperModern.SetupFromDownloadMark(source, helper, token) Then Return False
+        Dim handled As String = System.IO.Path.Combine(StoragePaths.Root, "setup-mark-handled.txt")
+        Dim fingerprint As String = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)))
+        Try
+            If System.IO.File.Exists(handled) AndAlso System.IO.File.ReadAllText(handled).Trim() = fingerprint Then Return False
+            System.IO.Directory.CreateDirectory(StoragePaths.Root)
+            System.IO.File.WriteAllText(handled, fingerprint)
+        Catch ex As System.Exception
+            ClientLog.Write("setup.download.mark.failed", ex)
+        End Try
+        ClientLog.Write("setup.download.found")
+        Return Await RunSetupAsync(helper, token, True)
+    End Function
+
+    Private Async Sub ApplyPendingSetup()
+        If exiting OrElse connectPromptOpen OrElse busy OrElse startupRegistrationPending Then Return
+        If Not System.IO.File.Exists(Program.PendingSetupPath) Then Return
+        Dim pending As String = ""
+        Try
+            pending = ConfigStore.Reveal(System.IO.File.ReadAllText(Program.PendingSetupPath).Trim())
+        Catch ex As System.Exception
+            ClientLog.Write("setup.pending.invalid", ex)
+        Finally
+            Try
+                System.IO.File.Delete(Program.PendingSetupPath)
+            Catch
+            End Try
+        End Try
+        Dim parts As String() = If(pending, "").Split(vbLf.ToCharArray(), 2)
+        If parts.Length <> 2 Then Return
+        Await RunSetupAsync(parts(0), parts(1), False)
+    End Sub
+
+    ' One confirmation that names the server and the account, then the one-time device issue.
+    Private Async Function RunSetupAsync(helper As String, token As String, fromDownload As Boolean) As System.Threading.Tasks.Task(Of Boolean)
+        connectPromptOpen = True
+        Try
+            Dim root As String = HelperClient.NormalizeHelperUrl(helper)
+            If Not root.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Return False
+            Dim origin As String = HelperClient.GetOrigin(root)
+            Dim preview As HelperModern.SetupPreview
+            Using deadline As New System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(20))
+                preview = Await HelperModern.GetSetupPreviewAsync(root, token, deadline.Token)
+            End Using
+            If preview.Problem.Length > 0 Then
+                ClientLog.Write("setup.preview." & preview.Problem)
+                ' A re-installed Ask Inky meets its already used link: an ordinary first start, no message.
+                If fromDownload AndAlso preview.Problem = "used" Then Return False
+                tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup." & preview.Problem, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+                Return False
+            End If
+            If String.Equals(origin, config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               String.Equals(preview.Account, config.UserId, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
+                ClientLog.Write("setup.already-connected")
+                tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+                Return True
+            End If
+            Dim host As String = New System.Uri(root).Host
+            Dim account As String = If(String.IsNullOrWhiteSpace(preview.DisplayName), preview.Account, preview.DisplayName & " (" & preview.Account & ")")
+            Dim question As String = UiStrings.GetText("desktop.setup.confirm", config.UiLanguage).Replace("{host}", host).Replace("{account}", account)
+            Dim answer As System.Windows.Forms.DialogResult
+            Using owner As New System.Windows.Forms.Form With {.TopMost = True, .ShowInTaskbar = False, .FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                                                             .StartPosition = System.Windows.Forms.FormStartPosition.Manual, .Location = New System.Drawing.Point(-32000, -32000), .Size = New System.Drawing.Size(1, 1)}
+                owner.Show()
+                answer = System.Windows.Forms.MessageBox.Show(owner, question, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question)
+            End Using
+            If answer <> System.Windows.Forms.DialogResult.Yes Then
+                ClientLog.Write("setup.declined")
+                Return False
+            End If
+            If preview.SignIn = "microsoft" Then
+                ' The organisation wants Microsoft sign-in: the link only sets the server address.
+                CommitCredentials(HelperClient.ApplyConnectionLink(root, ConfigStore.Clone(config)))
+                ClientLog.Write("setup.server-only.applied")
+                ShowSettings()
+                Return True
+            End If
+            Dim connected As ClientConfig
+            Using deadline As New System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(60))
+                connected = Await HelperModern.RedeemSetupAsync(root, token, System.Environment.MachineName, ConfigStore.Clone(config), deadline.Token)
+            End Using
+            CommitCredentials(connected)
+            ClientLog.Write("setup.completed")
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+            Return True
+        Catch failure As HelperFailure
+            ClientLog.Write("setup.failed." & failure.ResourceKey)
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText(failure.ResourceKey, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            Return False
+        Catch ex As System.Exception
+            ClientLog.Write("setup.failed", ex)
+            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.failed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            Return False
+        Finally
+            connectPromptOpen = False
+        End Try
+    End Function
+
     Private Sub ApplyPendingConnect()
         If exiting OrElse connectPromptOpen OrElse busy OrElse startupRegistrationPending Then Return
         If Not System.IO.File.Exists(Program.PendingConnectPath) Then Return

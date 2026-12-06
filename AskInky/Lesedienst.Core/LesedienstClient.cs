@@ -20,7 +20,7 @@ public sealed class LesedienstConnection
 public sealed class LesedienstClient : IDisposable
 {
     public const int ProtocolVersion = 1;
-    public const string ClientVersion = "1.2.0";
+    public const string ClientVersion = "1.3.0"; // P18 W600: commit/discard (safe write of large files)
     const int MaxResultBatchBytes = 24 * 1024 * 1024;
 
     // P18 W418: sharing. The host returns {allowOthers, approved[], refused[]} for the next exchange (decisions are

@@ -1,5 +1,13 @@
 # Tasks
 
+## 2026-12-06 — Review dynamic cross-references with Track Changes
+
+- The Word review dialog offers tracking for the selected conversions. Word retains existing tracking and restores temporary tracking after the write phase. Native field acceptance and rejection require Windows Word validation.
+
+## 2026-12-06 — Word Chat context imports
+
+- Word Chat checks Office reader status before accepting document text and identifies failed sources during selection and restoration. The Word host reuses existing readers and dialog helpers. No new dependencies. Native Office lock and UI tests remain pending.
+
 ## 2026-12-04 — Recipient-facing AutoPilot failure replies
 
 - Mail and transcribed voicemail requests report available findings, prepared files and unfinished work in the recipient's language. Recovery commands depend on the conversation's retained outcome. Shared Outlook and Word partial-answer handling filters workflow control references before presentation.

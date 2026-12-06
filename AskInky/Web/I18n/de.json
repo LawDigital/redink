@@ -253,5 +253,14 @@
   "lesedienst.sharePending": "wartet auf Ihre Bestätigung",
   "lesedienst.shareByAdmin": "von der Administration eingerichtet",
   "lesedienst.shareApprove": "Zulassen",
-  "lesedienst.shareRemove": "Entfernen"
+  "lesedienst.shareRemove": "Entfernen",
+  "desktop.setup.confirm": "Ask Inky mit dem Red-Ink-Server {host} verbinden, angemeldet als {account}?\n\nKlicken Sie auf «Ja», wenn Sie den Link aus Ihrer Willkommensmail verwendet haben.",
+  "desktop.setup.done": "Ask Inky ist verbunden. Markieren Sie Text und drücken Sie die Tastenkombination.",
+  "desktop.setup.used": "Dieser Einrichtungslink wurde schon verwendet. Melden Sie sich bitte in den Einstellungen an.",
+  "desktop.setup.expired": "Der Einrichtungslink ist abgelaufen. Melden Sie sich bitte in den Einstellungen an oder bitten Sie Ihre Administration um eine neue Willkommensmail.",
+  "desktop.setup.revoked": "Dieser Einrichtungslink gilt nicht mehr, weil es einen neueren gibt. Verwenden Sie den Link aus der neuesten Willkommensmail.",
+  "desktop.setup.forbidden": "Ihr Konto ist auf diesem Server gesperrt. Wenden Sie sich bitte an Ihre Administration.",
+  "desktop.setup.invalid": "Der Einrichtungslink ist ungültig. Melden Sie sich bitte in den Einstellungen an.",
+  "desktop.setup.unreachable": "Der Red-Ink-Server ist gerade nicht erreichbar. Klicken Sie später nochmals auf den Link.",
+  "desktop.setup.failed": "Ask Inky konnte nicht verbunden werden. Melden Sie sich bitte in den Einstellungen an."
 }

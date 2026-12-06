@@ -310,10 +310,14 @@ Public NotInheritable Class HelperModern
 
     Private Shared Async Function GetJsonAsync(url As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Text.Json.JsonElement?)
         Try
-            Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, cancellation)
+            ' P18 W594 (BUG-7968, P32-056): only the headers are awaited; the body is read as a stream with a hard
+            ' cap, so an oversized discovery answer is refused without being loaded into memory first.
+            Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
                 If Not res.IsSuccessStatusCode Then Return Nothing
-                Dim text As String = Await res.Content.ReadAsStringAsync(cancellation)
-                If text.Length > 65536 Then Return Nothing
+                Dim announced As Long? = res.Content.Headers.ContentLength
+                If announced.HasValue AndAlso announced.Value > DiscoveryMaxBytes Then Return Nothing
+                Dim text As String = Await ReadCappedUtf8Async(res.Content, DiscoveryMaxBytes, cancellation)
+                If text Is Nothing Then Return Nothing
                 Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
                     If doc.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object Then Return Nothing
                     Return doc.RootElement.Clone()
@@ -324,6 +328,23 @@ Public NotInheritable Class HelperModern
         Catch ex As System.Exception When Not (TypeOf ex Is System.OperationCanceledException)
             Return Nothing
         End Try
+    End Function
+
+    Friend Const DiscoveryMaxBytes As Integer = 65536
+
+    ' Reads at most maxBytes + 1 bytes; returns Nothing when the body is larger than maxBytes.
+    Friend Shared Async Function ReadCappedUtf8Async(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Using stream As System.IO.Stream = Await content.ReadAsStreamAsync(cancellation)
+            Dim buffer(maxBytes) As Byte
+            Dim total As Integer = 0
+            While total <= maxBytes
+                Dim read As Integer = Await stream.ReadAsync(buffer.AsMemory(total, maxBytes + 1 - total), cancellation)
+                If read = 0 Then Exit While
+                total += read
+            End While
+            If total > maxBytes Then Return Nothing
+            Return System.Text.Encoding.UTF8.GetString(buffer, 0, total).TrimStart(ChrW(&HFEFF))
+        End Using
     End Function
 
     ' True for the factory default address (nothing configured yet).
@@ -436,6 +457,87 @@ Public NotInheritable Class HelperModern
             Return result
         End Using
     End Function
+
+    ' ---------------------------------------------------------------- P18 W625: set-up link from the welcome mail
+
+    Public NotInheritable Class SetupPreview
+        Public Property Helper As String = ""
+        Public Property Account As String = ""
+        Public Property DisplayName As String = ""
+        Public Property SignIn As String = "link"
+        ' "" = usable; used | expired | revoked | forbidden | invalid | unreachable
+        Public Property Problem As String = ""
+    End Class
+
+    ' The installer's Mark-of-the-Web: HostUrl = https://<helper>/askinky/get/<file>?setup_token=<token>.
+    ' Accepted only for https and exactly that path form; anything else is ignored (normal first start).
+    Public Shared Function SetupFromDownloadMark(installerPath As String, ByRef helper As String, ByRef token As String) As Boolean
+        helper = "" : token = ""
+        If String.IsNullOrWhiteSpace(installerPath) Then Return False
+        Dim mark As String
+        Try
+            mark = System.IO.File.ReadAllText(installerPath & ":Zone.Identifier")
+        Catch
+            Return False
+        End Try
+        Return SetupFromHostUrl(mark, helper, token)
+    End Function
+
+    Public Shared Function SetupFromHostUrl(zoneIdentifier As String, ByRef helper As String, ByRef token As String) As Boolean
+        helper = "" : token = ""
+        For Each line As String In If(zoneIdentifier, "").Split({vbCr, vbLf}, System.StringSplitOptions.RemoveEmptyEntries)
+            If Not line.StartsWith("HostUrl=", System.StringComparison.OrdinalIgnoreCase) Then Continue For
+            Dim uri As System.Uri = Nothing
+            If Not System.Uri.TryCreate(line.Substring(8).Trim(), System.UriKind.Absolute, uri) Then Return False
+            If uri.Scheme <> System.Uri.UriSchemeHttps OrElse Not uri.AbsolutePath.StartsWith("/askinky/get/", System.StringComparison.Ordinal) Then Return False
+            For Each pair As String In uri.Query.TrimStart("?"c).Split("&"c)
+                Dim kv As String() = pair.Split("="c, 2)
+                If kv.Length = 2 AndAlso kv(0) = "setup_token" Then token = System.Uri.UnescapeDataString(kv(1)).Trim()
+            Next
+            If token.Length = 0 OrElse token.Length > 200 Then token = "" : Return False
+            helper = uri.GetLeftPart(System.UriPartial.Authority)
+            Return True
+        Next
+        Return False
+    End Function
+
+    Public Shared Async Function GetSetupPreviewAsync(helperUrl As String, token As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of SetupPreview)
+        Dim root As String = HelperClient.NormalizeHelperUrl(helperUrl)
+        Dim result As New SetupPreview With {.Helper = root}
+        Try
+            Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/askinky/setup/preview?setup_token=" & System.Uri.EscapeDataString(token), System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
+                Dim text As String = Await ReadCappedUtf8Async(res.Content, DiscoveryMaxBytes, cancellation)
+                Dim status As Integer = CInt(res.StatusCode)
+                If status = 200 AndAlso text IsNot Nothing Then
+                    Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
+                        result.Account = HelperClient.TextValue(doc.RootElement, "account")
+                        result.DisplayName = HelperClient.TextValue(doc.RootElement, "displayName")
+                        result.SignIn = If(HelperClient.TextValue(doc.RootElement, "signIn") = "microsoft", "microsoft", "link")
+                    End Using
+                    If result.Account.Length = 0 Then result.Problem = "invalid"
+                    Return result
+                End If
+                Dim body As String = If(text, "")
+                result.Problem = If(status = 409, "used", If(status = 410, If(body.Contains("REVOKED"), "revoked", "expired"), If(status = 403, "forbidden", If(status = 429 OrElse status >= 500, "unreachable", "invalid"))))
+            End Using
+        Catch ex As System.Exception
+            ' Includes our own deadline: a server that does not answer is "unreachable" for the person.
+            result.Problem = "unreachable"
+        End Try
+        Return result
+    End Function
+
+    Public Shared Async Function RedeemSetupAsync(helperUrl As String, token As String, deviceName As String, current As ClientConfig, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ClientConfig)
+        Dim root As String = HelperClient.NormalizeHelperUrl(helperUrl)
+        Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/askinky/setup-redeem", New With {.setupToken = token, .deviceName = deviceName}, cancellation)
+        If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+        If answer.Item1 = 409 Then Throw New HelperFailure("desktop.setup.used", 409)
+        If answer.Item1 = 410 Then Throw New HelperFailure(If(answer.Item2.Contains("REVOKED"), "desktop.setup.revoked", "desktop.setup.expired"), 410)
+        If answer.Item1 = 403 Then Throw New HelperFailure("desktop.setup.forbidden", 403)
+        If answer.Item1 <> 200 Then Throw New HelperFailure("desktop.setup.failed", answer.Item1)
+        Return ApplyIssuedDevice(answer.Item2, root, current)
+    End Function
+
 
     ' ---------------------------------------------------------------- Microsoft sign-in (RFC 8252)
 

@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>RedInk.Lesedienst</RootNamespace>
     <AssemblyName>RedInk.Lesedienst.Core</AssemblyName>
-    <Version>1.0.3</Version>
+    <Version>1.0.4</Version>
     <Company>LawDigital AG</Company>
     <Product>Red Ink Lesedienst</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
