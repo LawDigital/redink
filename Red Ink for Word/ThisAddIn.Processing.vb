@@ -2720,7 +2720,14 @@ Partial Public Class ThisAddIn
                 Dim mark = marks(nextMark)
                 nextMark += 1
                 If mark.Finish <= cursor Then Continue While
-                If mark.First < cursor OrElse mark.Finish > limit Then Throw New System.IO.InvalidDataException("A Word revision, field or range boundary splits a native reference.")
+                ' An InlineShape can span the field envelope of an embedded object.
+                ' Emit it once at its first retained position and skip its opaque extent.
+                ' Note references still require a complete, verifiable anchor.
+                If mark.Token = ChatInlineObjectCharacter.ToString() Then
+                    mark.First = System.Math.Max(cursor, mark.First)
+                    mark.Finish = System.Math.Min(finish, mark.Finish)
+                End If
+                If mark.Token <> ChatInlineObjectCharacter.ToString() AndAlso (mark.First < cursor OrElse mark.Finish > limit) Then Throw New System.IO.InvalidDataException("A Word revision, field or range boundary splits a native reference.")
                 AppendVisibleWordRange(piece, cursor, mark.First, visible, map, chatSource)
                 visible.Append(mark.Token)
                 If map IsNot Nothing Then

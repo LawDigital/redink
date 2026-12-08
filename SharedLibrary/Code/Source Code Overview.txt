@@ -130,7 +130,7 @@
 '   TextTools.Analyze.vb                        - Host-neutral full-text file analysis with one isolated model call and answer-only return.
 '   TextTools.SemanticAndExport.vb              - Shared text export/semantic-index tools with PDF flattening, forced full-page OCR, editable Word paragraph export, opt-in Markdown output, immutable-source reuse and atomic publication.
 '   TextTools.vb                                - Shared plain-text file read/write/search tools.
-'   ToolCallSequencing.vb                       - Tool-call ordering, per-task mutation evidence, source-bound read recovery and run-local diagnostic incident identity shared by Outlook and Word. Filters internal run references in partial replies and retains bounded mail incident data.
+'   ToolCallSequencing.vb                       - Tool-call ordering, per-task mutation evidence, source-bound read recovery and run-local diagnostic incident identity shared by Outlook and Word. Reconciles failed delegated output contracts against each verified parent slot and its required effects. Filters internal run references in partial replies and retains bounded mail incident data.
 '   WorkbookReadEvidence.vb                    - SharedLibrary; bounded verification of XLSX sheet/cell coverage against an exact source revision using the existing Open XML SDK.
 '   ToolDescribeTool.vb                         - Internal inspection-only tool for describing tool schemas without exposing them.
 '   ToolExecutorRegistry.vb                     - Registry of executable tool handlers and factories.
@@ -445,7 +445,7 @@
 '   DiscussInky.vb                              - Multi-persona discussion UI with per-index follow-up search context, knowledge loading and tool integration.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
-'   Form1.vb                                    - Main Word chat UI with immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling.
+'   Form1.vb                                    - Main Word chat UI with bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling.
 '   LogWindow.vb                                - Word-local logging/review window.
 '   Ribbon1.vb                                  - Word ribbon callbacks and command wiring, including Improve > Dynamic cross-references.
 '   ThisAddIn.AgentHost.vb                      - Word ISubAgentHost implementation with explicit task/artifact contracts, narrowed tools, special-model scope and isolated tooling loop.
@@ -605,7 +605,7 @@
 '   ThisAddIn.Commands.MailMover.vb             - AI-assisted mail sorting with review UI, confidence coloring, and undo.
 '   ThisAddIn.Commands.PSTConverter.vb          - Exports Outlook/PST mail and attachments to UTF-8 text with local-cache and server-coverage integration. Exposes the sandboxed MSG reader diagnostic to attachment callers.
 '   ThisAddIn.Commands.PSTServerExport.vb       - Complements Outlook/PST text export with server mail inventory, cache synchronization and missing-message retrieval.
-'   ThisAddIn.CalendarFromMail.vb               - Reads the originating Explorer or read/edit Inspector, validates dated quotes and opens same-language calendar drafts with event-specific summaries.
+'   ThisAddIn.CalendarFromMail.vb               - Reads the originating Explorer or read/edit Inspector, validates dated quotes and opens same-language calendar drafts with event-specific summaries, optional Outlook conversation recaps with the source selection held through asynchronous processing and formatted appointment bodies and native room selection via Room Finder or Add Rooms.
 '   ThisAddIn.Commands.vb                       - Mail-processing command handlers and shared compose/reply helpers.
 '   ThisAddIn.Commands.Correction.vb            - Native text-only proofreading for Outlook compose ranges with local formatting, guarded writeback, comparison and a single undo record.
 '   ThisAddIn.Helpers.vb                        - Shared Outlook helper routines for text diff, HTML/Markdown, and dialogs.

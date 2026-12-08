@@ -371,6 +371,8 @@ Namespace Agents
             ' An alternative-path success is not always cleared immediately. When causal identity
             ' cannot be proven by an explicit scope (or the failure was delegated to the parent),
             ' success is recorded as recovery evidence and committed only on an accepted final turn.
+            ' Snapshot of the child contract, independent of subsequent parent registrations.
+            Public Property FailedDelegationSlots As System.Collections.Generic.List(Of ExpectedDeliverableSlot)
             Public Property RecoveryEvidenceObserved As Boolean
             Public Property RecoveryEvidenceToolName As String = String.Empty
             ' Host-owned bounded whole-path recovery may deliberately cross an opaque
@@ -1261,18 +1263,15 @@ Namespace Agents
                 Return True
             End Function
 
-            Public Sub RegisterExpectedDeliverablesFromArguments(
-                arguments As IDictionary(Of String, Object))
-
-                If ExpectedDeliverableContractLocked Then Return
-                If arguments Is Nothing Then Return
+            Private Function ReadExpectedDeliverableSlots(arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object)) As System.Collections.Generic.List(Of ExpectedDeliverableSlot)
+                If arguments Is Nothing Then Return Nothing
                 Dim contractFailure As System.String = System.String.Empty
-                If Not ValidateExpectedArtifactArguments(arguments, contractFailure) Then Return
+                If Not ValidateExpectedArtifactArguments(arguments, contractFailure) Then Return Nothing
 
                 Dim raw As Object = Nothing
                 If Not arguments.TryGetValue("expected_artifacts", raw) OrElse
                    raw Is Nothing Then
-                    Return
+                    Return Nothing
                 End If
 
                 Dim token As JToken = Nothing
@@ -1280,10 +1279,10 @@ Namespace Agents
                 Try
                     token = JToken.FromObject(raw)
                 Catch ex As System.Exception
-                    Return
+                    Return Nothing
                 End Try
 
-                If token Is Nothing OrElse token.Type <> JTokenType.Array Then Return
+                If token Is Nothing OrElse token.Type <> JTokenType.Array Then Return Nothing
 
                 ' Parse and validate the entire explicit contract before mutating run state.
                 ' A malformed item must never leave a partially registered expected-slot set.
@@ -1291,7 +1290,7 @@ Namespace Agents
 
                 For Each item As JToken In DirectCast(token, JArray)
                     Dim obj As JObject = TryCast(item, JObject)
-                    If obj Is Nothing Then Return
+                    If obj Is Nothing Then Return Nothing
 
                     Dim logicalId As String =
                         If(obj.Value(Of String)("logical_deliverable_id"), "").Trim()
@@ -1299,7 +1298,7 @@ Namespace Agents
                     Dim slotId As String =
                         If(obj.Value(Of String)("output_slot_id"), "").Trim()
 
-                    If logicalId = "" OrElse slotId = "" Then Return
+                    If logicalId = "" OrElse slotId = "" Then Return Nothing
 
                     Dim duplicatePending As Boolean =
                         pendingSlots.Any(
@@ -1326,6 +1325,15 @@ Namespace Agents
                     End If
                 Next
 
+                Return pendingSlots
+            End Function
+
+            Public Sub RegisterExpectedDeliverablesFromArguments(
+                arguments As IDictionary(Of String, Object))
+
+                If ExpectedDeliverableContractLocked Then Return
+                Dim pendingSlots = ReadExpectedDeliverableSlots(arguments)
+                If pendingSlots Is Nothing Then Return
                 ExpectedDeliverableContractDeclared = True
 
                 For Each pending As ExpectedDeliverableSlot In pendingSlots
@@ -2729,6 +2737,11 @@ Namespace Agents
                     UnresolvedToolFailures.Add(record)
                 End If
 
+                record.FailedDelegationSlots = Nothing
+                If errorCode = RequestedDeliverableSlotsIncompleteCode AndAlso Not terminal AndAlso
+                   Not rejectedBeforeExecution AndAlso IsExplicitSubAgentDelegationCall(normalizedToolName, retryCorrelationArguments) Then
+                    record.FailedDelegationSlots = ReadExpectedDeliverableSlots(retryCorrelationArguments)
+                End If
                 record.Sequence = _failureSequence
                 record.RepairReferenceEnabled = record.RepairReferenceEnabled OrElse _repairReferenceTools.Contains(normalizedToolName)
                 record.ToolName = normalizedToolName
@@ -6562,7 +6575,7 @@ Namespace Agents
                     parts.Add("failureSequence=" & latest.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     parts.Add("lastSuccessfulTool=" & If(runState.LastSuccessfulToolCall, System.String.Empty))
                     parts.Add("scopePresent=" & (Not System.String.IsNullOrWhiteSpace(latest.RecoveryScopeKey)).ToString().ToLowerInvariant())
-                    parts.Add("deliverableIdentityPresent=" & (Not System.String.IsNullOrWhiteSpace(latest.DeliverableTargetCorrelationSignature)).ToString().ToLowerInvariant())
+                    parts.Add("deliverableIdentityPresent=" & (Not System.String.IsNullOrWhiteSpace(latest.DeliverableTargetCorrelationSignature) OrElse If(latest.FailedDelegationSlots?.Count, 0) > 0).ToString().ToLowerInvariant())
                     parts.Add("failureCategory=" & latest.Category.ToString())
                     parts.Add("failedTool=" & If(latest.ToolName, System.String.Empty))
                     parts.Add("errorCode=" & If(latest.ErrorCode, System.String.Empty))
@@ -8118,6 +8131,16 @@ Namespace Agents
             If runState Is Nothing OrElse failure Is Nothing Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "outcome_state_unavailable")
             If failure.ErrorCode = UnappliedTaskCode Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "task_application_evidence_required")
             If failure.Terminal Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "terminal_failure")
+            If failure.ErrorCode = RequestedDeliverableSlotsIncompleteCode AndAlso
+               failure.FailedDelegationSlots IsNot Nothing AndAlso failure.FailedDelegationSlots.Count > 0 Then
+                ' Only the slot obligation is discharged. Other failures, operations and
+                ' delegated outstanding steps are independently evaluated by finalization.
+                For Each expected As ExpectedDeliverableSlot In failure.FailedDelegationSlots
+                    If expected Is Nothing Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "output_identity_incomplete")
+                    If Not HasVerifiedReplacementSlot(runState, failure, expected.LogicalDeliverableId, expected.OutputSlotId, expected) Then Return False
+                Next
+                Return RecordOutcomeReconciliationDiagnostic(failure, True, "verified_delegated_output_slots")
+            End If
             If failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed AndAlso
                failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.DifferentAlternativeSuccessOnly Then
                 Return RecordOutcomeReconciliationDiagnostic(failure, False, "alternative_disallowed_by_recovery_policy")
@@ -8160,6 +8183,11 @@ Namespace Agents
                 logicalId = identity.Substring(0, separatorIndex).Trim()
                 slotId = identity.Substring(separatorIndex + 1).Trim()
             End If
+            Return HasVerifiedReplacementSlot(runState, failure, logicalId, slotId)
+        End Function
+
+        Private Shared Function HasVerifiedReplacementSlot(runState As ToolingRunState, failure As ToolFailureRecord,
+            logicalId As System.String, slotId As System.String, Optional delegatedSlot As ExpectedDeliverableSlot = Nothing) As System.Boolean
             If logicalId = System.String.Empty OrElse slotId = System.String.Empty Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "output_identity_incomplete")
             If Not runState.IsExpectedDeliverableSlotSatisfied(logicalId, slotId) Then
                 Return RecordOutcomeReconciliationDiagnostic(failure, False, "expected_output_slot_unsatisfied")
@@ -8206,6 +8234,10 @@ Namespace Agents
                 If requiredExtension <> System.String.Empty AndAlso
                    Not System.String.Equals(System.IO.Path.GetExtension(artifact.SessionPath), requiredExtension, System.StringComparison.OrdinalIgnoreCase) Then
                     NoteOutcomeCandidateRejection(candidateRejections, "required_artifact_extension_mismatch")
+                    Continue For
+                End If
+                If delegatedSlot IsNot Nothing AndAlso Not runState.ArtifactSatisfiesExpectedEffects(artifact, delegatedSlot) Then
+                    NoteOutcomeCandidateRejection(candidateRejections, "delegated_effects_missing")
                     Continue For
                 End If
                 Return RecordOutcomeReconciliationDiagnostic(failure, True, "verified_expected_output_slot")
