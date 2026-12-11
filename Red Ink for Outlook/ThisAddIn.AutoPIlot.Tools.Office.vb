@@ -740,6 +740,7 @@ Partial Public Class ThisAddIn
                 DiagnoseAutoPilotPowerPointOpenXmlPackage(outputPath, context)
 
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
                 Dim templateNote As String = If(templatePath IsNot Nothing, $", based on template '{templateName}'", "")
                 Dim designNote As String = BuildDesignExecutionNote(design)
                 response.Success = True
@@ -6203,7 +6204,8 @@ Partial Public Class ThisAddIn
                         Dim sCells As JArray = Nothing
                         Dim sCellsToken = sheetObj("cells")
                         If TypeOf sCellsToken Is JArray Then sCells = DirectCast(sCellsToken, JArray)
-                        If sCells IsNot Nothing AndAlso sCells.Count > 0 Then
+                        If (sCells IsNot Nothing AndAlso sCells.Count > 0) OrElse sheetObj("data_validations") IsNot Nothing Then
+                            If sCells Is Nothing Then sCells = New JArray()
                             sheetDefs.Add((sName, sCells))
                             sheetObjs.Add(sheetObj)
                         End If
@@ -6284,7 +6286,7 @@ Partial Public Class ThisAddIn
             Dim mergeRanges = GetArgStringArray(toolCall.Arguments, "merge_ranges")
             Dim freezePane = GetArgString(toolCall.Arguments, "freeze_pane")
             Dim autoFilter = GetArgString(toolCall.Arguments, "auto_filter")
-            Dim dataValidations = ParseJsonArray(toolCall.Arguments, "data_validations")
+            Dim validationCount As System.Int32 = 0
             Dim conditionalFormats = ParseJsonArray(toolCall.Arguments, "conditional_formats")
             Dim charts = ParseJsonArray(toolCall.Arguments, "charts")
             Dim tables = ParseJsonArray(toolCall.Arguments, "tables")
@@ -6381,7 +6383,6 @@ Partial Public Class ThisAddIn
                                                            Dim sMergeRanges = GetArgStringArray(sArgs, "merge_ranges")
                                                            Dim sFreezePane = GetArgString(sArgs, "freeze_pane")
                                                            Dim sAutoFilter = GetArgString(sArgs, "auto_filter")
-                                                           Dim sDataValidations = ParseJsonArray(sArgs, "data_validations")
                                                            Dim sConditionalFormats = ParseJsonArray(sArgs, "conditional_formats")
                                                            Dim sPrintSetup As JObject = Nothing
                                                            If sArgs.ContainsKey("print_setup") Then
@@ -6460,11 +6461,6 @@ Partial Public Class ThisAddIn
                                                                End Try
                                                            End If
 
-                                                           ' ── Data validations ──
-                                                           If sDataValidations IsNot Nothing Then
-                                                               ApplyDataValidations(ws, sDataValidations)
-                                                           End If
-
                                                            ' ── Conditional formatting ──
                                                            If sConditionalFormats IsNot Nothing Then
                                                                ApplyConditionalFormats(ws, sConditionalFormats)
@@ -6508,6 +6504,25 @@ Partial Public Class ThisAddIn
                                                        Next
                                                    End If
 
+                                                   ' Resolve list sources only after all sheets, tables and workbook names exist.
+                                                   For sheetIdx = 0 To sheetDefs.Count - 1
+                                                       Dim args = BuildSheetArgs(excelArgs, sheetIdx = 0, If(sheetIdx < sheetObjs.Count, sheetObjs(sheetIdx), Nothing))
+                                                       If Not args.ContainsKey("data_validations") Then Continue For
+                                                       Dim rules = TryCast(args("data_validations"), Newtonsoft.Json.Linq.JArray)
+                                                       If rules Is Nothing Then Throw New System.ArgumentException("data_validations must be an array.")
+                                                       Dim ws = CType(wb.Worksheets(sheetIdx + 1), Microsoft.Office.Interop.Excel.Worksheet)
+                                                       Try
+                                                           For Each token In rules
+                                                               Dim rule = TryCast(token, Newtonsoft.Json.Linq.JObject)
+                                                               If rule Is Nothing Then Throw New System.ArgumentException("Expected a data validation object.")
+                                                               ApplyDataValidation(wb, ws, rule)
+                                                               validationCount += 1
+                                                           Next
+                                                       Finally
+                                                           APExcelReleaseComObject(ws)
+                                                       End Try
+                                                   Next
+
                                                    ' ── VBA modules ──
                                                    If hasVba AndAlso vbaModules IsNot Nothing Then
                                                        ApplyVbaModules(wb, vbaModules)
@@ -6518,9 +6533,6 @@ Partial Public Class ThisAddIn
                                                    session.SaveWorkbook(wb, outputPath, CType(fmt, Microsoft.Office.Interop.Excel.XlFileFormat))
                                                    Return True
 
-                                               Catch ex As System.Exception
-                                                   Debug.WriteLine($"CreateExcel error: {ex.Message}")
-                                                   Return False
                                                Finally
                                                    If session IsNot Nothing Then session.CloseWorkbook(wb)
                                                End Try
@@ -6528,12 +6540,13 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) Then
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
 
                 Dim featureList As New List(Of String)()
                 If sheetDefs.Count > 1 Then featureList.Add($"{sheetDefs.Count} sheets")
                 featureList.Add($"{totalCells} cells")
                 If mergeRanges.Count > 0 Then featureList.Add($"{mergeRanges.Count} merged range(s)")
-                If dataValidations IsNot Nothing AndAlso dataValidations.Count > 0 Then featureList.Add($"{dataValidations.Count} validation(s)")
+                If validationCount > 0 Then featureList.Add($"{validationCount} validation(s)")
                 If conditionalFormats IsNot Nothing AndAlso conditionalFormats.Count > 0 Then featureList.Add($"{conditionalFormats.Count} conditional format(s)")
                 If tables IsNot Nothing AndAlso tables.Count > 0 Then featureList.Add($"{tables.Count} table(s)")
                 If charts IsNot Nothing AndAlso charts.Count > 0 Then featureList.Add($"{charts.Count} chart(s)")
@@ -7483,103 +7496,188 @@ Partial Public Class ThisAddIn
         Return result
     End Function
 
+    Private Shared Function FindExcelListName(names As Microsoft.Office.Interop.Excel.Names, key As System.String) As Microsoft.Office.Interop.Excel.Name
+        Try
+            Return names.Item(key)
+        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H800A03EC OrElse ex.ErrorCode = &H8002000B
+            Return Nothing
+        End Try
+    End Function
+
+    Private Shared Function ResolveExcelListFormula(wb As Microsoft.Office.Interop.Excel.Workbook, target As Microsoft.Office.Interop.Excel.Worksheet, rule As JObject, formula As System.String) As System.String
+        Dim sheetName = rule.Value(Of System.String)("source_sheet")
+        Dim address = rule.Value(Of System.String)("source_range")
+        Dim raw = If(formula, System.String.Empty).Trim()
+        Const a1 As System.String = "\$?[A-Za-z]{1,3}\$?[1-9][0-9]*(?::\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)?"
+        If sheetName Is Nothing AndAlso address Is Nothing Then
+            Dim reference = System.Text.RegularExpressions.Regex.Match(raw, "^=?('(?:[^']|'')+'|[^=!'(),]+)!(" & a1 & ")$")
+            If Not reference.Success Then
+                If raw.Length = 0 Then Throw New System.ArgumentException("Specify a list formula or source_sheet and source_range.")
+                Return raw
+            End If
+            sheetName = reference.Groups(1).Value
+            If sheetName.StartsWith("'") Then sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'")
+            address = reference.Groups(2).Value
+        ElseIf raw.Length > 0 Then
+            Throw New System.ArgumentException("Supply either formula1 or a worksheet source.")
+        End If
+        If System.String.IsNullOrWhiteSpace(sheetName) OrElse Not System.Text.RegularExpressions.Regex.IsMatch(If(address, ""), "^" & a1 & "$") Then
+            Throw New System.ArgumentException("Specify a source worksheet and a one-dimensional A1 range.")
+        End If
+
+        Dim source As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+        Dim cells As Microsoft.Office.Interop.Excel.Range = Nothing
+        Dim listName As Microsoft.Office.Interop.Excel.Name = Nothing
+        Try
+            source = CType(wb.Worksheets(sheetName), Microsoft.Office.Interop.Excel.Worksheet)
+            cells = source.Range(address)
+            If cells.Rows.Count > 1 AndAlso cells.Columns.Count > 1 Then Throw New System.ArgumentException("A list source must occupy one row or column.")
+            Dim absolute = cells.Address(True, True)
+            Dim refersTo = "='" & source.Name.Replace("'", "''") & "'!" & absolute
+            Dim stem = "_RI_List_" & source.CodeName & "_" & absolute.Replace("$", "").Replace(":", "_")
+            Dim key = stem
+            ' Never overwrite existing names. Reuse only the exact same source, including after a retry.
+            Dim names As Microsoft.Office.Interop.Excel.Names = wb.Names
+            Try
+                For suffix As System.Int32 = 0 To names.Count + 1
+                    If suffix > 0 Then key = stem & "_" & suffix.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    Dim localName As Microsoft.Office.Interop.Excel.Name = FindExcelListName(names, "'" & target.Name.Replace("'", "''") & "'!" & key)
+                    If localName IsNot Nothing Then
+                        APExcelReleaseComObject(localName)
+                        Continue For
+                    End If
+                    listName = FindExcelListName(names, key)
+                    If listName Is Nothing Then
+                        listName = names.Add(Name:=key, RefersTo:=refersTo)
+                        Return "=" & key
+                    End If
+                    Dim bound As Microsoft.Office.Interop.Excel.Range = Nothing
+                    Try
+                        Try
+                            bound = listName.RefersToRange
+                        Catch ex As System.Runtime.InteropServices.COMException
+                            ' A pre-existing name may refer to a constant.
+                        End Try
+                        If bound IsNot Nothing AndAlso System.String.Equals(bound.Address(True, True, External:=True), cells.Address(True, True, External:=True), System.StringComparison.OrdinalIgnoreCase) Then Return "=" & key
+                    Finally
+                        APExcelReleaseComObject(bound)
+                        APExcelReleaseComObject(listName)
+                        listName = Nothing
+                    End Try
+                Next
+                Throw New System.InvalidOperationException("Could not reserve a workbook name for the list source.")
+            Finally
+                APExcelReleaseComObject(names)
+            End Try
+        Finally
+            APExcelReleaseComObject(listName)
+            APExcelReleaseComObject(cells)
+            APExcelReleaseComObject(source)
+        End Try
+    End Function
+
     ''' <summary>
     ''' Applies data validation rules to a worksheet.
     ''' </summary>
-    Private Shared Sub ApplyDataValidations(ws As Microsoft.Office.Interop.Excel.Worksheet,
-                                              validations As List(Of JObject))
-        For Each dvObj In validations
-            Dim dvRange As Microsoft.Office.Interop.Excel.Range = Nothing
-            Try
-                Dim rangeName = dvObj.Value(Of String)("range")
-                If String.IsNullOrWhiteSpace(rangeName) Then Continue For
+    Private Shared Sub ApplyDataValidation(wb As Microsoft.Office.Interop.Excel.Workbook, ws As Microsoft.Office.Interop.Excel.Worksheet, dvObj As JObject)
+        Dim dvRange As Microsoft.Office.Interop.Excel.Range = Nothing
+        Try
+            Dim rangeName = dvObj.Value(Of String)("range")
+            If String.IsNullOrWhiteSpace(rangeName) Then Throw New System.ArgumentException("Missing validation target range.")
 
-                dvRange = ws.Range(rangeName)
-                dvRange.Validation.Delete() ' Clear existing validation
+            dvRange = ws.Range(rangeName)
 
-                Dim dvType = If(dvObj.Value(Of String)("type"), "list").ToLowerInvariant()
-                Dim formula1 = dvObj.Value(Of String)("formula1")
-                Dim formula2 = dvObj.Value(Of String)("formula2")
-                Dim operatorStr = If(dvObj.Value(Of String)("operator"), "between").ToLowerInvariant()
+            Dim dvType = If(dvObj.Value(Of String)("type"), "list").ToLowerInvariant()
+            Dim formula1 = dvObj.Value(Of String)("formula1")
+            Dim formula2 = dvObj.Value(Of String)("formula2")
+            Dim operatorStr = If(dvObj.Value(Of String)("operator"), "between").ToLowerInvariant()
 
-                ' Map type to Excel constant
-                Dim xlType As Integer
-                Select Case dvType
-                    Case "list" : xlType = 3 ' xlValidateList
-                    Case "whole_number" : xlType = 1 ' xlValidateWholeNumber
-                    Case "decimal" : xlType = 2 ' xlValidateDecimal
-                    Case "date" : xlType = 4 ' xlValidateDate
-                    Case "text_length" : xlType = 6 ' xlValidateTextLength
-                    Case "custom" : xlType = 7 ' xlValidateCustom
-                    Case Else : xlType = 3
-                End Select
+            ' Map type to Excel constant
+            Dim xlType As Integer
+            Select Case dvType
+                Case "list" : xlType = 3 ' xlValidateList
+                Case "whole_number" : xlType = 1 ' xlValidateWholeNumber
+                Case "decimal" : xlType = 2 ' xlValidateDecimal
+                Case "date" : xlType = 4 ' xlValidateDate
+                Case "text_length" : xlType = 6 ' xlValidateTextLength
+                Case "custom" : xlType = 7 ' xlValidateCustom
+                Case Else : xlType = 3
+            End Select
 
-                ' Map operator to Excel constant
-                Dim xlOp As Integer = 1 ' xlBetween
-                Select Case operatorStr
-                    Case "between" : xlOp = 1
-                    Case "not_between" : xlOp = 2
-                    Case "equal" : xlOp = 3
-                    Case "not_equal" : xlOp = 4
-                    Case "greater_than" : xlOp = 5
-                    Case "less_than" : xlOp = 6
-                    Case "greater_than_or_equal" : xlOp = 7
-                    Case "less_than_or_equal" : xlOp = 8
-                End Select
+            ' Map operator to Excel constant
+            Dim xlOp As Integer = 1 ' xlBetween
+            Select Case operatorStr
+                Case "between" : xlOp = 1
+                Case "not_between" : xlOp = 2
+                Case "equal" : xlOp = 3
+                Case "not_equal" : xlOp = 4
+                Case "greater_than" : xlOp = 5
+                Case "less_than" : xlOp = 6
+                Case "greater_than_or_equal" : xlOp = 7
+                Case "less_than_or_equal" : xlOp = 8
+            End Select
 
-                If dvType = "list" Then
-                    Dim cleanedFormula1 = formula1
-                    If Not String.IsNullOrWhiteSpace(cleanedFormula1) Then
-                        Dim parts = cleanedFormula1.Split(","c)
-                        For i = 0 To parts.Length - 1
-                            parts(i) = parts(i).Trim().Trim(""""c).Trim("'"c)
-                        Next
-                        cleanedFormula1 = String.Join(",", parts)
-                    End If
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Formula1:=cleanedFormula1)
-                ElseIf Not String.IsNullOrWhiteSpace(formula2) Then
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Operator:=xlOp,
-                                           Formula1:=formula1, Formula2:=formula2)
-                Else
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Operator:=xlOp,
-                                           Formula1:=formula1)
+            If xlType = 3 Then
+                formula1 = ResolveExcelListFormula(wb, ws, dvObj, formula1)
+            End If
+            dvRange.Validation.Delete()
+            If xlType = 3 Then
+                Dim cleanedFormula1 = formula1
+                If Not cleanedFormula1.StartsWith("=", System.StringComparison.Ordinal) Then
+                    Dim parts = cleanedFormula1.Split(","c)
+                    For i = 0 To parts.Length - 1
+                        parts(i) = parts(i).Trim().Trim(""""c).Trim("'"c)
+                    Next
+                    cleanedFormula1 = String.Join(",", parts)
                 End If
-
-                ' Show dropdown for list type
-                Dim showDropdown = dvObj("show_dropdown")
-                If showDropdown IsNot Nothing AndAlso showDropdown.Type = JTokenType.Boolean Then
-                    dvRange.Validation.InCellDropdown = CBool(showDropdown)
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Formula1:=cleanedFormula1)
+                Dim savedSource = CStr(dvRange.Validation.Formula1)
+                If CInt(dvRange.Validation.Type) <> xlType OrElse System.String.IsNullOrWhiteSpace(savedSource) OrElse
+                   (cleanedFormula1.StartsWith("=_RI_List_", System.StringComparison.OrdinalIgnoreCase) AndAlso Not System.String.Equals(savedSource, cleanedFormula1, System.StringComparison.OrdinalIgnoreCase)) Then
+                    Throw New System.InvalidOperationException("Excel did not retain the requested list source.")
                 End If
+            ElseIf Not String.IsNullOrWhiteSpace(formula2) Then
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Operator:=xlOp,
+                                       Formula1:=formula1, Formula2:=formula2)
+            Else
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Operator:=xlOp,
+                                       Formula1:=formula1)
+            End If
 
-                ' Input message
-                Dim inputTitle = dvObj.Value(Of String)("input_title")
-                Dim inputMsg = dvObj.Value(Of String)("input_message")
-                If Not String.IsNullOrWhiteSpace(inputTitle) OrElse Not String.IsNullOrWhiteSpace(inputMsg) Then
-                    dvRange.Validation.ShowInput = True
-                    If Not String.IsNullOrWhiteSpace(inputTitle) Then dvRange.Validation.InputTitle = inputTitle
-                    If Not String.IsNullOrWhiteSpace(inputMsg) Then dvRange.Validation.InputMessage = inputMsg
-                End If
+            ' Show dropdown for list type
+            Dim showDropdown = dvObj("show_dropdown")
+            If showDropdown IsNot Nothing AndAlso showDropdown.Type = JTokenType.Boolean Then
+                dvRange.Validation.InCellDropdown = CBool(showDropdown)
+            End If
 
-                ' Error message
-                Dim errorTitle = dvObj.Value(Of String)("error_title")
-                Dim errorMsg = dvObj.Value(Of String)("error_message")
-                If Not String.IsNullOrWhiteSpace(errorTitle) OrElse Not String.IsNullOrWhiteSpace(errorMsg) Then
-                    dvRange.Validation.ShowError = True
-                    If Not String.IsNullOrWhiteSpace(errorTitle) Then dvRange.Validation.ErrorTitle = errorTitle
-                    If Not String.IsNullOrWhiteSpace(errorMsg) Then dvRange.Validation.ErrorMessage = errorMsg
-                End If
+            ' Input message
+            Dim inputTitle = dvObj.Value(Of String)("input_title")
+            Dim inputMsg = dvObj.Value(Of String)("input_message")
+            If Not String.IsNullOrWhiteSpace(inputTitle) OrElse Not String.IsNullOrWhiteSpace(inputMsg) Then
+                dvRange.Validation.ShowInput = True
+                If Not String.IsNullOrWhiteSpace(inputTitle) Then dvRange.Validation.InputTitle = inputTitle
+                If Not String.IsNullOrWhiteSpace(inputMsg) Then dvRange.Validation.InputMessage = inputMsg
+            End If
 
-            Catch ex As System.Exception
-                Debug.WriteLine($"Data validation error: {ex.Message}")
-            Finally
-                If dvRange IsNot Nothing Then
-                    Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(dvRange) : Catch : End Try
-                End If
-            End Try
-        Next
+            ' Error message
+            Dim errorTitle = dvObj.Value(Of String)("error_title")
+            Dim errorMsg = dvObj.Value(Of String)("error_message")
+            If Not String.IsNullOrWhiteSpace(errorTitle) OrElse Not String.IsNullOrWhiteSpace(errorMsg) Then
+                dvRange.Validation.ShowError = True
+                If Not String.IsNullOrWhiteSpace(errorTitle) Then dvRange.Validation.ErrorTitle = errorTitle
+                If Not String.IsNullOrWhiteSpace(errorMsg) Then dvRange.Validation.ErrorMessage = errorMsg
+            End If
+
+        Catch ex As System.Exception
+            Throw New System.InvalidOperationException($"Validation on {ws.Name}!{dvObj.Value(Of String)("range")} failed: {ex.Message}", ex)
+        Finally
+            If dvRange IsNot Nothing Then
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(dvRange) : Catch : End Try
+            End If
+        End Try
     End Sub
 
     ''' <summary>
@@ -11549,6 +11647,7 @@ Partial Public Class ThisAddIn
             Return False
         End If
 
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
         Try
@@ -11556,7 +11655,7 @@ Partial Public Class ThisAddIn
             ' present, use one isolated hidden Word instance at the very end so Word itself
             ' resolves its native heading/list numbering and writes the field-result cache.
             ' Never reuse the user's interactive Word instance and never persist updateFields.
-            wordApp = New Microsoft.Office.Interop.Word.Application()
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
             wordApp.Visible = False
             wordApp.ScreenUpdating = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
@@ -11620,6 +11719,7 @@ Partial Public Class ThisAddIn
                 Try : wordApp.Quit(SaveChanges:=False) : Catch ex As System.Exception : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch ex As System.Exception : End Try
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
         End Try
     End Function
 
@@ -11864,19 +11964,14 @@ Partial Public Class ThisAddIn
             Else
                 If context IsNot Nothing Then context.Log("Legacy Word carrier renderer selected: Word/COM compatibility path.")
                 success = Await SwitchToUi(Function()
+                                               Dim wordGuard As OfficeWorkerGuard = Nothing
                                                Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
                                                Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-                                               Dim weCreated As Boolean = False
+                                               
                                                Dim sel As Microsoft.Office.Interop.Word.Selection = Nothing
 
                                                Try
-                                                   Try
-                                                       wordApp = DirectCast(GetObject(, "Word.Application"), Microsoft.Office.Interop.Word.Application)
-                                                   Catch
-                                                       wordApp = New Microsoft.Office.Interop.Word.Application()
-                                                       wordApp.Visible = False
-                                                       weCreated = True
-                                                   End Try
+                                                   wordGuard = OfficeWorkerGuard.StartWord(wordApp)
 
                                                    wordApp.ScreenUpdating = False
                                                    If design IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(design.TemplatePath) Then
@@ -12024,13 +12119,14 @@ Partial Public Class ThisAddIn
                                                    Catch
                                                    End Try
 
-                                                   If weCreated AndAlso wordApp IsNot Nothing Then
+                                                   If wordApp IsNot Nothing Then
                                                        Try : wordApp.Quit(False) : Catch : End Try
                                                    End If
 
                                                    If wordApp IsNot Nothing Then
                                                        Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
                                                    End If
+                                                   If wordGuard IsNot Nothing Then wordGuard.Dispose()
                                                End Try
                                            End Function)
             End If
@@ -12113,6 +12209,7 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) Then
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
 
                 response.Success = True
                 Dim designSummary As String = BuildDesignExecutionNote(design)
@@ -12351,16 +12448,12 @@ Partial Public Class ThisAddIn
                 Dim summaryText As String = ""
                 Try
                     summaryText = Await SwitchToUi(Function()
+                                                       Dim wordGuard As OfficeWorkerGuard = Nothing
                                                        Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
                                                        Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-                                                       Dim weCreated As Boolean = False
+                                                       
                                                        Try
-                                                           Try
-                                                               wordApp = DirectCast(GetObject(, "Word.Application"), Microsoft.Office.Interop.Word.Application)
-                                                           Catch
-                                                               wordApp = New Microsoft.Office.Interop.Word.Application() With {.Visible = False}
-                                                               weCreated = True
-                                                           End Try
+                                                           wordGuard = OfficeWorkerGuard.StartWord(wordApp)
                                                            doc = wordApp.Documents.Open(comparePath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                                                            Dim revCount = doc.Revisions.Count
                                                            Dim sb As New StringBuilder()
@@ -12386,11 +12479,10 @@ Partial Public Class ThisAddIn
                                                                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(doc) : Catch : End Try
                                                            End If
                                                            If wordApp IsNot Nothing Then
-                                                               If weCreated Then
-                                                                   Try : wordApp.Quit(False) : Catch : End Try
-                                                               End If
+                                                               Try : wordApp.Quit(False) : Catch : End Try
                                                                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
                                                            End If
+                                                           If wordGuard IsNot Nothing Then wordGuard.Dispose()
                                                        End Try
                                                    End Function)
                 Catch ex As System.Exception
@@ -12728,6 +12820,7 @@ Partial Public Class ThisAddIn
     ''' <param name="comparePath">Destination path for the generated comparison document.</param>
     ''' <returns><c>True</c> if comparison output is created successfully; otherwise <c>False</c>.</returns>
     Private Function CreateWordCompareDocumentForAutoPilot(originalPath As String, processedPath As String, comparePath As String) As Boolean
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim originalDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim processedDoc As Microsoft.Office.Interop.Word.Document = Nothing
@@ -12737,7 +12830,7 @@ Partial Public Class ThisAddIn
             ' Always use a dedicated hidden Word instance for comparison. Never attach to an
             ' existing user/host instance: the compare lifecycle is owned by this method and
             ' must be closed deterministically when the comparison finishes.
-            wordApp = New Microsoft.Office.Interop.Word.Application()
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
@@ -12808,6 +12901,7 @@ Partial Public Class ThisAddIn
                 Try : wordApp.Quit(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
         End Try
     End Function
 
@@ -13503,11 +13597,12 @@ Partial Public Class ThisAddIn
     ' COM objects are created, used and released on this one dedicated STA. No existing Word
     ' instance is borrowed. A timed-out worker never publishes into the run's artifact directory.
     Private Shared Sub RunWordPdfConversion(attempt As WordPdfConversionAttempt, inputPath As System.String)
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim app As Microsoft.Office.Interop.Word.Application = Nothing
         Dim document As Microsoft.Office.Interop.Word.Document = Nothing
         Dim errorMessage As System.String = System.String.Empty
         Try
-            app = New Microsoft.Office.Interop.Word.Application()
+            wordGuard = OfficeWorkerGuard.StartWord(app)
             app.Visible = False
             app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             app.AutomationSecurity = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
@@ -13531,6 +13626,7 @@ Partial Public Class ThisAddIn
                 Try : app.Quit(False) : Catch ex As System.Exception : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(app) : Catch ex As System.Exception : End Try
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
             If System.Threading.Volatile.Read(attempt.Abandoned) <> 0 Then DeleteWordPdfTemporaryOutput(attempt.TemporaryPath)
             WordPdfConversionGate.Release()
             attempt.Completion.TrySetResult(errorMessage)
@@ -13883,12 +13979,12 @@ Partial Public Class ThisAddIn
         errorCode = System.String.Empty
         errorMessage = System.String.Empty
 
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim convertedDoc As Microsoft.Office.Interop.Word.Document = Nothing
 
         Try
-            Dim wordType As System.Type = System.Type.GetTypeFromProgID("Word.Application", True)
-            wordApp = DirectCast(System.Activator.CreateInstance(wordType), Microsoft.Office.Interop.Word.Application)
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
             If wordApp Is Nothing Then
                 errorCode = "word_automation_instance_missing"
                 errorMessage = "Microsoft Word automation could not create an Application instance."
@@ -13958,6 +14054,7 @@ Partial Public Class ThisAddIn
                 End Try
                 wordApp = Nothing
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
         End Try
     End Function
 

@@ -11,50 +11,10 @@ Option Strict On
 Friend NotInheritable Class UnattendedExcel
     Implements System.IDisposable
 
-    Private Delegate Function WindowCallback(window As System.IntPtr, state As System.IntPtr) As Boolean
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function EnumWindows(callback As WindowCallback, state As System.IntPtr) As Boolean
-    End Function
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function GetWindowThreadProcessId(window As System.IntPtr, ByRef pid As UInteger) As UInteger
-    End Function
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function IsWindowEnabled(window As System.IntPtr) As Boolean
-    End Function
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function IsWindowVisible(window As System.IntPtr) As Boolean
-    End Function
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function GetWindow(window As System.IntPtr, command As UInteger) As System.IntPtr
-    End Function
-    <System.Runtime.InteropServices.DllImport("user32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
-    Private Shared Function GetClassName(window As System.IntPtr, name As System.Text.StringBuilder, capacity As Integer) As Integer
-    End Function
-    <System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError:=True)>
-    Private Shared Function TerminateProcess(handle As System.IntPtr, code As UInteger) As Boolean
-    End Function
-
-    <System.Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function IsHungAppWindow(window As System.IntPtr) As Boolean
-    End Function
-
-    <System.Runtime.InteropServices.DllImport("user32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
-    Private Shared Function GetWindowText(window As System.IntPtr, title As System.Text.StringBuilder, capacity As Integer) As Integer
-    End Function
-
     Private ReadOnly filterLease As System.IDisposable
     Private cleanupDetail As System.String
-    Private ReadOnly gate As New Object()
-    Private ReadOnly elapsed As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
-    Private ReadOnly worker As System.Diagnostics.Process
-    Private ReadOnly handle As System.IntPtr
-    Private ReadOnly mainWindow As System.IntPtr
-    Private ReadOnly workerId As UInteger
-    Private timer As System.Threading.Timer
-    Private dialogSince As Long = -1
-    Private hungSince As Long = -1
-    Private stoppedReason As String
-    Private disposed As Boolean
+    Private guard As OfficeWorkerGuard
+    Private disposed As System.Boolean
     Public ReadOnly Property App As Microsoft.Office.Interop.Excel.Application
 
     Public Sub New(Optional useAutomaticCalculation As Boolean = False)
@@ -62,19 +22,7 @@ Friend NotInheritable Class UnattendedExcel
         filterLease = ThisAddIn.OleMessageFilter.BeginExcelRetry()
         Try
             App = New Microsoft.Office.Interop.Excel.Application()
-            mainWindow = New System.IntPtr(App.Hwnd)
-            Dim pid As UInteger
-            If mainWindow = System.IntPtr.Zero OrElse GetWindowThreadProcessId(mainWindow, pid) = 0 Then
-                Throw New System.InvalidOperationException("Excel did not provide a worker window.")
-            End If
-            workerId = pid
-            worker = System.Diagnostics.Process.GetProcessById(CInt(pid))
-            If Not worker.ProcessName.Equals("EXCEL", System.StringComparison.OrdinalIgnoreCase) OrElse
-               worker.StartTime.ToUniversalTime() < beforeActivation Then
-                Throw New System.InvalidOperationException("Excel did not start a separate worker process.")
-            End If
-            handle = worker.Handle
-            timer = New System.Threading.Timer(AddressOf Observe, Nothing, 500, 500)
+            guard = New OfficeWorkerGuard(New System.IntPtr(App.Hwnd), "EXCEL", beforeActivation)
             App.DisplayAlerts = False
             App.EnableEvents = False
             App.AskToUpdateLinks = False
@@ -96,65 +44,6 @@ Friend NotInheritable Class UnattendedExcel
             Dispose()
             Throw
         End Try
-    End Sub
-
-    Private Function HasDialog(ByRef detail As System.String) As Boolean
-        Dim found As Boolean
-        Dim description As System.String = Nothing
-        EnumWindows(Function(window, unused)
-                        Dim pid As UInteger
-                        GetWindowThreadProcessId(window, pid)
-                        If window = mainWindow Then Return True
-                        Dim owner = GetWindow(window, 4UI) ' GW_OWNER
-                        Dim visible = IsWindowVisible(window)
-                        Dim ownerPid As UInteger
-                        If owner <> System.IntPtr.Zero Then GetWindowThreadProcessId(owner, ownerPid)
-                        Dim blockedOwner = ownerPid = workerId AndAlso Not IsWindowEnabled(owner)
-                        If pid <> workerId AndAlso Not blockedOwner Then Return True
-                        Dim name As New System.Text.StringBuilder(128)
-                        GetClassName(window, name, name.Capacity)
-                        ' A disabled Excel main window can also own hidden non-modal helpers.
-                        found = (name.ToString() = "#32770" AndAlso (visible OrElse blockedOwner)) OrElse
-                                (blockedOwner AndAlso visible AndAlso IsWindowEnabled(window))
-                        If found Then
-                            Dim title As New System.Text.StringBuilder(256)
-                            GetWindowText(window, title, title.Capacity)
-                            description = "class=" & name.ToString() & ", title=" & title.ToString().Replace(vbCr, " ").Replace(vbLf, " ")
-                        End If
-                        Return Not found
-                    End Function, System.IntPtr.Zero)
-        detail = description
-        Return found
-    End Function
-
-    Private Sub Observe(state As Object)
-        SyncLock gate
-            If disposed OrElse stoppedReason IsNot Nothing Then Return
-            Try
-                If worker.HasExited Then Return
-                Dim now = elapsed.ElapsedMilliseconds
-                Dim reason As String = Nothing
-                Dim windowDetail As System.String = Nothing
-                If HasDialog(windowDetail) Then
-                    If dialogSince < 0 Then dialogSince = now
-                    If now - dialogSince >= 3000 Then reason = "Excel requested input in an unattended operation."
-                Else
-                    dialogSince = -1
-                End If
-                If IsHungAppWindow(mainWindow) Then
-                    If hungSince < 0 Then hungSince = now
-                    If now - hungSince >= 30L * 60 * 1000 Then reason = "The unattended Excel worker stopped responding for 30 minutes."
-                Else
-                    hungSince = -1
-                End If
-                If reason IsNot Nothing Then
-                    System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] " & reason & " " & windowDetail)
-                    If TerminateProcess(handle, 1UI) Then stoppedReason = reason
-                End If
-            Catch ex As System.Exception
-                System.Diagnostics.Debug.WriteLine("[AutoPilot Excel] " & ex.Message)
-            End Try
-        End SyncLock
     End Sub
 
     Public Function OpenWorkbook(path As String, isReadOnly As Boolean) As Microsoft.Office.Interop.Excel.Workbook
@@ -186,7 +75,7 @@ Friend NotInheritable Class UnattendedExcel
             book = Nothing
             ' Complete guarded shutdown before making the file available to other callers.
             Dispose()
-            If stoppedReason IsNot Nothing Then Throw New System.InvalidOperationException(stoppedReason)
+            If guard.Failure IsNot Nothing Then Throw New System.InvalidOperationException(guard.Failure)
             If replaceExisting Then
                 System.IO.File.Replace(temporary, destination, Nothing)
             Else
@@ -237,16 +126,15 @@ Friend NotInheritable Class UnattendedExcel
     Public Sub Dispose() Implements System.IDisposable.Dispose
         If disposed Then Return
         Try
-            If handle <> System.IntPtr.Zero Then App.Quit()
+            If guard IsNot Nothing Then App.Quit()
         Catch ex As System.Exception
             RecordCleanup("Quit", ex)
         Finally
-            SyncLock gate
-                disposed = True
-                If timer IsNot Nothing Then timer.Dispose()
-                If worker IsNot Nothing Then worker.Dispose()
-                If stoppedReason IsNot Nothing Then RecordCleanup("Watchdog", New System.InvalidOperationException(stoppedReason))
-            End SyncLock
+            disposed = True
+            If guard IsNot Nothing Then
+                guard.Dispose()
+                If guard.Failure IsNot Nothing Then RecordCleanup("Watchdog", New System.InvalidOperationException(guard.Failure))
+            End If
             ReleaseOwned(App)
             Try
                 If filterLease IsNot Nothing Then filterLease.Dispose()

@@ -7869,6 +7869,14 @@ Public Class DiscussInky
             sb.AppendLine()
             sb.AppendLine("Full document text:")
             sb.AppendLine(fullText)
+            Try
+                Dim numbering = ThisAddIn.BuildParagraphNumberingContext(doc.Content, ReadRangeText:=AddressOf ThisAddIn.GetChatVisibleText)
+                If numbering.Length > 0 Then sb.AppendLine(numbering)
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine("Discussion numbering context: " & ex.Message)
+                sb.AppendLine("Word could not supply automatic numbering for this document.")
+            End Try
+
 
             If Not String.IsNullOrWhiteSpace(docBubbles) Then
                 sb.AppendLine()

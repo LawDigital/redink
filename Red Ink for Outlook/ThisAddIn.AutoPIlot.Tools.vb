@@ -574,7 +574,7 @@ Partial Public Class ThisAddIn
                 "Use this for any Excel form completion or update task when formulas, dropdowns, validations, recalculation, protection, current workbook state, or cell and structure formatting matter. " &
                 "Do not use normal XML-based Excel editing for such tasks. " &
                 "Before filling an existing workbook, first call excel_list_live_worksheets and then excel_read_live_range so the tool loop understands the current workbook structure, live values, available options, and any required formatting. " &
-                "Updates are provided as JSON. Each update targets a single cell and can set a value, a formula, a comment, font formatting, fill formatting, common formatting, borders, row height, column width, merge state, and cell protection flags. " &
+                "Updates are provided as JSON. Each update targets a single cell and can set a value, a formula, a data_validation list dropdown, a comment, font formatting, fill formatting, common formatting, borders, row height, column width, merge state, and cell protection flags. " &
                 "Always batch every cell change for a workbook into a single call by passing all updates in one 'updates' array. Do not make one call per cell; the workbook is opened, recalculated, and saved once per call, so batching many updates together is far more efficient. " &
                 "If worksheet_name is omitted, the first worksheet is used. A per-update worksheet_name may override the default worksheet. " &
                 "For formulas, prefer English Excel formulas with comma separators when possible. The tool includes locale-safe fallbacks for localized Excel installations and different list separators.",
@@ -593,6 +593,7 @@ Partial Public Class ThisAddIn
                 """value"":{""description"":""Optional cell value. Use JSON string, number, boolean, or null.""}," &
                 """formula"":{""type"":""string"",""description"":""Optional Excel formula for the cell. Prefer English function names and comma separators, starting with '='. Locale-safe fallbacks are applied automatically.""}," &
                 """comment"":{""type"":""string"",""description"":""Optional comment text to add as a threaded comment or reply where supported.""}," &
+                """data_validation"":{""type"":""object"",""description"":""Create or replace the target cell's list dropdown. For a range on another sheet supply source_sheet and source_range. For existing names or inline lists supply formula1."",""properties"":{""type"":{""type"":""string"",""enum"":[""list""]},""source_sheet"":{""type"":""string""},""source_range"":{""type"":""string""},""formula1"":{""type"":""string""},""show_dropdown"":{""type"":""boolean""}}}," &
                 """font"":{""type"":""object"",""description"":""Optional font properties to set on the target cell."",""properties"":{" &
                 """name"":{""type"":""string"",""description"":""Optional font name.""}," &
                 """size"":{""description"":""Optional font size as number.""}," &
@@ -854,7 +855,7 @@ Partial Public Class ThisAddIn
                 """text_rotation"":{""type"":""integer""},""indent"":{""type"":""integer""},""comment"":{""type"":""string""}," &
                 """hyperlink"":{""type"":""string""},""hyperlink_display"":{""type"":""string""}" &
                 "}},""description"":""Cells for default/first sheet. Low-level formatting is optional because professional_layout provides a strong baseline.""}," &
-                """sheets"":{""type"":""array"",""items"":{""type"":""object"",""properties"":{""name"":{""type"":""string""},""cells"":{""type"":""array"",""items"":{""type"":""object""}}}},""description"":""Multiple sheets. Each sheet may also override column_widths, row_heights, auto_fit_columns, auto_fit_rows, merge_ranges, freeze_pane, auto_filter, data_validations, conditional_formats, print_setup, tab_color, show_gridlines, zoom, right_to_left, professional_layout, style_preset, accent_color, font_name, smart_format, header_row.""}," &
+                """sheets"":{""type"":""array"",""items"":{""type"":""object"",""properties"":{""name"":{""type"":""string""},""cells"":{""type"":""array"",""items"":{""type"":""object""}},""data_validations"":{""type"":""array"",""items"":{""type"":""object""},""description"":""Same rule fields as top-level data_validations, applied to this sheet.""}}},""description"":""Multiple sheets. Each sheet may also override column_widths, row_heights, auto_fit_columns, auto_fit_rows, merge_ranges, freeze_pane, auto_filter, data_validations, conditional_formats, print_setup, tab_color, show_gridlines, zoom, right_to_left, professional_layout, style_preset, accent_color, font_name, smart_format, header_row.""}," &
                 """file_name"":{""type"":""string"",""description"":""Filename without extension.""}," &
                 """design_name"":{""type"":""string"",""description"":""Exact design id/name from the configured AgentResources design repository. Explicit creator arguments override design defaults.""}," &
                 """use_repository_default_design"":{""type"":""boolean"",""description"":""Defaults to true. Set false when a user-supplied source artifact is the intended formatting/layout/design authority and no repository design was explicitly requested.""}," &
@@ -872,9 +873,10 @@ Partial Public Class ThisAddIn
                 """tab_color"":{""type"":""string""},""show_gridlines"":{""type"":""boolean""},""zoom"":{""type"":""integer""},""right_to_left"":{""type"":""boolean""}," &
                 """merge_ranges"":{""type"":""array"",""items"":{""type"":""string""}},""freeze_pane"":{""type"":""string""},""auto_filter"":{""type"":""string""}," &
                 """data_validations"":{""type"":""array"",""items"":{""type"":""object"",""properties"":{" &
+                """source_sheet"":{""type"":""string""},""source_range"":{""type"":""string""}," &
                 """range"":{""type"":""string""},""type"":{""type"":""string""},""formula1"":{""type"":""string""},""formula2"":{""type"":""string""},""operator"":{""type"":""string""}," &
                 """show_dropdown"":{""type"":""boolean""},""input_title"":{""type"":""string""},""input_message"":{""type"":""string""},""error_title"":{""type"":""string""},""error_message"":{""type"":""string""}" &
-                "}},""description"":""Data validation rules, including list dropdowns.""}," &
+                "}},""description"":""For cross-sheet list dropdowns use source_sheet and source_range (one row or column). For workbook names use formula1 starting with =.""}," &
                 """conditional_formats"":{""type"":""array"",""items"":{""type"":""object"",""properties"":{" &
                 """range"":{""type"":""string""},""type"":{""type"":""string"",""description"":""cell_value, text_contains, duplicate, unique, color_scale, data_bar, icon_set, top_10""},""operator"":{""type"":""string""}," &
                 """formula1"":{""type"":""string""},""formula2"":{""type"":""string""},""format_font_color"":{""type"":""string""},""format_bg_color"":{""type"":""string""},""format_bold"":{""type"":""boolean""}" &

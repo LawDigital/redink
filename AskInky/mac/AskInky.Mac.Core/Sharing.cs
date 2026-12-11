@@ -67,8 +67,10 @@ public sealed class SharingFiles
     {
         var (a, r) = ReadDecisions();
         if (approve) { r.Remove(id); a.Add(id); } else { a.Remove(id); r.Add(id); }
-        var (_, _, shares) = ReadShares();
-        if (shares != null) Prune(a, r, shares);
+        // P35-102: prune only against the helper's own, unchanged share list. The optimistic view in shares.json
+        // hides refused shares and must never count as the helper's confirmation.
+        var helperShares = ReadHelperShares();
+        if (helperShares != null) Prune(a, r, helperShares);
         WriteDecisions(a, r);
     }
 
@@ -79,13 +81,31 @@ public sealed class SharingFiles
     }
 
     // ---- shares (agent -> app)
-    public void WriteShares(string state, string? error, IEnumerable<ShareInfo> shares)
+    static JsonArray ToArray(IEnumerable<ShareInfo> shares) => new(shares.Select(s => (JsonNode)new JsonObject
     {
-        var arr = new JsonArray(shares.Select(s => (JsonNode)new JsonObject
+        ["id"] = s.Id, ["name"] = s.Name, ["kind"] = s.Kind, ["mode"] = s.Mode, ["state"] = s.State, ["by"] = s.By,
+    }).ToArray());
+
+    /// <summary>shares = the view for the dialog (local decisions applied); helperShares = the list exactly as the
+    /// helper last confirmed it (null when no helper list was received yet).</summary>
+    public void WriteShares(string state, string? error, IEnumerable<ShareInfo> shares, IEnumerable<ShareInfo>? helperShares = null)
+    {
+        var o = new JsonObject { ["updated"] = DateTimeOffset.UtcNow.ToString("O"), ["state"] = state, ["error"] = error, ["shares"] = ToArray(shares) };
+        if (helperShares != null) o["helperShares"] = ToArray(helperShares);
+        WriteAtomic(SharesFile, o.ToJsonString());
+    }
+
+    /// <summary>The helper's confirmed share list, or null when none is known (then nothing is pruned).</summary>
+    public List<ShareInfo>? ReadHelperShares()
+    {
+        try
         {
-            ["id"] = s.Id, ["name"] = s.Name, ["kind"] = s.Kind, ["mode"] = s.Mode, ["state"] = s.State, ["by"] = s.By,
-        }).ToArray());
-        WriteAtomic(SharesFile, new JsonObject { ["updated"] = DateTimeOffset.UtcNow.ToString("O"), ["state"] = state, ["error"] = error, ["shares"] = arr }.ToJsonString());
+            if (!File.Exists(SharesFile)) return null;
+            if (JsonNode.Parse(File.ReadAllText(SharesFile)) is not JsonObject o) return null;
+            if (o["helperShares"] is not JsonArray arr) return null;
+            return arr.OfType<JsonObject>().Select(FromJson).Where(x => x.Id.Length > 0).ToList();
+        }
+        catch (Exception) { return null; }
     }
 
     public (string State, string? Error, List<ShareInfo>? Shares) ReadShares()
@@ -117,6 +137,7 @@ public sealed class SharingHost
     HashSet<string> refused = new(StringComparer.Ordinal);
     DateTime decisionsStamp = DateTime.MinValue;
     public List<ShareInfo> Shares { get; private set; } = new();
+    bool helperListReceived;
 
     public SharingHost(SharingFiles files, Func<bool> allowOthers) { this.files = files; this.allowOthers = allowOthers; }
 
@@ -169,6 +190,7 @@ public sealed class SharingHost
         lock (gate)
         {
             Shares = shares;
+            helperListReceived = true;
             SharingFiles.Prune(approved, refused, shares);
         }
         Publish(state, error);
@@ -177,8 +199,13 @@ public sealed class SharingHost
     public void Publish(string state, string? error)
     {
         List<ShareInfo> view;
+        List<ShareInfo>? confirmed;
         lock (gate)
+        {
+            Reload();
             view = Shares.Where(s => !refused.Contains(s.Id)).Select(s => approved.Contains(s.Id) ? s with { State = "ACTIVE" } : s).ToList();
-        try { files.WriteShares(state, error, view); } catch (Exception) { }
+            confirmed = helperListReceived ? Shares.ToList() : null;
+        }
+        try { files.WriteShares(state, error, view, confirmed); } catch (Exception) { }
     }
 }

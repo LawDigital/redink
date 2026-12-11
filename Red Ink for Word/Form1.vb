@@ -1232,6 +1232,16 @@ Public Class frmAIChat
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the cursor is currently positioned in the following context: '{selectionText}'")
                 Else
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the user has selected the following text: '{selectionText}'")
+                    If Not chkIncludeDocText.Checked AndAlso chkIncludeselection.Checked Then
+                        Try
+                            Dim selectedRange As Microsoft.Office.Interop.Word.Range = If(pinnedSelection, sel.Range)
+                            Dim numbering = ThisAddIn.BuildParagraphNumberingContext(selectedRange, ReadRangeText:=AddressOf ReadOnlyChatSource)
+                            If numbering.Length > 0 Then fullPrompt.AppendLine(numbering)
+                        Catch ex As System.Exception
+                            SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Selection numbering unavailable: " & ex.Message)
+                            fullPrompt.AppendLine("Word could not supply automatic numbering for this selection.")
+                        End Try
+                    End If
                 End If
             End If
 

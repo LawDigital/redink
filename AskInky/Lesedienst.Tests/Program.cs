@@ -235,6 +235,48 @@ Check("share check allowed stays allowed", LesedienstClient.CheckShared(new Json
     Check("commit cannot leave the jail", !Ok(c7) && !File.Exists(Path.Combine(secretDir, "x.txt")), c7.ToJsonString());
     var roDiscard = Run(new JsonObject { ["op"] = "discard", ["root"] = ro.Id, ["path"] = tmp3 });
     Check("discard refused on read-only folder", !Ok(roDiscard), roDiscard.ToJsonString());
+    // a temporary file another program still writes to is not committed (nothing under the final name)
+    var tmp4 = ".~redink-bbbbbbbbbbbbbbbb.part";
+    Run(Op("write", tmp4, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    using (var other = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+    {
+        var c8 = Run(Op("commit", tmp4, ("to", "fremd.txt"), ("mode", "create"), ("size", part2.Length), ("sha256", Hex(part2))));
+        Check("commit refuses a temp file open for writing elsewhere", !Ok(c8) && !File.Exists(Path.Combine(rootDir, "fremd.txt")), c8.ToJsonString());
+    }
+    // while the commit holds the temporary file, nobody can change or delete it (Windows sharing rules)
+    if (OperatingSystem.IsWindows())
+    {
+        var h = new PathJail(rw).OpenForCommit(tmp4);
+        bool blocked;
+        try { using var w = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); blocked = false; }
+        catch (IOException) { blocked = true; }
+        h.Dispose();
+        Check("held temp file cannot be opened for writing", blocked);
+    }
+    Run(Op("discard", tmp4));
+    // every read part carries the file version (helper refuses a change between parts)
+    var gen1 = Run(Op("read", "a.txt", ("offset", 0), ("length", 4)));
+    var gen2 = Run(Op("read", "a.txt", ("offset", 4), ("length", 4)));
+    Check("read parts carry the same generation", Ok(gen1) && gen1["generation"] != null && gen1["generation"]!.GetValue<string>().Length > 0
+          && gen1["generation"]!.GetValue<string>() == gen2["generation"]!.GetValue<string>(), gen1.ToJsonString());
+}
+
+// P35-069 (BUG-9727): a failed save must not change the active folder rights of the running service.
+{
+    var blockTmp = Path.Combine(baseDir, "store", "lesedienst-folders.json.tmp");
+    Directory.CreateDirectory(blockTmp);   // a folder in place of the temp file: the save fails
+    var w703Threw = false;
+    try { grants.SetWritable(ro.Id, true); } catch (Exception) { w703Threw = true; }
+    var stillRo = grants.Roots.FirstOrDefault(r => r.Id == ro.Id)?.Writable == false;
+    var w703RoWrite = svc.Execute(new JsonObject { ["op"] = "write", ["root"] = ro.Id, ["path"] = "neu.txt", ["data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("x")), ["mode"] = "create" });
+    Check("failed save keeps read-only right", w703Threw && stillRo && !Ok(w703RoWrite) && !File.Exists(Path.Combine(roDir, "neu.txt")), w703RoWrite.ToJsonString());
+    var countBefore = grants.Roots.Count;
+    var removeThrew = false;
+    try { grants.Remove(rw.Id); } catch (Exception) { removeThrew = true; }
+    Check("failed save keeps removed folder listed", removeThrew && grants.Roots.Count == countBefore);
+    Directory.Delete(blockTmp);
+    grants.SetWritable(ro.Id, false);
+    Check("save works again after the cause is gone", grants.Roots.Count == countBefore);
 }
 
 try { Directory.Delete(linkDir); } catch { }

@@ -83,7 +83,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.4";
+    public const string ClientVersion = "2.2.5";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 

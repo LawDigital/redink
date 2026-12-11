@@ -2042,6 +2042,9 @@ Namespace SharedLibrary
             Private ReadOnly _allowMinimize As System.Boolean
             Private _lastProgressSeconds As System.Double
             Private _phaseEstimate As New PhaseTimeEstimate()
+            Private _mixedConversion As System.Boolean
+            Private _convertedUnits As System.Int32
+            Private _conversionSeconds As System.Double
             Private _progressMaximum As System.Int32 = 0
             Private _progressValue As System.Int32 = 0
             Private _statusText As String = "Starting OCR..."
@@ -2166,6 +2169,13 @@ Namespace SharedLibrary
                 End Function
             End Class
 
+            Public Sub StartMixedConversionWork(maximum As System.Int32)
+                SyncLock _syncRoot
+                    SetProgress(0, maximum)
+                    _mixedConversion = True
+                End SyncLock
+            End Sub
+
             Public Sub SetProgress(value As System.Int32, maximum As System.Int32)
                 SetProgress(value, maximum, False)
             End Sub
@@ -2175,10 +2185,20 @@ Namespace SharedLibrary
                     Dim nowSeconds = _totalClock.Elapsed.TotalSeconds
                     Dim completed = System.Math.Max(0, System.Math.Min(value, maximum))
                     If maximum <> _progressMaximum OrElse completed < _progressValue OrElse completed = 0 Then
+                        _mixedConversion = False
+                        _convertedUnits = 0
+                        _conversionSeconds = 0
                         _phaseEstimate = New PhaseTimeEstimate()
                         _lastProgressSeconds = nowSeconds
                     ElseIf completed > _progressValue Then
-                        If Not reused Then _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                        If Not reused Then
+                            If _mixedConversion Then
+                                _convertedUnits += completed - _progressValue
+                                _conversionSeconds += nowSeconds - _lastProgressSeconds
+                            Else
+                                _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                            End If
+                        End If
                         _lastProgressSeconds = nowSeconds
                     End If
                     _progressMaximum = System.Math.Max(0, maximum)
@@ -2230,7 +2250,13 @@ Namespace SharedLibrary
                     Dim text As System.String = sourceHeading & _statusText & System.Environment.NewLine & System.Environment.NewLine & _phase &
                         System.Environment.NewLine & "Total elapsed: " & FormatElapsed(_totalClock.Elapsed)
                     If Not _cancelled AndAlso _progressMaximum > _progressValue Then
-                        Dim remaining = _phaseEstimate.RemainingSeconds(_progressMaximum - _progressValue)
+                        Dim unitsLeft = _progressMaximum - _progressValue
+                        Dim remaining As System.Double
+                        If _mixedConversion Then
+                            If _convertedUnits >= 3 AndAlso _conversionSeconds >= 60 Then remaining = unitsLeft * (_conversionSeconds / _convertedUnits)
+                        Else
+                            remaining = _phaseEstimate.RemainingSeconds(unitsLeft)
+                        End If
                         If remaining > 0 Then
                             text &= System.Environment.NewLine & "Estimated time left in this phase: " & FormatRemaining(System.Math.Min(remaining, 3153600000.0R))
                         Else

@@ -126,7 +126,7 @@ public sealed class CoreCommands
             case "update-later": return updater.Later(S(input, "version"));
             case "update-install": return await updater.InstallAsync(S(input, "version"), AppPath(input), ct);
             case "update-apply":
-                return updater.Apply(S(input, "version"), AppPath(input), I(input, "pid"), I(input, "confirmSeconds"), !input.ContainsKey("relaunch") || B(input, "relaunch"));
+                return await updater.ApplyCheckedAsync(S(input, "version"), AppPath(input), I(input, "pid"), I(input, "confirmSeconds"), !input.ContainsKey("relaunch") || B(input, "relaunch"), ct);
             case "update-confirm": return updater.Confirm(AppPath(input));
             default: return new JsonObject { ["ok"] = false, ["code"] = "unknownCommand", ["message"] = "unknown command" };
         }

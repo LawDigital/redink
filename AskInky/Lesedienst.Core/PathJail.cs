@@ -207,6 +207,25 @@ public sealed class PathJail
         catch { h.Dispose(); throw; }
     }
 
+    /// <summary>Opens a temporary write file for the final check and rename: verified inside the root; on Windows
+    /// others may only read it while it is open (no writing, renaming or deleting).</summary>
+    public SafeFileHandle OpenForCommit(string relative)
+    {
+        RequireWritable();
+        var full = Resolve(relative);
+        var h = fs.OpenForCommit(full);
+        try { VerifyHandle(h); return h; }
+        catch { h.Dispose(); throw; }
+    }
+
+    /// <summary>Gives the object behind <paramref name="handle"/> the target name in the same folder (Windows: by
+    /// handle; macOS: relative to the checked folder descriptor, then verified to be the same object).</summary>
+    public void RenameTo(SafeFileHandle handle, string sourceFull, string targetFull, bool replace)
+    {
+        if (!IsInside(targetFull)) throw new JailException("PATH_OUTSIDE", "Outside the released folder.");
+        fs.RenameByHandle(handle, sourceFull, targetFull, replace);
+    }
+
     /// <summary>
     /// P18 W443 (BUG-5060): holds the released folder and every existing folder below it down to the parent of
     /// <paramref name="fullPath"/> open (Windows: without FILE_SHARE_DELETE), each verified to lie inside the root
@@ -280,6 +299,10 @@ internal interface INativeFs
     SafeFileHandle OpenDirectoryHold(string fullPath);
     /// <summary>Deletes the object behind an open handle (not by path).</summary>
     void DeleteByHandle(SafeFileHandle handle);
+    /// <summary>Opens a file for check-then-rename (Windows: read + delete access, others may only read).</summary>
+    SafeFileHandle OpenForCommit(string fullPath);
+    /// <summary>Renames the object behind the handle to targetFull (same folder).</summary>
+    void RenameByHandle(SafeFileHandle handle, string sourceFull, string targetFull, bool replace);
 }
 
 internal static class NativeFs
@@ -416,6 +439,64 @@ internal sealed class WindowsFs : INativeFs
         SetFileInformationByHandle(handle, 4 /* FileDispositionInfo */, ref info, 1);
     }
 
+    const uint SHARE_READ = 0x1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, IntPtr info, uint size);
+
+    public SafeFileHandle OpenForCommit(string fullPath)
+    {
+        var h = CreateFileW(Long(fullPath), GENERIC_READ | DELETE, SHARE_READ, IntPtr.Zero, OPEN_EXISTING,
+            FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            h.Dispose();
+            throw err switch
+            {
+                2 or 3 => new JailException("NOT_FOUND", "The file or folder does not exist."),
+                5 => new JailException("ACCESS_DENIED", "Windows denied access."),
+                32 or 33 => new JailException("FILE_IN_USE", "The file is in use by another program."),
+                _ => new JailException("IO_ERROR", $"Windows error {err}."),
+            };
+        }
+        if (!GetFileInformationByHandle(h, out var info) || (info.FileAttributes & ATTR_REPARSE) != 0 || (info.FileAttributes & ATTR_DIRECTORY) != 0)
+        {
+            h.Dispose();
+            throw new JailException("PATH_LINK", "Links, junctions and folders cannot be committed.");
+        }
+        return h;
+    }
+
+    public void RenameByHandle(SafeFileHandle handle, string sourceFull, string targetFull, bool replace)
+    {
+        // FILE_RENAME_INFO: ReplaceIfExists (4 bytes), RootDirectory (pointer, aligned), FileNameLength (4), FileName.
+        var name = System.Text.Encoding.Unicode.GetBytes(Long(targetFull));
+        int rootAt = IntPtr.Size == 8 ? 8 : 4, lenAt = rootAt + IntPtr.Size, nameAt = lenAt + 4;
+        int size = nameAt + name.Length + 2;
+        var buf = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.Copy(new byte[size], 0, buf, size);
+            Marshal.WriteInt32(buf, 0, replace ? 1 : 0);
+            Marshal.WriteIntPtr(buf, rootAt, IntPtr.Zero);
+            Marshal.WriteInt32(buf, lenAt, name.Length);
+            Marshal.Copy(name, 0, buf + nameAt, name.Length);
+            if (!SetFileInformationByHandle(handle, 3 /* FileRenameInfo */, buf, (uint)size))
+            {
+                var err = Marshal.GetLastWin32Error();
+                throw err switch
+                {
+                    80 or 183 => new JailException("TARGET_EXISTS", "The target already exists."),
+                    5 => new JailException("ACCESS_DENIED", "Windows denied access (is the target open in another program?)."),
+                    32 or 33 => new JailException("FILE_IN_USE", "The file is in use by another program."),
+                    _ => new JailException("IO_ERROR", $"Windows error {err}."),
+                };
+            }
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
     public FsInfo Inspect(string fullPath)
     {
         try
@@ -516,6 +597,33 @@ internal sealed unsafe class MacFs : INativeFs
     public void DeleteByHandle(SafeFileHandle handle)
     {
         try { var p = FinalPathOf(handle); if (File.Exists(p)) File.Delete(p); } catch { }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    static extern int renameatx_np(int fromfd, byte* from, int tofd, byte* to, uint flags);
+    const uint RENAME_EXCL = 0x4;
+
+    public SafeFileHandle OpenForCommit(string fullPath) => Open(fullPath, NativeOpen.ReadExisting);
+
+    public void RenameByHandle(SafeFileHandle handle, string sourceFull, string targetFull, bool replace)
+    {
+        // The rename runs relative to a descriptor of the checked folder (component-wise O_NOFOLLOW walk), never by
+        // a path string that could point elsewhere meanwhile; afterwards the renamed object must be the checked one.
+        var dirPath = Path.GetDirectoryName(sourceFull) ?? throw new JailException("PATH_INVALID", "No parent folder.");
+        if (!string.Equals(dirPath, Path.GetDirectoryName(targetFull), StringComparison.Ordinal))
+            throw new JailException("TEMP_FOLDER_MISMATCH", "The temporary file must be in the folder of the target.");
+        using var dir = Open(dirPath, NativeOpen.Directory);
+        var from = System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(sourceFull) + "\0");
+        var to = System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(targetFull) + "\0");
+        int fd = (int)dir.DangerousGetHandle();
+        fixed (byte* f = from)
+        fixed (byte* t = to)
+        {
+            if (renameatx_np(fd, f, fd, t, replace ? 0u : RENAME_EXCL) != 0)
+                throw Map(Marshal.GetLastWin32Error());
+        }
+        if (!string.Equals(FinalPathOf(handle), targetFull, StringComparison.Ordinal))
+            throw new JailException("COMMIT_CHANGED", "The file changed while it was saved; please try again.");
     }
 
     static JailException Map(int errno) => errno switch

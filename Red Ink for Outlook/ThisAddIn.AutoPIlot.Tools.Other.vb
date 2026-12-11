@@ -514,6 +514,7 @@ Partial Public Class ThisAddIn
             End If
 
             Dim parts As New System.Collections.Generic.List(Of System.String)()
+            Dim missingAttachment As System.Boolean = False
             Dim failures As New System.Collections.Generic.List(Of System.String)()
             Dim requestKey As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(
                 New With {.format = outputFormatRaw.ToLowerInvariant(), .names = fileNames.Select(Function(n) If(n, "").Trim().ToUpperInvariant()).ToArray()})
@@ -528,6 +529,7 @@ Partial Public Class ThisAddIn
                 Try
                     Dim att = FindAttachment(fileName)
                     If att Is Nothing Then
+                        missingAttachment = True
                         status.SetFailure("attachment_not_found")
                     ElseIf att.IsOverSizeLimit Then
                         status.SetFailure("attachment_over_size_limit")
@@ -601,6 +603,11 @@ Partial Public Class ThisAddIn
                 response.InputRead = requirement
                 response.CompletedReadIdentity = Nothing
                 response.ErrorMessage = System.String.Join(System.Environment.NewLine, failures)
+                If missingAttachment Then
+                    Dim hint = "Call list_attachments to resolve the available names before retrying. Identify each unread source in the answer. Review only content actually returned for an identified source."
+                    response.ErrorMessage &= System.Environment.NewLine & hint
+                    response.Response &= System.Environment.NewLine & hint
+                End If
             End If
 
         Catch ex As System.OperationCanceledException

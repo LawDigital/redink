@@ -352,6 +352,7 @@ Namespace Agents
             Public Property AllowRetryScopeRebinding As System.Boolean = False
             Public Property RejectedBeforeExecution As System.Boolean = False
             Public Property DeclaredOutputIntent As System.Boolean = False
+            Public Property AllowsUnslottedPublishedRepair As System.Boolean
             Public Property RetryCorrelationSignature As System.String = System.String.Empty
             Public Property RetryCorrelationRepairablePaths As System.Collections.Generic.List(Of System.String) =
                 New System.Collections.Generic.List(Of System.String)()
@@ -2562,7 +2563,8 @@ Namespace Agents
 
             Private Function LinkedRepairHasVerifiedOutput(
                 failure As ToolFailureRecord,
-                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object), ByRef reason As System.String) As System.Boolean
+                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object), ByRef reason As System.String,
+                currentPublishedDeltas As System.Collections.Generic.List(Of System.String)) As System.Boolean
                 Dim raw As System.Object = Nothing
                 If arguments Is Nothing OrElse Not arguments.TryGetValue("repair_of_failure", raw) Then Return True
                 reason = "sequence_mismatch"
@@ -2573,7 +2575,16 @@ Namespace Agents
                 If target.Length = 0 Then
                     ' No new output claim: keep the existing same-step success semantics.
                     reason = "output_identity_required"
-                    Return System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) AndAlso Not failure.DeclaredOutputIntent
+                    If Not System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) Then Return False
+                    If Not failure.DeclaredOutputIntent Then Return True
+                    ' This exception requires a producer-owned publication registered from this physical call.
+                    ' No inferred file identity and no artifact from a sibling call can satisfy it.
+                    Dim scope = ResolveExplicitRecoveryScopeKey(arguments)
+                    Return failure.AllowsUnslottedPublishedRepair AndAlso Not HasExpectedDeliverableContract AndAlso
+                        Not ArtifactDelivery.HasExplicitArtifactIdentityArguments(arguments) AndAlso
+                        scope.StartsWith("operation:", System.StringComparison.Ordinal) AndAlso
+                        System.String.Equals(scope, failure.RecoveryScopeKey, System.StringComparison.Ordinal) AndAlso
+                        currentPublishedDeltas IsNot Nothing AndAlso currentPublishedDeltas.Any(Function(path) System.IO.File.Exists(path))
                 End If
                 Dim identity As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(target)
                 Dim logicalId As System.String = identity.Value(Of System.String)("logical_deliverable_id")
@@ -2765,6 +2776,9 @@ Namespace Agents
                 record.AttemptCount += 1
                 record.RecoveryPolicy = failurePolicy
                 record.RejectedBeforeExecution = rejectedBeforeExecution OrElse allowRetryScopeRebinding
+                record.AllowsUnslottedPublishedRepair = retryCorrelationArguments IsNot Nothing AndAlso
+                    Not ArtifactDelivery.HasExplicitArtifactIdentityArguments(retryCorrelationArguments) AndAlso
+                    Not HasExpectedDeliverableContract AndAlso boundOutputTarget Is Nothing
                 record.DeclaredOutputIntent = retryCorrelationArguments IsNot Nothing AndAlso
                     (ArtifactDelivery.HasExplicitArtifactIdentityArguments(retryCorrelationArguments) OrElse
                      System.String.Equals(GetArgumentText(retryCorrelationArguments, "artifact_state"), "final", System.StringComparison.OrdinalIgnoreCase) OrElse
@@ -3021,6 +3035,15 @@ Namespace Agents
                                               reportLinkedRepair As System.Action(Of System.String),
                                               verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
                                               completedReadIdentity As System.String)
+                NoteSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, reportLinkedRepair, verifiedReads, completedReadIdentity, Nothing)
+            End Sub
+
+            Public Sub NoteSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
+                                              successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                              reportLinkedRepair As System.Action(Of System.String),
+                                              verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
+                                              completedReadIdentity As System.String,
+                                              currentPublishedDeltas As System.Collections.Generic.List(Of System.String))
                 Dim raw As System.Object = Nothing
                 Dim linked As System.Boolean = successfulArguments IsNot Nothing AndAlso successfulArguments.TryGetValue("repair_of_failure", raw)
                 Dim sequence As System.Int64 = 0
@@ -3038,7 +3061,7 @@ Namespace Agents
                             failure.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     Next
                 End If
-                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads)
+                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads, currentPublishedDeltas)
                 If linked AndAlso reportLinkedRepair IsNot Nothing Then
                     reportLinkedRepair("phase=linked_repair; failureSequence=" & sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) & "; reason=" & decision)
                 End If
@@ -3047,7 +3070,8 @@ Namespace Agents
             Private Sub RecordSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
                                                  successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
                                                  sequence As System.Int64, ByRef decision As System.String, completedReadIdentity As System.String,
-                                                 verifiedReads As System.Collections.Generic.List(Of InputReadRequirement))
+                                                 verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
+                                                 currentPublishedDeltas As System.Collections.Generic.List(Of System.String))
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
 
@@ -3108,7 +3132,7 @@ Namespace Agents
                     If reporting Then decision = "terminal_failure"
                     Dim outputDecision As System.String = ""
                     If candidate.Terminal Then Continue For
-                    If Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments, outputDecision) Then
+                    If Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments, outputDecision, currentPublishedDeltas) Then
                         If reporting Then decision = outputDecision
                         Continue For
                     End If
@@ -5488,7 +5512,7 @@ Namespace Agents
             Dim prompt As String =
                 "REPAIR: Completion is currently not permitted because a prior tool failure remains unresolved. " &
                 "Resolve the failure through permitted tool work or use an explicitly eligible optional-attempt review below. " &
-                "A tool call may be retried, including with the same arguments, when another attempt may succeed. " &
+                "A tool call may be retried with the same arguments when another attempt may succeed. A repeated completion draft supplies no recovery evidence. For a retryable failure, take the permitted recovery action on the next turn when it can advance the task. Opening a partial result or saving completed work does not repair the failed step. " &
                 "If no permitted recovery path can succeed, return a truthful blocked explanation ending with exactly one valid " &
                 "<TASK_STATUS>{""status"":""blocked"",""reason"":""no safe completion path""}</TASK_STATUS>."
 
@@ -5508,7 +5532,22 @@ Namespace Agents
             End If
 
             If failure.ErrorCode = UnappliedTaskCode Then
-                Return prompt & " " & FormatRepairDiagnosticValue(failure.ErrorMessage, 512) & ". Use the same tool, target and exact operation identity. Keep already applied steps out of the retry."
+                Dim checklist As New System.Text.StringBuilder()
+                Dim remaining As System.Int32 = 0
+                If runState IsNot Nothing AndAlso runState.UnresolvedToolFailures IsNot Nothing Then
+                    For Each pending As ToolFailureRecord In runState.UnresolvedToolFailures
+                        If pending Is Nothing OrElse pending.ErrorCode <> UnappliedTaskCode OrElse
+                           Not System.String.Equals(pending.ToolName, failure.ToolName, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                        remaining += 1
+                        If remaining <= 12 Then
+                            checklist.AppendLine().Append("- ").Append(FormatRepairDiagnosticValue(pending.ErrorMessage, 512))
+                        End If
+                    Next
+                End If
+                If remaining = 0 Then checklist.AppendLine().Append(FormatRepairDiagnosticValue(failure.ErrorMessage, 512))
+                If remaining > 12 Then checklist.AppendLine().Append("Additional pending steps: ").Append(remaining - 12)
+                Return prompt & " Outstanding steps for this tool:" & checklist.ToString() &
+                    ". Consult the original tool results for the exact target, operation_id and step_id. Re-read the relevant target when an anchor failed. Retry only outstanding steps against their original targets. If a required step cannot be applied, report the completed and unfinished work as blocked."
             End If
             prompt &= runState.BuildRepairReferenceHint(failure.ToolName, failure.RecoveryScopeKey, failure.Sequence)
             If Not System.String.IsNullOrWhiteSpace(failure.DeliverableTargetCorrelationSignature) Then

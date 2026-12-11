@@ -56,11 +56,22 @@ public sealed class GrantStore
         catch { roots = new(); }
     }
 
-    void Save()
+    /// <summary>P35-069: the new list is written first; only after the atomic file swap succeeded does it
+    /// become the shared in-memory list. A failed save leaves the active folder rights unchanged.</summary>
+    void Commit(List<GrantedRoot> next)
     {
         var tmp = file + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(roots, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(tmp, file, true);
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(next, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, file, true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+        roots = next;
         loadedStamp = File.GetLastWriteTimeUtc(file);
     }
 
@@ -75,19 +86,21 @@ public sealed class GrantStore
             throw new JailException("ROOT_TOO_BROAD", "The whole user folder cannot be released; choose a subfolder.");
         lock (gate)
         {
-            if (roots.Count >= MaxRoots) throw new JailException("TOO_MANY_ROOTS", $"At most {MaxRoots} folders can be released.");
-            var existing = roots.FirstOrDefault(r => string.Equals(r.LocalPath, full, StringComparison.OrdinalIgnoreCase));
-            if (existing != null) roots.Remove(existing);
-            var label = UniqueLabel(new DirectoryInfo(full).Name);
+            ReloadIfChanged();
+            var next = roots.ToList();
+            var existing = next.FirstOrDefault(r => string.Equals(r.LocalPath, full, StringComparison.OrdinalIgnoreCase));
+            if (existing == null && next.Count >= MaxRoots) throw new JailException("TOO_MANY_ROOTS", $"At most {MaxRoots} folders can be released.");
+            if (existing != null) next.Remove(existing);
+            var label = UniqueLabel(next, new DirectoryInfo(full).Name);
             var root = new GrantedRoot(existing?.Id ?? "f" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(), label, full, writable);
             _ = new PathJail(root); // validates the folder with the operating system
-            roots.Add(root);
-            Save();
+            next.Add(root);
+            Commit(next);
             return root;
         }
     }
 
-    string UniqueLabel(string name)
+    static string UniqueLabel(List<GrantedRoot> roots, string name)
     {
         var label = string.IsNullOrWhiteSpace(name) ? "Ordner" : name;
         var n = 2; var candidate = label;
@@ -99,8 +112,10 @@ public sealed class GrantStore
     {
         lock (gate)
         {
-            var n = roots.RemoveAll(r => r.Id == id);
-            if (n > 0) Save();
+            ReloadIfChanged();
+            var next = roots.ToList();
+            var n = next.RemoveAll(r => r.Id == id);
+            if (n > 0) Commit(next);
             return n > 0;
         }
     }
@@ -109,10 +124,12 @@ public sealed class GrantStore
     {
         lock (gate)
         {
-            var i = roots.FindIndex(r => r.Id == id);
+            ReloadIfChanged();
+            var next = roots.ToList();
+            var i = next.FindIndex(r => r.Id == id);
             if (i < 0) return;
-            roots[i] = roots[i] with { Writable = writable };
-            Save();
+            next[i] = next[i] with { Writable = writable };
+            Commit(next);
         }
     }
 }

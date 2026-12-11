@@ -1,5 +1,27 @@
 # Tasks
 
+## 2026-12-11 — Bootstrap routing and recovery feedback
+
+- Preflight and resolver prompts compare workflow purpose with the requested action and result. Shared repair guidance surfaces outstanding mutation steps and directs a retryable failure to recovery or a truthful blocked response.
+
+## 2026-12-11 — Word paragraph reference context
+
+- Discuss includes native numbering when the active document is enabled. Selection-only Word chat projects numbering within the selected range. Display labels and sequence identities remain read-only. Windows Word integration is pending.
+
+## 2026-12-11 — Browser failure output, unattended Word and Excel list sources
+
+- Strip task footers before composing browser reports, filter diagnostic details and refresh trailing footers in stored assistant turns. Guard dedicated AutoPilot Word processes during document work. Both workbook creation and live cell updates support worksheet-backed lists. Windows Office integration and deployment verification remain pending.
+
+- Engineering digest: linked repair can credit a fresh producer-published file on the same explicit operation/step without a slot contract. Attachment lookup errors identify the recovery tool; shared evidence guidance covers partial reads and multi-part selection. The configured assessment workflow checks its scope and required sources. Native integration pending.
+
+## 2026-12-09 — Remaining time for mixed extract batches
+
+- Word and Excel resolve and checkpoint existing extracts before timing the remaining conversion queue. Mixed runs use mean measured conversion time and retain source order for combined outputs. Native VSTO validation is pending.
+
+## 2026-12-09 — PDF extract reuse in Word and Excel
+
+- Flatten defaults to reuse when the user selects skip. A single PDF defaults to the mirrored destination when only that location has a TXT or Markdown extract. The selected destination, freshness, content and completion checks govern reuse. Native Office validation remains pending.
+
 ## 2026-12-06 — Review dynamic cross-references with Track Changes
 
 - The Word review dialog offers tracking for the selected conversions. Word retains existing tracking and restores temporary tracking after the write phase. Native field acceptance and rejection require Windows Word validation.

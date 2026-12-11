@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.4"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.5"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -508,10 +508,10 @@ string Offer(string version, byte[] zip, string? url = null, string arch = "x64"
         ["fileName"] = $"Ask-Inky-{version}-macOS-{arch}.zip", ["sha256"] = sha ?? Sha(zip), ["size"] = zip.Length,
         ["downloadUrl"] = url ?? $"https://redink.ai/apps/components/Ask-Inky-{version}-macOS-{arch}.zip",
     }.ToJsonString();
-(Updater U, FakeHelper Helper, FakeHelper Web, FakeUpdateSystem Sys, ConfigStore Store) NewUpdater(string offerJson, byte[] zip, Func<DateTimeOffset>? clock = null)
+(Updater U, FakeHelper Helper, FakeHelper Web, FakeUpdateSystem Sys, ConfigStore Store) NewUpdater(string offerJson, byte[] zip, Func<DateTimeOffset>? clock = null, Func<HttpResponseMessage>? offerAnswer = null)
 {
     var helper = new FakeHelper();
-    helper.On("GET", "/askinky/mac-update.json", _ => FakeHelper.Json(offerJson));
+    helper.On("GET", "/askinky/mac-update.json", _ => offerAnswer != null ? offerAnswer() : FakeHelper.Json(offerJson));
     var web = new FakeHelper();
     web.On("GET", "/apps/components/", _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) });
     var sys = new FakeUpdateSystem();
@@ -651,9 +651,12 @@ await CheckAsync("w628: confirm by the new version; rollback reported to the old
     await u.InstallAsync("2.2.5", app, default);
     u.Apply("2.2.5", app, 4242, 0, true);
     var oldStart = u.Confirm(app);                       // the swap is still running: nothing to report
-    var newApp = InstalledApp("2.2.5");
-    var confirmed = u.Confirm(newApp);
-    var ok1 = confirmed["updated"]?.GetValue<string>() == "2.2.5" && File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && !File.Exists(u.PendingFile)
+    var otherCopy = InstalledApp("2.2.5");               // another copy of the new version elsewhere: never confirms
+    var other = u.Confirm(otherCopy);
+    var otherOk = !other.ContainsKey("updated") && !File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && File.Exists(u.PendingFile);
+    File.WriteAllText(Path.Combine(app, "Contents", "Info.plist"), PlistXml("ai.redink.askinky", "2.2.5"));   // the swap replaced the app
+    var confirmed = u.Confirm(app);
+    var ok1 = otherOk && confirmed["updated"]?.GetValue<string>() == "2.2.5" && File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && !File.Exists(u.PendingFile)
         && !oldStart.ContainsKey("updated") && !oldStart.ContainsKey("rolledBack");
     // three rollbacks of a new offer 2.2.6
     var z6 = AppZip("2.2.6");
@@ -672,6 +675,71 @@ await CheckAsync("w628: confirm by the new version; rollback reported to the old
     return ok1 && last!["rolledBack"]?.GetValue<string>() == "2.2.6" && last["reason"]?.GetValue<string>() == "no-start"
         && !auto["ask"]!.GetValue<bool>() && manual["ask"]!.GetValue<bool>();
 });
+// P35-105 (BUG-9729): the Helper is asked again right before download and before the swap.
+foreach (var (name, answer, key) in new (string, Func<HttpResponseMessage>, string)[]
+{
+    ("self-update switched off", () => FakeHelper.Json("{\"code\":\"ASKINKY_SELF_UPDATE_DISABLED\"}", HttpStatusCode.NotFound), "update.withdrawn"),
+    ("other file offered now", () => FakeHelper.Json(Offer("2.2.5", AppZip("2.2.5", extraEntry: "Ask Inky.app/Contents/y"))), "update.withdrawn"),
+    ("helper not reachable", () => new HttpResponseMessage(HttpStatusCode.BadGateway), "update.recheckFailed"),
+})
+{
+    await CheckAsync("w703g: apply refused when the offer was withdrawn - " + name, async () =>
+    {
+        var current = (Func<HttpResponseMessage>)(() => FakeHelper.Json(Offer("2.2.5", zip225)));
+        var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225, offerAnswer: () => current());
+        var app = InstalledApp();
+        await u.CheckAsync(app, true, false, "de", default, "x64");
+        await u.InstallAsync("2.2.5", app, default);
+        current = answer;
+        try { await u.ApplyCheckedAsync("2.2.5", app, 4242, 0, true, default); return false; }
+        catch (HelperFailure f) when (f.Key == key) { return sys.Script == null && !File.Exists(u.PendingFile); }
+    });
+    await CheckAsync("w703g: install refused when the offer was withdrawn - " + name, async () =>
+    {
+        var current = (Func<HttpResponseMessage>)(() => FakeHelper.Json(Offer("2.2.5", zip225)));
+        var (u, _, web, _, _) = NewUpdater(Offer("2.2.5", zip225), zip225, offerAnswer: () => current());
+        var app = InstalledApp();
+        await u.CheckAsync(app, true, false, "de", default, "x64");
+        current = answer;
+        try { await u.InstallAsync("2.2.5", app, default); return false; }
+        catch (HelperFailure f) when (f.Key == key) { return web.Requests.Count == 0 && !Directory.Exists(u.Work("2.2.5")); }
+    });
+}
+await CheckAsync("w703g: apply checked with an unchanged offer starts the swap", async () =>
+{
+    var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    await u.InstallAsync("2.2.5", app, default);
+    var a = await u.ApplyCheckedAsync("2.2.5", app, 4242, 0, true, default);
+    return a["ok"]!.GetValue<bool>() && sys.Script != null;
+});
+
+// P35-102 (BUG-9728): a second decision after a failed exchange keeps the first, not yet confirmed revocation.
+Check("w703g: pending revocation survives a later decision and the optimistic view", SharingPendingKept());
+bool SharingPendingKept()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir);
+    var host = new SharingHost(files, () => true);
+    host.OnShares(new JsonArray(
+        new JsonObject { ["id"] = "s1", ["name"] = "Anna Muster", ["kind"] = "person", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" },
+        new JsonObject { ["id"] = "s2", ["name"] = "Team Recht", ["kind"] = "group", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s1", approve: false);
+    Thread.Sleep(20);
+    host.State();                         // the agent loads the decision; the exchange then fails:
+    host.Publish("error", "offline");    // the view written now hides s1
+    files.Decide("s2", approve: true);    // second normal decision of the owner
+    Thread.Sleep(20);
+    var refused = host.State()["refused"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+    var guard = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null;
+    // helper confirms: s1 gone -> revocation dropped
+    host.OnShares(new JsonArray(new JsonObject { ["id"] = "s2", ["name"] = "Team Recht", ["kind"] = "group", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s2", approve: true);
+    var cleaned = files.ReadDecisions().Refused.Count == 0;
+    return refused.Contains("s1") && guard && cleaned;
+}
+
 Check("w628 (BUG-8480): every command the shell sends with a request reads stdin", ShellCommandsReadInput());
 bool ShellCommandsReadInput()
 {

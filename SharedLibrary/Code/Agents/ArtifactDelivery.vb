@@ -1613,6 +1613,17 @@ Namespace Agents
             beforeSnapshot As System.Collections.Generic.IDictionary(Of String, String),
             Optional excludedPaths As System.Collections.Generic.IEnumerable(Of String) = Nothing,
             Optional hostPublishedOutputPaths As System.Collections.Generic.IReadOnlyCollection(Of System.String) = Nothing)
+            RegisterLegacyCompatibilityFileDelta(runState, sourceTool, roots, beforeSnapshot, excludedPaths, hostPublishedOutputPaths, Nothing)
+        End Sub
+
+        Public Shared Sub RegisterLegacyCompatibilityFileDelta(
+            runState As ToolCallSequencing.ToolingRunState,
+            sourceTool As String,
+            roots As System.Collections.Generic.IEnumerable(Of String),
+            beforeSnapshot As System.Collections.Generic.IDictionary(Of String, String),
+            excludedPaths As System.Collections.Generic.IEnumerable(Of String),
+            hostPublishedOutputPaths As System.Collections.Generic.IReadOnlyCollection(Of System.String),
+            currentPublishedDeltas As System.Collections.Generic.ICollection(Of System.String))
 
             If Not IsLegacyCompatibilityAllowed(runState, sourceTool) OrElse roots Is Nothing Then
                 Return
@@ -1688,6 +1699,11 @@ Namespace Agents
 
                             If registeredLegacyArtifact IsNot Nothing Then
                                 registeredLegacyArtifact.WasObservedLegacyFileDelta = True
+                                If currentPublishedDeltas IsNot Nothing AndAlso published IsNot Nothing AndAlso
+                                   beforeSnapshot IsNot Nothing AndAlso registeredLegacyArtifact.LegacyCompatibilityEligible AndAlso
+                                   Not System.String.IsNullOrEmpty(afterFingerprint) AndAlso (New System.IO.FileInfo(fullPath)).Length > 0 Then
+                                    currentPublishedDeltas.Add(fullPath)
+                                End If
                             End If
                         Catch ex As System.Exception
                         End Try

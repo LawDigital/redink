@@ -1728,6 +1728,12 @@ Partial Public Class ThisAddIn
         Return PersistAssistantTurnForJob(job, cancellationText, MarkdownToHtml(cancellationText))
     End Function
 
+    Private Shared Function BrowserFailureDetail(detail As System.String) As System.String
+        Dim visible = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(detail)
+        If System.Text.RegularExpressions.Regex.IsMatch(visible, "(?i)task[_ ]status") Then Return System.String.Empty
+        Return visible
+    End Function
+
     Private Function BuildLocalChatTerminalFailureText(existingAssistantText As System.String,
                                                        failureMessage As System.String) As System.String
         Dim preservedText As System.String = If(existingAssistantText, System.String.Empty)
@@ -1745,7 +1751,7 @@ Partial Public Class ThisAddIn
             End Try
         End If
 
-        Dim detail As System.String = If(failureMessage, System.String.Empty).Trim()
+        Dim detail As System.String = BrowserFailureDetail(failureMessage)
         If preservedText.Length > 0 Then
             Dim suffix As System.String = "Error: The response was generated, but the job did not complete successfully."
             If detail.Length > 0 Then suffix &= " " & detail
@@ -2646,7 +2652,8 @@ Partial Public Class ThisAddIn
     ''' Wraps error message into JSON response with ok=False.
     ''' </summary>
     Private Function JsonErr(msg As System.String) As System.String
-        Return JsonOk(New With {.ok = False, .error = msg})
+        Dim detail = BrowserFailureDetail(msg)
+        Return JsonOk(New With {.ok = False, .error = If(detail.Length > 0, detail, "The request could not be completed.")})
     End Function
 
     Private Function TryGetJsonCommandForInkyServerLog(ByVal body As System.String) As System.String
@@ -4588,6 +4595,7 @@ Partial Public Class ThisAddIn
                                                 snapshotTaken = False
                                             End If
 
+                                            localOutput = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(localOutput)
                                             agentAbortDetected = ShouldBuildChatAgentAbortReport(localOutput, jobCts.IsCancellationRequested)
 
                                             ' Snapshot before teardown clears the AutoPilot shared state
@@ -4682,7 +4690,7 @@ Partial Public Class ThisAddIn
                                     ' The model footer is an internal workflow protocol. Strip it before
                                     ' adding host retry notices; once a notice follows it, the footer
                                     ' is no longer trailing and cannot be recognized by the strict parser.
-                                    localOutput = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(localOutput)
+                                    localOutput = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(localOutput)
 
                                     If continuationEligibleForJob Then
                                         Dim completedBlocked As System.Boolean =
@@ -5109,7 +5117,7 @@ Partial Public Class ThisAddIn
                                 .ok = True,
                                 .job = jobId,
                                 .status = "error",
-                                .error = t.Exception.GetBaseException().Message,
+                                .error = BuildLocalChatTerminalFailureText(System.String.Empty, t.Exception.GetBaseException().Message),
                                 .result = If(job.TerminalResultText, System.String.Empty),
                                 .resultHtml = If(job.TerminalResultHtml, System.String.Empty),
                                 .chat = job.ChatId,
@@ -5867,7 +5875,13 @@ Partial Public Class ThisAddIn
         ' Browser chat is an end-user boundary, not a tool-to-model payload.
         ' Preserve quoted examples, but remove a real trailing protocol footer.
         Dim s As System.String =
-            SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(raw)
+            SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(raw)
+
+        If s.StartsWith("Error during tool execution:", System.StringComparison.OrdinalIgnoreCase) OrElse
+           s.StartsWith("Tool execution failed:", System.StringComparison.OrdinalIgnoreCase) Then
+            Dim detail = BrowserFailureDetail(s)
+            If detail.Length = 0 Then Return "The tool could not finish this step."
+        End If
 
         ' 1) Remove full role-only lines (e.g. "[ASSISTANT]" or "[USER]:")
         s = System.Text.RegularExpressions.Regex.Replace(
@@ -5908,10 +5922,20 @@ Partial Public Class ThisAddIn
 
         Dim out As New System.Collections.Generic.List(Of Object)()
         For Each t In list
+            Dim markdown = t.Markdown
+            Dim html = t.Html
+            If System.String.Equals(t.Role, "assistant", System.StringComparison.OrdinalIgnoreCase) AndAlso
+               System.Text.RegularExpressions.Regex.IsMatch(If(markdown, ""), "(?i)(?:<|&lt;)TASK[_ ]STATUS") Then
+                Dim visible = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(markdown)
+                If visible <> markdown.Trim() Then
+                    markdown = visible
+                    html = MarkdownToHtml(visible)
+                End If
+            End If
             out.Add(New With {
                 .role = t.Role,
-                .markdown = t.Markdown,
-                .html = t.Html,
+                .markdown = markdown,
+                .html = html,
                 .utc = t.Utc
             })
         Next
