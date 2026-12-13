@@ -86,7 +86,7 @@ Public NotInheritable Class HelperClient
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "llm/models")
                 Using response As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
                     If Not response.IsSuccessStatusCode Then Throw StatusFailure(response.StatusCode, config)
-                    Dim content As String = Await response.Content.ReadAsStringAsync(timeout.Token)
+                    Dim content As String = Await HelperModern.ReadMetadataAsync(response, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
                         Dim records As System.Text.Json.JsonElement
                         If Not doc.RootElement.TryGetProperty("models", records) OrElse records.ValueKind <> System.Text.Json.JsonValueKind.Array Then Throw New HelperFailure("desktop.invalidResponse")
@@ -224,7 +224,7 @@ Public NotInheritable Class HelperClient
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "health")
                 Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
                     If Not res.IsSuccessStatusCode Then Throw StatusFailure(res.StatusCode, config)
-                    Dim json As String = Await res.Content.ReadAsStringAsync(timeout.Token)
+                    Dim json As String = Await HelperModern.ReadMetadataAsync(res, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(json)
                         If TextValue(doc.RootElement, "status") <> "ok" Then Throw New HelperFailure("desktop.invalidResponse")
                         result.Version = TextValue(doc.RootElement, "version")
@@ -239,7 +239,7 @@ Public NotInheritable Class HelperClient
                         result.LicenseKey = If(CInt(res.StatusCode) = 402, "desktop.licenseRequired", If(CInt(res.StatusCode) = 401 OrElse CInt(res.StatusCode) = 403, If(IsLoopbackHelper(config), "desktop.localServerDenied", "desktop.authRequired"), "desktop.configUnavailable"))
                         Return result
                     End If
-                    Dim json As String = Await res.Content.ReadAsStringAsync(timeout.Token)
+                    Dim json As String = Await HelperModern.ReadMetadataAsync(res, HelperModern.ConfigMaxBytes, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(json)
                         result.Authorized = True
                         Dim settings As System.Text.Json.JsonElement
@@ -296,7 +296,7 @@ Public NotInheritable Class HelperClient
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "config")
                 Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
                     If Not res.IsSuccessStatusCode Then Return False
-                    Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                    Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await HelperModern.ReadMetadataAsync(res, HelperModern.ConfigMaxBytes, timeout.Token))
                         Dim cfg As System.Text.Json.JsonElement
                         Return doc.RootElement.TryGetProperty("config", cfg) AndAlso cfg.ValueKind = System.Text.Json.JsonValueKind.Object AndAlso IsTrue(cfg, "object_capable")
                     End Using

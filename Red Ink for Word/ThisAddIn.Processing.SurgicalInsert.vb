@@ -940,13 +940,87 @@ Partial Public Class ThisAddIn
     Friend Shared ReadOnly ChatNativeReferencePattern As New System.Text.RegularExpressions.Regex(
         "\[\[RI-(?:FN|EN):[1-9][0-9]*\]\]", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
 
+    ' Word can expose a different set of boundary revisions on a narrow range.
+    ' Retain a wider, live range and both unchanged neighbours for one read-only
+    ' check. Never accept a substring match or guess the end from string length.
+    Private NotInheritable Class ChatVerificationWindow
+        Friend Live As Microsoft.Office.Interop.Word.Range
+        Friend First As System.Int32
+        Friend Offset As System.Int32
+        Friend Expected As System.String
+        Friend ReadOnly Tokens As New System.Collections.Generic.List(Of System.String)()
+    End Class
+
+    Private Shared Function CaptureChatWindow(doc As Microsoft.Office.Interop.Word.Document,
+        first As System.Int32, finish As System.Int32, source As System.String, desired As System.String,
+        trace As System.Text.StringBuilder) As ChatVerificationWindow
+        Dim context As Microsoft.Office.Interop.Word.Range = Nothing
+        Try
+            Dim left As System.Int32 = System.Math.Max(doc.Content.Start, first - 32)
+            Dim right As System.Int32 = System.Math.Min(doc.Content.End, finish + 32)
+            If left = first AndAlso right = finish Then Return Nothing
+            context = doc.Range((left), (right))
+            If context.Start <> left OrElse context.End <> right Then Return Nothing
+            Dim before As ChatNoteProjection = ReadChatNoteProjection(context)
+            Dim offset As System.Int32 = before.Starts.FindIndex(Function(pos) pos >= first)
+            If offset < 0 OrElse offset + source.Length > before.Text.Length OrElse
+               System.String.CompareOrdinal(before.Text, offset, source, 0, source.Length) <> 0 OrElse
+               before.Finishes(offset + source.Length - 1) > finish OrElse
+               (offset + source.Length < before.Starts.Count AndAlso before.Starts(offset + source.Length) < finish) Then Return Nothing
+            Dim window As New ChatVerificationWindow With {.First = first, .Offset = offset, .Live = context,
+                .Expected = before.Text.Remove(offset, source.Length).Insert(offset, desired)}
+            For Each mark In before.References
+                window.Tokens.Add(mark.Token)
+            Next
+            context = Nothing
+            Return window
+        Catch ex As System.Exception
+            trace.AppendLine("BLOCK context unavailable " & ex.GetType().Name)
+            Return Nothing
+        Finally
+            If context IsNot Nothing Then ReleaseChatWindowRange(context)
+        End Try
+    End Function
+
+    Private Shared Sub ReleaseChatWindowRange(r As Microsoft.Office.Interop.Word.Range)
+        Try
+            If System.Runtime.InteropServices.Marshal.IsComObject(r) Then System.Runtime.InteropServices.Marshal.ReleaseComObject(r)
+        Catch ex As System.Exception
+            System.Diagnostics.Debug.WriteLine(ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Shared Function VerifyChatWindow(window As ChatVerificationWindow, desired As System.String,
+        ByRef finalEnd As System.Int32, trace As System.Text.StringBuilder) As System.Boolean
+        If window Is Nothing Then Return False
+        Dim live As ChatNoteProjection = ReadChatNoteProjection(window.Live)
+        trace.AppendLine($"BLOCK context length={live.Text.Length} expected={window.Expected.Length} notes={live.References.Count}")
+        If Not System.String.Equals(live.Text, window.Expected, System.StringComparison.Ordinal) OrElse
+           live.References.Count <> window.Tokens.Count OrElse live.Starts.Count <> live.Text.Length OrElse
+           live.Finishes.Count <> live.Text.Length Then Return False
+        Dim marks As System.Text.RegularExpressions.MatchCollection = ChatNativeReferencePattern.Matches(live.Text)
+        If marks.Count <> live.References.Count Then Return False
+        For i As System.Int32 = 0 To marks.Count - 1
+            If live.References(i).Token <> window.Tokens(i) OrElse marks(i).Value <> window.Tokens(i) OrElse
+               live.Starts(marks(i).Index) <> live.References(i).First Then Return False
+        Next
+        Dim boundary As System.Int32 = window.Offset + desired.Length
+        If window.Offset > 0 AndAlso live.Finishes(window.Offset - 1) > window.First Then Return False
+        If window.Offset < live.Starts.Count AndAlso live.Starts(window.Offset) < window.First Then Return False
+        finalEnd = If(desired.Length = 0, window.First, live.Finishes(boundary - 1))
+        If finalEnd < window.First OrElse finalEnd > window.Live.End Then Return False
+        trace.AppendLine($"BLOCK verified with unchanged context [{window.First},{finalEnd}]. No additional write.")
+        Return True
+    End Function
+
     ' One contract for a plain range and a block with native references. Plan ALL
     ' pieces before the first write. No Selection, Find, DoEvents, or replay of a
     ' possibly committed COM write. Gaps occupied by old deletions are never edited.
     Friend Shared Function TryApplyExactWordBlock(target As Microsoft.Office.Interop.Word.Range, source As System.String,
                                             desired As System.String, trace As System.Text.StringBuilder,
                                             ByRef mayHaveWritten As System.Boolean, ByRef verifiedEnd As System.Int32,
-                                            ByRef failure As System.String) As System.Boolean
+                                            ByRef failure As System.String, Optional ByRef cancelled As System.Boolean = False) As System.Boolean
+        Dim window As ChatVerificationWindow = Nothing
         Dim doc As Microsoft.Office.Interop.Word.Document = target.Document
         Dim first As System.Int32 = target.Start
         Dim finish As System.Int32 = target.End
@@ -1016,6 +1090,7 @@ Partial Public Class ThisAddIn
                 If part.Fields.Count > 0 OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("A planned text span is not safely editable.")
             Next
             trace.AppendLine($"BLOCK plan range=[{first},{finish}] notes={notes} writes={edits.Count}")
+            If source.Length > 0 AndAlso edits.Count > 0 Then window = CaptureChatWindow(doc, first, finish, source, desired, trace)
             phase = "write"
             Using undo As New ThisAddIn.WordUndoScope(doc.Application, "Red Ink: replace text")
                 Try
@@ -1037,25 +1112,33 @@ Partial Public Class ThisAddIn
             End Using
             phase = "verify"
             Dim finalEnd As System.Int32 = finish + (doc.Content.End - storyEnd)
-            Dim actual As ThisAddIn.ChatNoteProjection = ReadChatNoteProjection(doc.Range(first, finalEnd))
-            If Not System.String.Equals(actual.Text, desired, System.StringComparison.Ordinal) OrElse actual.References.Count <> notes Then
-                Dim mismatch As System.Int32 = 0
-                While mismatch < System.Math.Min(actual.Text.Length, desired.Length) AndAlso actual.Text(mismatch) = desired(mismatch)
-                    mismatch += 1
-                End While
-                trace.AppendLine($"BLOCK mismatch offset={mismatch} actualLength={actual.Text.Length} expectedLength={desired.Length} actualNotes={actual.References.Count}")
-                Throw New System.InvalidOperationException("Read-back differs from the requested text or native references.", writeError)
-            End If
-            For i As System.Int32 = 0 To notes - 1
-                If Not System.String.Equals(actual.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Read-back found a different native reference.")
-            Next
+            Try
+                Dim actual As ThisAddIn.ChatNoteProjection = ReadChatNoteProjection(doc.Range(first, finalEnd))
+                If Not System.String.Equals(actual.Text, desired, System.StringComparison.Ordinal) OrElse actual.References.Count <> notes Then
+                    Dim mismatch As System.Int32 = 0
+                    While mismatch < System.Math.Min(actual.Text.Length, desired.Length) AndAlso actual.Text(mismatch) = desired(mismatch)
+                        mismatch += 1
+                    End While
+                    trace.AppendLine($"BLOCK mismatch offset={mismatch} actualLength={actual.Text.Length} expectedLength={desired.Length} actualNotes={actual.References.Count}")
+                    Throw New System.InvalidOperationException("Read-back differs from the requested text or native references.", writeError)
+                End If
+                For i As System.Int32 = 0 To notes - 1
+                    If Not System.String.Equals(actual.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Read-back found a different native reference.")
+                Next
+            Catch verifyError As System.Exception When Not TypeOf verifyError Is System.OperationCanceledException
+                trace.AppendLine($"BLOCK narrow verification failed ({verifyError.GetType().Name}) range=[{first},{finalEnd}].")
+                If Not VerifyChatWindow(window, desired, finalEnd, trace) Then Throw
+            End Try
             verifiedEnd = finalEnd
             trace.AppendLine($"BLOCK verified notes={notes} writesReturned={completed} reconciled={writeError IsNot Nothing}")
             Return True
         Catch ex As System.Exception
+            If TypeOf ex Is System.OperationCanceledException Then cancelled = True
             trace.AppendLine($"BLOCK stopped phase={phase} completed={completed} attempted={mayHaveWritten} type={ex.GetType().Name} hresult={ex.HResult:X8}")
             failure = If(mayHaveWritten, "The replacement was not verified; review this block before retrying. ", "The replacement stopped before writing this block. ") & ex.Message
             Return False
+        Finally
+            If window IsNot Nothing Then ReleaseChatWindowRange(window.Live)
         End Try
     End Function
 

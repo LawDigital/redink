@@ -162,9 +162,23 @@ public sealed class FileService
         while (got < want) { var n = fs.Read(buf, got, want - got); if (n <= 0) break; got += n; }
         var o = Ok();
         o["size"] = size; o["offset"] = offset; o["length"] = got; o["eof"] = offset + got >= size;
+        o["generation"] = Generation(jail.Resolve(S(op, "path")), size);
         o["data"] = Convert.ToBase64String(buf, 0, got);
         if (offset == 0 && got == size) o["sha256"] = Convert.ToHexString(SHA256.HashData(buf.AsSpan(0, got))).ToLowerInvariant();
         return o;
+    }
+
+    // The file version a read in several parts is bound to: size plus last write and creation time. A change between
+    // two parts (also at the same length) shows up as a different value; the helper then refuses the assembled bytes.
+    static string Generation(string full, long size)
+    {
+        try
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            return size.ToString(inv) + ":" + File.GetLastWriteTimeUtc(full).Ticks.ToString(inv) + ":" + File.GetCreationTimeUtc(full).Ticks.ToString(inv);
+        }
+        catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
     }
 
     // P18 W417: SHA-256 of a whole file computed on the device (streaming), so the helper can verify the
@@ -220,29 +234,33 @@ public sealed class FileService
         var wantHash = S(op, "sha256").ToLowerInvariant();
         if (wantSize < 0 || wantHash.Length != 64) throw new JailException("COMMIT_INVALID", "Size and SHA-256 are required.");
         using var hold = jail.HoldParents(target); // P18 W443 (BUG-5060): the folder cannot change meanwhile
+        // The temporary file stays open from the check to the rename: nobody else can write, replace or delete it
+        // meanwhile (Windows: no write or delete sharing), and the rename goes through this handle, so exactly the
+        // checked bytes get the final name.
+        using var temph = jail.OpenForCommit(tempRel);
         long size = 0;
         string hash;
-        using (var fs = jail.OpenRead(tempRel))
         using (var sha = SHA256.Create())
         {
             var buf = new byte[4 * 1024 * 1024];
             int n;
-            while ((n = fs.Read(buf, 0, buf.Length)) > 0) { sha.TransformBlock(buf, 0, n, null, 0); size += n; }
+            while ((n = RandomAccess.Read(temph, buf, size)) > 0) { sha.TransformBlock(buf, 0, n, null, 0); size += n; }
             sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
             hash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
         }
         if (size != wantSize || !string.Equals(hash, wantHash, StringComparison.Ordinal))
         {
+            temph.Dispose();
             TryDelete(temp);
             return Fail("TRANSFER_INCOMPLETE", "The file did not arrive completely; nothing was saved under the final name.");
         }
-        if (Directory.Exists(target)) { TryDelete(temp); throw new JailException("IS_DIRECTORY", "The target is a folder."); }
+        if (Directory.Exists(target)) { temph.Dispose(); TryDelete(temp); throw new JailException("IS_DIRECTORY", "The target is a folder."); }
         if (File.Exists(target))
         {
-            if (mode == "create") { TryDelete(temp); throw new JailException("TARGET_EXISTS", "The target already exists."); }
+            if (mode == "create") { temph.Dispose(); TryDelete(temp); throw new JailException("TARGET_EXISTS", "The target already exists."); }
             using (var h = jail.OpenRead(S(op, "to"))) { } // an existing target must not be a link
         }
-        File.Move(temp, target, overwrite: mode == "overwrite");
+        jail.RenameTo(temph, temp, target, replace: mode == "overwrite");
         var o = Ok(); o["written"] = size; return o;
     }
 

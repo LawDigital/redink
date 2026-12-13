@@ -98,7 +98,7 @@ Public NotInheritable Class HelperModern
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web")
                     Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
                         If Not res.IsSuccessStatusCode Then Return Nothing
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Return ParseCapabilities(doc.RootElement)
                         End Using
                     End Using
@@ -314,10 +314,7 @@ Public NotInheritable Class HelperModern
             ' cap, so an oversized discovery answer is refused without being loaded into memory first.
             Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
                 If Not res.IsSuccessStatusCode Then Return Nothing
-                Dim announced As Long? = res.Content.Headers.ContentLength
-                If announced.HasValue AndAlso announced.Value > DiscoveryMaxBytes Then Return Nothing
-                Dim text As String = Await ReadCappedUtf8Async(res.Content, DiscoveryMaxBytes, cancellation)
-                If text Is Nothing Then Return Nothing
+                Dim text As String = Await ReadMetadataAsync(res, cancellation)
                 Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
                     If doc.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object Then Return Nothing
                     Return doc.RootElement.Clone()
@@ -331,6 +328,27 @@ Public NotInheritable Class HelperModern
     End Function
 
     Friend Const DiscoveryMaxBytes As Integer = 65536
+    ' BUG-10097: discovery, status, options and update metadata are small JSON documents. They share one bounded
+    ' reader (announced length checked first, then at most 64 KiB read from the stream, UTF-8 with or without BOM).
+    ' Chat answers and file transfers keep their own limits.
+    Friend Const MetadataMaxBytes As Integer = 65536
+
+    ''' <summary>Reads a small metadata answer. Throws HelperFailure("desktop.answerTooLarge") when the Helper sends
+    ''' more than MetadataMaxBytes.</summary>
+    Friend Shared Function ReadMetadataAsync(res As System.Net.Http.HttpResponseMessage, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Return ReadMetadataAsync(res, MetadataMaxBytes, cancellation)
+    End Function
+
+    ' The /config document of the connection check may carry a larger settings block: 1 MiB there.
+    Friend Const ConfigMaxBytes As Integer = 1048576
+
+    Friend Shared Async Function ReadMetadataAsync(res As System.Net.Http.HttpResponseMessage, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Dim announced As Long? = res.Content.Headers.ContentLength
+        If announced.HasValue AndAlso announced.Value > maxBytes Then Throw New HelperFailure("desktop.answerTooLarge")
+        Dim text As String = Await ReadCappedUtf8Async(res.Content, maxBytes, cancellation)
+        If text Is Nothing Then Throw New HelperFailure("desktop.answerTooLarge")
+        Return text
+    End Function
 
     ' Reads at most maxBytes + 1 bytes; returns Nothing when the body is larger than maxBytes.
     Friend Shared Async Function ReadCappedUtf8Async(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
@@ -364,7 +382,7 @@ Public NotInheritable Class HelperModern
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
                 Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", timeout.Token)
                     If res.IsSuccessStatusCode Then
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim signIn, pairing As System.Text.Json.JsonElement
                             offer.MailPairing = doc.RootElement.TryGetProperty("signIn", signIn) AndAlso signIn.TryGetProperty("mailPairing", pairing) AndAlso HelperClient.IsTrue(pairing, "enabled")
                         End Using
@@ -380,7 +398,7 @@ Public NotInheritable Class HelperModern
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
                 Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", timeout.Token)
                     If res.IsSuccessStatusCode Then
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim desktop As System.Text.Json.JsonElement
                             offer.Microsoft = HelperClient.IsTrue(doc.RootElement, "enabled") AndAlso doc.RootElement.TryGetProperty("desktopSso", desktop) AndAlso desktop.ValueKind = System.Text.Json.JsonValueKind.Number
                         End Using
@@ -664,7 +682,7 @@ Public NotInheritable Class HelperModern
                         If CInt(res.StatusCode) = 404 Then outcome.Answered = True
                         If Not res.IsSuccessStatusCode Then Return outcome
                         outcome.Answered = True
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             outcome.Info = ParseUpdate(doc.RootElement)
                             Return outcome
                         End Using

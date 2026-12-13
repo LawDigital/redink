@@ -152,6 +152,7 @@
   "desktop.dropHint": "Déposez le fichier ici",
   "desktop.fileReading": "Lecture du fichier …",
   "desktop.fileRead": "Texte repris de « {name} ».",
+  "desktop.answerTooLarge": "La réponse du Helper est anormalement volumineuse et n’a pas été lue. Vérifiez l’adresse du Helper ou informez l’administration.",
   "desktop.fileTooLarge": "Le fichier est trop volumineux ou illisible (25 Mo au maximum).",
   "desktop.fileUnreadable": "Aucun texte n’a pu être lu dans ce fichier.",
   "desktop.mode.agent": "Agent",

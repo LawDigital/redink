@@ -293,6 +293,37 @@ public sealed class Updater
         return new JsonObject { ["ok"] = true };
     }
 
+    // ------------------------------------------------------------------ offer re-check (P35-105)
+
+    /// <summary>Asks the Helper once more, right before download and before the swap, whether exactly this offer
+    /// (version, file, SHA-256) is still released for this installation and channel. A withdrawn offer (admin switched
+    /// self-update off or the manifest no longer offers it) is removed from the local state and the swap is refused with
+    /// update.withdrawn; when the Helper cannot be asked, the swap is postponed (update.recheckFailed). Nothing changes.</summary>
+    public async Task ConfirmOfferStillReleasedAsync(UpdateOffer offer, CancellationToken ct)
+    {
+        var c = store.Load();
+        if (!c.SignedIn || c.HelperUrl.Length == 0) throw new HelperFailure("notSignedIn");
+        int status; string body;
+        try { (status, body) = await api.GetJsonAsync(c, UpdatePath + "?arch=" + offer.Arch, ct).ConfigureAwait(false); }
+        catch (HelperFailure) { throw new HelperFailure("update.recheckFailed"); }
+        catch (Exception e) when (e is HttpRequestException or IOException or TaskCanceledException) { throw new HelperFailure("update.recheckFailed"); }
+        UpdateOffer? current = null;
+        if (status == 200)
+        {
+            try { using var doc = JsonDocument.Parse(body); current = ParseOffer(doc.RootElement, offer.Arch, c.HelperUrl); }
+            catch (Exception) { current = null; }
+        }
+        else if (status is 401 or 403) throw new HelperFailure("authRequired", status);
+        else if (status is not (404 or 400)) throw new HelperFailure("update.recheckFailed");
+        var same = current != null && current.Version == offer.Version && current.FileName == offer.FileName
+                   && string.Equals(current.Sha256, offer.Sha256, StringComparison.OrdinalIgnoreCase) && current.Size == offer.Size;
+        if (same) return;
+        var s = LoadState();
+        s.Offer = current;   // the Helper's current answer replaces the cached decision
+        SaveState(s);
+        throw new HelperFailure("update.withdrawn");
+    }
+
     // ------------------------------------------------------------------ update-install (download, check, stage)
 
     public async Task<JsonObject> InstallAsync(string version, string appPath, CancellationToken ct)
@@ -305,6 +336,7 @@ public sealed class Updater
         var current = InstalledVersion(appPath);
         if (Compare(offer.Version, current) <= 0) throw new HelperFailure("update.notNewer");
         CheckAppLocation(appPath);
+        await ConfirmOfferStillReleasedAsync(offer, ct).ConfigureAwait(false);
         var work = Work(version);
         var staged = Path.Combine(work, "staged", AppName);
         var marker = Path.Combine(work, "verified.json");
@@ -445,6 +477,15 @@ public sealed class Updater
 
     // ------------------------------------------------------------------ update-apply (swap after the app quits)
 
+    /// <summary>The swap, after the Helper confirmed once more that the offer is still released (P35-105).</summary>
+    public async Task<JsonObject> ApplyCheckedAsync(string version, string appPath, int pid, int confirmSeconds, bool relaunch, CancellationToken ct)
+    {
+        var offer = LoadState().Offer;
+        if (offer == null || offer.Version != version) throw new HelperFailure("update.invalidOffer");
+        await ConfirmOfferStillReleasedAsync(offer, ct).ConfigureAwait(false);
+        return Apply(version, appPath, pid, confirmSeconds, relaunch);
+    }
+
     public JsonObject Apply(string version, string appPath, int pid, int confirmSeconds, bool relaunch)
     {
         var state = LoadState();
@@ -492,7 +533,9 @@ public sealed class Updater
             return new JsonObject { ["ok"] = true };
         }
         var current = InstalledVersion(appPath);
-        if (current == version)
+        // Only the updated app (the path the swap replaced) confirms; another copy of the same version does not.
+        var pendingApp = P("app");
+        if (current == version && (pendingApp.Length == 0 || SameApp(pendingApp, appPath)))
         {
             File.WriteAllText(Path.Combine(work, "confirmed"), version);
             File.Delete(PendingFile);
@@ -519,6 +562,16 @@ public sealed class Updater
             return new JsonObject { ["ok"] = true, ["rolledBack"] = version, ["reason"] = "no-result", ["current"] = current };
         }
         return new JsonObject { ["ok"] = true };
+    }
+
+    static bool SameApp(string a, string b)
+    {
+        try
+        {
+            return string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'),
+                                 StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return false; }
     }
 
     /// <summary>Swap script (bash, macOS). All paths come as arguments, never spliced into the text.

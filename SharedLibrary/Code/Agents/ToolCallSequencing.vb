@@ -352,6 +352,7 @@ Namespace Agents
             Public Property AllowRetryScopeRebinding As System.Boolean = False
             Public Property RejectedBeforeExecution As System.Boolean = False
             Public Property DeclaredOutputIntent As System.Boolean = False
+            Public Property AllowsUnslottedPublishedRepair As System.Boolean
             Public Property RetryCorrelationSignature As System.String = System.String.Empty
             Public Property RetryCorrelationRepairablePaths As System.Collections.Generic.List(Of System.String) =
                 New System.Collections.Generic.List(Of System.String)()
@@ -371,6 +372,8 @@ Namespace Agents
             ' An alternative-path success is not always cleared immediately. When causal identity
             ' cannot be proven by an explicit scope (or the failure was delegated to the parent),
             ' success is recorded as recovery evidence and committed only on an accepted final turn.
+            ' Snapshot of the child contract, independent of subsequent parent registrations.
+            Public Property FailedDelegationSlots As System.Collections.Generic.List(Of ExpectedDeliverableSlot)
             Public Property RecoveryEvidenceObserved As Boolean
             Public Property RecoveryEvidenceToolName As String = String.Empty
             ' Host-owned bounded whole-path recovery may deliberately cross an opaque
@@ -1261,18 +1264,15 @@ Namespace Agents
                 Return True
             End Function
 
-            Public Sub RegisterExpectedDeliverablesFromArguments(
-                arguments As IDictionary(Of String, Object))
-
-                If ExpectedDeliverableContractLocked Then Return
-                If arguments Is Nothing Then Return
+            Private Function ReadExpectedDeliverableSlots(arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object)) As System.Collections.Generic.List(Of ExpectedDeliverableSlot)
+                If arguments Is Nothing Then Return Nothing
                 Dim contractFailure As System.String = System.String.Empty
-                If Not ValidateExpectedArtifactArguments(arguments, contractFailure) Then Return
+                If Not ValidateExpectedArtifactArguments(arguments, contractFailure) Then Return Nothing
 
                 Dim raw As Object = Nothing
                 If Not arguments.TryGetValue("expected_artifacts", raw) OrElse
                    raw Is Nothing Then
-                    Return
+                    Return Nothing
                 End If
 
                 Dim token As JToken = Nothing
@@ -1280,10 +1280,10 @@ Namespace Agents
                 Try
                     token = JToken.FromObject(raw)
                 Catch ex As System.Exception
-                    Return
+                    Return Nothing
                 End Try
 
-                If token Is Nothing OrElse token.Type <> JTokenType.Array Then Return
+                If token Is Nothing OrElse token.Type <> JTokenType.Array Then Return Nothing
 
                 ' Parse and validate the entire explicit contract before mutating run state.
                 ' A malformed item must never leave a partially registered expected-slot set.
@@ -1291,7 +1291,7 @@ Namespace Agents
 
                 For Each item As JToken In DirectCast(token, JArray)
                     Dim obj As JObject = TryCast(item, JObject)
-                    If obj Is Nothing Then Return
+                    If obj Is Nothing Then Return Nothing
 
                     Dim logicalId As String =
                         If(obj.Value(Of String)("logical_deliverable_id"), "").Trim()
@@ -1299,7 +1299,7 @@ Namespace Agents
                     Dim slotId As String =
                         If(obj.Value(Of String)("output_slot_id"), "").Trim()
 
-                    If logicalId = "" OrElse slotId = "" Then Return
+                    If logicalId = "" OrElse slotId = "" Then Return Nothing
 
                     Dim duplicatePending As Boolean =
                         pendingSlots.Any(
@@ -1326,6 +1326,15 @@ Namespace Agents
                     End If
                 Next
 
+                Return pendingSlots
+            End Function
+
+            Public Sub RegisterExpectedDeliverablesFromArguments(
+                arguments As IDictionary(Of String, Object))
+
+                If ExpectedDeliverableContractLocked Then Return
+                Dim pendingSlots = ReadExpectedDeliverableSlots(arguments)
+                If pendingSlots Is Nothing Then Return
                 ExpectedDeliverableContractDeclared = True
 
                 For Each pending As ExpectedDeliverableSlot In pendingSlots
@@ -2554,7 +2563,8 @@ Namespace Agents
 
             Private Function LinkedRepairHasVerifiedOutput(
                 failure As ToolFailureRecord,
-                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object), ByRef reason As System.String) As System.Boolean
+                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object), ByRef reason As System.String,
+                currentPublishedDeltas As System.Collections.Generic.List(Of System.String)) As System.Boolean
                 Dim raw As System.Object = Nothing
                 If arguments Is Nothing OrElse Not arguments.TryGetValue("repair_of_failure", raw) Then Return True
                 reason = "sequence_mismatch"
@@ -2565,7 +2575,16 @@ Namespace Agents
                 If target.Length = 0 Then
                     ' No new output claim: keep the existing same-step success semantics.
                     reason = "output_identity_required"
-                    Return System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) AndAlso Not failure.DeclaredOutputIntent
+                    If Not System.String.IsNullOrEmpty(failure.DeliverableTargetCorrelationSignature) Then Return False
+                    If Not failure.DeclaredOutputIntent Then Return True
+                    ' This exception requires a producer-owned publication registered from this physical call.
+                    ' No inferred file identity and no artifact from a sibling call can satisfy it.
+                    Dim scope = ResolveExplicitRecoveryScopeKey(arguments)
+                    Return failure.AllowsUnslottedPublishedRepair AndAlso Not HasExpectedDeliverableContract AndAlso
+                        Not ArtifactDelivery.HasExplicitArtifactIdentityArguments(arguments) AndAlso
+                        scope.StartsWith("operation:", System.StringComparison.Ordinal) AndAlso
+                        System.String.Equals(scope, failure.RecoveryScopeKey, System.StringComparison.Ordinal) AndAlso
+                        currentPublishedDeltas IsNot Nothing AndAlso currentPublishedDeltas.Any(Function(path) System.IO.File.Exists(path))
                 End If
                 Dim identity As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(target)
                 Dim logicalId As System.String = identity.Value(Of System.String)("logical_deliverable_id")
@@ -2729,6 +2748,11 @@ Namespace Agents
                     UnresolvedToolFailures.Add(record)
                 End If
 
+                record.FailedDelegationSlots = Nothing
+                If errorCode = RequestedDeliverableSlotsIncompleteCode AndAlso Not terminal AndAlso
+                   Not rejectedBeforeExecution AndAlso IsExplicitSubAgentDelegationCall(normalizedToolName, retryCorrelationArguments) Then
+                    record.FailedDelegationSlots = ReadExpectedDeliverableSlots(retryCorrelationArguments)
+                End If
                 record.Sequence = _failureSequence
                 record.RepairReferenceEnabled = record.RepairReferenceEnabled OrElse _repairReferenceTools.Contains(normalizedToolName)
                 record.ToolName = normalizedToolName
@@ -2752,6 +2776,9 @@ Namespace Agents
                 record.AttemptCount += 1
                 record.RecoveryPolicy = failurePolicy
                 record.RejectedBeforeExecution = rejectedBeforeExecution OrElse allowRetryScopeRebinding
+                record.AllowsUnslottedPublishedRepair = retryCorrelationArguments IsNot Nothing AndAlso
+                    Not ArtifactDelivery.HasExplicitArtifactIdentityArguments(retryCorrelationArguments) AndAlso
+                    Not HasExpectedDeliverableContract AndAlso boundOutputTarget Is Nothing
                 record.DeclaredOutputIntent = retryCorrelationArguments IsNot Nothing AndAlso
                     (ArtifactDelivery.HasExplicitArtifactIdentityArguments(retryCorrelationArguments) OrElse
                      System.String.Equals(GetArgumentText(retryCorrelationArguments, "artifact_state"), "final", System.StringComparison.OrdinalIgnoreCase) OrElse
@@ -3008,6 +3035,15 @@ Namespace Agents
                                               reportLinkedRepair As System.Action(Of System.String),
                                               verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
                                               completedReadIdentity As System.String)
+                NoteSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, reportLinkedRepair, verifiedReads, completedReadIdentity, Nothing)
+            End Sub
+
+            Public Sub NoteSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
+                                              successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                                              reportLinkedRepair As System.Action(Of System.String),
+                                              verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
+                                              completedReadIdentity As System.String,
+                                              currentPublishedDeltas As System.Collections.Generic.List(Of System.String))
                 Dim raw As System.Object = Nothing
                 Dim linked As System.Boolean = successfulArguments IsNot Nothing AndAlso successfulArguments.TryGetValue("repair_of_failure", raw)
                 Dim sequence As System.Int64 = 0
@@ -3025,7 +3061,7 @@ Namespace Agents
                             failure.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     Next
                 End If
-                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads)
+                RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads, currentPublishedDeltas)
                 If linked AndAlso reportLinkedRepair IsNot Nothing Then
                     reportLinkedRepair("phase=linked_repair; failureSequence=" & sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) & "; reason=" & decision)
                 End If
@@ -3034,7 +3070,8 @@ Namespace Agents
             Private Sub RecordSuccessfulProgress(toolName As System.String, recoveryScopeKey As System.String,
                                                  successfulArguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
                                                  sequence As System.Int64, ByRef decision As System.String, completedReadIdentity As System.String,
-                                                 verifiedReads As System.Collections.Generic.List(Of InputReadRequirement))
+                                                 verifiedReads As System.Collections.Generic.List(Of InputReadRequirement),
+                                                 currentPublishedDeltas As System.Collections.Generic.List(Of System.String))
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
 
@@ -3095,7 +3132,7 @@ Namespace Agents
                     If reporting Then decision = "terminal_failure"
                     Dim outputDecision As System.String = ""
                     If candidate.Terminal Then Continue For
-                    If Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments, outputDecision) Then
+                    If Not LinkedRepairHasVerifiedOutput(candidate, successfulArguments, outputDecision, currentPublishedDeltas) Then
                         If reporting Then decision = outputDecision
                         Continue For
                     End If
@@ -5475,7 +5512,7 @@ Namespace Agents
             Dim prompt As String =
                 "REPAIR: Completion is currently not permitted because a prior tool failure remains unresolved. " &
                 "Resolve the failure through permitted tool work or use an explicitly eligible optional-attempt review below. " &
-                "A tool call may be retried, including with the same arguments, when another attempt may succeed. " &
+                "A tool call may be retried with the same arguments when another attempt may succeed. A repeated completion draft supplies no recovery evidence. For a retryable failure, take the permitted recovery action on the next turn when it can advance the task. Opening a partial result or saving completed work does not repair the failed step. " &
                 "If no permitted recovery path can succeed, return a truthful blocked explanation ending with exactly one valid " &
                 "<TASK_STATUS>{""status"":""blocked"",""reason"":""no safe completion path""}</TASK_STATUS>."
 
@@ -5495,7 +5532,22 @@ Namespace Agents
             End If
 
             If failure.ErrorCode = UnappliedTaskCode Then
-                Return prompt & " " & FormatRepairDiagnosticValue(failure.ErrorMessage, 512) & ". Use the same tool, target and exact operation identity. Keep already applied steps out of the retry."
+                Dim checklist As New System.Text.StringBuilder()
+                Dim remaining As System.Int32 = 0
+                If runState IsNot Nothing AndAlso runState.UnresolvedToolFailures IsNot Nothing Then
+                    For Each pending As ToolFailureRecord In runState.UnresolvedToolFailures
+                        If pending Is Nothing OrElse pending.ErrorCode <> UnappliedTaskCode OrElse
+                           Not System.String.Equals(pending.ToolName, failure.ToolName, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                        remaining += 1
+                        If remaining <= 12 Then
+                            checklist.AppendLine().Append("- ").Append(FormatRepairDiagnosticValue(pending.ErrorMessage, 512))
+                        End If
+                    Next
+                End If
+                If remaining = 0 Then checklist.AppendLine().Append(FormatRepairDiagnosticValue(failure.ErrorMessage, 512))
+                If remaining > 12 Then checklist.AppendLine().Append("Additional pending steps: ").Append(remaining - 12)
+                Return prompt & " Outstanding steps for this tool:" & checklist.ToString() &
+                    ". Consult the original tool results for the exact target, operation_id and step_id. Re-read the relevant target when an anchor failed. Retry only outstanding steps against their original targets. If a required step cannot be applied, report the completed and unfinished work as blocked."
             End If
             prompt &= runState.BuildRepairReferenceHint(failure.ToolName, failure.RecoveryScopeKey, failure.Sequence)
             If Not System.String.IsNullOrWhiteSpace(failure.DeliverableTargetCorrelationSignature) Then
@@ -6562,7 +6614,7 @@ Namespace Agents
                     parts.Add("failureSequence=" & latest.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
                     parts.Add("lastSuccessfulTool=" & If(runState.LastSuccessfulToolCall, System.String.Empty))
                     parts.Add("scopePresent=" & (Not System.String.IsNullOrWhiteSpace(latest.RecoveryScopeKey)).ToString().ToLowerInvariant())
-                    parts.Add("deliverableIdentityPresent=" & (Not System.String.IsNullOrWhiteSpace(latest.DeliverableTargetCorrelationSignature)).ToString().ToLowerInvariant())
+                    parts.Add("deliverableIdentityPresent=" & (Not System.String.IsNullOrWhiteSpace(latest.DeliverableTargetCorrelationSignature) OrElse If(latest.FailedDelegationSlots?.Count, 0) > 0).ToString().ToLowerInvariant())
                     parts.Add("failureCategory=" & latest.Category.ToString())
                     parts.Add("failedTool=" & If(latest.ToolName, System.String.Empty))
                     parts.Add("errorCode=" & If(latest.ErrorCode, System.String.Empty))
@@ -8118,6 +8170,16 @@ Namespace Agents
             If runState Is Nothing OrElse failure Is Nothing Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "outcome_state_unavailable")
             If failure.ErrorCode = UnappliedTaskCode Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "task_application_evidence_required")
             If failure.Terminal Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "terminal_failure")
+            If failure.ErrorCode = RequestedDeliverableSlotsIncompleteCode AndAlso
+               failure.FailedDelegationSlots IsNot Nothing AndAlso failure.FailedDelegationSlots.Count > 0 Then
+                ' Only the slot obligation is discharged. Other failures, operations and
+                ' delegated outstanding steps are independently evaluated by finalization.
+                For Each expected As ExpectedDeliverableSlot In failure.FailedDelegationSlots
+                    If expected Is Nothing Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "output_identity_incomplete")
+                    If Not HasVerifiedReplacementSlot(runState, failure, expected.LogicalDeliverableId, expected.OutputSlotId, expected) Then Return False
+                Next
+                Return RecordOutcomeReconciliationDiagnostic(failure, True, "verified_delegated_output_slots")
+            End If
             If failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed AndAlso
                failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.DifferentAlternativeSuccessOnly Then
                 Return RecordOutcomeReconciliationDiagnostic(failure, False, "alternative_disallowed_by_recovery_policy")
@@ -8160,6 +8222,11 @@ Namespace Agents
                 logicalId = identity.Substring(0, separatorIndex).Trim()
                 slotId = identity.Substring(separatorIndex + 1).Trim()
             End If
+            Return HasVerifiedReplacementSlot(runState, failure, logicalId, slotId)
+        End Function
+
+        Private Shared Function HasVerifiedReplacementSlot(runState As ToolingRunState, failure As ToolFailureRecord,
+            logicalId As System.String, slotId As System.String, Optional delegatedSlot As ExpectedDeliverableSlot = Nothing) As System.Boolean
             If logicalId = System.String.Empty OrElse slotId = System.String.Empty Then Return RecordOutcomeReconciliationDiagnostic(failure, False, "output_identity_incomplete")
             If Not runState.IsExpectedDeliverableSlotSatisfied(logicalId, slotId) Then
                 Return RecordOutcomeReconciliationDiagnostic(failure, False, "expected_output_slot_unsatisfied")
@@ -8206,6 +8273,10 @@ Namespace Agents
                 If requiredExtension <> System.String.Empty AndAlso
                    Not System.String.Equals(System.IO.Path.GetExtension(artifact.SessionPath), requiredExtension, System.StringComparison.OrdinalIgnoreCase) Then
                     NoteOutcomeCandidateRejection(candidateRejections, "required_artifact_extension_mismatch")
+                    Continue For
+                End If
+                If delegatedSlot IsNot Nothing AndAlso Not runState.ArtifactSatisfiesExpectedEffects(artifact, delegatedSlot) Then
+                    NoteOutcomeCandidateRejection(candidateRejections, "delegated_effects_missing")
                     Continue For
                 End If
                 Return RecordOutcomeReconciliationDiagnostic(failure, True, "verified_expected_output_slot")

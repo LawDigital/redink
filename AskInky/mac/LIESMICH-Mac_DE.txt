@@ -1,4 +1,4 @@
-Ask Inky für den Mac 2.2.3 bauen (.NET 10) (ohne Developer-ID)
+Ask Inky für den Mac 2.2.7 bauen (.NET 10) (ohne Developer-ID)
 
 Ask Inky für den Mac ersetzt die Lesedienst-App «Red Ink Lesedienst» 1.0.0. Es kann alles, was die bisherige App konnte (Ordner für den Lesedienst freigeben), und zusätzlich: markierten Text in jedem Programm verbessern, korrigieren oder übersetzen lassen (Control-Klick auf die Auswahl, je nach Programm direkt oder unter «Dienste»), das Fragefenster mit Ctrl+Option+K, Text vom Bildschirm erkennen und den Zugriff anderer Personen auf die freigegebenen Ordner verwalten.
 
@@ -16,4 +16,4 @@ Gut zu wissen
 - Andere Macs: die Datei out/Ask-Inky-<Version>-macOS-arm64.zip (Kopie aus ~/RedInkBuild/AskInky-<Version>; auf Intel-Macs -x64) läuft auf Macs mit demselben Prozessortyp. macOS blockiert eine kopierte Kopie zuerst; dann einmal Rechtsklick > Öffnen oder im Terminal: xattr -cr "/Pfad/zu/Ask Inky.app".
 - Bildschirmtext erkennen braucht beim ersten Mal die Erlaubnis «Bildschirmaufnahme» (Systemeinstellungen > Datenschutz & Sicherheit). Ask Inky fragt selbst danach; falls macOS es verlangt, Ask Inky danach neu öffnen. Der Text wird auf dem Mac selbst gelesen (Apple Vision), der Bildausschnitt verlässt den Mac nicht und wird sofort gelöscht. Erst wenn Du im Fragefenster auf «Senden» klickst, geht der Text an den Helper. Ordner unter Schreibtisch, Dokumente oder Downloads fragt macOS beim ersten Zugriff einmal ab.
 - Die alte App «Red Ink Lesedienst» wird beim Bauen aus ~/Applications entfernt; ihre Daten bleiben unter ~/Library/Application Support/Red Ink/Lesedienst.
-- Nicht getestet von uns: Wir haben keinen Mac. Unter Windows gebaut und geprüft sind der gemeinsame Teil (askinky-core) und beide Selbsttests. Der Mac-Teil in Swift (2.2.3: Kontextmenü, Bildschirmtext mit Apple Vision, Logo im Fragefenster) wurde nur auf DAROs Mac vom Mac-Agenten übersetzt und teilweise getestet.
+- Unter Windows werden der gemeinsame Teil (askinky-core) und beide Selbsttests gebaut und geprüft; den Mac-Teil in Swift baut und prüft das Skript build-mac.sh auf dem Mac.

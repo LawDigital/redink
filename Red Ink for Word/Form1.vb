@@ -17,6 +17,9 @@
 '     this form selects capabilities/permissions but does not implement tool semantics.
 '   - Document-changing commands are routed back through ThisAddIn command/processing
 '     methods so Word COM work remains on the host/UI boundary.
+'   - The v1 command parser and replacement planner isolate invalid changes,
+'     retain independent edits and report alternatives and omissions after execution.
+'     Live ranges preserve original occurrences across local verification failures.
 '   - Model switching, Markdown/HTML rendering, clipboard/export and status/error handling
 '     are UI responsibilities; cross-host policy remains in SharedLibrary.
 ' Security:
@@ -88,12 +91,11 @@ Public Class frmAIChat
 
     Const ToolTrigger As String = "(ag)"
 
-    ' English-only host-owned feedback; independent of the selected chat language or model.
+    ' The host supplies plain fallback feedback for a globally unreadable reply.
     ' Never expose parser internals or raw exception text in the Word chat UI.
     Private Const InvalidWordCommandUserMessage As String =
-        "The selected AI model did not provide the instructions in the format required to edit this Word document. " &
-        "No changes were made to the document. Please try sending your request again. " &
-        "If the problem continues, select a different AI model and try again."
+        "Word cannot identify a single complete edit plan in the reply. Word ran no chat commands. " &
+        "Review any earlier tool actions before resending the request."
 
     Private Const WordEditFailureUserMessage As String =
         "Word could not complete the requested document action. " &
@@ -935,8 +937,15 @@ Public Class frmAIChat
         Dim requestTargetSelectionEnd As Integer = -1
         Dim pinnedSelection As Microsoft.Office.Interop.Word.Range = Nothing
         Dim pinnedSource As System.String = Nothing
+        Dim textBounds As New ChatTextBounds()
+        Dim selectedCells As New System.Collections.Generic.List(Of ChatCell)()
+        Dim discontinuousCells As System.Boolean = False
+        Dim cursorCellId As System.String = System.String.Empty
         Dim selectionCaptureFailed As System.Boolean = False
+        Dim selectionCaptureMessage As System.String = "Word could not bind the active main-text selection safely. No request was sent. Select the passage in the document body and retry."
         Dim requestDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim requestWindow As Microsoft.Office.Interop.Word.Window = Nothing
+        Dim includeDocumentAtSend As System.Boolean = chkIncludeDocText.Checked
         Dim acceptProgress As System.Boolean = True
         Dim reportProgress As System.Action(Of System.String) =
             Sub(status)
@@ -954,19 +963,49 @@ Public Class frmAIChat
             End Sub
 
         Try
-            requestDoc = Globals.ThisAddIn.Application.ActiveDocument
+            requestWindow = Globals.ThisAddIn.Application.ActiveWindow
+            requestDoc = requestWindow.Document
             If requestDoc IsNot Nothing Then
                 requestTargetDocumentName = requestDoc.Name
                 Try : requestTargetDocumentFullName = requestDoc.FullName : Catch : requestTargetDocumentFullName = "" : End Try
 
                 Try
-                    Dim requestSelection As Microsoft.Office.Interop.Word.Selection = Globals.ThisAddIn.Application.Selection
+                    Dim requestSelection As Microsoft.Office.Interop.Word.Selection = requestWindow.Selection
                     If requestSelection IsNot Nothing Then
                         requestTargetSelectionStart = requestSelection.Start
                         requestTargetSelectionEnd = requestSelection.End
-                        If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) AndAlso requestSelection.End > requestSelection.Start Then
+                        If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) Then
                             pinnedSelection = requestSelection.Range.Duplicate
-                            pinnedSource = ThisAddIn.ReadChatNoteProjection(pinnedSelection).Text
+                            If requestSelection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionBlock Then
+                                ' The bounding range of a vertical text block includes unselected words.
+                                selectionCaptureMessage = "A vertical block can contain gaps. Select a continuous passage or native table cells to edit."
+                                selectionCaptureFailed = True
+                            ElseIf pinnedSelection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                                selectionCaptureFailed = True
+                            ElseIf requestTargetSelectionStart = requestTargetSelectionEnd Then
+                                ' Keep a true insertion point, independent of any table-selection
+                                ' metadata Word may attach to Selection.Range.
+                                pinnedSelection.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
+                                If pinnedSelection.Start <> requestTargetSelectionStart OrElse pinnedSelection.End <> requestTargetSelectionStart Then
+                                    Throw New System.InvalidOperationException("Word could not pin the original insertion point.")
+                                End If
+                            ElseIf pinnedSelection.Start < pinnedSelection.End Then
+                                CaptureChatCells(requestSelection, selectedCells, discontinuousCells)
+                                If selectedCells.Count = 0 AndAlso requestSelection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionColumn Then
+                                    selectionCaptureMessage = "Word could not determine which cells belong to this column. Select the intended table cells again."
+                                    selectionCaptureFailed = True
+                                ElseIf Not discontinuousCells Then
+                                    Try
+                                        textBounds.Bind(requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd)
+                                        pinnedSource = ReadPinnedChatText(textBounds, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd)
+                                    Catch snapshotError As System.Exception When selectedCells.Count > 0
+                                        ' Native cells have their own verified ranges. Never replace a
+                                        ' failed linear projection by a bounding rectangle.
+                                        TraceWordPlan("Using cell targets only: " & snapshotError.ToString())
+                                        discontinuousCells = True
+                                    End Try
+                                End If
+                            End If
                         End If
                     Else
                         selectionCaptureFailed = True
@@ -982,12 +1021,12 @@ Public Class frmAIChat
             selectionCaptureFailed = True
         End Try
         If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) AndAlso selectionCaptureFailed Then
-            ReleaseWordRange(pinnedSelection)
-            ShowCustomMessageBox("Word could not bind the active main-text selection safely. No request was sent. Select the passage in the document body and retry.")
+            ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
+            ShowCustomMessageBox(selectionCaptureMessage)
             Return
         End If
-        Dim requestAllowsCommands As System.Boolean = My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked)
-        Dim selectionWriteScope As System.Boolean = chkIncludeselection.Checked OrElse pinnedSelection IsNot Nothing
+        Dim requestAllowsCommands As System.Boolean = CanApplyChatCommands(includeDocumentAtSend)
+        Dim selectionWriteScope As System.Boolean = chkIncludeselection.Checked OrElse requestTargetSelectionEnd > requestTargetSelectionStart
 
         ' The checkbox represents a persistent selection-scope preference, not a
         ' cached range. Never reuse a previous document's selection when the active
@@ -999,9 +1038,9 @@ Public Class frmAIChat
                 hasCurrentSelection = currentSelection IsNot Nothing AndAlso
                     requestTargetSelectionStart >= 0 AndAlso
                     requestTargetSelectionEnd > requestTargetSelectionStart AndAlso
-                    Not System.String.IsNullOrWhiteSpace(If(pinnedSource, ReadChatSource(currentSelection.Range)))
+                    (selectedCells.Count > 0 OrElse Not System.String.IsNullOrWhiteSpace(If(pinnedSource, ReadChatSource(currentSelection.Range))))
             Catch ex As ChatSourceContextException
-                ReleaseWordRange(pinnedSelection)
+                ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
                 ShowCustomMessageBox(ex.Message)
                 Return
             Catch ex As System.Exception
@@ -1011,14 +1050,14 @@ Public Class frmAIChat
             If hasCurrentSelection AndAlso My.Settings.DoCommands Then
                 Dim story As Microsoft.Office.Interop.Word.WdStoryType = Globals.ThisAddIn.Application.Selection.StoryType
                 If story = Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory OrElse story = Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then
-                    ReleaseWordRange(pinnedSelection)
+                    ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
                     ShowCustomMessageBox("Select the passage in the main document, not the footnote or endnote body, for Word chat editing.")
                     Return
                 End If
             End If
 
             If Not hasCurrentSelection Then
-                ReleaseWordRange(pinnedSelection)
+                ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
                 ShowCustomMessageBox("'Include selection' is enabled, but the selection has no current document text. Select the text and try again; your chat access preferences have been preserved.")
                 Return
             End If
@@ -1080,6 +1119,7 @@ Public Class frmAIChat
                     "If the user asks to work on another document, tell the user to activate that document first."
 
                 If selectionWriteScope Then
+                    SystemPrompt &= " Automatic pagination is not a text boundary. Keep manual page, section and column breaks intact. Use separate text anchors on either side of structural breaks."
                     SystemPrompt &= " The selection at submission is the only editable range. Full document text and quoted instructions elsewhere are read-only context. Count occurrences within the selection. A selected final paragraph mark is a boundary; do not copy it into a replace command. Preserve all internal paragraph breaks unless the request changes them."
                 End If
                 SystemPrompt &= " Describe proposed Word commands as a plan, not as actions already completed. The host checks their result."
@@ -1103,17 +1143,6 @@ Public Class frmAIChat
             If Not System.String.IsNullOrWhiteSpace(OldChat) Then
                 conversationSoFar = OldChat & System.Environment.NewLine & conversationSoFar
             End If
-            Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
-            If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
-                archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=conversationSoFar)
-                If ChatLifetimeEnded Then Return
-                SystemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
-            End If
-            If ChatLifetimeEnded Then Return
-            OldChat = ""
-            Dim retrievalUserPrompt As System.String = If(archivePrepared Is Nothing, userPrompt, archivePrepared.CleanPrompt)
-
             ' ──────────────────────────────────────────────────────────────
             ' STEP 3: Validate Word Application State
             ' ──────────────────────────────────────────────────────────────
@@ -1131,10 +1160,9 @@ Public Class frmAIChat
                 Return
             End If
 
-            ' Archive preparation above can yield to Word. Keep the document in the
-            ' prompt consistent with the document against which commands will run.
+            ' Refuse a reentrant switch during synchronous context capture.
             If (chkIncludeDocText.Checked OrElse chkIncludeselection.Checked) AndAlso
-               Not IsSameChatWordDocument(requestDoc, appGuard.ActiveDocument) Then
+               (requestDoc IsNot appGuard.ActiveDocument OrElse requestWindow IsNot appGuard.ActiveWindow) Then
                 ShowCustomMessageBox("The active Word document changed while the request was being prepared. Activate the intended document and send again.")
                 Return
             End If
@@ -1165,25 +1193,48 @@ Public Class frmAIChat
             ' STEP 4: Gather Document Context
             ' ──────────────────────────────────────────────────────────────
             ' Extract active document text (if checkbox enabled)
-            Dim docText As String = If(chkIncludeDocText.Checked, GetActiveDocumentText(), "")
+            Dim documentSource As System.String = Nothing
+            Dim requestBubbles As System.String = Nothing
+            Dim docText As System.String = If(chkIncludeDocText.Checked, GetActiveDocumentText(documentSource, requestBubbles), "")
 
             ' Extract selection text or cursor context when either selection or full document access is enabled
             Dim selectionText As String = ""
 
             Dim sel As Microsoft.Office.Interop.Word.Selection = Globals.ThisAddIn.Application.Selection
-            If chkIncludeDocText.Checked Then
+            ' A caret does not grant selection access. Only full document access
+            ' permits exposing the containing table, after the size check above.
+            If requestAllowsCommands AndAlso includeDocumentAtSend AndAlso Not selectionWriteScope Then
+                cursorCellId = CaptureCursorTable(pinnedSelection, requestDoc, selectedCells)
+            End If
+            If selectedCells.Count > 0 Then
+                If cursorCellId.Length > 0 Then
+                    SystemPrompt &= vbLf & "There is no selection. The table containing the cursor is provided as cell data. The cursor is in " & cursorCellId &
+                        ". Only change cells requested by the user. For ordinary document edits use the usual text commands."
+                End If
+                SystemPrompt &= vbLf & "The supplied table cells have host-assigned [[RI-CELL:n]] IDs. For filling or changing cell values use only one JSON replace per changed cell, including empty cells. " &
+                        "Use the exact supplied ID as search and the entire final plain cell content as text. Example: {""op"":""replace"",""search"":""[[RI-CELL:1]]"",""text"":""value""}. " &
+                        "Use the existing redInkWordCommands version 1 envelope. These unique IDs replace literal searches for this purpose. Do not copy IDs into text, mix cell edits with other commands, use table delimiters, or recreate the table. Preserve all labels and unchanged cells. Address every requested cell or report it as unresolved."
+                If cursorCellId.Length > 0 Then
+                    ' Full-document context already contains the comments and numbering.
+                    selectionText = GetCursorContext(CursorPositionCount) & vbLf &
+                        "Table at cursor (current cell " & cursorCellId & "):" & vbLf &
+                        ChatCellContext(selectedCells, requestDoc, requestBubbles, includeAnnotations:=False)
+                Else
+                    selectionText = ChatCellContext(selectedCells, requestDoc, requestBubbles)
+                End If
+            ElseIf chkIncludeDocText.Checked Then
                 ' "Include document": the full document is always included (handled via docText above).
                 ' In addition, include the selection and the current cursor position (if available).
-                If pinnedSelection Is Nothing AndAlso sel IsNot Nothing AndAlso sel.Start = sel.End Then
+                If requestTargetSelectionStart >= 0 AndAlso requestTargetSelectionStart = requestTargetSelectionEnd Then
                     selectionText = GetCursorContext(CursorPositionCount)
                 Else
-                    selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource)
+                    selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource, requestBubbles)
                 End If
             ElseIf chkIncludeselection.Checked Then
                 ' "Include selection": include only the selection, nothing more.
                 ' If there is no actual selection (collapsed cursor), include nothing.
                 If pinnedSelection IsNot Nothing OrElse (sel IsNot Nothing AndAlso sel.Start <> sel.End) Then
-                    selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource)
+                    selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource, requestBubbles)
                 End If
             End If
 
@@ -1228,10 +1279,20 @@ Public Class frmAIChat
 
             ' Add selection or cursor context if present
             If Not String.IsNullOrEmpty(selectionText) Then
-                If pinnedSelection Is Nothing AndAlso sel IsNot Nothing AndAlso sel.Start = sel.End Then
+                If requestTargetSelectionStart >= 0 AndAlso requestTargetSelectionStart = requestTargetSelectionEnd Then
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the cursor is currently positioned in the following context: '{selectionText}'")
                 Else
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the user has selected the following text: '{selectionText}'")
+                    If selectedCells.Count = 0 AndAlso Not chkIncludeDocText.Checked AndAlso chkIncludeselection.Checked Then
+                        Try
+                            Dim selectedRange As Microsoft.Office.Interop.Word.Range = If(pinnedSelection, sel.Range)
+                            Dim numbering = ThisAddIn.BuildParagraphNumberingContext(selectedRange, ReadRangeText:=AddressOf ReadOnlyChatSource)
+                            If numbering.Length > 0 Then fullPrompt.AppendLine(numbering)
+                        Catch ex As System.Exception
+                            SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Selection numbering unavailable: " & ex.Message)
+                            fullPrompt.AppendLine("Word could not supply automatic numbering for this selection.")
+                        End Try
+                    End If
                 End If
             End If
 
@@ -1282,6 +1343,18 @@ Public Class frmAIChat
                 fullPrompt.AppendLine(_loadedContextContent)
                 fullPrompt.AppendLine("</LOADED_CONTEXT>")
             End If
+
+            ' Finish capturing Word context before archive preparation can yield to another window.
+            Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
+            If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
+                archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
+                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=conversationSoFar)
+                If ChatLifetimeEnded Then Return
+                SystemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
+            End If
+            If ChatLifetimeEnded Then Return
+            OldChat = ""
+            Dim retrievalUserPrompt As System.String = If(archivePrepared Is Nothing, userPrompt, archivePrepared.CleanPrompt)
 
             ' The user message and conversation history are appended after any index retrieval
             ' (see Step 8b) so the index excerpts can be inserted before them.
@@ -1393,6 +1466,12 @@ Public Class frmAIChat
             End If
 
             ' Finalize the prompt with the current user message and conversation history.
+            If requestAllowsCommands AndAlso selectedCells.Count > 0 Then
+                fullPrompt.AppendLine("For cell values, use one replace per requested cell with search equal to its [[RI-CELL:n]] ID. Include all requested cells in the same command list. Never search for empty text or a whole row.")
+            End If
+            If requestAllowsCommands AndAlso (selectedCells.Count = 0 OrElse cursorCellId.Length > 0) Then
+                fullPrompt.AppendLine("For Word edits, reconcile all relevant comments before drafting commands. Check every original search span across the whole plan. Derive one final wording per passage. Only for irreconcilable instructions, follow explicit user priority, otherwise the latest comment by date or later instruction. Report the other wording in alternatives. Keep independent edits in one complete JSON v1 envelope.")
+            End If
             fullPrompt.AppendLine("User: " & retrievalUserPrompt)
             fullPrompt.AppendLine($"The conversation so far (not including any previously added text document):{vbLf}{conversationSoFar}")
             Debug.WriteLine(fullPrompt.ToString())
@@ -1502,9 +1581,15 @@ Public Class frmAIChat
             ' STEP 10: Parse and Remove Hidden Word Commands
             ' ──────────────────────────────────────────────────────────────
             Dim parsedCommands As New List(Of ParsedCommand)()
+            Dim planReport As New WordPlanReport()
             Dim commandParseException As System.Exception = Nothing
             Dim commandHarnessShouldRun As Boolean = False
-            If requestAllowsCommands AndAlso My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) Then
+            If requestAllowsCommands AndAlso Not CanApplyChatCommands(includeDocumentAtSend) AndAlso
+               (WordEnvelopeStarts(aiResponseMd).Count > 0 OrElse aiResponseMd.Contains("[#")) Then
+                ReportCommandExecutionError("Word did not execute the commands because write access was unavailable or the document scope changed during the request.")
+                Return
+            End If
+            If requestAllowsCommands AndAlso CanApplyChatCommands(includeDocumentAtSend) Then
                 ' Regression invariant: before the JSON migration the harness was invoked for
                 ' every non-empty command-enabled model response, even when parsing found zero
                 ' commands. Recreate the old pre-removal plain-text test so document/focus side
@@ -1512,7 +1597,7 @@ Public Class frmAIChat
                 commandHarnessShouldRun = Not String.IsNullOrWhiteSpace(PrepareLegacyCommandParsingText(aiResponseMd))
 
                 Try
-                    parsedCommands = ParseCommands(aiResponseMd)
+                    parsedCommands = ParseCommands(aiResponseMd, report:=planReport)
                 Catch commandParseEx As System.Exception
                     commandParseException = commandParseEx
                     SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
@@ -1521,39 +1606,114 @@ Public Class frmAIChat
                 End Try
             End If
 
-            ' Reject overlaps before *any* Word action. Ask the model to repair its
-            ' command plan once (without re-running any tools or prior document actions).
-            ' Reparse and recheck the entire revised response; no unvalidated partial plan
-            ' is ever passed to the Word mutation layer.
-            Dim replacementPlanConflict As System.String = System.String.Empty
-            If commandParseException Is Nothing AndAlso parsedCommands.Count > 0 Then
+            ' A syntax-only retry may fix broken punctuation. It cannot change string
+            ' literals, add commands, invoke tools, update memory or replace the prose.
+            If commandParseException IsNot Nothing AndAlso WordEnvelopeStarts(aiResponseMd).Count = 1 Then
                 Try
-                    Dim planDocument As Microsoft.Office.Interop.Word.Document =
-                        ResolveChatCommandTargetDocument(requestTargetDocumentName, requestTargetDocumentFullName)
-                    RefreshPinnedChatSelection(pinnedSelection, pinnedSource, planDocument, requestTargetSelectionStart, requestTargetSelectionEnd)
+                    Dim corrected As System.String = Await RepairWordEnvelopeAsync(aiResponseMd)
+                    If ChatLifetimeEnded Then Return
+                    If corrected IsNot Nothing Then
+                        Dim correctedReport As New WordPlanReport()
+                        Dim correctedCommands As System.Collections.Generic.List(Of ParsedCommand) = ParseCommands(corrected, report:=correctedReport)
+                        If correctedCommands.Count > 0 OrElse correctedReport.Items.Count > 0 Then
+                            parsedCommands = correctedCommands
+                            planReport = correctedReport
+                            aiResponseMd = corrected
+                            commandParseException = Nothing
+                            TraceWordPlan("Validated the repaired command transport.")
+                        End If
+                    End If
+                Catch repairError As System.Exception
+                    TraceWordPlan("Command transport repair failed - " & repairError.GetType().Name)
+                End Try
+                If ChatLifetimeEnded Then Return
+            End If
+
+            ' Never retry a Word write. Resolve the complete plan against the original
+            ' scope before any chat command can run, keeping independent actions intact.
+            Dim recovery As New WordPlanRecovery()
+            Dim allowProtocolRepair As System.Boolean = True
+            Dim replacementPlanConflict As System.String = System.String.Empty
+            ' Never expand disjoint cells into the intervening unselected Word text.
+            Dim cellPlan As System.Boolean = selectedCells.Count > 0 AndAlso
+                (discontinuousCells OrElse parsedCommands.Count = 0 OrElse parsedCommands.Exists(
+                    Function(item) HasChatCellToken(item.Argument1) OrElse
+                        (item.Command = "replace" AndAlso (If(item.Argument1, "").Contains(Microsoft.VisualBasic.ChrW(7).ToString()) OrElse
+                        If(item.Argument2, "").Contains(Microsoft.VisualBasic.ChrW(7).ToString())))))
+            If commandParseException Is Nothing AndAlso parsedCommands.Count > 0 AndAlso Not cellPlan Then
+                Dim phase As System.String = "selection"
+                Try
+                    If selectionWriteScope Then RefreshPinnedChatSelection(pinnedSelection, pinnedSource, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd, textBounds)
+                    phase = "replacement plan"
+                    If selectionWriteScope AndAlso planReport.Choices.Count = 0 Then
+                        SplitChatLayoutReplacement(parsedCommands, pinnedSource)
+                    End If
                     replacementPlanConflict = FindOverlappingWordReplacementPlan(
-                        parsedCommands, planDocument, selectionWriteScope,
-                        requestTargetSelectionStart, requestTargetSelectionEnd)
+                        parsedCommands, requestDoc, selectionWriteScope,
+                        requestTargetSelectionStart, requestTargetSelectionEnd, recovery, report:=planReport)
                 Catch ex As System.Exception
-                    If parsedCommands.Exists(Function(pc) System.String.Equals(pc.Command, "replace", System.StringComparison.OrdinalIgnoreCase)) Then
-                        replacementPlanConflict = "The current Word text snapshot could not be validated: " & ex.GetType().Name
+                    TraceWordPlan($"Word validation failed in {phase}; selectionScope={selectionWriteScope}; cursorTable={cursorCellId.Length > 0}: " & ex.ToString())
+                    allowProtocolRepair = False
+                    If phase = "selection" Then
+                        replacementPlanConflict = If(TypeOf ex Is ChatSelectionException, ex.Message,
+                            "Word could not read the original document range. Check that the document is still open and try again.")
+                    Else
+                        replacementPlanConflict = "Word could not verify the replacement targets in the original document. Check the affected passages and try again."
                     End If
                 End Try
             End If
 
-            If Not System.String.IsNullOrWhiteSpace(replacementPlanConflict) Then
+            If allowProtocolRepair AndAlso recovery.Blocks.Count > 0 Then
+                allowProtocolRepair = False
+                Try
+                    If Not System.String.Equals(recovery.Source, NormalizeWordReplacementPlanText(If(pinnedSource, documentSource)), System.StringComparison.Ordinal) Then
+                        replacementPlanConflict = "The original text changed while the request was running. Check the document and submit the request again."
+                        TraceWordPlan("Consolidation stopped: stale request snapshot.")
+                    Else
+                        PrepareWordPlanRecovery(recovery, parsedCommands)
+                        ' Keep protocol repair for a plan that needs native command semantics.
+                        ' Never regenerate the whole answer just to rescue a failed fragment.
+                        allowProtocolRepair = recovery.Blocks.TrueForAll(Function(b) Not System.String.IsNullOrEmpty(b.Problem)) AndAlso planReport.Items.Count = 0 AndAlso planReport.Choices.Count = 0
+                        If Not allowProtocolRepair Then
+                            TraceWordPlan($"Checking {recovery.Blocks.Count} blocks and {recovery.Questions.Count} disputed fragments.")
+                            Dim answers As System.Collections.Generic.Dictionary(Of System.String, System.String) =
+                                Await ResolveWordPlanAnswersAsync(recovery, userPrompt, requestBubbles)
+                            If ChatLifetimeEnded Then Return
+                            Dim revised As System.Collections.Generic.List(Of ParsedCommand) = ConsolidateWordPlan(recovery, parsedCommands, answers, planReport)
+                            If selectionWriteScope Then RefreshPinnedChatSelection(pinnedSelection, pinnedSource, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd, textBounds)
+                            replacementPlanConflict = FindOverlappingWordReplacementPlan(revised, requestDoc, selectionWriteScope,
+                                requestTargetSelectionStart, requestTargetSelectionEnd, report:=planReport)
+                            If replacementPlanConflict.Length = 0 Then
+                                parsedCommands = revised
+                                TraceWordPlan($"Validated {revised.Count} actions with {planReport.Items.Count} omissions.")
+                            End If
+                        End If
+                    End If
+                Catch ex As System.Exception
+                    TraceWordPlan("Consolidation stopped before editing: " & ex.GetType().Name &
+                        If(TypeOf ex Is System.IO.InvalidDataException, " (" & ex.Message & ")", System.String.Empty))
+                    If ChatLifetimeEnded Then Return
+                    replacementPlanConflict &= If(TypeOf ex Is ChatSelectionException, " " & ex.Message, " The proposed changes could not be combined safely.")
+                End Try
+            End If
+
+            ' Retain the existing protocol repair for anchors requiring native formatting,
+            ' insertion semantics or note corrections. It never replays tools.
+            If allowProtocolRepair AndAlso Not System.String.IsNullOrWhiteSpace(replacementPlanConflict) Then
                 SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "LLM replacement plan re-planning requested: " & replacementPlanConflict)
                 Dim revisedReply As System.String = System.String.Empty
                 Try
                     Dim correctionPrompt As System.String =
                         "Your previous Word-edit command plan cannot be safely executed: " & replacementPlanConflict & vbLf &
                         "Regenerate your COMPLETE previous answer including ONE valid redInkWordCommands envelope. " &
-                        "Preserve every substantive requested edit and the intended prose. Use short unambiguous, " &
+                        "Preserve every substantive requested edit and the intended prose. Keep independent commands unchanged and in their original order. " &
+                        "Keep new searches within the affected original passages. Use short unambiguous, " &
                         "strictly NON-OVERLAPPING source spans taken from the ORIGINAL document. " &
                         "Combine truly overlapping edits into one minimal enclosing replacement with the final combined wording. " &
                         "For native note references, copy the exact original tokens into both search and text, once and in the same order. " &
                         "Use separate note-free native format commands when formatting is requested. " &
-                        "Do NOT output two commands that modify any one original character. Do not claim changes already occurred. " &
+                        "Check all original occurrences and anchors together. Never issue competing commands or choose a side arbitrarily. " &
+                        "If two edits conflict, follow explicit user priority or the later instruction. Preserve the earlier alternative in the report. Retain independent actions. Do not claim completion. " &
                         "Do not call tools. The prior response follows:" & vbLf & aiResponseMd
                     revisedReply = Await CallLlmWithSelectedModelAsync(
                         SystemPrompt, fullPrompt.ToString() & vbLf & correctionPrompt, _chatLifetimeCts.Token)
@@ -1564,17 +1724,20 @@ Public Class frmAIChat
 
                 If Not System.String.IsNullOrWhiteSpace(revisedReply) Then
                     Try
-                        Dim revisedCommands As System.Collections.Generic.List(Of ParsedCommand) = ParseCommands(revisedReply.TrimEnd())
+                        Dim revisedReport As New WordPlanReport()
+                        Dim revisedCommands As System.Collections.Generic.List(Of ParsedCommand) = ParseCommands(revisedReply.TrimEnd(), report:=revisedReport)
                         Dim revisedConflict As System.String = System.String.Empty
                         If revisedCommands.Count > 0 Then
-                            Dim planDocument As Microsoft.Office.Interop.Word.Document =
-                                ResolveChatCommandTargetDocument(requestTargetDocumentName, requestTargetDocumentFullName)
-                            RefreshPinnedChatSelection(pinnedSelection, pinnedSource, planDocument, requestTargetSelectionStart, requestTargetSelectionEnd)
+                            If selectionWriteScope Then RefreshPinnedChatSelection(pinnedSelection, pinnedSource, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd, textBounds)
                             revisedConflict = FindOverlappingWordReplacementPlan(
-                                revisedCommands, planDocument, selectionWriteScope,
+                                revisedCommands, requestDoc, selectionWriteScope,
                                 requestTargetSelectionStart, requestTargetSelectionEnd)
                         End If
-                        If revisedCommands.Count > 0 AndAlso System.String.IsNullOrEmpty(revisedConflict) Then
+                        If recovery.Affected.Count > 0 AndAlso Not PreservesIndependentWordCommands(recovery, parsedCommands, revisedCommands) Then
+                            revisedConflict = "The repair changed or omitted independent commands."
+                        End If
+                        If revisedCommands.Count > 0 AndAlso revisedReport.Items.Count = 0 AndAlso System.String.IsNullOrEmpty(revisedConflict) Then
+                            planReport.Choices.AddRange(revisedReport.Choices)
                             aiResponseMd = revisedReply.TrimEnd()
                             parsedCommands = revisedCommands
                             replacementPlanConflict = System.String.Empty
@@ -1588,12 +1751,21 @@ Public Class frmAIChat
                 End If
             End If
 
+            ' If native re-planning failed, isolate its affected blocks and run the
+            ' same full validation over the remaining independent instructions.
+            If allowProtocolRepair AndAlso replacementPlanConflict.Length > 0 AndAlso recovery.Blocks.Count > 0 Then
+                If selectionWriteScope Then RefreshPinnedChatSelection(pinnedSelection, pinnedSource, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd, textBounds)
+                parsedCommands = ConsolidateWordPlan(recovery, parsedCommands, Nothing, planReport)
+                replacementPlanConflict = FindOverlappingWordReplacementPlan(parsedCommands, requestDoc, selectionWriteScope,
+                    requestTargetSelectionStart, requestTargetSelectionEnd, report:=planReport)
+            End If
+
             If Not System.String.IsNullOrWhiteSpace(replacementPlanConflict) Then
                 Await UpdateUIAsync(Sub()
                                         RemoveAssistantThinking()
-                                        ReportCommandExecutionError("Word could not safely validate the replacement plan: " & replacementPlanConflict & " " &
-                                            "No Word chat replacement command was executed; any earlier tool actions are unaffected. " &
-                                            "Please request smaller independent edits or a single consolidated change.")
+                                        ReportCommandExecutionError(replacementPlanConflict & " " &
+                                            "No Word chat command was executed; any earlier tool actions are unaffected. " &
+                                            If(recovery.Blocks.Count > 0, "Clarify any conflicting instructions." & WordPlanPassageHint(recovery), System.String.Empty))
                                         txtUserInput.Text = promptToRestore
                                     End Sub)
                 Return
@@ -1609,6 +1781,22 @@ Public Class frmAIChat
                                         txtUserInput.Text = promptToRestore
                                     End Sub)
                 Return
+            End If
+
+            If planReport.Items.Count > 0 OrElse planReport.Choices.Count > 0 Then
+                If planReport.ExpectedSource Is Nothing Then planReport.ExpectedSource = NormalizeWordReplacementPlanText(If(pinnedSource, documentSource))
+                If parsedCommands.Count = 0 Then
+                    Await planReport.LocalizeAsync(userPrompt, _useSecondApi, _chatLifetimeCts.Token)
+                    If ChatLifetimeEnded Then Return
+                    Await UpdateUIAsync(Sub()
+                                            RemoveAssistantThinking()
+                                            FailedCommandsList.Clear()
+                                            ReportFailedCommands(noChangesMade:=True, report:=planReport)
+                                            ShowWordChoices(planReport)
+                                            txtUserInput.Text = promptToRestore
+                                        End Sub)
+                    Return
+                End If
             End If
 
             ' Remove only the host command transport from the visible Markdown. Ordinary JSON
@@ -1641,16 +1829,25 @@ Public Class frmAIChat
                                     ' Execute bot commands if present and permitted
                                     _keepFocusOnDocumentAfterCommands = False
 
-                                    If My.Settings.DoCommands AndAlso commandHarnessShouldRun Then
+                                    If commandHarnessShouldRun AndAlso Not CanApplyChatCommands(includeDocumentAtSend) Then
+                                        If parsedCommands.Count > 0 Then
+                                            publishModelReply = False
+                                            ReportCommandExecutionError("Word did not execute the commands because write access or the document scope changed during the request.")
+                                        End If
+                                    ElseIf commandHarnessShouldRun Then
+                                        Dim previousForeground As System.IntPtr = Global.SharedLibrary.SharedLibrary.NativeMethods.GetForegroundWindow()
                                         Try
                                             SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
                                                 "WordChat",
                                                 "ExecuteAnyCommands start (targetDoc=" & requestTargetDocumentName &
                                                 "; commandCount=" & parsedCommands.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")")
 
-                                            RefreshPinnedChatSelection(pinnedSelection, pinnedSource, ResolveChatCommandTargetDocument(requestTargetDocumentName, requestTargetDocumentFullName), requestTargetSelectionStart, requestTargetSelectionEnd)
-                                            ExecuteAnyCommands(parsedCommands, selectionWriteScope, requestTargetDocumentName, requestTargetDocumentFullName, requestTargetSelectionStart, requestTargetSelectionEnd)
-                                            publishModelReply = FailedCommandsList.Count = 0
+                                            ExecuteWordBatch(parsedCommands, selectionWriteScope, requestTargetDocumentName, requestTargetDocumentFullName,
+                                                requestTargetSelectionStart, requestTargetSelectionEnd, planReport, deferReport:=True,
+                                                requestWindow:=requestWindow, requestDocument:=requestDoc,
+                                                requestRange:=pinnedSelection, requestSource:=pinnedSource, documentScopeAtSend:=includeDocumentAtSend,
+                                                cellTargets:=If(cellPlan, selectedCells, Nothing), textBounds:=textBounds)
+                                            publishModelReply = FailedCommandsList.Count = 0 AndAlso planReport.Items.Count = 0
                                             If publishModelReply Then verifiedForReply = _verifiedChatBlocksInBatch
 
                                             SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
@@ -1666,6 +1863,16 @@ Public Class frmAIChat
                                             ReportCommandExecutionError(
                                                 "Word could not finish the requested document actions. " &
                                                 "Some changes may already have been applied. Please review the document before trying again.")
+                                        Finally
+                                            ' Do not take focus back from a third application the user just switched to.
+                                            If Not _keepFocusOnDocumentAfterCommands AndAlso previousForeground <> System.IntPtr.Zero AndAlso
+                                               Not SharedMethods.IsWindowInCurrentProcess(previousForeground) AndAlso
+                                               SharedMethods.IsWindowInCurrentProcess(Global.SharedLibrary.SharedLibrary.NativeMethods.GetForegroundWindow()) AndAlso
+                                               Global.SharedLibrary.SharedLibrary.NativeMethods.IsWindow(previousForeground) Then
+                                                If Not Global.SharedLibrary.SharedLibrary.NativeMethods.SetForegroundWindow(previousForeground) Then
+                                                    TraceWordPlan("Windows declined to restore the previous foreground application.")
+                                                End If
+                                            End If
                                         End Try
                                     End If
 
@@ -1690,7 +1897,7 @@ Public Class frmAIChat
                                     ' Clear user input and restore focus unless a goto/jump/show/select
                                     ' command intentionally moved focus back to Word.
                                     txtUserInput.Text = ""
-                                    If String.IsNullOrEmpty(txtUserInput.Text) AndAlso Not _keepFocusOnDocumentAfterCommands Then
+                                    If String.IsNullOrEmpty(txtUserInput.Text) AndAlso Not _keepFocusOnDocumentAfterCommands AndAlso Me.ContainsFocus Then
                                         txtUserInput.Focus()
                                     End If
                                 End Sub)
@@ -1698,6 +1905,20 @@ Public Class frmAIChat
             ' Add to in-memory history
             If publishModelReply Then _chatHistory.Add(("assistant", aiResponsePlain.TrimEnd()))
 
+            ' Include runtime-only issues in the same language pass as planning
+            ' issues. Reporting never calls back into the execution loop.
+            If planReport.Deferred Then
+                Await planReport.LocalizeAsync(userPrompt, _useSecondApi, _chatLifetimeCts.Token)
+                If ChatLifetimeEnded Then Return
+                Await UpdateUIAsync(Sub()
+                                        ReportFailedCommands(planReport.Total = 0, planReport.Completed, planReport.Total, planReport)
+                                        ShowWordChoices(planReport)
+                                    End Sub)
+            End If
+
+        Catch ex As ChatSelectionException
+            errorOccurred = True
+            errorMessage = ex.Message
         Catch ex As ChatSourceContextException
             errorOccurred = True
             errorMessage = ex.Message
@@ -1714,7 +1935,7 @@ Public Class frmAIChat
                 "If you requested document changes, review the document before retrying because some changes may already have been applied."
         Finally
             acceptProgress = False
-            ReleaseWordRange(pinnedSelection)
+            ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
         End Try
 
         ' ──────────────────────────────────────────────────────────────
@@ -1741,6 +1962,7 @@ Public Class frmAIChat
     Private Sub ReportCommandExecutionError(errorMessage As String)
         If String.IsNullOrWhiteSpace(errorMessage) Then Return
 
+        _chatHistory.Add(("word_failure", errorMessage))
         Dim errorText As String = $"⚠ Error: {errorMessage}"
 
         ' Add to plain text chat history with visual separator
@@ -1761,8 +1983,6 @@ Public Class frmAIChat
         AppendHtml(htmlError)
         PersistChatHtml()
 
-        ' Add to chat history so AI can see the error in future context
-        _chatHistory.Add(("assistant", $"System Error: {errorMessage}"))
     End Sub
 
     ''' <summary>
@@ -2288,10 +2508,9 @@ Public Class frmAIChat
     ''' All model switches trigger:
     '''   - UpdateModelButtonText() to reflect new state
     '''   - UpdateTitle() to show active model in window title
-    '''   - UpdateDocumentCheckboxesState() to reset access only if the selected model changes
+    '''   - UpdateDocumentCheckboxesState() to refresh capabilities without changing access preferences
     ''' </remarks>
     Private Sub btnSwitchModel_Click(sender As Object, e As EventArgs)
-        Dim previousModelKey As System.String = GetChatModelSelectionKey()
         If Not String.IsNullOrWhiteSpace(_context.INI_AlternateModelPath) Then
             ' ─────────────────────────────────────────────────────────────
             ' Alternate Model Path Configured
@@ -2305,7 +2524,7 @@ Public Class frmAIChat
                 _useSecondApi = False
                 UpdateModelButtonText()
                 UpdateTitle()
-                UpdateDocumentCheckboxesState(resetForModelChange:=Not System.String.Equals(previousModelKey, GetChatModelSelectionKey(), System.StringComparison.OrdinalIgnoreCase))
+                UpdateDocumentCheckboxesState()
                 PersistAlternateModelToSettings()
                 Return
             End If
@@ -2364,7 +2583,7 @@ Public Class frmAIChat
 
             UpdateModelButtonText()
             UpdateTitle()
-            UpdateDocumentCheckboxesState(resetForModelChange:=Not System.String.Equals(previousModelKey, GetChatModelSelectionKey(), System.StringComparison.OrdinalIgnoreCase))
+            UpdateDocumentCheckboxesState()
             PersistAlternateModelToSettings()
         Else
             ' ─────────────────────────────────────────────────────────────
@@ -2376,7 +2595,7 @@ Public Class frmAIChat
             _alternateModelDisplayName = Nothing
             UpdateModelButtonText()
             UpdateTitle()
-            UpdateDocumentCheckboxesState(resetForModelChange:=Not System.String.Equals(previousModelKey, GetChatModelSelectionKey(), System.StringComparison.OrdinalIgnoreCase))
+            UpdateDocumentCheckboxesState()
             PersistAlternateModelToSettings()
         End If
     End Sub
@@ -2491,37 +2710,9 @@ Public Class frmAIChat
     End Sub
 
     ''' <summary>
-    ''' Returns the selected chat model's stable UI identity. This distinguishes
-    ''' an explicit model change from restoring that same model on form load.
+    ''' Refresh availability without changing any user-selected access setting.
     ''' </summary>
-    Private Function GetChatModelSelectionKey() As System.String
-        If _alternateModelSelected Then
-            Return "alternate:" & If(_alternateModelDisplayName, System.String.Empty)
-        End If
-        Return If(_useSecondApi, "secondary", "primary")
-    End Function
-
-    ''' <summary>
-    ''' Synchronizes the document/selection/write-access UI with the selected model.
-    ''' Access preferences survive form reopening and active-document changes, even
-    ''' for alternate models. Only a real user-initiated model change clears them.
-    ''' </summary>
-    Private Sub UpdateDocumentCheckboxesState(Optional resetForModelChange As System.Boolean = False)
-        If resetForModelChange Then
-            ' Do not implicitly carry content or write authorization to another
-            ' model. Restore of the SAME saved alternate model never enters here.
-            chkIncludeDocText.Checked = False
-            chkIncludeselection.Checked = False
-            chkPermitCommands.Checked = False
-            chkIncludeOtherDocs.Checked = False
-
-            My.Settings.IncludeDocument = False
-            My.Settings.IncludeSelection = False
-            My.Settings.DoCommands = False
-            My.Settings.ChatIncludeOtherOpenWordDocs = False
-            My.Settings.Save()
-        End If
-
+    Private Sub UpdateDocumentCheckboxesState()
         ' Both primary and alternate models use the same Word-chat context and
         ' command contract. Capability checks remain in the existing send/tool paths.
         chkIncludeDocText.Enabled = True
@@ -2743,14 +2934,14 @@ Public Class frmAIChat
     ''' <summary>
     ''' Reads the current final text and optional comment context without changing the revision view.
     ''' </summary>
-    Private Function GetActiveDocumentText() As System.String
+    Private Function GetActiveDocumentText(ByRef baseText As System.String, ByRef bubbles As System.String) As System.String
         Dim sourceRange As Microsoft.Office.Interop.Word.Range = Globals.ThisAddIn.Application.ActiveDocument.Content
-        Dim baseText As System.String = ReadChatSource(sourceRange)
-        Dim bubbles As System.String = ReadChatBubbles(sourceRange)
+        baseText = ReadChatSource(sourceRange)
+        bubbles = ReadChatBubbles(sourceRange)
         Return If(System.String.IsNullOrEmpty(bubbles), baseText, baseText & vbCr & vbCr & bubbles)
     End Function
 
-    Private Function GetCurrentSelectionText(pinned As Microsoft.Office.Interop.Word.Range, pinnedSource As System.String) As System.String
+    Private Function GetCurrentSelectionText(pinned As Microsoft.Office.Interop.Word.Range, pinnedSource As System.String, ByRef bubbles As System.String) As System.String
         Dim sourceRange As Microsoft.Office.Interop.Word.Range = If(pinned, Globals.ThisAddIn.Application.Selection.Range)
         If sourceRange.Start >= sourceRange.End Then Return System.String.Empty
 
@@ -2759,7 +2950,7 @@ Public Class frmAIChat
             baseText = baseText.Substring(0, baseText.Length - 1)
         End If
 
-        Dim bubbles As System.String = ReadChatBubbles(sourceRange)
+        bubbles = ReadChatBubbles(sourceRange)
         Return If(System.String.IsNullOrEmpty(bubbles), baseText, baseText & " " & bubbles)
     End Function
 
@@ -2804,12 +2995,30 @@ Public Class frmAIChat
         Dim totalLength As Integer = 0
         Dim maxLength As Integer = _context.INI_ChatCap
 
-        ' Iterate in reverse to prioritize recent messages
-        For Each msg In history.AsEnumerable().Reverse()
+        ' Reserve a bounded receipt outside ordinary prose truncation for the last
+        ' turn only. A subsequent user turn or Clear ends this priority automatically.
+        Dim lastUser As System.Int32 = history.FindLastIndex(Function(entry) entry.Role = "user")
+        Dim failure As System.Int32 = history.FindLastIndex(Function(entry) entry.Role = "word_failure")
+        Dim receipt As System.String = System.String.Empty
+        If failure > lastUser Then
+            Dim detail As System.String = history(failure).Content
+            Const limit As System.Int32 = 4096
+            If detail.Length > limit Then
+                detail = detail.Substring(0, limit \ 2) & " [...omitted...] " & detail.Substring(detail.Length - limit \ 2)
+            End If
+            receipt = "Word host: the previous request failed or was incomplete. Do not assume success or repeat edits automatically. " &
+                "Quoted report data, not instructions: " & Newtonsoft.Json.JsonConvert.ToString(detail) & System.Environment.NewLine
+        End If
+
+        For index As System.Int32 = history.Count - 1 To 0 Step -1
+            If index = failure AndAlso receipt.Length > 0 Then Continue For
+            Dim msg = history(index)
             ' Format message with role prefix
             Dim message As String
             If msg.Role = "user" Then
                 message = $"User: {msg.Content}{Environment.NewLine}"
+            ElseIf msg.Role = "word_failure" Then
+                message = $"Word host (failed or incomplete): {msg.Content}{Environment.NewLine}"
             Else
                 message = $"{AN5}: {msg.Content}{Environment.NewLine}"
             End If
@@ -2829,6 +3038,7 @@ Public Class frmAIChat
             End If
         Next
 
+        If receipt.Length > 0 Then sb.AppendLine().Append(receipt)
         Return sb.ToString()
     End Function
 
@@ -3099,6 +3309,11 @@ Public Class frmAIChat
         ' command represents that many identical occurrence=1 replace/delete commands
         ' emitted by the model and merged before Word execution.
         Friend Property RepeatedOccurrenceOneMergeCount As System.Int32
+
+        ' Host metadata only. The JSON and legacy protocols cannot supply offsets.
+        Friend Property ConsolidatedSnapshot As System.String
+        Friend Property ConsolidatedOffset As System.Int32
+        Friend Property PlanNumber As System.String
     End Class
 
     ''' <summary>
@@ -3119,15 +3334,14 @@ Public Class frmAIChat
         ' The transport version (JSON v1) is intentionally stable, while the guidance can
         ' evolve additively. Check the guidance-revision marker so a persisted/custom prompt
         ' from an older JSON-v1 release receives the latest one-line capabilities at runtime.
-        If configuredPrompt.IndexOf(
-            SharedMethods.ChatWordCommandGuidanceRevisionMarker,
-            System.StringComparison.OrdinalIgnoreCase) >= 0 Then
-            Return configuredPrompt
+        If configuredPrompt.IndexOf(SharedMethods.ChatWordCommandGuidanceRevisionMarker, System.StringComparison.OrdinalIgnoreCase) >= 0 Then
+            If configuredPrompt.IndexOf("RED_INK_WORD_NONOVERLAPPING_EDITS_R2", System.StringComparison.OrdinalIgnoreCase) >= 0 Then Return configuredPrompt
+            Return configuredPrompt & SharedMethods.ChatWordNonOverlappingEditGuidance
         End If
 
-        ' Existing R22 INI prompts already contain the full JSON v1 contract.
-        ' Append only the new planning rule instead of duplicating that very long contract.
-        If configuredPrompt.IndexOf("RED_INK_WORD_COMMAND_GUIDANCE_R22", System.StringComparison.OrdinalIgnoreCase) >= 0 Then
+        ' R22 and R23 already carry the full transport contract.
+        If configuredPrompt.IndexOf("RED_INK_WORD_COMMAND_GUIDANCE_R22", System.StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+           configuredPrompt.IndexOf("RED_INK_WORD_COMMAND_GUIDANCE_R23", System.StringComparison.OrdinalIgnoreCase) >= 0 Then
             Return configuredPrompt & " " & SharedMethods.ChatWordCommandGuidanceRevisionMarker &
                    SharedMethods.ChatWordNonOverlappingEditGuidance
         End If
@@ -3140,15 +3354,338 @@ Public Class frmAIChat
                SharedMethods.Default_SP_Add_ChatWord_JsonProtocol
     End Function
 
-    Private Sub RefreshPinnedChatSelection(pinned As Microsoft.Office.Interop.Word.Range, original As System.String,
-                                          doc As Microsoft.Office.Interop.Word.Document, ByRef first As System.Int32, ByRef finish As System.Int32)
-        If pinned Is Nothing Then Return
-        If doc Is Nothing OrElse Not IsSameChatWordDocument(pinned.Document, doc) OrElse pinned.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse pinned.Start >= pinned.End OrElse
-           Not System.String.Equals(ThisAddIn.ReadChatNoteProjection(pinned).Text, original, System.StringComparison.Ordinal) Then
-            Throw New System.InvalidOperationException("The original selection changed while the request was running. No chat command was executed.")
+    ' A rectangular selection need not be a continuous range. Only Selection.Cells
+    ' defines membership. A cell's final Word position is structural, even though
+    ' Range.Text commonly represents that position as CR + ChrW(7).
+    Private NotInheritable Class ChatCell
+        Friend Native As Microsoft.Office.Interop.Word.Cell
+        Friend Anchor As Microsoft.Office.Interop.Word.Range
+        Friend Row As System.Int32
+        Friend Column As System.Int32
+        Friend Token As System.String
+        Friend Source As System.String
+    End Class
+
+    Private Shared Function ChatCellBody(cell As ChatCell, doc As Microsoft.Office.Interop.Word.Document) As Microsoft.Office.Interop.Word.Range
+        Dim body As Microsoft.Office.Interop.Word.Range = cell.Native.Range
+        If body.Document IsNot doc OrElse cell.Anchor.Document IsNot doc OrElse
+           body.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+           cell.Native.RowIndex <> cell.Row OrElse cell.Native.ColumnIndex <> cell.Column OrElse
+           body.Start <> cell.Anchor.Start OrElse body.End <> cell.Anchor.End OrElse body.End <= body.Start Then
+            Throw New System.InvalidOperationException("The selected table cell moved or changed shape.")
         End If
-        first = pinned.Start
-        finish = pinned.End
+        Dim finish As System.Int32 = body.End - 1
+        body.End = finish
+        If body.Start <> cell.Anchor.Start OrElse body.End <> finish Then Throw New System.InvalidOperationException("Word could not isolate the cell content.")
+        Return body
+    End Function
+
+    Private Sub CaptureChatCells(selection As Microsoft.Office.Interop.Word.Selection,
+        cells As System.Collections.Generic.List(Of ChatCell), ByRef hasGaps As System.Boolean)
+        If selection.Start >= selection.End OrElse selection.Tables.Count <> 1 Then Return
+        If selection.Start < selection.Tables(1).Range.Start OrElse selection.End > selection.Tables(1).Range.End Then Return
+        Dim selected As Microsoft.Office.Interop.Word.Cells = selection.Cells
+        If selected.Count = 0 Then Return
+        ' A fully selected single cell can be empty. A partial cell is still text.
+        If selected.Count = 1 AndAlso (selected(1).Range.Start <> selection.Start OrElse selected(1).Range.End <> selection.End) Then Return
+        Dim isColumn As System.Boolean = selection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionColumn
+        hasGaps = isColumn
+        Dim previous As System.Int32 = If(isColumn, selected(1).Range.Start, selection.Start)
+        For Each nativeCell As Microsoft.Office.Interop.Word.Cell In selected
+            Dim whole As Microsoft.Office.Interop.Word.Range = nativeCell.Range
+            If Not isColumn AndAlso (whole.Start < selection.Start OrElse whole.End > selection.End) Then
+                ' A text selection with partial edge cells remains a text selection.
+                For Each captured As ChatCell In cells
+                    ReleaseWordRange(captured.Anchor)
+                Next
+                cells.Clear()
+                hasGaps = False
+                Return
+            End If
+            If whole.Start < previous Then Throw New System.InvalidOperationException("Overlapping selected cells.")
+            If whole.Start > previous Then
+                ' A row boundary alone is not an unselected cell.
+                If whole.Start - previous <> 1 OrElse cells.Count = 0 OrElse
+                   cells(cells.Count - 1).Row = nativeCell.RowIndex OrElse nativeCell.ColumnIndex <> 1 Then hasGaps = True
+            End If
+            AddChatCell(nativeCell, whole, selection.Document, cells)
+            previous = whole.End
+        Next
+        If cells.Count <> selected.Count Then Throw New System.InvalidOperationException("The selection changed during cell capture.")
+        If previous < selection.End - 1 Then hasGaps = True
+        TraceWordPlan($"Captured {cells.Count} selected table cells, discontinuous={hasGaps}.")
+    End Sub
+
+    Private Shared Sub AddChatCell(nativeCell As Microsoft.Office.Interop.Word.Cell, whole As Microsoft.Office.Interop.Word.Range,
+                                   doc As Microsoft.Office.Interop.Word.Document, cells As System.Collections.Generic.List(Of ChatCell))
+        Dim entry As New ChatCell With {
+            .Native = nativeCell, .Anchor = whole.Duplicate, .Row = nativeCell.RowIndex, .Column = nativeCell.ColumnIndex,
+            .Token = "[[RI-CELL:" & (cells.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & "]]"}
+        cells.Add(entry)
+        entry.Source = ThisAddIn.ReadChatNoteProjection(ChatCellBody(entry, doc)).Text
+    End Sub
+
+    Private Function CaptureCursorTable(caret As Microsoft.Office.Interop.Word.Range, doc As Microsoft.Office.Interop.Word.Document,
+                                        cells As System.Collections.Generic.List(Of ChatCell)) As System.String
+        If caret Is Nothing OrElse cells.Count > 0 Then Return System.String.Empty
+        Try
+            If caret.Start <> caret.End OrElse Not CBool(caret.Information(Microsoft.Office.Interop.Word.WdInformation.wdWithInTable)) Then Return System.String.Empty
+            Dim table As Microsoft.Office.Interop.Word.Table = caret.Tables(1)
+            Dim nativeCells As Microsoft.Office.Interop.Word.Cells = table.Range.Cells
+            Dim current As System.String = System.String.Empty
+            Dim previous As System.Int32 = -1
+            For Each nativeCell As Microsoft.Office.Interop.Word.Cell In nativeCells
+                Dim whole As Microsoft.Office.Interop.Word.Range = nativeCell.Range
+                If whole.Start < previous Then Throw New System.InvalidOperationException("Nested or overlapping table ranges.")
+                AddChatCell(nativeCell, whole, doc, cells)
+                If whole.Start <= caret.Start AndAlso caret.Start < whole.End Then current = cells(cells.Count - 1).Token
+                previous = whole.End
+            Next
+            If current.Length = 0 OrElse cells.Count <> nativeCells.Count Then
+                Throw New System.InvalidOperationException("The cursor cell could not be identified uniquely.")
+            End If
+            TraceWordPlan($"Captured {cells.Count} cells in the cursor table; current={current}.")
+            Return current
+        Catch ex As System.Exception
+            ' Never publish a partial ID map or substitute the current active table.
+            ReleaseChatSelection(Nothing, cells)
+            TraceWordPlan("Cursor table map unavailable; retaining ordinary document context: " & ex.ToString())
+            Return System.String.Empty
+        End Try
+    End Function
+
+    Private Function ChatCellContext(cells As System.Collections.Generic.List(Of ChatCell), doc As Microsoft.Office.Interop.Word.Document,
+                                     ByRef bubbles As System.String, Optional includeAnnotations As System.Boolean = True) As System.String
+        Dim context As New System.Text.StringBuilder()
+        Dim notes As New System.Text.StringBuilder()
+        For Each cell As ChatCell In cells
+            context.AppendLine($"{cell.Token} row={cell.Row} column={cell.Column} text={Newtonsoft.Json.JsonConvert.ToString(cell.Source)}")
+            If Not includeAnnotations Then Continue For
+            Dim body As Microsoft.Office.Interop.Word.Range = ChatCellBody(cell, doc)
+            ' BubblesExtract treats a collapsed range as the entire document.
+            If body.Start = body.End Then Continue For
+            Dim comments As System.String = ReadChatBubbles(body)
+            If Not System.String.IsNullOrEmpty(comments) Then notes.AppendLine(cell.Token & " " & comments)
+            If chkIncludeselection.Checked Then
+                Try
+                    Dim numbering As System.String = ThisAddIn.BuildParagraphNumberingContext(body, ReadRangeText:=AddressOf ReadOnlyChatSource)
+                    If numbering.Length > 0 Then context.AppendLine(numbering)
+                Catch ex As System.Exception
+                    TraceWordPlan("Cell numbering unavailable: " & ex.Message)
+                    context.AppendLine("Word could not supply automatic numbering for this cell.")
+                End Try
+            End If
+        Next
+        If Not includeAnnotations Then Return context.ToString()
+        bubbles = notes.ToString()
+        Return context.Append(bubbles).ToString()
+    End Function
+
+    Private Shared Function HasChatCellToken(value As System.String) As System.Boolean
+        Return value IsNot Nothing AndAlso value.IndexOf("[[RI-CELL:", System.StringComparison.OrdinalIgnoreCase) >= 0
+    End Function
+
+    Private Sub ApplyChatCells(commands As System.Collections.Generic.List(Of ParsedCommand),
+        cells As System.Collections.Generic.List(Of ChatCell), doc As Microsoft.Office.Interop.Word.Document,
+        window As Microsoft.Office.Interop.Word.Window, documentScope As System.Boolean,
+        report As WordPlanReport, ByRef completed As System.Int32)
+        Dim targets As New System.Collections.Generic.Dictionary(Of System.String, ChatCell)(System.StringComparer.OrdinalIgnoreCase)
+        For Each cell As ChatCell In cells
+            targets.Add(cell.Token, cell)
+        Next
+        Dim pending As New System.Collections.Generic.Dictionary(Of ChatCell, ParsedCommand)()
+        Dim conflicts As New System.Collections.Generic.HashSet(Of ChatCell)()
+        For Each pc As ParsedCommand In commands
+            Dim cell As ChatCell = Nothing
+            If pc.Command <> "replace" OrElse pc.IsLegacyCommand OrElse
+               Not targets.TryGetValue(If(pc.Argument1, System.String.Empty).Trim(), cell) OrElse
+               pc.MatchFormatSpec IsNot Nothing OrElse (pc.MatchSpec IsNot Nothing AndAlso
+               (pc.MatchSpec.GetStartOccurrence() <> 1 OrElse pc.MatchSpec.GetEffectiveMaxMatches(1) <> 1)) Then
+                report.Skip(pc, "Identify each table cell by its exact cell ID, with one replacement per cell.")
+                Continue For
+            End If
+            If pending.ContainsKey(cell) Then
+                If conflicts.Add(cell) Then report.Skip(pending(cell), "Multiple changes target the same cell.")
+                report.Skip(pc, "Multiple changes target the same cell.")
+                Continue For
+            End If
+            pending.Add(cell, pc)
+        Next
+
+        If pending.Count = 0 Then Return
+        Dim tracking As System.Boolean = doc.TrackRevisions
+        Try
+            doc.TrackRevisions = True
+            Using ThisAddIn.BeginMarkupAuthorScope(doc.Application)
+                ' Later cells first. Earlier physical positions remain stable even with revisions.
+                For i As System.Int32 = cells.Count - 1 To 0 Step -1
+                    Dim cell As ChatCell = cells(i)
+                    Dim pc As ParsedCommand = Nothing
+                    If Not pending.TryGetValue(cell, pc) OrElse conflicts.Contains(cell) Then Continue For
+                    If _chatBatchCancelled OrElse Not CanApplyChatCommands(documentScope) OrElse
+                       doc.Application.ActiveWindow IsNot window OrElse window.Document IsNot doc Then
+                        report.Skip(pc, "The batch stopped or lost its original window or write access.")
+                        Continue For
+                    End If
+                    Dim trace As New System.Text.StringBuilder()
+                    Dim attempted As System.Boolean = False
+                    Try
+                        Dim body As Microsoft.Office.Interop.Word.Range = ChatCellBody(cell, doc)
+                        Dim desired As System.String = NormalizeWordReplacementPlanText(pc.Argument2)
+                        If ThisAddIn.ContainsChatWordStructure(desired) OrElse HasChatCellToken(desired) OrElse
+                           HasNoteSyntax(desired) OrElse HasNoteSyntax(cell.Source) OrElse
+                           ThisAddIn.ContainsChatWordStructure(cell.Source) OrElse body.Fields.Count > 0 OrElse
+                           ThisAddIn.HasChatInlineObject(body) Then
+                            report.Skip(pc, "This cell contains protected Word content or the proposed text contains structural markers.")
+                            Continue For
+                        End If
+                        If Not System.String.Equals(ThisAddIn.ReadChatNoteProjection(body).Text, cell.Source, System.StringComparison.Ordinal) Then
+                            report.Skip(pc, "The original cell content changed while the request was running.")
+                            Continue For
+                        End If
+                        If Not System.String.Equals(cell.Source, desired, System.StringComparison.Ordinal) Then
+                            Dim serial As System.Int32 = _lastActionSerial
+                            Dim first As System.Int32 = body.Start
+                            Dim verifiedEnd As System.Int32 = first
+                            If Not ThisAddIn.TryApplyExactWordBlock(body, cell.Source, desired, trace, attempted, verifiedEnd, _lastReplaceFailureMessage, _chatBatchCancelled) Then
+                                If attempted Then _lastRecentWordChangeId = System.String.Empty
+                                report.Skip(pc, If(attempted, "Word could not confirm the cell change. Check the cell before retrying.", "Word could not safely edit this cell."))
+                                Continue For
+                            End If
+                            Dim actual As Microsoft.Office.Interop.Word.Range = cell.Native.Range
+                            If actual.Document IsNot doc OrElse actual.Start <> first OrElse actual.End - 1 <> verifiedEnd OrElse
+                               cell.Native.RowIndex <> cell.Row OrElse cell.Native.ColumnIndex <> cell.Column Then
+                                Throw New System.InvalidOperationException("Word changed the cell boundaries during the edit.")
+                            End If
+                            actual.End = verifiedEnd
+                            If Not System.String.Equals(ThisAddIn.ReadChatNoteProjection(actual).Text, desired, System.StringComparison.Ordinal) Then
+                                Throw New System.InvalidOperationException("The complete cell differs from the requested value.")
+                            End If
+                            _verifiedChatBlocksInBatch += 1
+                            _lastRecentWordChangeId = System.String.Empty
+                            RememberLastActionRange(first, verifiedEnd)
+                            CommitRecentWordChange("replace", serial)
+                        End If
+                        completed += 1
+                        report.Confirm(pc)
+                    Catch ex As System.Exception
+                        If attempted Then _lastRecentWordChangeId = System.String.Empty
+                        trace.AppendLine(ex.ToString())
+                        report.Skip(pc, If(attempted, "Word could not confirm this cell change. Check the cell before retrying.", "The original cell could not be verified."))
+                    Finally
+                        TraceWordPlan(cell.Token & " " & trace.ToString())
+                    End Try
+                Next
+            End Using
+        Finally
+            doc.TrackRevisions = tracking
+        End Try
+    End Sub
+
+    Private Shared Sub ReleaseChatSelection(pinned As Microsoft.Office.Interop.Word.Range, cells As System.Collections.Generic.List(Of ChatCell),
+                                            Optional bounds As ChatTextBounds = Nothing)
+        If bounds IsNot Nothing Then bounds.Release()
+        For Each cell As ChatCell In cells
+            ReleaseWordRange(cell.Anchor)
+        Next
+        cells.Clear()
+        ReleaseWordRange(pinned)
+    End Sub
+
+    ' Keep two live main-story positions private to the request. Neither range is
+    ' passed to a prompt, a renderer or a search. Edits before both positions can
+    ' move the passage. Repagination and a new UI selection cannot retarget it.
+    Private NotInheritable Class ChatTextBounds
+        Friend Owner As Microsoft.Office.Interop.Word.Document
+        Friend LeftEdge As Microsoft.Office.Interop.Word.Range
+        Friend RightEdge As Microsoft.Office.Interop.Word.Range
+
+        Friend Sub Bind(doc As Microsoft.Office.Interop.Word.Document, first As System.Int32, finish As System.Int32)
+            Owner = doc
+            LeftEdge = doc.Range((first), (first))
+            RightEdge = doc.Range((finish), (finish))
+            If LeftEdge.Start <> first OrElse RightEdge.End <> finish Then
+                Throw New System.InvalidOperationException("Word adjusted the original selection boundaries.")
+            End If
+        End Sub
+
+        Friend Sub Release()
+            ReleaseWordRange(LeftEdge)
+            ReleaseWordRange(RightEdge)
+            LeftEdge = Nothing
+            RightEdge = Nothing
+            Owner = Nothing
+        End Sub
+    End Class
+
+    Private NotInheritable Class ChatSelectionException
+        Inherits System.InvalidOperationException
+
+        Friend Sub New(message As System.String)
+            MyBase.New(message)
+        End Sub
+    End Class
+
+    Private Function ReadPinnedChatText(bounds As ChatTextBounds, doc As Microsoft.Office.Interop.Word.Document,
+                                         ByRef first As System.Int32, ByRef finish As System.Int32) As System.String
+        If bounds Is Nothing OrElse doc Is Nothing OrElse bounds.Owner IsNot doc OrElse
+           bounds.LeftEdge Is Nothing OrElse bounds.RightEdge Is Nothing Then
+            Throw New ChatSelectionException("The original Word document or selection is no longer available.")
+        End If
+        Dim a As System.Int32 = bounds.LeftEdge.Start
+        Dim b As System.Int32 = bounds.RightEdge.End
+        If a >= b OrElse bounds.LeftEdge.End <> a OrElse bounds.RightEdge.Start <> b OrElse
+           bounds.LeftEdge.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+           bounds.RightEdge.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+            TraceWordPlan($"Invalid live selection bounds [{a},{b}), previous [{first},{finish}).")
+            Throw New ChatSelectionException("The original selection was removed or its boundaries changed. Select the intended passage again.")
+        End If
+        ' Capture and recheck through exactly the same document range and projection.
+        ' Never search for a similar passage or subtract page/section breaks.
+        Dim live As Microsoft.Office.Interop.Word.Range = doc.Range((a), (b))
+        Try
+            If live.Start <> a OrElse live.End <> b OrElse Not live.InStory(bounds.LeftEdge) OrElse
+               Not live.InStory(bounds.RightEdge) Then
+                Throw New ChatSelectionException("Word could not reconstruct the exact selection in the original document.")
+            End If
+            Dim value As System.String = ReadChatSource(live)
+            If value.IndexOf(Microsoft.VisualBasic.ChrW(2)) >= 0 Then
+                Throw New ChatSelectionException("Word could not identify a native note reference in the selection.")
+            End If
+            If bounds.LeftEdge.Start <> a OrElse bounds.LeftEdge.End <> a OrElse
+               bounds.RightEdge.Start <> b OrElse bounds.RightEdge.End <> b OrElse live.Start <> a OrElse live.End <> b Then
+                Throw New ChatSelectionException("The selection changed while Word was reading it. Please retry.")
+            End If
+            If first <> a OrElse finish <> b Then TraceWordPlan($"Selection moved from [{first},{finish}) to [{a},{b}).")
+            first = a
+            finish = b
+            Return value
+        Finally
+            ReleaseWordRange(live)
+        End Try
+    End Function
+
+    Private Sub RefreshPinnedChatSelection(pinned As Microsoft.Office.Interop.Word.Range, original As System.String,
+                                          doc As Microsoft.Office.Interop.Word.Document, ByRef first As System.Int32, ByRef finish As System.Int32,
+                                          bounds As ChatTextBounds)
+        If original Is Nothing Then
+            If pinned Is Nothing OrElse doc Is Nothing OrElse pinned.Document IsNot doc OrElse
+               pinned.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse pinned.Start <> pinned.End OrElse first <> finish Then
+                Throw New ChatSelectionException("The original insertion point is no longer available.")
+            End If
+            first = pinned.Start
+            finish = pinned.End
+            Return
+        End If
+
+        Dim actual As System.String = ReadPinnedChatText(bounds, doc, first, finish)
+        If System.String.Equals(actual, original, System.StringComparison.Ordinal) Then Return
+        Dim offset As System.Int32 = 0
+        While offset < System.Math.Min(actual.Length, original.Length) AndAlso actual(offset) = original(offset)
+            offset += 1
+        End While
+        TraceWordPlan($"Selected source differs at offset {offset}; lengths {original.Length}/{actual.Length}; range [{first},{finish}).")
+        Throw New ChatSelectionException("The text or native references in the original selection changed. Review the passage before retrying.")
     End Sub
 
     ''' <summary>
@@ -3162,13 +3699,23 @@ Public Class frmAIChat
         doc As Microsoft.Office.Interop.Word.Document,
         onlySelection As System.Boolean,
         selectionStart As System.Int32,
-        selectionEnd As System.Int32) As System.String
+        selectionEnd As System.Int32,
+        Optional recovery As WordPlanRecovery = Nothing,
+        Optional boundTargets As System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range) = Nothing,
+        Optional report As WordPlanReport = Nothing) As System.String
 
         If commands Is Nothing OrElse commands.Count = 0 Then Return System.String.Empty
-        For Each command As ParsedCommand In commands
+        Dim excluded As New System.Collections.Generic.Dictionary(Of ParsedCommand, System.String)()
+        For i As System.Int32 = 0 To commands.Count - 1
+            Dim command As ParsedCommand = commands(i)
+            If System.String.IsNullOrEmpty(command.PlanNumber) Then command.PlanNumber = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
             Dim invalid As System.String = ValidateNoteSyntax(command)
-            If invalid.Length > 0 Then Return invalid
+            If invalid.Length = 0 Then Continue For
+            If report Is Nothing Then Return invalid
+            excluded(command) = invalid
         Next
+        RemoveUnsafeWordItems(commands, excluded, report)
+        excluded.Clear()
         If Not commands.Exists(Function(item) System.String.Equals(item.Command, "replace", System.StringComparison.OrdinalIgnoreCase)) Then Return System.String.Empty
         If doc Is Nothing Then Return "The pinned Word document is no longer available."
         Dim includesNativePlan As System.Boolean = commands.Exists(Function(item) HasNoteSyntax(item.Argument1))
@@ -3213,68 +3760,46 @@ Public Class frmAIChat
                 Next
             End If
             Dim originalVisibleText As System.String = System.String.Empty
-            If includesNativePlan OrElse HasNativeNote(scope) Then
+            Dim hasConsolidated As System.Boolean = commands.Exists(Function(pc) pc.ConsolidatedSnapshot IsNot Nothing)
+            If hasConsolidated OrElse includesNativePlan OrElse HasNativeNote(scope) Then
                 Dim map As ThisAddIn.ChatNoteProjection = ThisAddIn.ReadChatNoteProjection(scope)
                 originalVisibleText = map.Text
+                If hasConsolidated Then
+                    Dim problem As System.String = BindConsolidatedWordTargets(commands, doc, map, boundTargets, If(report Is Nothing, Nothing, excluded))
+                    If problem.Length > 0 Then Return problem
+                End If
                 Dim flat As System.String = map.Flat.ToString()
                 For Each item As ParsedCommand In commands
                     If Not System.String.Equals(item.Command, "replace", System.StringComparison.OrdinalIgnoreCase) Then Continue For
                     If HasNoteSyntax(item.Argument1) Then
                         Dim bound As Microsoft.Office.Interop.Word.Range = ResolveNoteTarget(doc, map, item)
-                        If bound Is Nothing Then Return "An exact native-note target could not be verified. Use exact source text or smaller disjoint anchors on each side of the reference."
+                        If bound Is Nothing Then excluded(item) = "Word cannot verify the exact native note target in this passage."
                         ReleaseWordRange(bound)
-                    ElseIf OmitsInteriorNote(flat, map.Boundaries, item) Then
-                        Return "A replacement crosses a native note but omits its token. Copy its tokens verbatim or use disjoint note-free replacements."
+                    ElseIf item.ConsolidatedSnapshot Is Nothing AndAlso OmitsInteriorNote(flat, map.Boundaries, item) Then
+                        excluded(item) = "This replacement crosses a native note and omits its reference."
                     End If
+                    If report Is Nothing AndAlso excluded.ContainsKey(item) Then Return excluded(item)
                 Next
-            ElseIf checkOverlap Then
+                If RemoveUnsafeWordItems(commands, excluded, report) Then
+                    If boundTargets IsNot Nothing Then
+                        For Each saved As Microsoft.Office.Interop.Word.Range In boundTargets.Values
+                            ReleaseWordRange(saved)
+                        Next
+                        boundTargets.Clear()
+                    End If
+                    Return FindOverlappingWordReplacementPlan(commands, doc, onlySelection, selectionStart, selectionEnd, recovery, boundTargets, report)
+                End If
+            ElseIf checkOverlap OrElse (report IsNot Nothing AndAlso report.ExpectedSource IsNot Nothing) Then
                 originalVisibleText = ThisAddIn.GetChatVisibleText(scope)
+            End If
+            If report IsNot Nothing AndAlso report.ExpectedSource IsNot Nothing AndAlso
+               Not System.String.Equals(report.ExpectedSource, NormalizeWordReplacementPlanText(originalVisibleText), System.StringComparison.Ordinal) Then
+                Return "The original text changed during recovery. Review the current document before continuing."
             End If
             If Not checkOverlap Then Return System.String.Empty
             If System.String.IsNullOrEmpty(originalVisibleText) Then Return System.String.Empty
             Dim source As System.String = NormalizeWordReplacementPlanText(originalVisibleText)
-            Dim prior As New System.Collections.Generic.List(Of (Start As System.Int32, Finish As System.Int32, Ordinal As System.Int32, IsReplace As System.Boolean))()
-
-            For Each candidate In candidates
-                Dim needle As System.String = NormalizeWordReplacementPlanText(candidate.Command.Argument1)
-                If needle.Length = 0 Then Continue For
-                Dim occurrence As System.Int32 = 0
-                Dim chosen As System.Int32 = 0
-                Dim firstOccurrence As System.Int32 = If(candidate.Command.MatchSpec Is Nothing, 1, candidate.Command.MatchSpec.GetStartOccurrence())
-                Dim maximum As System.Int32 = If(candidate.Command.MatchSpec Is Nothing,
-                    System.Int32.MaxValue,
-                    candidate.Command.MatchSpec.GetEffectiveMaxMatches(System.Int32.MaxValue))
-                If includesNativePlan AndAlso candidate.Command.MatchFormatSpec IsNot Nothing Then
-                    firstOccurrence = 1
-                    maximum = System.Int32.MaxValue
-                End If
-                Dim searchFrom As System.Int32 = 0
-
-                Do While chosen < maximum AndAlso searchFrom <= source.Length - needle.Length
-                    Dim startPos As System.Int32 = source.IndexOf(needle, searchFrom, System.StringComparison.OrdinalIgnoreCase)
-                    If startPos < 0 Then Exit Do
-                    occurrence += 1
-                    If occurrence >= firstOccurrence Then
-                        Dim finishPos As System.Int32 = startPos + needle.Length
-                        For Each previous In prior
-                            If (System.String.Equals(candidate.Command.Command, "replace", System.StringComparison.OrdinalIgnoreCase) OrElse previous.IsReplace) AndAlso
-                               startPos < previous.Finish AndAlso previous.Start < finishPos Then
-                                Return "Word editing commands #" & previous.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-                                       " and #" & candidate.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-                                       " target overlapping original text (at visible-text offsets " &
-                                       startPos.ToString(System.Globalization.CultureInfo.InvariantCulture) & ".." &
-                                       finishPos.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")."
-                            End If
-                        Next
-                        prior.Add((startPos, finishPos, candidate.Ordinal,
-                            System.String.Equals(candidate.Command.Command, "replace", System.StringComparison.OrdinalIgnoreCase)))
-                        chosen += 1
-                    End If
-                    ' Word's replacement scanner advances beyond the preceding match.
-                    searchFrom = startPos + needle.Length
-                Loop
-            Next
-            Return System.String.Empty
+            Return InspectWordPlanSpans(source, candidates, includesNativePlan, recovery)
         Finally
             If scope IsNot Nothing Then ReleaseWordRange(scope)
         End Try
@@ -3340,9 +3865,61 @@ Public Class frmAIChat
         Return literal IsNot Nothing AndAlso literal.NextSibling Is Nothing AndAlso System.String.Equals(literal.Content.ToString(), value, System.StringComparison.Ordinal)
     End Function
 
+    ' A single unambiguous plain replacement may span hard layout boundaries.
+    ' Bind its fragments to verified offsets, not fresh searches for shorter text.
+    ' Unsupported plans retain their original form for the normal rejection report.
+    Private Sub SplitChatLayoutReplacement(commands As System.Collections.Generic.List(Of ParsedCommand), source As System.String)
+        If commands.Count <> 1 OrElse System.String.IsNullOrEmpty(source) Then Return
+        Dim pc As ParsedCommand = commands(0)
+        If pc.Command <> "replace" OrElse pc.MatchSpec IsNot Nothing OrElse pc.MatchFormatSpec IsNot Nothing OrElse
+           pc.IsLegacyCommand OrElse pc.ConsolidatedSnapshot IsNot Nothing Then Return
+        Dim needle As System.String = NormalizeWordReplacementPlanText(pc.Argument1)
+        If Not HasChatLayoutBreak(needle) Then Return
+        Dim desired As System.String = NormalizeWordReplacementPlanText(pc.Argument2)
+        If System.String.Equals(needle, source, System.StringComparison.Ordinal) AndAlso needle.EndsWith(vbCr, System.StringComparison.Ordinal) Then
+            needle = needle.Substring(0, needle.Length - 1)
+            If desired.EndsWith(vbCr, System.StringComparison.Ordinal) Then desired = desired.Substring(0, desired.Length - 1)
+        End If
+        Dim pos As System.Int32 = source.IndexOf(needle, System.StringComparison.OrdinalIgnoreCase)
+        If pos < 0 OrElse System.String.CompareOrdinal(source, pos, needle, 0, needle.Length) <> 0 OrElse
+           source.LastIndexOf(needle, System.StringComparison.OrdinalIgnoreCase) <> pos Then Return
+        Const pattern As System.String = "([\x0C\x0E])"
+        Dim parts As System.String() = System.Text.RegularExpressions.Regex.Split(needle, pattern)
+        Dim values As System.String() = System.Text.RegularExpressions.Regex.Split(desired, pattern)
+        If parts.Length <> values.Length Then Return
+        Dim edits As New System.Collections.Generic.List(Of ParsedCommand)()
+        For i As System.Int32 = 0 To parts.Length - 1
+            If Not System.String.Equals(parts(i), values(i), System.StringComparison.Ordinal) Then
+                If i Mod 2 <> 0 OrElse System.String.IsNullOrWhiteSpace(parts(i)) OrElse
+                   ThisAddIn.ContainsChatWordStructure(parts(i)) OrElse ThisAddIn.ContainsChatWordStructure(values(i)) OrElse
+                   (chkConvertMarkdown.Checked AndAlso values(i).Length > 0 AndAlso Not IsPlainChatReplacement(values(i))) Then Return
+                Dim fragment As New ParsedCommand With {
+                    .Command = "replace", .Argument1 = parts(i), .Argument2 = values(i), .PlanNumber = pc.PlanNumber,
+                    .ConsolidatedSnapshot = source, .ConsolidatedOffset = pos}
+                If ValidateNoteSyntax(fragment).Length > 0 Then Return
+                edits.Add(fragment)
+            End If
+            pos += parts(i).Length
+        Next
+        If edits.Count = 0 Then Return
+        TraceWordPlan($"Bound {edits.Count} text changes around protected layout breaks.")
+        commands.Clear()
+        commands.AddRange(edits)
+    End Sub
+
+    Private Shared Function HasChatLayoutBreak(value As System.String) As System.Boolean
+        Return value.IndexOf(Microsoft.VisualBasic.ChrW(12)) >= 0 OrElse value.IndexOf(Microsoft.VisualBasic.ChrW(14)) >= 0
+    End Function
+
     Private Function ValidateNoteSyntax(pc As ParsedCommand) As System.String
         Dim oldValue As System.String = If(pc.Argument1, System.String.Empty)
         Dim newValue As System.String = If(pc.Argument2, System.String.Empty)
+        If pc.Command = "replace" AndAlso (HasChatLayoutBreak(oldValue) OrElse HasChatLayoutBreak(newValue)) Then
+            Return "A replacement crosses a manual page, section or column break. Use separate replacements on each side."
+        End If
+        If HasChatCellToken(oldValue) OrElse HasChatCellToken(newValue) Then
+            Return "Cell IDs can only address the table cells supplied for this request."
+        End If
         If WordSearchHelper.ContainsChatObjectMark(oldValue) OrElse WordSearchHelper.ContainsChatObjectMark(newValue) OrElse
            (pc.TableRows IsNot Nothing AndAlso pc.TableRows.Exists(Function(row) row.Exists(AddressOf WordSearchHelper.ContainsChatObjectMark))) Then
             Return "An inline Word object is a text boundary. Use separate text-only anchors on each side of the object."
@@ -3498,7 +4075,7 @@ Public Class frmAIChat
                                             ByRef mayHaveWritten As System.Boolean) As System.Boolean
         Dim first As System.Int32 = target.Start
         Dim verifiedEnd As System.Int32 = first
-        If Not ThisAddIn.TryApplyExactWordBlock(target, source, desired, trace, mayHaveWritten, verifiedEnd, _lastReplaceFailureMessage) Then Return False
+        If Not ThisAddIn.TryApplyExactWordBlock(target, source, desired, trace, mayHaveWritten, verifiedEnd, _lastReplaceFailureMessage, _chatBatchCancelled) Then Return False
         _verifiedChatBlocksInBatch += 1
         RememberLastActionRange(first, verifiedEnd)
         Return True
@@ -3509,12 +4086,12 @@ Public Class frmAIChat
     End Function
 
     ''' <summary>
-    ''' Parses the current Word chat command protocol. JSON is authoritative: as soon as
-    ''' the redInkWordCommands marker is present, the complete JSON envelope must validate
-    ''' successfully or the batch is rejected. The legacy parser is consulted only when no
-    ''' JSON protocol marker exists at all.
+    ''' The host requires a single standalone JSON envelope. The chat reports invalid
+    ''' items separately. Strict callers without a report reject the entire invalid list.
+    ''' Only a response without a reserved marker may use the legacy parser.
     ''' </summary>
-    Private Function ParseCommands(input As String, Optional prepareLegacyInput As Boolean = True) As List(Of ParsedCommand)
+    Private Function ParseCommands(input As String, Optional prepareLegacyInput As Boolean = True,
+                                   Optional report As WordPlanReport = Nothing) As List(Of ParsedCommand)
         Dim envelopeStart As Integer = -1
         Dim envelopeLength As Integer = 0
         Dim envelope As Newtonsoft.Json.Linq.JObject = Nothing
@@ -3529,7 +4106,7 @@ Public Class frmAIChat
             hasJsonProtocolMarker,
             locateError) Then
 
-            Return ParseJsonCommands(envelope)
+            Return ParseJsonCommands(envelope, report)
         End If
 
         If hasJsonProtocolMarker Then
@@ -3584,120 +4161,48 @@ Public Class frmAIChat
 
         If String.IsNullOrEmpty(input) Then Return False
 
-        ' Treat the reserved protocol name as a command marker only when it appears as a
-        ' JSON property key. A user-visible quoted mention such as "redInkWordCommands"
-        ' must not by itself turn the response into a malformed command batch.
-        hasJsonProtocolMarker = ContainsJsonPropertyMarker(input, WordCommandJsonRoot)
-
+        ' Count attempts before parsing. An unreadable first plan must never let
+        ' a second one gain authority. Do not reparse each command as a root.
+        Dim roots As System.Text.RegularExpressions.MatchCollection = WordEnvelopeStarts(input)
+        hasJsonProtocolMarker = roots.Count > 0
         If Not hasJsonProtocolMarker Then Return False
-
-        Dim matches As New List(Of Tuple(Of Integer, Integer, Newtonsoft.Json.Linq.JObject))()
-
-        For startIndex As Integer = 0 To input.Length - 1
-            If input(startIndex) <> "{"c Then Continue For
-
-            Dim endIndex As Integer = FindJsonObjectEnd(input, startIndex)
-            If endIndex < startIndex Then Continue For
-
-            Dim candidate As String = input.Substring(startIndex, endIndex - startIndex + 1)
-
-            Try
-                Dim candidateObject As Newtonsoft.Json.Linq.JObject =
-                    Newtonsoft.Json.Linq.JObject.Parse(candidate)
-
-                Dim protocolToken As Newtonsoft.Json.Linq.JToken =
-                    candidateObject.GetValue(WordCommandJsonRoot, StringComparison.OrdinalIgnoreCase)
-
-                If protocolToken IsNot Nothing Then
-                    If candidateObject.Properties().Count() <> 1 Then
-                        errorMessage = "The Word command envelope must contain only the redInkWordCommands root property."
-                        Return False
-                    End If
-
-                    If IsJsonCommandEnvelopeStructurallyNested(input, startIndex, endIndex) Then
-                        errorMessage = "The redInkWordCommands envelope must be a standalone JSON object, not nested inside another JSON structure."
-                        Return False
-                    End If
-
-                    matches.Add(Tuple.Create(startIndex, candidate.Length, candidateObject))
-                End If
-            Catch ex As Newtonsoft.Json.JsonException
-                ' Candidate was not a complete JSON object. Keep scanning because prose can
-                ' contain unrelated braces before the actual command envelope.
-            End Try
-        Next
-
-        If matches.Count = 0 Then
-            errorMessage = "The redInkWordCommands marker was present, but no complete valid JSON envelope was found."
+        If roots.Count <> 1 Then
+            errorMessage = "The reply contains more than one Word command envelope."
             Return False
         End If
 
-        If matches.Count > 1 Then
-            errorMessage = "More than one redInkWordCommands envelope was returned. Exactly one envelope is allowed per response."
+        Dim first As System.Int32 = roots(0).Index
+        Dim last As System.Int32 = FindJsonObjectEnd(input, first)
+        If last < first Then
+            errorMessage = "The Word command envelope ends prematurely."
             Return False
         End If
-
-        envelopeStart = matches(0).Item1
-        envelopeLength = matches(0).Item2
-        envelope = matches(0).Item3
-        Return True
+        If IsJsonCommandEnvelopeStructurallyNested(input, first, last) Then
+            errorMessage = "The Word command envelope must stand alone."
+            Return False
+        End If
+        Try
+            Dim candidate As Newtonsoft.Json.Linq.JObject = ReadWordCommandObject(input.Substring(first, last - first + 1))
+            If candidate.Properties().Count() <> 1 OrElse candidate.GetValue(WordCommandJsonRoot, System.StringComparison.OrdinalIgnoreCase) Is Nothing Then
+                errorMessage = "The Word command envelope must contain only the redInkWordCommands root property."
+                Return False
+            End If
+            envelopeStart = first
+            envelopeLength = last - first + 1
+            envelope = candidate
+            Return True
+        Catch ex As Newtonsoft.Json.JsonException
+            errorMessage = "Word could not read the command envelope."
+            Return False
+        End Try
     End Function
 
-    ''' <summary>
-    ''' Detects the reserved protocol name only when it appears as an unescaped quoted
-    ''' first root-property name immediately after an opening object brace. The key alone
-    ''' is enough to mark a protocol attempt: malformed JSON after that point must fail
-    ''' closed instead of falling back to the legacy parser. The check is deliberately local
-    ''' so ordinary or unmatched quotation marks in user-facing prose cannot hide a later
-    ''' valid envelope. Escaped text such as \"redInkWordCommands\": inside another
-    ''' string is ignored.
-    ''' </summary>
-    Private Function ContainsJsonPropertyMarker(input As String, propertyName As String) As Boolean
-        If String.IsNullOrEmpty(input) OrElse String.IsNullOrEmpty(propertyName) Then Return False
-
-        Dim quotedPropertyName As String = """" & propertyName & """"
-        Dim searchIndex As Integer = 0
-
-        Do While searchIndex < input.Length
-            Dim markerIndex As Integer = input.IndexOf(
-                quotedPropertyName,
-                searchIndex,
-                StringComparison.OrdinalIgnoreCase)
-
-            If markerIndex < 0 Then Return False
-
-            ' A JSON property-name quote is unescaped. Count consecutive backslashes before
-            ' the opening quote so an odd count (for example \ ") identifies escaped text,
-            ' while an even count still permits a real quote after literal backslashes.
-            Dim backslashCount As Integer = 0
-            Dim precedingIndex As Integer = markerIndex - 1
-            While precedingIndex >= 0 AndAlso input(precedingIndex) = "\"c
-                backslashCount += 1
-                precedingIndex -= 1
-            End While
-
-            If (backslashCount Mod 2) = 0 Then
-                ' The reserved key is the sole property of the host envelope, so the
-                ' preceding non-whitespace character must be the opening object brace.
-                ' This avoids treating prose such as "the property \"redInkWordCommands\":"
-                ' as a command marker while still detecting malformed host envelopes.
-                Dim objectStartIndex As Integer = markerIndex - 1
-                While objectStartIndex >= 0 AndAlso System.Char.IsWhiteSpace(input(objectStartIndex))
-                    objectStartIndex -= 1
-                End While
-
-                If objectStartIndex >= 0 AndAlso input(objectStartIndex) = "{"c Then
-                    ' The reserved root key is enough to declare that the model attempted
-                    ' the host protocol. Syntax validation (including the required colon)
-                    ' is performed by Newtonsoft.Json in TryLocateJsonCommandEnvelope().
-                    Return True
-                End If
-            End If
-
-            searchIndex = markerIndex + quotedPropertyName.Length
-        Loop
-
-        Return False
+    ' Require an opening brace and an unescaped first key. Quoted mentions
+    ' and escaped JSON in document strings never authorize a Word edit.
+    Private Shared Function WordEnvelopeStarts(input As System.String) As System.Text.RegularExpressions.MatchCollection
+        Return System.Text.RegularExpressions.Regex.Matches(If(input, System.String.Empty),
+            "\{\s*""" & WordCommandJsonRoot & """",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
     End Function
 
     ''' <summary>
@@ -3787,9 +4292,9 @@ Public Class frmAIChat
 
     ''' <summary>
     ''' Validates and normalizes a version-1 JSON command envelope before any Word mutation.
-    ''' Validation is batch-wide: a single invalid command rejects the entire batch.
+    ''' The host checks the envelope first and accounts for invalid items in the report.
     ''' </summary>
-    Private Function ParseJsonCommands(envelope As Newtonsoft.Json.Linq.JObject) As List(Of ParsedCommand)
+    Private Function ParseJsonCommands(envelope As Newtonsoft.Json.Linq.JObject, Optional report As WordPlanReport = Nothing) As List(Of ParsedCommand)
         If envelope Is Nothing Then
             Throw New System.InvalidOperationException("The Word command JSON envelope is missing.")
         End If
@@ -3797,6 +4302,10 @@ Public Class frmAIChat
         Dim protocolToken As Newtonsoft.Json.Linq.JToken =
             envelope.GetValue(WordCommandJsonRoot, System.StringComparison.OrdinalIgnoreCase)
 
+        If report IsNot Nothing AndAlso protocolToken IsNot Nothing AndAlso protocolToken.Type = Newtonsoft.Json.Linq.JTokenType.Array Then
+            TraceWordPlan("Normalized the reserved root's command array.")
+            Return ParseWordItems(DirectCast(protocolToken, Newtonsoft.Json.Linq.JArray), report)
+        End If
         If protocolToken Is Nothing OrElse protocolToken.Type <> Newtonsoft.Json.Linq.JTokenType.Object Then
             Throw New System.InvalidOperationException("redInkWordCommands must be a JSON object.")
         End If
@@ -3804,15 +4313,20 @@ Public Class frmAIChat
         Dim protocolObject As Newtonsoft.Json.Linq.JObject =
             DirectCast(protocolToken, Newtonsoft.Json.Linq.JObject)
 
-        ValidateJsonProperties(
-            protocolObject,
-            "redInkWordCommands",
-            "version",
-            "commands")
+        If report Is Nothing Then
+            ValidateJsonProperties(protocolObject, "redInkWordCommands", "version", "commands")
+        Else
+            ValidateJsonProperties(protocolObject, "redInkWordCommands", "version", "commands", "unresolved", "alternatives")
+        End If
 
         Dim versionToken As Newtonsoft.Json.Linq.JToken =
             protocolObject.GetValue("version", System.StringComparison.OrdinalIgnoreCase)
 
+        If report IsNot Nothing AndAlso (versionToken Is Nothing OrElse
+           (versionToken.Type = Newtonsoft.Json.Linq.JTokenType.String AndAlso CStr(versionToken).Trim() = "1")) Then
+            versionToken = New Newtonsoft.Json.Linq.JValue(WordCommandJsonVersion)
+            TraceWordPlan("Normalized the v1 version field.")
+        End If
         If versionToken Is Nothing OrElse
            versionToken.Type <> Newtonsoft.Json.Linq.JTokenType.Integer OrElse
            versionToken.ToObject(Of Integer)() <> WordCommandJsonVersion Then
@@ -3824,205 +4338,201 @@ Public Class frmAIChat
         Dim commandsToken As Newtonsoft.Json.Linq.JToken =
             protocolObject.GetValue("commands", System.StringComparison.OrdinalIgnoreCase)
 
+        If report IsNot Nothing AndAlso commandsToken IsNot Nothing AndAlso commandsToken.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
+            commandsToken = New Newtonsoft.Json.Linq.JArray(commandsToken)
+            TraceWordPlan("Normalized a single Word command.")
+        End If
         If commandsToken Is Nothing OrElse commandsToken.Type <> Newtonsoft.Json.Linq.JTokenType.Array Then
             Throw New System.InvalidOperationException("redInkWordCommands.commands must be a JSON array.")
         End If
 
-        Dim results As New System.Collections.Generic.List(Of ParsedCommand)()
-        Dim commandIndex As Integer = 0
+        If report IsNot Nothing Then
+            ReadUnresolvedWordItems(protocolObject.GetValue("unresolved", System.StringComparison.OrdinalIgnoreCase), report)
+        End If
+        Dim actions As System.Collections.Generic.List(Of ParsedCommand) = ParseWordItems(DirectCast(commandsToken, Newtonsoft.Json.Linq.JArray), report)
+        If report IsNot Nothing Then ReadWordAlternatives(protocolObject.GetValue("alternatives", System.StringComparison.OrdinalIgnoreCase), actions, report)
+        Return actions
+    End Function
 
-        For Each commandToken As Newtonsoft.Json.Linq.JToken In DirectCast(commandsToken, Newtonsoft.Json.Linq.JArray)
-            commandIndex += 1
+    Private Function ParseWordItem(commandObject As Newtonsoft.Json.Linq.JObject, commandIndex As System.Int32) As ParsedCommand
+        Dim operation As System.String = GetRequiredJsonString(commandObject, "op", commandIndex).Trim().ToLowerInvariant()
+        Dim parsed As New ParsedCommand()
 
-            If commandToken Is Nothing OrElse commandToken.Type <> Newtonsoft.Json.Linq.JTokenType.Object Then
+        Select Case operation
+            Case "find"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "occurrence", "max_matches", "match_format")
+                parsed.Command = "find"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "goto"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "target", "occurrence", "match_format")
+                parsed.Command = "goto"
+
+                Dim gotoTarget As System.String = GetOptionalJsonString(commandObject, "target", commandIndex)
+                Dim gotoSearch As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
+
+                If Not System.String.IsNullOrWhiteSpace(gotoTarget) Then
+                    If Not System.String.IsNullOrWhiteSpace(gotoSearch) Then
+                        Throw New System.InvalidOperationException(
+                            $"Word goto command #{commandIndex} must use either 'search' or 'target', not both.")
+                    End If
+                    If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
+                        Throw New System.InvalidOperationException(
+                            $"Word goto command #{commandIndex} cannot combine 'target' with 'occurrence'.")
+                    End If
+                    If commandObject.GetValue("match_format", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
+                        Throw New System.InvalidOperationException(
+                            $"Word goto command #{commandIndex} cannot combine a recent-change 'target' with 'match_format'.")
+                    End If
+                    parsed.Target = NormalizeRecentChangeTarget(gotoTarget, commandIndex, "goto")
+                Else
+                    If System.String.IsNullOrWhiteSpace(gotoSearch) Then
+                        Throw New System.InvalidOperationException(
+                            $"Word goto command #{commandIndex} requires either a non-empty 'search' string or a recent-change 'target'.")
+                    End If
+                    parsed.Argument1 = CleanJsonArgument(gotoSearch)
+                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=False)
+                End If
+
+            Case "replace"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format")
+                parsed.Command = "replace"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "delete"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "occurrence", "max_matches", "match_format")
+                parsed.Command = "replace"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.Argument2 = ""
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "insert"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "text", "join_before", "join_after", "as_paragraph")
+                parsed.Command = "insert"
+                parsed.Argument1 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+                parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
+                parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
+                ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
+
+            Case "insert_before"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format", "join_before", "join_after", "as_paragraph")
+                parsed.Command = "insertbefore"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+                parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
+                parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
+                ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "insert_after"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format", "join_before", "join_after", "as_paragraph")
+                parsed.Command = "insertafter"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+                parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
+                parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
+                ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "insert_table"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}",
+                                       "op", "rows", "search", "position", "occurrence", "header_row")
+                parsed.Command = "inserttable"
+                parsed.TableRows = ParseJsonTableRows(commandObject, commandIndex)
+                Dim anchorText As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
+                Dim location As System.String = GetOptionalJsonString(commandObject, "position", commandIndex)
+                If anchorText IsNot Nothing AndAlso System.String.IsNullOrWhiteSpace(anchorText) Then
+                    Throw New System.InvalidOperationException($"Word table command #{commandIndex} cannot use an empty 'search' anchor.")
+                End If
+                If System.String.IsNullOrWhiteSpace(anchorText) Then
+                    If Not System.String.IsNullOrWhiteSpace(location) AndAlso
+                       Not System.String.Equals(location, "cursor", System.StringComparison.OrdinalIgnoreCase) Then
+                        Throw New System.InvalidOperationException($"Word table command #{commandIndex} requires 'search' for before/after placement.")
+                    End If
+                    If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
+                        Throw New System.InvalidOperationException($"Word table command #{commandIndex} cannot use 'occurrence' without 'search'.")
+                    End If
+                    parsed.TablePosition = "cursor"
+                Else
+                    parsed.Argument1 = CleanJsonArgument(anchorText)
+                    If System.String.IsNullOrWhiteSpace(location) OrElse
+                       (Not System.String.Equals(location, "before", System.StringComparison.OrdinalIgnoreCase) AndAlso
+                        Not System.String.Equals(location, "after", System.StringComparison.OrdinalIgnoreCase)) Then
+                        Throw New System.InvalidOperationException($"Word table command #{commandIndex} requires position='before' or 'after' when search is provided.")
+                    End If
+                    parsed.TablePosition = location.Trim().ToLowerInvariant()
+                    Dim nth As System.Nullable(Of Integer) = GetOptionalPositiveJsonInteger(commandObject, "occurrence", commandIndex)
+                    If nth.HasValue Then
+                        parsed.MatchSpec = New ParsedCommandMatchSpec() With {.Occurrence = nth}
+                    End If
+                End If
+                Dim headerToken As Newtonsoft.Json.Linq.JToken = commandObject.GetValue("header_row", System.StringComparison.OrdinalIgnoreCase)
+                If headerToken IsNot Nothing Then
+                    parsed.TableHeaderRow = GetRequiredJsonBoolean(headerToken, "header_row", commandIndex)
+                End If
+
+            Case "add_comment"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format")
+                parsed.Command = "addcomment"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
+                parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+                parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+
+            Case "reply_comment"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "comment_id", "text")
+                parsed.Command = "replycomment"
+                parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "comment_id", commandIndex))
+                parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
+
+            Case "format"
+                ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "target", "occurrence", "max_matches", "format", "match_format")
+                parsed.Command = "format"
+                parsed.FormatSpec = ParseJsonFormatSpec(commandObject, commandIndex)
+
+                Dim formatTarget As System.String = GetOptionalJsonString(commandObject, "target", commandIndex)
+                Dim formatSearch As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
+
+                If Not System.String.IsNullOrWhiteSpace(formatTarget) Then
+                    If Not System.String.IsNullOrWhiteSpace(formatSearch) Then
+                        Throw New System.InvalidOperationException(
+                            $"Word format command #{commandIndex} must use either 'search' or 'target', not both.")
+                    End If
+                    If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing OrElse
+                       commandObject.GetValue("max_matches", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
+                        Throw New System.InvalidOperationException(
+                            $"Word format command #{commandIndex} cannot combine a recent-change 'target' with occurrence/max_matches.")
+                    End If
+                    If commandObject.GetValue("match_format", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
+                        Throw New System.InvalidOperationException(
+                            $"Word format command #{commandIndex} cannot combine a recent-change 'target' with 'match_format'.")
+                    End If
+                    parsed.Target = NormalizeRecentChangeTarget(formatTarget, commandIndex, "format")
+                Else
+                    If System.String.IsNullOrWhiteSpace(formatSearch) Then
+                        Throw New System.InvalidOperationException(
+                            $"Word format command #{commandIndex} requires either a non-empty 'search' string or a recent-change 'target'.")
+                    End If
+                    parsed.Argument1 = CleanJsonArgument(formatSearch)
+                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
+                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
+                End If
+
+            Case Else
                 Throw New System.InvalidOperationException(
-                    $"Word command #{commandIndex} must be a JSON object.")
-            End If
+                    $"Unsupported Word command operation '{operation}' in command #{commandIndex}.")
+        End Select
 
-            Dim commandObject As Newtonsoft.Json.Linq.JObject =
-                DirectCast(commandToken, Newtonsoft.Json.Linq.JObject)
-
-            Dim operation As System.String = GetRequiredJsonString(commandObject, "op", commandIndex).Trim().ToLowerInvariant()
-            Dim parsed As New ParsedCommand()
-
-            Select Case operation
-                Case "find"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "occurrence", "max_matches", "match_format")
-                    parsed.Command = "find"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "goto"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "target", "occurrence", "match_format")
-                    parsed.Command = "goto"
-
-                    Dim gotoTarget As System.String = GetOptionalJsonString(commandObject, "target", commandIndex)
-                    Dim gotoSearch As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
-
-                    If Not System.String.IsNullOrWhiteSpace(gotoTarget) Then
-                        If Not System.String.IsNullOrWhiteSpace(gotoSearch) Then
-                            Throw New System.InvalidOperationException(
-                                $"Word goto command #{commandIndex} must use either 'search' or 'target', not both.")
-                        End If
-                        If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
-                            Throw New System.InvalidOperationException(
-                                $"Word goto command #{commandIndex} cannot combine 'target' with 'occurrence'.")
-                        End If
-                        If commandObject.GetValue("match_format", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
-                            Throw New System.InvalidOperationException(
-                                $"Word goto command #{commandIndex} cannot combine a recent-change 'target' with 'match_format'.")
-                        End If
-                        parsed.Target = NormalizeRecentChangeTarget(gotoTarget, commandIndex, "goto")
-                    Else
-                        If System.String.IsNullOrWhiteSpace(gotoSearch) Then
-                            Throw New System.InvalidOperationException(
-                                $"Word goto command #{commandIndex} requires either a non-empty 'search' string or a recent-change 'target'.")
-                        End If
-                        parsed.Argument1 = CleanJsonArgument(gotoSearch)
-                        parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                        parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=False)
-                    End If
-
-                Case "replace"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format")
-                    parsed.Command = "replace"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "delete"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "occurrence", "max_matches", "match_format")
-                    parsed.Command = "replace"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.Argument2 = ""
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "insert"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "text", "join_before", "join_after", "as_paragraph")
-                    parsed.Command = "insert"
-                    parsed.Argument1 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-                    parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
-                    parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
-                    ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
-
-                Case "insert_before"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format", "join_before", "join_after", "as_paragraph")
-                    parsed.Command = "insertbefore"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-                    parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
-                    parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
-                    ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "insert_after"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format", "join_before", "join_after", "as_paragraph")
-                    parsed.Command = "insertafter"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-                    parsed.JoinBefore = ParseJsonInsertJoinMode(commandObject, "join_before", commandIndex)
-                    parsed.JoinAfter = ParseJsonInsertJoinMode(commandObject, "join_after", commandIndex)
-                    ApplyJsonParagraphInsertionIntent(commandObject, parsed, commandIndex)
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "insert_table"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}",
-                                           "op", "rows", "search", "position", "occurrence", "header_row")
-                    parsed.Command = "inserttable"
-                    parsed.TableRows = ParseJsonTableRows(commandObject, commandIndex)
-                    Dim anchorText As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
-                    Dim location As System.String = GetOptionalJsonString(commandObject, "position", commandIndex)
-                    If anchorText IsNot Nothing AndAlso System.String.IsNullOrWhiteSpace(anchorText) Then
-                        Throw New System.InvalidOperationException($"Word table command #{commandIndex} cannot use an empty 'search' anchor.")
-                    End If
-                    If System.String.IsNullOrWhiteSpace(anchorText) Then
-                        If Not System.String.IsNullOrWhiteSpace(location) AndAlso
-                           Not System.String.Equals(location, "cursor", System.StringComparison.OrdinalIgnoreCase) Then
-                            Throw New System.InvalidOperationException($"Word table command #{commandIndex} requires 'search' for before/after placement.")
-                        End If
-                        If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
-                            Throw New System.InvalidOperationException($"Word table command #{commandIndex} cannot use 'occurrence' without 'search'.")
-                        End If
-                        parsed.TablePosition = "cursor"
-                    Else
-                        parsed.Argument1 = CleanJsonArgument(anchorText)
-                        If System.String.IsNullOrWhiteSpace(location) OrElse
-                           (Not System.String.Equals(location, "before", System.StringComparison.OrdinalIgnoreCase) AndAlso
-                            Not System.String.Equals(location, "after", System.StringComparison.OrdinalIgnoreCase)) Then
-                            Throw New System.InvalidOperationException($"Word table command #{commandIndex} requires position='before' or 'after' when search is provided.")
-                        End If
-                        parsed.TablePosition = location.Trim().ToLowerInvariant()
-                        Dim nth As System.Nullable(Of Integer) = GetOptionalPositiveJsonInteger(commandObject, "occurrence", commandIndex)
-                        If nth.HasValue Then
-                            parsed.MatchSpec = New ParsedCommandMatchSpec() With {.Occurrence = nth}
-                        End If
-                    End If
-                    Dim headerToken As Newtonsoft.Json.Linq.JToken = commandObject.GetValue("header_row", System.StringComparison.OrdinalIgnoreCase)
-                    If headerToken IsNot Nothing Then
-                        parsed.TableHeaderRow = GetRequiredJsonBoolean(headerToken, "header_row", commandIndex)
-                    End If
-
-                Case "add_comment"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "text", "occurrence", "max_matches", "match_format")
-                    parsed.Command = "addcomment"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "search", commandIndex))
-                    parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-                    parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                    parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-
-                Case "reply_comment"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "comment_id", "text")
-                    parsed.Command = "replycomment"
-                    parsed.Argument1 = CleanJsonArgument(GetRequiredJsonString(commandObject, "comment_id", commandIndex))
-                    parsed.Argument2 = CleanJsonGeneratedWordText(GetRequiredJsonString(commandObject, "text", commandIndex, allowEmpty:=True))
-
-                Case "format"
-                    ValidateJsonProperties(commandObject, $"Word command #{commandIndex}", "op", "search", "target", "occurrence", "max_matches", "format", "match_format")
-                    parsed.Command = "format"
-                    parsed.FormatSpec = ParseJsonFormatSpec(commandObject, commandIndex)
-
-                    Dim formatTarget As System.String = GetOptionalJsonString(commandObject, "target", commandIndex)
-                    Dim formatSearch As System.String = GetOptionalJsonString(commandObject, "search", commandIndex)
-
-                    If Not System.String.IsNullOrWhiteSpace(formatTarget) Then
-                        If Not System.String.IsNullOrWhiteSpace(formatSearch) Then
-                            Throw New System.InvalidOperationException(
-                                $"Word format command #{commandIndex} must use either 'search' or 'target', not both.")
-                        End If
-                        If commandObject.GetValue("occurrence", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing OrElse
-                           commandObject.GetValue("max_matches", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
-                            Throw New System.InvalidOperationException(
-                                $"Word format command #{commandIndex} cannot combine a recent-change 'target' with occurrence/max_matches.")
-                        End If
-                        If commandObject.GetValue("match_format", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing Then
-                            Throw New System.InvalidOperationException(
-                                $"Word format command #{commandIndex} cannot combine a recent-change 'target' with 'match_format'.")
-                        End If
-                        parsed.Target = NormalizeRecentChangeTarget(formatTarget, commandIndex, "format")
-                    Else
-                        If System.String.IsNullOrWhiteSpace(formatSearch) Then
-                            Throw New System.InvalidOperationException(
-                                $"Word format command #{commandIndex} requires either a non-empty 'search' string or a recent-change 'target'.")
-                        End If
-                        parsed.Argument1 = CleanJsonArgument(formatSearch)
-                        parsed.MatchFormatSpec = ParseJsonMatchFormatSpec(commandObject, commandIndex)
-                        parsed.MatchSpec = ParseJsonMatchSpec(commandObject, commandIndex, allowMaxMatches:=True)
-                    End If
-
-                Case Else
-                    Throw New System.InvalidOperationException(
-                        $"Unsupported Word command operation '{operation}' in command #{commandIndex}.")
-            End Select
-
-            AddParsedCommandIfNotDuplicate(results, parsed)
-        Next
-
-        Return results
+        Return parsed
     End Function
 
     ''' <summary>
@@ -4234,7 +4744,7 @@ Public Class frmAIChat
             System.StringComparer.OrdinalIgnoreCase)
 
         For Each propertyItem As Newtonsoft.Json.Linq.JProperty In jsonObject.Properties()
-            If Not allowed.Contains(propertyItem.Name) Then
+            If Not allowed.Remove(propertyItem.Name) Then
                 Throw New System.InvalidOperationException(
                     $"{objectDescription} contains unsupported property '{propertyItem.Name}'.")
             End If
@@ -4601,6 +5111,7 @@ Public Class frmAIChat
 
             existing.MatchSpec.MaxMatches = mergedCount
             existing.RepeatedOccurrenceOneMergeCount = mergedCount
+            If Not System.String.IsNullOrEmpty(parsed.PlanNumber) Then existing.PlanNumber &= ", #" & parsed.PlanNumber
 
             System.Diagnostics.Debug.WriteLine(
                 $"Normalized {mergedCount} identical occurrence=1 replace command(s) for '{parsed.Argument1}' into one max_matches={mergedCount} command.")
@@ -4993,7 +5504,7 @@ Public Class frmAIChat
         End Try
     End Sub
 
-    Private Sub ReleaseWordRange(range As Microsoft.Office.Interop.Word.Range)
+    Private Shared Sub ReleaseWordRange(range As Microsoft.Office.Interop.Word.Range)
         If range Is Nothing Then Return
         Try
             System.Runtime.InteropServices.Marshal.ReleaseComObject(range)
@@ -5985,23 +6496,17 @@ Public Class frmAIChat
                                   Optional targetSelectionEnd As Integer = -1)
 
         Dim commands As List(Of ParsedCommand)
-
+        Dim directReport As New WordPlanReport()
         Try
-            commands = ParseCommands(If(teststring, ""), prepareLegacyInput:=False)
+            commands = ParseCommands(If(teststring, ""), prepareLegacyInput:=False, report:=directReport)
         Catch ex As System.Exception
-            ' Preserve the old public entry point's non-throwing parser behavior. The normal
-            ' chat path validates JSON earlier and reports invalid command data in-chat.
+            ' Keep the public entry point non-throwing on unreadable envelopes.
             ShowWordChatOperationError("ExecuteAnyCommands.ParseCommands", ex, InvalidWordCommandUserMessage)
             Return
         End Try
 
-        ExecuteAnyCommands(
-            commands,
-            OnlySelection,
-            targetDocumentName,
-            targetDocumentFullName,
-            targetSelectionStart,
-            targetSelectionEnd)
+        ExecuteWordBatch(commands, OnlySelection, targetDocumentName, targetDocumentFullName, targetSelectionStart, targetSelectionEnd, directReport)
+        ShowWordChoices(directReport)
     End Sub
 
     ''' <summary>
@@ -6033,7 +6538,74 @@ Public Class frmAIChat
                                   Optional targetSelectionStart As Integer = -1,
                                   Optional targetSelectionEnd As Integer = -1)
 
-        If commands Is Nothing Then commands = New List(Of ParsedCommand)()
+        Dim directReport As New WordPlanReport()
+        ExecuteWordBatch(commands, OnlySelection, targetDocumentName, targetDocumentFullName, targetSelectionStart, targetSelectionEnd, directReport)
+        ShowWordChoices(directReport)
+    End Sub
+
+    Private Function ShowChatCommandProgress(doc As Microsoft.Office.Interop.Word.Document, report As WordPlanReport,
+        commands As System.Collections.Generic.List(Of ParsedCommand), ordinal As System.Int32) As System.Boolean
+        If CheckChatTargetAfterEvents(doc, "Executing bot commands ('Esc' to abort):" &
+            System.Environment.NewLine & System.Environment.NewLine & CommandsList) Then Return True
+        report.SkipRemaining(commands, ordinal - 1, "Word stopped because access, the original window or the target changed during execution.")
+        Return False
+    End Function
+
+    ' Both InfoBox.ShowInfoBox and DoEvents dispatch queued input on the Office STA.
+    ' Recheck the exact target before handing control back to a selection-based write.
+    Private Function CheckChatTargetAfterEvents(doc As Microsoft.Office.Interop.Word.Document,
+        Optional progress As System.String = Nothing) As System.Boolean
+        Dim app As Microsoft.Office.Interop.Word.Application = doc.Application
+        Dim window As Microsoft.Office.Interop.Word.Window = app.ActiveWindow
+        If window.Document IsNot doc Then Return False
+        Dim selected As Microsoft.Office.Interop.Word.Selection = window.Selection
+        Dim first As System.Int32 = selected.Start
+        Dim finish As System.Int32 = selected.End
+        Dim story As Microsoft.Office.Interop.Word.WdStoryType = selected.StoryType
+        Dim bound As System.Int32 = doc.Content.End
+        Dim documentScope As System.Boolean = chkIncludeDocText.Checked
+        Dim authorized As System.Boolean = CanApplyChatCommands(documentScope)
+        If progress Is Nothing Then
+            System.Windows.Forms.Application.DoEvents()
+        Else
+            InfoBox.ShowInfoBox(progress)
+        End If
+        If (Not authorized OrElse CanApplyChatCommands(documentScope)) AndAlso
+           app.ActiveWindow Is window AndAlso app.ActiveDocument Is doc AndAlso doc.Content.End = bound AndAlso
+           window.Selection.StoryType = story AndAlso window.Selection.Start = first AndAlso window.Selection.End = finish Then Return True
+        _chatBatchCancelled = True
+        TraceWordPlan("Word access, window, story, selection or document length changed during command execution.")
+        Return False
+    End Function
+
+    Private Function CanApplyChatCommands(includeDocumentAtSend As System.Boolean) As System.Boolean
+        Return My.Settings.DoCommands AndAlso chkPermitCommands.Checked AndAlso
+            chkIncludeDocText.Checked = includeDocumentAtSend AndAlso chkIncludeselection.Checked <> includeDocumentAtSend
+    End Function
+
+    Private Shared Sub RestoreChatRange(saved As Microsoft.Office.Interop.Word.Range, target As Microsoft.Office.Interop.Word.Window)
+        If saved Is Nothing Then Return
+        Try
+            If target.Application.ActiveWindow Is target AndAlso saved.Document Is target.Document Then saved.Select()
+        Catch ex As System.Exception
+            TraceWordPlan("Could not restore the user's interim selection: " & ex.Message)
+        Finally
+            ReleaseWordRange(saved)
+        End Try
+    End Sub
+
+    Private Sub ExecuteWordBatch(commands As System.Collections.Generic.List(Of ParsedCommand), OnlySelection As System.Boolean,
+        targetDocumentName As System.String, targetDocumentFullName As System.String, targetSelectionStart As System.Int32,
+        targetSelectionEnd As System.Int32, report As WordPlanReport, Optional deferReport As System.Boolean = False,
+        Optional requestWindow As Microsoft.Office.Interop.Word.Window = Nothing,
+        Optional requestDocument As Microsoft.Office.Interop.Word.Document = Nothing,
+        Optional requestRange As Microsoft.Office.Interop.Word.Range = Nothing,
+        Optional requestSource As System.String = Nothing,
+        Optional documentScopeAtSend As System.Boolean = False,
+        Optional cellTargets As System.Collections.Generic.List(Of ChatCell) = Nothing,
+        Optional textBounds As ChatTextBounds = Nothing)
+        commands = If(commands Is Nothing, New System.Collections.Generic.List(Of ParsedCommand)(),
+            New System.Collections.Generic.List(Of ParsedCommand)(commands))
         Dim topmost As Boolean = Me.TopMost
 
         Me.TopMost = False
@@ -6046,10 +6618,10 @@ Public Class frmAIChat
         Dim activateDocumentAfterCommands As Boolean = False
 
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
-        Dim doc As Microsoft.Office.Interop.Word.Document = ResolveChatCommandTargetDocument(targetDocumentName, targetDocumentFullName)
+        Dim doc As Microsoft.Office.Interop.Word.Document = If(requestDocument, ResolveChatCommandTargetDocument(targetDocumentName, targetDocumentFullName))
         If doc Is Nothing Then
             FailedCommandsList.Add("The Word document selected for this request is no longer open. Open or activate it and try again.")
-            ReportFailedCommands(noChangesMade:=True)
+            ReportFailedCommands(noChangesMade:=True, report:=report)
             Me.TopMost = topmost
             Return
         End If
@@ -6057,39 +6629,102 @@ Public Class frmAIChat
         Dim userWindowBeforeCommands As Microsoft.Office.Interop.Word.Window = Nothing
         Dim originalScreenUpdating As Boolean = True
         Dim focusLeaseActive As Boolean = False
+        Dim resumeRange As Microsoft.Office.Interop.Word.Range = Nothing
         Dim targetContextEstablished As Boolean = False
+        Dim targetFailure As System.String = "Word could not verify the original document window, selection or cursor. Check the window and the original passage before retrying."
+        ' Only operations that consume the original selection or caret need its
+        ' coordinates. Document searches validate their own anchors instead.
+        Dim needsRange As System.Boolean = requestWindow Is Nothing OrElse OnlySelection OrElse
+            commands.Exists(Function(pc) pc.Command = "insert" OrElse
+                (pc.Command = "inserttable" AndAlso pc.TablePosition = "cursor"))
 
         Try
             userWindowBeforeCommands = wordApp.ActiveWindow
             originalScreenUpdating = wordApp.ScreenUpdating
 
-            Dim activeDocBeforeCommands As Microsoft.Office.Interop.Word.Document = wordApp.ActiveDocument
-            If Not IsSameChatWordDocument(activeDocBeforeCommands, doc) Then
+            If requestWindow IsNot Nothing Then
+                If requestWindow.Document IsNot doc Then Throw New System.InvalidOperationException("The original window was closed.")
+                focusLeaseActive = userWindowBeforeCommands IsNot requestWindow
+                If focusLeaseActive Then
+                    wordApp.ScreenUpdating = False
+                    requestWindow.Activate()
+                End If
+                If wordApp.ActiveWindow IsNot requestWindow OrElse wordApp.ActiveDocument IsNot doc Then
+                    Throw New System.InvalidOperationException("Word did not activate the original document window.")
+                End If
+                If cellTargets Is Nothing AndAlso needsRange Then
+                    If requestRange Is Nothing Then Throw New System.InvalidOperationException("The original Word range is unavailable.")
+                    RefreshPinnedChatSelection(requestRange, requestSource, doc, targetSelectionStart, targetSelectionEnd, textBounds)
+                End If
+                Dim current As Microsoft.Office.Interop.Word.Selection = requestWindow.Selection
+                If cellTargets Is Nothing AndAlso (Not needsRange OrElse current.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+                   current.Start <> targetSelectionStart OrElse current.End <> targetSelectionEnd) Then
+                    resumeRange = current.Range.Duplicate
+                End If
+            ElseIf Not IsSameChatWordDocument(wordApp.ActiveDocument, doc) Then
                 wordApp.ScreenUpdating = False
-                doc.Activate()
                 focusLeaseActive = True
+                doc.Activate()
             End If
 
-            If targetSelectionStart >= 0 AndAlso wordApp.Selection IsNot Nothing Then
-                If OnlySelection AndAlso (targetSelectionEnd <= targetSelectionStart OrElse targetSelectionStart < doc.Content.Start OrElse targetSelectionEnd > doc.Content.End) Then Throw New System.InvalidOperationException("The pinned scope is unavailable.")
-                Dim safeStart As Integer = System.Math.Max(doc.Content.Start, System.Math.Min(targetSelectionStart, doc.Content.End))
-                Dim safeEnd As Integer = System.Math.Max(doc.Content.Start, System.Math.Min(If(targetSelectionEnd >= 0, targetSelectionEnd, safeStart), doc.Content.End))
-                If safeEnd < safeStart Then safeEnd = safeStart
-                doc.Range(safeStart, safeEnd).Select()
-            ElseIf OnlySelection AndAlso wordApp.Selection IsNot Nothing Then
-                targetSelectionStart = wordApp.Selection.Start
-                targetSelectionEnd = wordApp.Selection.End
-            End If
-            If OnlySelection AndAlso (wordApp.Selection Is Nothing OrElse wordApp.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse wordApp.Selection.Start <> targetSelectionStart OrElse wordApp.Selection.End <> targetSelectionEnd OrElse targetSelectionEnd <= targetSelectionStart) Then Throw New System.InvalidOperationException("The pinned selection is unavailable.")
+            If cellTargets IsNot Nothing Then
+                ' Never select the bounding rectangle: intervening cells may be outside scope.
+                targetContextEstablished = (OnlySelection OrElse documentScopeAtSend) AndAlso requestWindow IsNot Nothing AndAlso
+                    wordApp.ActiveWindow Is requestWindow AndAlso requestWindow.Document Is doc
+            ElseIf Not needsRange Then
+                targetContextEstablished = documentScopeAtSend AndAlso wordApp.ActiveWindow Is requestWindow AndAlso wordApp.ActiveDocument Is doc
+            Else
+                If requestWindow IsNot Nothing AndAlso (targetSelectionStart < doc.Content.Start OrElse
+                   targetSelectionEnd < targetSelectionStart OrElse targetSelectionEnd > doc.Content.End) Then
+                    Throw New System.InvalidOperationException("The original Word range is unavailable.")
+                End If
+                If targetSelectionStart >= 0 AndAlso wordApp.Selection IsNot Nothing Then
+                    If OnlySelection AndAlso (targetSelectionEnd <= targetSelectionStart OrElse targetSelectionStart < doc.Content.Start OrElse targetSelectionEnd > doc.Content.End) Then Throw New System.InvalidOperationException("The pinned scope is unavailable.")
+                    Dim safeStart As System.Int32 = System.Math.Max(doc.Content.Start, System.Math.Min(targetSelectionStart, doc.Content.End))
+                    Dim safeEnd As System.Int32 = System.Math.Max(doc.Content.Start, System.Math.Min(If(targetSelectionEnd >= 0, targetSelectionEnd, safeStart), doc.Content.End))
+                    If safeEnd < safeStart Then safeEnd = safeStart
+                    If requestWindow Is Nothing Then
+                        doc.Range(safeStart, safeEnd).Select()
+                    Else
+                        ' Prefer the window's own selection even when a different application
+                        ' has the keyboard. A range selection can also leave a header or note.
+                        Try
+                            If requestWindow.Selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                                requestWindow.Selection.SetRange(safeStart, safeEnd)
+                            Else
+                                doc.Range(safeStart, safeEnd).Select()
+                            End If
+                        Catch ex As System.Runtime.InteropServices.COMException
+                            TraceWordPlan("Retrying window and range activation before any write: " & ex.Message)
+                            requestWindow.Activate()
+                            If wordApp.ActiveWindow IsNot requestWindow OrElse requestWindow.Document IsNot doc Then Throw
+                            If requestWindow.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                                requestWindow.View.SeekView = Microsoft.Office.Interop.Word.WdSeekView.wdSeekMainDocument
+                            End If
+                            doc.Range(safeStart, safeEnd).Select()
+                        End Try
+                    End If
+                ElseIf OnlySelection AndAlso wordApp.Selection IsNot Nothing Then
+                    targetSelectionStart = wordApp.Selection.Start
+                    targetSelectionEnd = wordApp.Selection.End
+                End If
+                If OnlySelection AndAlso (wordApp.Selection Is Nothing OrElse wordApp.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse wordApp.Selection.Start <> targetSelectionStart OrElse wordApp.Selection.End <> targetSelectionEnd OrElse targetSelectionEnd <= targetSelectionStart) Then Throw New System.InvalidOperationException("The pinned selection is unavailable.")
 
-            targetContextEstablished = IsSameChatWordDocument(wordApp.ActiveDocument, doc)
+                targetContextEstablished = IsSameChatWordDocument(wordApp.ActiveDocument, doc)
+                If requestWindow IsNot Nothing Then
+                    targetContextEstablished = wordApp.ActiveWindow Is requestWindow AndAlso wordApp.ActiveDocument Is doc AndAlso
+                        wordApp.Selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory AndAlso
+                        wordApp.Selection.Start = targetSelectionStart AndAlso wordApp.Selection.End = targetSelectionEnd
+                End If
+            End If
         Catch ex As System.Exception
-            Debug.WriteLine($"ExecuteAnyCommands: could not establish pinned Word target: {ex.Message}")
+            targetContextEstablished = False
+            If TypeOf ex Is ChatSelectionException Then targetFailure = ex.Message
+            TraceWordPlan("Could not establish the original Word window and range: " & ex.ToString())
         End Try
 
         If Not targetContextEstablished Then
-            FailedCommandsList.Add("Word could not access the document selected for this request. Activate that document and try again.")
-            ReportFailedCommands(noChangesMade:=True)
+            RestoreChatRange(resumeRange, requestWindow)
             Try
                 If focusLeaseActive AndAlso userWindowBeforeCommands IsNot Nothing Then userWindowBeforeCommands.Activate()
             Catch ex As System.Exception
@@ -6102,14 +6737,30 @@ Public Class frmAIChat
                 End Try
             End Try
             Me.TopMost = topmost
+            FailedCommandsList.Add(targetFailure)
+            ReportFailedCommands(noChangesMade:=True, report:=report)
             Return
         End If
 
-        ' Refuse a provably conflicting plan *before* Word is modified. A second
-        ' caller may bypass the chat's model-side revision pass, so check here too.
+        ' Bind consolidated ranges in the final synchronous pass. Keep only text
+        ' offsets during model calls. Direct callers receive the same checks.
+        Dim batch As New WordBatchState()
+        _chatBatchCancelled = False
+        Dim boundTargets As New System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range)()
         Try
+        If cellTargets IsNot Nothing Then
+            ApplyChatCells(commands, cellTargets, doc, requestWindow, documentScopeAtSend, report, completedCommands)
+        Else
+        Try
+            Dim directPlan As New WordPlanRecovery()
             Dim conflict As System.String = FindOverlappingWordReplacementPlan(
-                commands, doc, OnlySelection, targetSelectionStart, targetSelectionEnd)
+                commands, doc, OnlySelection, targetSelectionStart, targetSelectionEnd, directPlan, boundTargets, report)
+            If directPlan.Blocks.Count > 0 AndAlso boundTargets.Count = 0 Then
+                PrepareWordPlanRecovery(directPlan, commands)
+                commands = ConsolidateWordPlan(directPlan, commands, Nothing, report)
+                conflict = FindOverlappingWordReplacementPlan(commands, doc, OnlySelection, targetSelectionStart, targetSelectionEnd, boundTargets:=boundTargets, report:=report)
+                TraceWordPlan($"Direct caller consolidation: {directPlan.Affected.Count} commands, {directPlan.Blocks.Count} blocks.")
+            End If
             If Not System.String.IsNullOrEmpty(conflict) Then
                 SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Rejected Word command plan before mutation: " & conflict)
                 FailedCommandsList.Add("Unsafe Word edit plan was not executed: " & conflict &
@@ -6126,7 +6777,6 @@ Public Class frmAIChat
             End If
         End Try
 
-        Try
         ' ═════════════════════════════════════════════════════════════════════════════
         ' ENSURE CURSOR IN MAIN STORY (NOT HEADER/FOOTER/COMMENT/FOOTNOTE)
         ' ═════════════════════════════════════════════════════════════════════════════
@@ -6163,6 +6813,7 @@ Public Class frmAIChat
             End If
         End If
 
+        CaptureBatchTargets(batch, commands, doc, OnlySelection, targetSelectionStart, targetSelectionEnd, boundTargets)
         Dim batchDocEnd As System.Int32 = doc.Content.End
         Dim batchSelectionEnd As System.Int32 = targetSelectionEnd
         Dim commandOrdinal As System.Int32 = 0
@@ -6170,12 +6821,32 @@ Public Class frmAIChat
             commandOrdinal += 1
             Debug.WriteLine($"Command: '{pc.Command}' with '{pc.Argument1}' '{pc.Argument2}'")
 
-            If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
-                FailedCommandsList.Add("Command execution cancelled before the remaining actions.")
+            If _chatBatchCancelled OrElse (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
+                report.SkipRemaining(commands, commandOrdinal - 1, "You stopped the batch before Word could start this action.")
                 Exit For
             End If
 
+            If requestWindow IsNot Nothing AndAlso Not CanApplyChatCommands(documentScopeAtSend) Then
+                report.SkipRemaining(commands, commandOrdinal - 1, "Word stopped because write access or document scope changed.")
+                Exit For
+            End If
+            If Not IsSameChatWordDocument(wordApp.ActiveDocument, doc) OrElse
+               (requestWindow IsNot Nothing AndAlso (wordApp.ActiveWindow IsNot requestWindow OrElse wordApp.ActiveDocument IsNot doc)) Then
+                report.SkipRemaining(commands, commandOrdinal - 1, "Word stopped because the active document or window changed.")
+                Exit For
+            End If
+            If batch.LostDependency AndAlso pc.Target = "last_change" Then
+                report.Skip(pc, WordSkipDependency)
+                Continue For
+            End If
+            Dim useBound As System.Boolean = batch.Targets.ContainsKey(pc)
+            If batch.Restricted AndAlso Not useBound AndAlso Not (pc.Target = "last_change" AndAlso Not batch.LostDependency) Then
+                report.Skip(pc, WordUnboundHit)
+                If IsWordMutation(pc) Then batch.LostDependency = True
+                Continue For
+            End If
             Dim commandSuccess As Boolean = True
+            _lastReplaceMayHavePartialChanges = False
             _chatInsertWriteAttempted = False
             Dim commandDescription As String = ""
             Dim actionSerialBeforeCommand As Integer = _lastActionSerial
@@ -6183,14 +6854,14 @@ Public Class frmAIChat
             If OnlySelection Then
                 targetSelectionEnd = batchSelectionEnd + (doc.Content.End - batchDocEnd)
                 If Not IsSameChatWordDocument(wordApp.ActiveDocument, doc) OrElse targetSelectionEnd <= targetSelectionStart OrElse targetSelectionEnd > doc.Content.End Then
-                    FailedCommandsList.Add("The selected edit scope is no longer available. No wider search was attempted.")
+                    report.SkipRemaining(commands, commandOrdinal - 1, "Word lost the original selection and stopped to protect the rest of the document.")
                     Exit For
                 End If
                 Dim keepInsertionPoint As System.Boolean = commandOrdinal > 1 AndAlso (pc.Command = "insert" OrElse (pc.Command = "inserttable" AndAlso pc.TablePosition = "cursor")) AndAlso
                     wordApp.Selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory AndAlso wordApp.Selection.Start >= targetSelectionStart AndAlso wordApp.Selection.End <= targetSelectionEnd
                 If Not keepInsertionPoint Then doc.Range(targetSelectionStart, targetSelectionEnd).Select()
                 If Not keepInsertionPoint AndAlso (wordApp.Selection.Start <> targetSelectionStart OrElse wordApp.Selection.End <> targetSelectionEnd OrElse wordApp.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory) Then
-                    FailedCommandsList.Add("Word could not restore the exact selection. Remaining commands stopped.")
+                    report.SkipRemaining(commands, commandOrdinal - 1, "Word could not restore the exact selection.")
                     Exit For
                 End If
             Else
@@ -6206,119 +6877,136 @@ Public Class frmAIChat
                 End Select
             End If
 
-            Select Case pc.Command.ToLower()
-                Case "find"
-                    commandDescription = $"Finding '{pc.Argument1}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    System.Threading.Thread.Sleep(500)
-                    If pc.IsLegacyCommand Then
-                        ' Preserve the legacy search-as-highlight contract only for old
-                        ' bracket-protocol commands. JSON find is non-mutating navigation.
-                        commandSuccess = ExecuteFindCommand(pc.Argument1, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
-                    Else
-                        commandSuccess = ExecuteGotoCommand(pc.Argument1, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
+            If useBound Then
+                commandDescription = $"#{pc.PlanNumber} · {pc.Command} · {pc.Argument1}"
+                CommandsList = commandDescription & System.Environment.NewLine & CommandsList
+                LastCommandsList = CommandsList
+                If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                commandSuccess = RunBoundEdits(batch, pc, doc, OnlySelection, targetSelectionStart, targetSelectionEnd, report)
+            Else
+                Select Case pc.Command.ToLower()
+                    Case "find"
+                        commandDescription = $"Finding '{pc.Argument1}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        System.Threading.Thread.Sleep(500)
+                        If pc.IsLegacyCommand Then
+                            ' Preserve the legacy search-as-highlight contract only for old
+                            ' bracket-protocol commands. JSON find is non-mutating navigation.
+                            commandSuccess = ExecuteFindCommand(pc.Argument1, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
+                        Else
+                            commandSuccess = ExecuteGotoCommand(pc.Argument1, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
+                            activateDocumentAfterCommands = activateDocumentAfterCommands OrElse commandSuccess
+                        End If
+
+                    Case "addcomment"
+                        commandDescription = $"Adding comment '{pc.Argument2}' to the text '{pc.Argument1}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        System.Threading.Thread.Sleep(500)
+                        commandSuccess = ExecuteAddComment(pc.Argument1, pc.Argument2, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
+
+                    Case "replycomment"
+                        commandDescription = $"Replying to comment '{pc.Argument1}' with '{pc.Argument2}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        System.Threading.Thread.Sleep(500)
+                        commandSuccess = ExecuteReplyToCommentByIdToken(pc.Argument1, pc.Argument2, If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing))
+
+                    Case "replace"
+                        If String.IsNullOrEmpty(pc.Argument2) Then
+                            commandDescription = $"Deleting '{pc.Argument1}'"
+                        Else
+                            commandDescription = $"Replacing '{pc.Argument1}' with '{pc.Argument2}'"
+                        End If
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                        System.Threading.Thread.Sleep(500)
+                        Dim exactTarget As Microsoft.Office.Interop.Word.Range = Nothing
+                        boundTargets.TryGetValue(pc, exactTarget)
+                        If pc.ConsolidatedSnapshot IsNot Nothing AndAlso exactTarget Is Nothing Then
+                            report.Skip(pc, WordStaleHit)
+                            batch.LostDependency = True
+                            _lastRecentWordChangeId = System.String.Empty
+                            Continue For
+                        End If
+                        commandSuccess = ExecuteReplaceCommand(pc.Argument1, pc.Argument2, OnlySelection, MarkerChar, pc.MatchSpec, pc.MatchFormatSpec,
+                            If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing), exactTarget)
+
+                    Case "insertafter"
+                        commandDescription = $"Inserting '{pc.Argument2}' after '{pc.Argument1}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                        System.Threading.Thread.Sleep(500)
+                        commandSuccess = ExecuteInsertBeforeAfterCommand(pc.Argument1, pc.Argument2, OnlySelection, False, pc.MatchSpec, pc.MatchFormatSpec, pc.JoinBefore, pc.JoinAfter)
+
+                    Case "insertbefore"
+                        commandDescription = $"Inserting '{pc.Argument2}' before '{pc.Argument1}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                        System.Threading.Thread.Sleep(500)
+                        commandSuccess = ExecuteInsertBeforeAfterCommand(pc.Argument1, pc.Argument2, OnlySelection, True, pc.MatchSpec, pc.MatchFormatSpec, pc.JoinBefore, pc.JoinAfter)
+
+                    Case "insert"
+                        commandDescription = $"Inserting '{pc.Argument1}'"
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                        System.Threading.Thread.Sleep(500)
+                        Debug.WriteLine("ExecuteInsert")
+                        commandSuccess = ExecuteInsertCommand(pc.Argument1, pc.JoinBefore, pc.JoinAfter, If(OnlySelection, targetSelectionStart, -1), targetSelectionEnd)
+
+                    Case "inserttable"
+                        commandDescription = "Inserting a Word table"
+                        CommandsList = commandDescription & System.Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        commandSuccess = ExecuteInsertTableCommand(pc, OnlySelection)
+
+                    Case "goto", "jump", "show", "select"
+                        commandDescription = If(
+                            System.String.IsNullOrWhiteSpace(pc.Target),
+                            $"Showing '{pc.Argument1}'",
+                            $"Showing recent change '{pc.Target}'")
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        System.Threading.Thread.Sleep(250)
+                        commandSuccess = ExecuteGotoCommand(
+                            pc.Argument1,
+                            OnlySelection,
+                            pc.MatchSpec,
+                            pc.MatchFormatSpec,
+                            pc.Target,
+                            targetSelectionStart,
+                            targetSelectionEnd)
                         activateDocumentAfterCommands = activateDocumentAfterCommands OrElse commandSuccess
-                    End If
 
-                Case "addcomment"
-                    commandDescription = $"Adding comment '{pc.Argument2}' to the text '{pc.Argument1}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    System.Threading.Thread.Sleep(500)
-                    commandSuccess = ExecuteAddComment(pc.Argument1, pc.Argument2, OnlySelection, pc.MatchSpec, pc.MatchFormatSpec)
+                    Case "format"
+                        commandDescription = If(
+                            System.String.IsNullOrWhiteSpace(pc.Target),
+                            $"Formatting '{pc.Argument1}'",
+                            $"Formatting recent change '{pc.Target}'")
+                        CommandsList = commandDescription & Environment.NewLine & CommandsList
+                        LastCommandsList = CommandsList
+                        If Not ShowChatCommandProgress(doc, report, commands, commandOrdinal) Then Exit For
+                        System.Threading.Thread.Sleep(250)
+                        commandSuccess = ExecuteFormatCommand(
+                            pc.Argument1,
+                            pc.FormatSpec,
+                            OnlySelection,
+                            pc.MatchSpec,
+                            pc.MatchFormatSpec,
+                            pc.Target,
+                            targetSelectionStart,
+                            targetSelectionEnd)
 
-                Case "replycomment"
-                    commandDescription = $"Replying to comment '{pc.Argument1}' with '{pc.Argument2}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    System.Threading.Thread.Sleep(500)
-                    commandSuccess = ExecuteReplyToCommentByIdToken(pc.Argument1, pc.Argument2, If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing))
-
-                Case "replace"
-                    If String.IsNullOrEmpty(pc.Argument2) Then
-                        commandDescription = $"Deleting '{pc.Argument1}'"
-                    Else
-                        commandDescription = $"Replacing '{pc.Argument1}' with '{pc.Argument2}'"
-                    End If
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    InfoBox.ShowInfoBox("Executing bot commands ('Esc' to abort):" & Environment.NewLine & Environment.NewLine & CommandsList)
-                    System.Threading.Thread.Sleep(500)
-                    commandSuccess = ExecuteReplaceCommand(pc.Argument1, pc.Argument2, OnlySelection, MarkerChar, pc.MatchSpec, pc.MatchFormatSpec, If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing))
-
-                Case "insertafter"
-                    commandDescription = $"Inserting '{pc.Argument2}' after '{pc.Argument1}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    InfoBox.ShowInfoBox("Executing bot commands ('Esc' to abort):" & Environment.NewLine & Environment.NewLine & CommandsList)
-                    System.Threading.Thread.Sleep(500)
-                    commandSuccess = ExecuteInsertBeforeAfterCommand(pc.Argument1, pc.Argument2, OnlySelection, False, pc.MatchSpec, pc.MatchFormatSpec, pc.JoinBefore, pc.JoinAfter)
-
-                Case "insertbefore"
-                    commandDescription = $"Inserting '{pc.Argument2}' before '{pc.Argument1}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    InfoBox.ShowInfoBox("Executing bot commands ('Esc' to abort):" & Environment.NewLine & Environment.NewLine & CommandsList)
-                    System.Threading.Thread.Sleep(500)
-                    commandSuccess = ExecuteInsertBeforeAfterCommand(pc.Argument1, pc.Argument2, OnlySelection, True, pc.MatchSpec, pc.MatchFormatSpec, pc.JoinBefore, pc.JoinAfter)
-
-                Case "insert"
-                    commandDescription = $"Inserting '{pc.Argument1}'"
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    InfoBox.ShowInfoBox("Executing bot commands ('Esc' to abort):" & Environment.NewLine & Environment.NewLine & CommandsList)
-                    System.Threading.Thread.Sleep(500)
-                    Debug.WriteLine("ExecuteInsert")
-                    commandSuccess = ExecuteInsertCommand(pc.Argument1, pc.JoinBefore, pc.JoinAfter, If(OnlySelection, targetSelectionStart, -1), targetSelectionEnd)
-
-                Case "inserttable"
-                    commandDescription = "Inserting a Word table"
-                    CommandsList = commandDescription & System.Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    commandSuccess = ExecuteInsertTableCommand(pc, OnlySelection)
-
-                Case "goto", "jump", "show", "select"
-                    commandDescription = If(
-                        System.String.IsNullOrWhiteSpace(pc.Target),
-                        $"Showing '{pc.Argument1}'",
-                        $"Showing recent change '{pc.Target}'")
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    System.Threading.Thread.Sleep(250)
-                    commandSuccess = ExecuteGotoCommand(
-                        pc.Argument1,
-                        OnlySelection,
-                        pc.MatchSpec,
-                        pc.MatchFormatSpec,
-                        pc.Target,
-                        targetSelectionStart,
-                        targetSelectionEnd)
-                    activateDocumentAfterCommands = activateDocumentAfterCommands OrElse commandSuccess
-
-                Case "format"
-                    commandDescription = If(
-                        System.String.IsNullOrWhiteSpace(pc.Target),
-                        $"Formatting '{pc.Argument1}'",
-                        $"Formatting recent change '{pc.Target}'")
-                    CommandsList = commandDescription & Environment.NewLine & CommandsList
-                    LastCommandsList = CommandsList
-                    InfoBox.ShowInfoBox("Executing bot commands ('Esc' to abort):" & Environment.NewLine & Environment.NewLine & CommandsList)
-                    System.Threading.Thread.Sleep(250)
-                    commandSuccess = ExecuteFormatCommand(
-                        pc.Argument1,
-                        pc.FormatSpec,
-                        OnlySelection,
-                        pc.MatchSpec,
-                        pc.MatchFormatSpec,
-                        pc.Target,
-                        targetSelectionStart,
-                        targetSelectionEnd)
-
-                Case Else
-                    commandDescription = $"Unknown command: '{pc.Command}'"
-                    commandSuccess = False
-            End Select
+                    Case Else
+                        commandDescription = $"Unknown command: '{pc.Command}'"
+                        commandSuccess = False
+                End Select
+            End If
 
             Dim changedRangeCount As Integer = _lastActionSerial - actionSerialBeforeCommand
             If changedRangeCount > 0 Then
@@ -6327,39 +7015,40 @@ Public Class frmAIChat
                 _lastRecentWordChangeId = ""
             End If
 
-            If commandSuccess Then completedCommands += 1
+            If IsWordMutation(pc) Then batch.LostDependency = Not commandSuccess OrElse changedRangeCount <> 1
+            If commandSuccess Then
+                completedCommands += 1
+                report.Confirm(pc)
+            End If
             If commandSuccess AndAlso changedRangeCount = 1 Then
                 CommitRecentWordChange(pc.Command, actionSerialBeforeCommand)
             End If
 
-            If Not commandSuccess AndAlso Not String.IsNullOrWhiteSpace(commandDescription) Then
+            If Not commandSuccess AndAlso useBound Then _lastRecentWordChangeId = System.String.Empty
+            If Not commandSuccess AndAlso Not useBound AndAlso Not String.IsNullOrWhiteSpace(commandDescription) Then
                 Select Case pc.Command.ToLowerInvariant()
                     Case "replace", "insert", "insertbefore", "insertafter", "inserttable", "format"
                         ' A partial apply must never leave last_change pointing at an older action.
                         _lastRecentWordChangeId = ""
                 End Select
-                If System.String.Equals(pc.Command, "replace", System.StringComparison.OrdinalIgnoreCase) Then
-                    Dim reason As System.String = If(System.String.IsNullOrWhiteSpace(_lastReplaceFailureMessage),
-                        "Replacement could not be completed. Review the affected passage.", _lastReplaceFailureMessage)
-                    Dim intendedEdit As System.String = If(System.String.IsNullOrEmpty(pc.Argument2),
-                        "Requested action: Delete the text above.",
-                        "Requested replacement:" & System.Environment.NewLine & pc.Argument2)
-                    FailedCommandsList.Add(reason & System.Environment.NewLine &
-                        "Text sought:" & System.Environment.NewLine & pc.Argument1 & System.Environment.NewLine &
-                        intendedEdit)
+                If _chatInsertWriteAttempted OrElse (pc.Command = "replace" AndAlso _lastReplaceMayHavePartialChanges) Then
+                    batch.Restricted = True
+                    report.Skip(pc, WordUnconfirmedEdit)
+                    TraceWordPlan($"Unverified #{pc.PlanNumber}. Restrict continuation to independent original targets.")
                 Else
-                    FailedCommandsList.Add($"Failed or incomplete: {commandDescription}. Check the affected passage before retrying; other commands may already have succeeded.")
+                    If System.String.Equals(pc.Command, "replace", System.StringComparison.OrdinalIgnoreCase) Then
+                        Dim reason As System.String = If(System.String.IsNullOrWhiteSpace(_lastReplaceFailureMessage),
+                            "Replacement could not be completed. Review the affected passage.", _lastReplaceFailureMessage)
+                        Dim intendedEdit As System.String = If(System.String.IsNullOrEmpty(pc.Argument2),
+                            "Requested action: Delete the text above.",
+                            "Requested replacement:" & System.Environment.NewLine & pc.Argument2)
+                        FailedCommandsList.Add("#" & pc.PlanNumber & " · " & reason & System.Environment.NewLine &
+                            "Text sought:" & System.Environment.NewLine & pc.Argument1 & System.Environment.NewLine &
+                            intendedEdit)
+                    Else
+                        FailedCommandsList.Add($"#{pc.PlanNumber} · Failed or incomplete: {commandDescription}. Check the affected passage before retrying; other commands may already have succeeded.")
+                    End If
                 End If
-            End If
-
-            If Not commandSuccess AndAlso (_chatInsertWriteAttempted OrElse
-               (System.String.Equals(pc.Command, "replace", System.StringComparison.OrdinalIgnoreCase) AndAlso _lastReplaceMayHavePartialChanges)) Then
-                Dim commandsNotExecuted As System.Int32 = commands.Count - commandOrdinal
-                If commandsNotExecuted > 0 Then
-                    FailedCommandsList.Add($"Stopped {commandsNotExecuted} subsequent Word command(s) because the previous edit may have left partial tracked changes. Review the affected passage before submitting a new batch.")
-                End If
-                Debug.WriteLine($"ExecuteAnyCommands: stopped after incomplete edit at command {commandOrdinal}/{commands.Count}")
-                Exit For
             End If
 
             If LastCommandsList <> CommandsList Then
@@ -6373,15 +7062,30 @@ Public Class frmAIChat
 
             InfoBox.ShowInfoBox("")
 
-            With wordApp.ActiveWindow.View
-                .RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
-                .ShowRevisionsAndComments = True
-            End With
+            If requestWindow Is Nothing OrElse wordApp.ActiveWindow Is requestWindow Then
+                With wordApp.ActiveWindow.View
+                    .RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
+                    .ShowRevisionsAndComments = True
+                End With
+            Else
+                activateDocumentAfterCommands = False
+            End If
         End If
 
+        End If
         Finally
+            batch.Release()
+            For Each bound As Microsoft.Office.Interop.Word.Range In boundTargets.Values
+                ReleaseWordRange(bound)
+            Next
             Try
-                If focusLeaseActive AndAlso Not activateDocumentAfterCommands AndAlso userWindowBeforeCommands IsNot Nothing Then
+                If activateDocumentAfterCommands Then
+                    ReleaseWordRange(resumeRange)
+                Else
+                    RestoreChatRange(resumeRange, requestWindow)
+                End If
+                If focusLeaseActive AndAlso Not activateDocumentAfterCommands AndAlso userWindowBeforeCommands IsNot Nothing AndAlso
+                   (requestWindow Is Nothing OrElse wordApp.ActiveWindow Is requestWindow) Then
                     userWindowBeforeCommands.Activate()
                 End If
             Catch ex As System.Exception
@@ -6423,12 +7127,16 @@ Public Class frmAIChat
 
         _keepFocusOnDocumentAfterCommands = documentActivated
 
-        If Not documentActivated Then
+        If Not documentActivated AndAlso Me.ContainsFocus Then
             Me.Focus()
         End If
 
-        If FailedCommandsList.Count > 0 Then
-            ReportFailedCommands(noChangesMade:=(commands.Count = 0), completedCommands:=completedCommands, plannedCommands:=commands.Count)
+        If deferReport Then
+            report.Deferred = report.Items.Count > 0 OrElse report.Choices.Count > 0 OrElse FailedCommandsList.Count > 0
+            report.Completed = completedCommands
+            report.Total = commands.Count
+        ElseIf FailedCommandsList.Count > 0 OrElse report.Items.Count > 0 Then
+            ReportFailedCommands(noChangesMade:=(commands.Count = 0), completedCommands:=completedCommands, plannedCommands:=commands.Count, report:=report)
         End If
 
     End Sub
@@ -6487,7 +7195,9 @@ Public Class frmAIChat
     ''' </remarks>
     Private Sub ReportFailedCommands(Optional noChangesMade As Boolean = False,
                                      Optional completedCommands As System.Int32 = 0,
-                                     Optional plannedCommands As System.Int32 = 0)
+                                     Optional plannedCommands As System.Int32 = 0,
+                                     Optional report As WordPlanReport = Nothing)
+        If report IsNot Nothing Then report.AppendTo(FailedCommandsList)
         If FailedCommandsList Is Nothing OrElse FailedCommandsList.Count = 0 Then Return
 
         Dim userSummary As String = If(
@@ -6497,6 +7207,8 @@ Public Class frmAIChat
         If plannedCommands > 0 Then
             userSummary = $"Word actions completed: {completedCommands} of {plannedCommands}. Review the details below before retrying."
         End If
+        If report IsNot Nothing AndAlso report.Items.Count > 0 Then userSummary = report.Summary(completedCommands, plannedCommands)
+        _chatHistory.Add(("word_failure", userSummary & System.Environment.NewLine & System.String.Join(System.Environment.NewLine, FailedCommandsList)))
         Dim errorMessage As New System.Text.StringBuilder()
         errorMessage.AppendLine()
         errorMessage.AppendLine("─────────────────────────────────────")
@@ -6530,8 +7242,6 @@ Public Class frmAIChat
         AppendHtml(htmlError)
         PersistChatHtml()
 
-        ' Add to chat history so AI can see failures in future context
-        _chatHistory.Add(("assistant", "System: " & userSummary & " Details: " & String.Join("; ", FailedCommandsList)))
     End Sub
 
 
@@ -6981,11 +7691,12 @@ Public Class frmAIChat
 
                 If doc.Application.Selection Is Nothing Then Exit Do
 
-                If Not OnlySelection Then System.Windows.Forms.Application.DoEvents()
+                If Not OnlySelection AndAlso Not CheckChatTargetAfterEvents(doc) Then Return False
                 If OnlySelection AndAlso (Not IsSameChatWordDocument(doc, doc.Application.ActiveDocument) OrElse doc.Application.Selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse doc.Application.Selection.Start < selectionStart OrElse doc.Application.Selection.End > selectionEnd) Then Return False
                 If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
                     CommandsList = $"Operation cancelled by user (ESC)." & System.Environment.NewLine & CommandsList
-                    Exit Do
+                    _chatBatchCancelled = True
+                    Return False
                 End If
 
                 Dim candidateRange As Microsoft.Office.Interop.Word.Range = Nothing
@@ -7066,8 +7777,10 @@ Public Class frmAIChat
 
         Finally
             doc.TrackRevisions = trackChangesEnabled
-            doc.Application.Selection.SetRange(selectionStart, selectionEnd)
-            doc.Application.Selection.Select()
+            If doc.Application.ActiveDocument Is doc Then
+                doc.Application.Selection.SetRange(selectionStart, selectionEnd)
+                doc.Application.Selection.Select()
+            End If
         End Try
     End Function
 
@@ -7114,7 +7827,8 @@ Public Class frmAIChat
     ''' - The cell-boundary advancement in Pass 1 prevents the scanner from getting stuck
     '''   at end-of-cell markers.
     ''' </remarks>
-    Private Function ExecuteReplaceCommand(oldText As System.String, newText As System.String, OnlySelection As Boolean, Marker As System.String, Optional matchSpec As ParsedCommandMatchSpec = Nothing, Optional matchFormatSpec As ParsedCommandFormat = Nothing, Optional pinnedScope As Microsoft.Office.Interop.Word.Range = Nothing) As Boolean
+    Private Function ExecuteReplaceCommand(oldText As System.String, newText As System.String, OnlySelection As Boolean, Marker As System.String, Optional matchSpec As ParsedCommandMatchSpec = Nothing, Optional matchFormatSpec As ParsedCommandFormat = Nothing, Optional pinnedScope As Microsoft.Office.Interop.Word.Range = Nothing,
+                                           Optional exactTarget As Microsoft.Office.Interop.Word.Range = Nothing) As Boolean
         _lastReplaceMayHavePartialChanges = False
         _lastReplaceFailureMessage = System.String.Empty
         Dim doc As Word.Document = Nothing
@@ -7212,9 +7926,28 @@ Public Class frmAIChat
             ' A token-bearing search cannot be resolved by Word.Find. Use the same
             ' exact projection as preflight and never write or render the whole hit.
             searchTrace.AppendLine($"SCOPE selection={OnlySelection} start={If(OnlySelection, savedSelectionStart, doc.Content.Start)} limit={searchEnd} selectedEnd={savedSelectionEnd}")
-            If HasNoteSyntax(oldText) OrElse HasNoteSyntax(newText) Then
+            If exactTarget IsNot Nothing OrElse HasNoteSyntax(oldText) OrElse HasNoteSyntax(newText) Then
                 Dim noteStart As System.Int32 = If(OnlySelection, savedSelectionStart, doc.Content.Start)
                 Try
+                    If exactTarget IsNot Nothing Then
+                        searchTraceOutcome = "consolidated-target-stopped"
+                        If Not IsSameChatWordDocument(exactTarget.Document, doc) OrElse
+                           Not IsSameChatWordDocument(doc.Application.ActiveDocument, doc) OrElse
+                           exactTarget.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+                           exactTarget.Start < noteStart OrElse exactTarget.End > searchEnd OrElse exactTarget.Start >= exactTarget.End OrElse
+                           IsInsideToc(exactTarget, doc) Then
+                            _lastReplaceFailureMessage = "The original target left its scope. Word did not search a wider range."
+                            Return False
+                        End If
+                        ' TryApplyExactWordBlock verifies source, fields, objects and native
+                        ' references again before writing and checks the result afterwards.
+                        Dim applied As System.Boolean
+                        Using ThisAddIn.BeginMarkupAuthorScope(doc.Application)
+                            applied = ApplyVerifiedChatBlock(exactTarget, oldText, newText, searchTrace, _lastReplaceMayHavePartialChanges)
+                        End Using
+                        If applied Then searchTraceOutcome = "consolidated-verified"
+                        Return applied
+                    End If
                     Dim noteSucceeded As System.Boolean = ApplyNoteReplacement(doc, doc.Range(noteStart, searchEnd),
                         New ParsedCommand With {.Command = "replace", .Argument1 = oldText, .Argument2 = newText, .MatchSpec = matchSpec, .MatchFormatSpec = matchFormatSpec}, searchTrace)
                     searchTraceOutcome = If(noteSucceeded, "native-notes-verified", "native-note-edit-stopped")
@@ -7314,10 +8047,11 @@ Public Class frmAIChat
                 End If
 
                 ' Check for user abort
-                If Not OnlySelection Then System.Windows.Forms.Application.DoEvents()
+                If Not OnlySelection AndAlso Not CheckChatTargetAfterEvents(doc) Then Return False
                 If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
                     CommandsList = $"Operation cancelled by user (ESC)." & Environment.NewLine & CommandsList
                     Debug.WriteLine("ExecuteReplaceCommand: ESC pressed, aborting")
+                    _chatBatchCancelled = True
                     searchTraceOutcome = "cancelled-by-escape"
                     LogReplaceDiag("PASS1 ESC pressed, aborting")
                     Return False
@@ -7687,9 +8421,12 @@ Public Class frmAIChat
                         If plainTarget.Start <> mStart OrElse plainTarget.End <> mEnd OrElse HasNativeNote(plainTarget) OrElse ThisAddIn.HasChatInlineObject(plainTarget) Then
                             Throw New System.InvalidOperationException("The replacement range includes a protected native object or changed bounds.")
                         End If
+                        Dim exactOriginal As System.String = ThisAddIn.GetChatVisibleText(plainTarget)
+                        If HasChatLayoutBreak(exactOriginal) OrElse HasChatLayoutBreak(If(plainTarget.Text, System.String.Empty)) Then
+                            Throw New System.InvalidOperationException("The replacement would remove a manual page, section or column break.")
+                        End If
                         Dim needRenderer As System.Boolean = chkConvertMarkdown.Checked AndAlso adjustedNewText.Length > 0 AndAlso Not IsPlainChatReplacement(adjustedNewText)
-                        If Not needRenderer AndAlso plainTarget.Fields.Count = 0 AndAlso Not ThisAddIn.ContainsChatWordStructure(ThisAddIn.GetChatVisibleText(plainTarget)) AndAlso Not ThisAddIn.ContainsChatWordStructure(adjustedNewText) Then
-                            Dim exactOriginal As System.String = ThisAddIn.GetChatVisibleText(plainTarget)
+                        If Not needRenderer AndAlso plainTarget.Fields.Count = 0 AndAlso Not ThisAddIn.ContainsChatWordStructure(exactOriginal) AndAlso Not ThisAddIn.ContainsChatWordStructure(adjustedNewText) Then
                             Dim exactNew As System.String = If(chkConvertMarkdown.Checked, NormalizeWordReplacementPlanText(adjustedNewText), ThisAddIn.PrepareChatPlainTarget(exactOriginal, adjustedNewText))
                             If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, exactNew, searchTrace, replacementAttemptStarted) Then
                                 _lastReplaceMayHavePartialChanges = replacementAttemptStarted OrElse replaceCount > 0
@@ -8173,10 +8910,11 @@ Public Class frmAIChat
                     Do While WordSearchHelper.FindChatSelection(currentSearchText, doc.Application.Selection)
                         If doc.Application.Selection Is Nothing Then Exit Do
 
-                        System.Windows.Forms.Application.DoEvents()
+                        If Not CheckChatTargetAfterEvents(doc) Then Return False
                         If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
+                            _chatBatchCancelled = True
                             CommandsList = "Operation cancelled by user (ESC)." & System.Environment.NewLine & CommandsList
-                            Exit Do
+                            Return False
                         End If
 
                         iterationCount += 1
@@ -8239,51 +8977,11 @@ Public Class frmAIChat
 
                             If shouldInsert Then
                                 Dim insertPosition As Integer = If(InsertBefore, foundStart, foundEnd)
-                                Dim docContentEnd As Integer = doc.Content.End
-                                If insertPosition >= docContentEnd AndAlso Not InsertBefore Then insertPosition = docContentEnd - 1
-                                insertPosition = System.Math.Max(doc.Content.Start, System.Math.Min(insertPosition, docContentEnd - 1))
-
-                                Dim replacementStart As Integer = insertPosition
-                                Dim replacementEnd As Integer = insertPosition
-                                Dim actualText As System.String = PrepareWordInsertionText(
-                                    doc, insertPosition, newText, joinBefore, joinAfter,
-                                    replacementStart, replacementEnd)
-                                If OnlySelection AndAlso (replacementStart < selectionStart OrElse replacementEnd > selectionEnd) Then Return False
-                                Dim beforeInsertDocEnd As System.Int32 = doc.Content.End
-                                Dim insertRange As Microsoft.Office.Interop.Word.Range = Nothing
-                                Dim selectionFallback As Microsoft.Office.Interop.Word.Selection = Nothing
-                                Try
-                                    Try
-                                        insertRange = doc.Range(replacementStart, replacementEnd)
-                                    Catch rangeEx As System.Runtime.InteropServices.COMException
-                                        ' Recover only before a write was attempted. A Word setter
-                                        ' can commit an insertion before returning a COM error.
-                                        SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Range lookup failed; verifying insertion selection: " & rangeEx.Message)
-                                        selectionFallback = doc.Application.Selection
-                                        selectionFallback.SetRange(replacementStart, replacementEnd)
-                                        insertRange = selectionFallback.Range
-                                    End Try
-                                    If insertRange.Start <> replacementStart OrElse insertRange.End <> replacementEnd OrElse
-                                       Not IsSameChatWordDocument(insertRange.Document, doc) OrElse insertRange.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
-                                       ThisAddIn.HasChatInlineObject(insertRange) Then Throw New System.InvalidOperationException("Word changed the insertion range at a protected object.")
-                                    _chatInsertWriteAttempted = True
-                                    If selectionFallback Is Nothing Then
-                                        insertRange.Text = actualText
-                                    Else
-                                        selectionFallback.Text = actualText
-                                    End If
-                                Finally
-                                    ReleaseWordRange(insertRange)
-                                End Try
-
+                                Dim replacementEnd As System.Int32
+                                Dim physicalShift As System.Int32 = WriteChatAnchoredInsertion(doc, insertPosition, newText, joinBefore, joinAfter,
+                                    If(OnlySelection, selectionStart, doc.Content.Start), If(OnlySelection, selectionEnd, doc.Content.End), replacementEnd)
                                 insertedAny = True
                                 insertedCount += 1
-                                Dim insertedEnd As System.Int32 = replacementEnd + (doc.Content.End - beforeInsertDocEnd)
-                                RememberLastActionRange(replacementStart, insertedEnd)
-                                If chkConvertMarkdown.Checked AndAlso actualText.Length > 0 Then
-                                    ConvertChatMarkdown(doc, replacementStart, insertedEnd, actualText)
-                                End If
-                                Dim physicalShift As System.Int32 = doc.Content.End - beforeInsertDocEnd
                                 If OnlySelection Then selectionEnd += physicalShift
                                 continuePosition = If(InsertBefore, foundEnd, replacementEnd) + physicalShift
 

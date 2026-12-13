@@ -859,6 +859,7 @@ Partial Public Class ThisAddIn
                 Dim fillToken As JToken = updateObj("fill")
                 Dim bordersToken As JToken = updateObj("borders")
                 Dim protectionToken As JToken = updateObj("protection")
+                Dim hasValidation As System.Boolean = updateObj.Property("data_validation") IsNot Nothing
                 Dim hasFontUpdate As Boolean = (updateObj.Property("font") IsNot Nothing)
                 Dim hasFillUpdate As Boolean = (updateObj.Property("fill") IsNot Nothing)
                 Dim hasBordersUpdate As Boolean = (updateObj.Property("borders") IsNot Nothing)
@@ -883,7 +884,7 @@ Partial Public Class ThisAddIn
                    Not hasCellFormattingUpdate AndAlso
                    Not hasBordersUpdate AndAlso
                    Not hasStructureUpdate AndAlso
-                   Not hasProtectionUpdate Then
+                   Not hasValidation AndAlso Not hasProtectionUpdate Then
                     Throw New InvalidOperationException(
                         $"Update for cell '{cellAddress}' on worksheet '{worksheetName}' does not contain value, formula, comment, font, fill, formatting, borders, structure, or protection.")
                 End If
@@ -1080,6 +1081,13 @@ Partial Public Class ThisAddIn
                         End If
                     End If
 
+                    If hasValidation Then
+                        Dim rule = TryCast(updateObj("data_validation"), Newtonsoft.Json.Linq.JObject)
+                        If rule Is Nothing Then Throw New System.ArgumentException("data_validation must be an object.")
+                        rule = CType(rule.DeepClone(), Newtonsoft.Json.Linq.JObject)
+                        rule("range") = APExcelGetRangeAddress(anchorRange)
+                        ApplyDataValidation(wb, ws, rule)
+                    End If
                 Catch ex As System.Exception When APExcelIsProtectionWriteFailure(ex, ws)
                     issue("status") = "skipped_non_writable"
                     issue("message") =
@@ -1101,9 +1109,9 @@ Partial Public Class ThisAddIn
                    cellFormattingApplied OrElse
                    bordersApplied OrElse
                    structureApplied OrElse
-                   protectionApplied Then
+                   protectionApplied OrElse hasValidation Then
                     result.AppliedCount += 1
-                    If valueOrFormulaApplied Then APExcelRecordContentMutation(result, worksheetName)
+                    If valueOrFormulaApplied OrElse hasValidation Then APExcelRecordContentMutation(result, worksheetName)
                     ' Successful per-cell echoes are intentionally not appended to Issues.
                     ' Counts/mutated worksheets carry the success information; Issues is
                     ' reserved for failed/partial/skipped updates so writer responses stay
@@ -1115,7 +1123,9 @@ Partial Public Class ThisAddIn
                     result.FailedCount += 1
                     result.Issues.Add(issue)
                 End If
-            Catch ex As Exception
+            Catch ex As System.Exception
+                ' Discard the unsaved workbook if a compound validation edit fails after deleting a rule.
+                If updateObj.Property("data_validation") IsNot Nothing Then Throw
                 issue("status") = "failed"
                 issue("message") = ex.Message
                 result.FailedCount += 1

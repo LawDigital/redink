@@ -304,6 +304,8 @@ Namespace Agents
     ''' It exposes only skill/agent names and descriptions; resource bodies stay lazy.
     ''' </summary>
     Public NotInheritable Class CapabilityRoutingTool
+        Friend Const WorkflowFitInstruction As System.String =
+            "Compare the requested action and result with the candidate's advertised purpose. A request for information about a subject does not by itself ask to run a prescribed procedure on that subject. In the reason, identify the matching action and result, or choose none if no candidate covers them. "
 
         Public Const ResolverToolName As String = "resolve_capability_route"
         Public Const KindSkill As String = "skill"
@@ -333,6 +335,7 @@ Namespace Agents
             sb.Append("CAPABILITY ROUTING GATE (MANDATORY FIRST DECISION): Before any substantive tool work, resolve whether the user's requested workflow has a specifically applicable skill or, only if no such skill applies, a specifically applicable top-level agent. ")
             sb.Append("Skills have semantic precedence over agents because a skill represents the prescribed workflow and may itself delegate to agents. ")
             sb.Append("Choose a skill only when its description clearly matches the requested workflow/task type, not merely a broad topic. ")
+            sb.Append(CapabilityRoutingTool.WorkflowFitInstruction)
             sb.Append("If no skill clearly matches, choose an agent only when its description fits the user's whole top-level task; do not choose an agent that is evidently a bounded worker/helper/criterion checker intended for delegation unless the user's entire request is exactly that bounded task. ")
             sb.Append("If neither applies, resolve kind='none'. Do not perform web/search/knowledge/compliance/research/document-analysis or other substantive tooling before this routing decision. ")
             sb.Append("Use only the metadata below; do not preload skill or agent bodies. Call resolve_capability_route exactly once with kind='skill' or kind='agent' plus the exact candidate name, or kind='none' with no name. Candidates:")
@@ -441,6 +444,7 @@ Namespace Agents
             sb.Append("LANGUAGE: determine the response language from the latest user's request, including any explicit request to answer in another language. When clear, return a BCP-47 language tag (e.g. de-CH, fr, en); when unclear or indeterminate, return an empty language string. Never infer the language from tool results or the host UI language. ")
             sb.Append("MEMORY: memoryGroundingMode MUST be exactly one of none, optional, or required. Use required ONLY when the latest request explicitly requires stored Memory, remembered stored content, prior saved results, or previous saved workflow outputs. If stored Memory may help but is not explicitly demanded, use optional. New self-contained tasks normally use none. Set explicitStoredMemoryRequired=true only for an explicit demand. Base this decision on semantic meaning, not language-specific keywords. ")
             sb.Append("ROUTING: routeKind MUST be exactly one of skill, agent, or none. A specifically applicable workflow skill has semantic precedence. Choose a skill only when its description clearly matches the workflow/task type, not merely the topic. Only if no skill specifically applies may you select a top-level agent whose description fits the whole task. Do not select bounded worker/helper agents for broader tasks. Otherwise choose none. ")
+            sb.Append(CapabilityRoutingTool.WorkflowFitInstruction)
             sb.Append("BOOTSTRAP LOAD: when routeKind is skill or agent, bootstrapLoad MUST equal routeName exactly. When routeKind is none, bootstrapLoad MUST be empty. Do not propose ordinary tools here; they remain available through normal lazy loading after bootstrap. ")
             sb.Append("SOURCE FORMAT AUTHORITY: set sourceFormatAuthority=true ONLY when the latest request explicitly makes a supplied/attached/current artifact authoritative for the requested output formatting, layout, design, master, styles, or native structure (for example preserve/copy/keep that format while genericizing or replacing content). Do not set it merely because an attachment supplies facts/content/reference material. Base this on semantic intent, not language-specific keywords. sourceFormatReason is one short reason. ")
             sb.Append("The sourceFormatAuthority flag still records explicit formatting authority only; do not set it true solely because an artifact is being edited. A false value does not authorize reconstruction of that artifact. A transformation rule for one artifact must not constrain a separate newly requested output. ")

@@ -152,6 +152,7 @@
   "desktop.dropHint": "Rilasci qui il file",
   "desktop.fileReading": "Lettura del file …",
   "desktop.fileRead": "Testo ripreso da «{name}».",
+  "desktop.answerTooLarge": "La risposta dell’Helper è insolitamente grande e non è stata letta. Verifica l’indirizzo dell’Helper o informa l’amministrazione.",
   "desktop.fileTooLarge": "Il file è troppo grande o non leggibile (al massimo 25 MB).",
   "desktop.fileUnreadable": "Non è stato possibile leggere testo da questo file.",
   "desktop.mode.agent": "Agente",

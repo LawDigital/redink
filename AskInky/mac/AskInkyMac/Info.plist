@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Ask Inky for macOS 2.2.4 (P18 W424 2.2.0; P18 W628 2.2.4: in-app update; P18 W626 2.2.3: empty NSRequiredContext + category public.text so the entries
+<!-- Ask Inky for macOS 2.2.7 (P18 W744 2.2.7: Lesedienst commit lock and save test on macOS; P18 W703-G 2.2.6: offer re-check before download and swap, revocation kept until confirmed; P18 W424 2.2.0; P18 W628 2.2.4: in-app update; P18 W626 2.2.3: empty NSRequiredContext + category public.text so the entries
      are enabled by default and may appear directly in the Control-click menu). Menu-bar app (no Dock icon). The Services entries replace the selected text
      with the returned text (NSReturnTypes); "Ask Inky: Fragen" only opens the question window. -->
 <plist version="1.0">
@@ -8,8 +8,8 @@
   <key>CFBundleName</key><string>Ask Inky</string>
   <key>CFBundleDisplayName</key><string>Ask Inky</string>
   <key>CFBundleIdentifier</key><string>ai.redink.askinky</string>
-  <key>CFBundleVersion</key><string>2.2.4</string>
-  <key>CFBundleShortVersionString</key><string>2.2.4</string>
+  <key>CFBundleVersion</key><string>2.2.7</string>
+  <key>CFBundleShortVersionString</key><string>2.2.7</string>
   <key>CFBundleExecutable</key><string>AskInky</string>
   <key>CFBundleIconFile</key><string>AskInky</string>
   <key>CFBundlePackageType</key><string>APPL</string>

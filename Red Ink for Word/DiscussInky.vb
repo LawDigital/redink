@@ -7853,37 +7853,11 @@ Public Class DiscussInky
             Dim fullText As String = ""
             Dim docBubbles As String = ""
 
-            Dim haveWindow As Boolean = False
-            Dim originalRevisionsView As Microsoft.Office.Interop.Word.WdRevisionsView = Nothing
-            Dim originalShowRevisions As Boolean = False
-
+            fullText = ThisAddIn.GetChatVisibleText(doc.Content)
             Try
-                haveWindow = (app.ActiveWindow IsNot Nothing AndAlso app.ActiveWindow.View IsNot Nothing)
-                If haveWindow Then
-                    originalRevisionsView = app.ActiveWindow.View.RevisionsView
-                    originalShowRevisions = app.ActiveWindow.View.ShowRevisionsAndComments
-
-                    With app.ActiveWindow.View
-                        .RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
-                        .ShowRevisionsAndComments = False
-                    End With
-                End If
-
-                fullText = doc.Content.Text
-
-                Try
-                    docBubbles = ThisAddIn.BubblesExtract(doc.Content, True)
-                Catch
-                    docBubbles = ""
-                End Try
-
-            Finally
-                If haveWindow Then
-                    With app.ActiveWindow.View
-                        .RevisionsView = originalRevisionsView
-                        .ShowRevisionsAndComments = originalShowRevisions
-                    End With
-                End If
+                docBubbles = ThisAddIn.BubblesExtract(doc.Content, True, ReadRangeText:=AddressOf ThisAddIn.GetChatVisibleText)
+            Catch
+                docBubbles = ""
             End Try
 
             Dim selectionBlock As String = BuildSelectionOrCursorContextWithBubbles(doc)
@@ -7895,6 +7869,14 @@ Public Class DiscussInky
             sb.AppendLine()
             sb.AppendLine("Full document text:")
             sb.AppendLine(fullText)
+            Try
+                Dim numbering = ThisAddIn.BuildParagraphNumberingContext(doc.Content, ReadRangeText:=AddressOf ThisAddIn.GetChatVisibleText)
+                If numbering.Length > 0 Then sb.AppendLine(numbering)
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine("Discussion numbering context: " & ex.Message)
+                sb.AppendLine("Word could not supply automatic numbering for this document.")
+            End Try
+
 
             If Not String.IsNullOrWhiteSpace(docBubbles) Then
                 sb.AppendLine()
@@ -7925,17 +7907,18 @@ Public Class DiscussInky
             Dim bubbles As String = ""
 
             ' If actual selection exists, use it
-            If sel.Start <> sel.End AndAlso Not String.IsNullOrWhiteSpace(sel.Text) Then
+            Dim selectedText As System.String = If(sel.Start <> sel.End, ThisAddIn.GetChatVisibleText(sel.Range), System.String.Empty)
+            If Not System.String.IsNullOrWhiteSpace(selectedText) Then
 
                 Try
-                    bubbles = ThisAddIn.BubblesExtract(sel.Range, True)
+                    bubbles = ThisAddIn.BubblesExtract(sel.Range, True, ReadRangeText:=AddressOf ThisAddIn.GetChatVisibleText)
                 Catch
                     bubbles = ""
                 End Try
 
                 Dim sb As New StringBuilder()
                 sb.AppendLine("User selection:")
-                sb.AppendLine(sel.Text.Trim())
+                sb.AppendLine(selectedText.Trim())
 
                 If Not String.IsNullOrWhiteSpace(bubbles) Then
                     sb.AppendLine()
@@ -7957,12 +7940,12 @@ Public Class DiscussInky
             Dim beforeRange = doc.Range(contextStart, cursorPos)
             Dim afterRange = doc.Range(cursorPos, contextEnd)
 
-            Dim contextText As String = beforeRange.Text & "[cursor is here]" & afterRange.Text
+            Dim contextText As String = ThisAddIn.GetChatVisibleText(beforeRange) & "[cursor is here]" & ThisAddIn.GetChatVisibleText(afterRange)
 
             Dim cursorRange = doc.Range(contextStart, contextEnd)
             bubbles = ""
             Try
-                bubbles = ThisAddIn.BubblesExtract(cursorRange, True)
+                bubbles = ThisAddIn.BubblesExtract(cursorRange, True, ReadRangeText:=AddressOf ThisAddIn.GetChatVisibleText)
             Catch
                 bubbles = ""
             End Try

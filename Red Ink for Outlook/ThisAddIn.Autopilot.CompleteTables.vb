@@ -411,18 +411,12 @@ Partial Public Class ThisAddIn
         Private Async Function ConvertLegacyDocToDocxAsync(inputPath As String, outputPath As String) As Task(Of Boolean)
             Return Await _owner.SwitchToUi(
                 Function()
+                    Dim wordGuard As OfficeWorkerGuard = Nothing
                     Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
                     Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-                    Dim weCreated As Boolean = False
 
                     Try
-                        Try
-                            wordApp = DirectCast(GetObject(, "Word.Application"), Microsoft.Office.Interop.Word.Application)
-                        Catch
-                            wordApp = New Microsoft.Office.Interop.Word.Application()
-                            wordApp.Visible = False
-                            weCreated = True
-                        End Try
+                        wordGuard = OfficeWorkerGuard.StartWord(wordApp)
 
                         wordApp.ScreenUpdating = False
                         doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
@@ -441,11 +435,10 @@ Partial Public Class ThisAddIn
 
                         If wordApp IsNot Nothing Then
                             Try : wordApp.ScreenUpdating = True : Catch : End Try
-                            If weCreated Then
-                                Try : wordApp.Quit(False) : Catch : End Try
-                            End If
+                            Try : wordApp.Quit(False) : Catch : End Try
                             Try : Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
                         End If
+                        If wordGuard IsNot Nothing Then wordGuard.Dispose()
                     End Try
                 End Function)
         End Function

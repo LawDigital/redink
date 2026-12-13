@@ -235,6 +235,117 @@ Check("share check allowed stays allowed", LesedienstClient.CheckShared(new Json
     Check("commit cannot leave the jail", !Ok(c7) && !File.Exists(Path.Combine(secretDir, "x.txt")), c7.ToJsonString());
     var roDiscard = Run(new JsonObject { ["op"] = "discard", ["root"] = ro.Id, ["path"] = tmp3 });
     Check("discard refused on read-only folder", !Ok(roDiscard), roDiscard.ToJsonString());
+    // a temporary file another program still writes to is not committed (nothing under the final name)
+    var tmp4 = ".~redink-bbbbbbbbbbbbbbbb.part";
+    Run(Op("write", tmp4, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    using (var other = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+    {
+        var c8 = Run(Op("commit", tmp4, ("to", "fremd.txt"), ("mode", "create"), ("size", part2.Length), ("sha256", Hex(part2))));
+        Check("commit refuses a temp file open for writing elsewhere", !Ok(c8) && !File.Exists(Path.Combine(rootDir, "fremd.txt")), c8.ToJsonString());
+    }
+    // while the commit holds the temporary file, nobody can change or delete it (Windows sharing rules)
+    if (OperatingSystem.IsWindows())
+    {
+        var h = new PathJail(rw).OpenForCommit(tmp4);
+        bool blocked;
+        try { using var w = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); blocked = false; }
+        catch (IOException) { blocked = true; }
+        h.Dispose();
+        Check("held temp file cannot be opened for writing", blocked);
+    }
+    Run(Op("discard", tmp4));
+    // every read part carries the file version (helper refuses a change between parts)
+    var gen1 = Run(Op("read", "a.txt", ("offset", 0), ("length", 4)));
+    var gen2 = Run(Op("read", "a.txt", ("offset", 4), ("length", 4)));
+    Check("read parts carry the same generation", Ok(gen1) && gen1["generation"] != null && gen1["generation"]!.GetValue<string>().Length > 0
+          && gen1["generation"]!.GetValue<string>() == gen2["generation"]!.GetValue<string>(), gen1.ToJsonString());
+}
+
+// P35-069 (BUG-9727): a failed save must not change the active folder rights of the running service.
+{
+    // P36-053 (BUG-10095): the temp file now has a unique name, so the save is made to fail by a read-only target file.
+    var blockTarget = Path.Combine(baseDir, "store", "lesedienst-folders.json");
+    // P18 W744 (Mac 2.2.7): FileAttributes.ReadOnly does not block a rename-replace on macOS/Linux; there the
+    // store folder is made read-only instead (always restored in finally).
+    var countBefore = grants.Roots.Count;
+    var storeDir = Path.GetDirectoryName(blockTarget)!;
+    var attrs = File.GetAttributes(blockTarget);
+    UnixFileMode dirMode = default;
+    if (OperatingSystem.IsWindows()) File.SetAttributes(blockTarget, attrs | FileAttributes.ReadOnly);
+    else
+    {
+        dirMode = File.GetUnixFileMode(storeDir);
+        File.SetUnixFileMode(storeDir, dirMode & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+    }
+    try
+    {
+        var w703Threw = false;
+        try { grants.SetWritable(ro.Id, true); } catch (Exception) { w703Threw = true; }
+        var stillRo = grants.Roots.FirstOrDefault(r => r.Id == ro.Id)?.Writable == false;
+        var w703RoWrite = svc.Execute(new JsonObject { ["op"] = "write", ["root"] = ro.Id, ["path"] = "neu.txt", ["data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("x")), ["mode"] = "create" });
+        Check("failed save keeps read-only right", w703Threw && stillRo && !Ok(w703RoWrite) && !File.Exists(Path.Combine(roDir, "neu.txt")), w703RoWrite.ToJsonString());
+        var removeThrew = false;
+        try { grants.Remove(rw.Id); } catch (Exception) { removeThrew = true; }
+        Check("failed save keeps removed folder listed", removeThrew && grants.Roots.Count == countBefore);
+    }
+    finally
+    {
+        if (OperatingSystem.IsWindows()) File.SetAttributes(blockTarget, attrs);
+        else File.SetUnixFileMode(storeDir, dirMode);
+    }
+    grants.SetWritable(ro.Id, false);
+    Check("save works again after the cause is gone", grants.Roots.Count == countBefore);
+}
+
+// P36-053 / P35-069 (BUG-10095): two writers (two GrantStore objects = two processes) on the same profile.
+{
+    var shared = Path.Combine(baseDir, "store-shared");
+    Directory.CreateDirectory(shared);
+    var folders = new List<string>();
+    for (var i = 0; i < 16; i++) { var d = Path.Combine(baseDir, "race-" + i); Directory.CreateDirectory(d); folders.Add(d); }
+    var a = new GrantStore(shared);
+    var b = new GrantStore(shared);
+    var errors = 0;
+    Parallel.For(0, 16, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i =>
+    {
+        try { (i % 2 == 0 ? a : b).Add(folders[i], writable: false); } catch (Exception) { Interlocked.Increment(ref errors); }
+    });
+    var fresh = new GrantStore(shared);
+    Check("bug10095: parallel adds from two stores all kept", errors == 0 && fresh.Roots.Count == 16, $"errors={errors} count={fresh.Roots.Count}");
+    Check("bug10095: no temp files left", Directory.GetFiles(shared, "*.tmp").Length == 0);
+
+    // a stale second store must not save a revoke against an older state
+    var x = a.Roots.First();
+    var y = a.Roots.Last();
+    b.Remove(x.Id);                                     // b removes x
+    a.SetWritable(y.Id, true);                          // a (still holding x in memory) changes y
+    var after = new GrantStore(shared).Roots;
+    Check("bug10095: change on stale store keeps the other revoke", !after.Any(r => r.Id == x.Id) && after.First(r => r.Id == y.Id).Writable);
+
+    // the other process holds the lock: the change waits and then succeeds
+    var held = LocalFileLock.Acquire(Path.Combine(shared, "lesedienst-folders.json"));
+    var t = Task.Run(() => b.Remove(y.Id));
+    Thread.Sleep(300);
+    var waited = !t.IsCompleted;
+    held.Dispose();
+    var removed = t.Wait(5000) && t.Result;
+    Check("bug10095: change waits for the other writer's lock", waited && removed && !new GrantStore(shared).Roots.Any(r => r.Id == y.Id));
+
+    // lock held too long: clear STORE_BUSY refusal, file unchanged
+    var before = File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json"));
+    using (LocalFileLock.Acquire(Path.Combine(shared, "lesedienst-folders.json")))
+    {
+        var code = "";
+        var t2 = Task.Run(() => { try { a.Remove(a.Roots.First().Id); } catch (JailException e) { code = e.Code; } });
+        t2.Wait(15000);
+        Check("bug10095: busy lock gives STORE_BUSY", code == "STORE_BUSY" && File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json")) == before, code);
+    }
+
+    // unreadable file: the change is refused and the file is not replaced by an empty list
+    File.WriteAllText(Path.Combine(shared, "lesedienst-folders.json"), "{ broken");
+    var code2 = "";
+    try { a.Remove("whatever"); } catch (JailException e) { code2 = e.Code; }
+    Check("bug10095: unreadable list refused, not overwritten", code2 == "STORE_UNREADABLE" && File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json")) == "{ broken", code2);
 }
 
 try { Directory.Delete(linkDir); } catch { }

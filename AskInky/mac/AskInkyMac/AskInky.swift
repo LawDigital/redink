@@ -1,8 +1,9 @@
-// Ask Inky for macOS 2.2.4 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.7 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
-//  in-app update: "Neue Version verfügbar" -> download, check, swap with rollback, all done by askinky-core.)
+//  in-app update: "Neue Version verfügbar" -> download, check, swap with rollback, all done by askinky-core.
+//  P18 W734 2.2.6: "replaced" only when the whole inserted text is in the field, never on a matching beginning.)
 //
 // This file only draws: the menu-bar item, the Services entries ("Ask Inky: Verbessern" ...), the global shortcut
 // Ctrl+Option+K and the question window. Everything that talks to the Red Ink Helper (sign-in, questions, files,
@@ -68,6 +69,7 @@ enum L {
         "working": ["Inky arbeitet … %d s", "Inky is working … %d s", "Inky travaille … %d s", "Inky sta lavorando … %d s"],
         "copied": ["In die Zwischenablage kopiert.", "Copied to the clipboard.", "Copié dans le presse-papiers.", "Copiato negli appunti."],
         "pasteHint": ["In die Zwischenablage kopiert. Im Programm mit Cmd+V einfügen. (Für direktes Ersetzen im Menü «Ersetzen direkt im Programm erlauben» wählen.)", "Copied. Paste with Cmd+V in the app. (For direct replacing choose «Allow replacing directly in the app» in the menu.)", "Copié. Collez avec Cmd+V. (Pour remplacer directement, choisissez « Autoriser le remplacement direct » dans le menu.)", "Copiato. Incollare con Cmd+V. (Per sostituire direttamente scegliere «Consenti sostituzione diretta» nel menu.)"],
+        "pasteUnverified": ["Eingefügt. Bitte im Programm prüfen; rückgängig mit Cmd+Z.", "Pasted. Please check it in the app; undo with Cmd+Z.", "Collé. Veuillez vérifier dans l'application; annuler avec Cmd+Z.", "Incollato. Si prega di verificare nell'app; annullare con Cmd+Z."],
         "replaced": ["Ersetzt. Rückgängig mit Cmd+Z im Programm.", "Replaced. Undo with Cmd+Z in the app.", "Remplacé. Annuler avec Cmd+Z.", "Sostituito. Annullare con Cmd+Z."],
         "shortcutNoSelection": ["Die aktive App hat keinen markierten Text übergeben. Kopieren Sie den Text und fügen Sie ihn hier ein.", "The active app supplied no selection. Copy the text and paste it here.", "L’application active n’a fourni aucune sélection. Copiez le texte et collez-le ici.", "L’app attiva non ha fornito alcuna selezione. Copia il testo e incollalo qui."],
         "shortcutNeedsAccess": ["Für Ctrl+Option+K bitte im Ask-Inky-Menü „Textauswahl und Ersetzen erlauben …“ wählen. Alternativ Text mit ⌘V einsetzen.", "For Ctrl+Option+K, choose “Allow selection and replacement …” in the Ask Inky menu. Or paste with ⌘V.", "Pour Ctrl+Option+K, choisissez « Autoriser la sélection et le remplacement … » dans le menu Ask Inky. Ou collez avec ⌘V.", "Per Ctrl+Option+K scegli «Consenti selezione e sostituzione …» nel menu Ask Inky. Oppure incolla con ⌘V."],
@@ -289,31 +291,92 @@ enum Selection {
         return nil
     }
 
-    /// Puts the text on the clipboard and, with Accessibility, pastes it into the app that was in front (Cmd+V).
-    /// Returns true when it pasted; the previous clipboard text is restored after the paste.
-    static func paste(_ text: String, into app: NSRunningApplication?) -> Bool {
+    enum PasteResult { case replaced, unverified, copiedOnly }
+
+    /// Upper bounds for the after-paste check (characters, UTF-16), so a huge field never blocks the UI.
+    static let maxVerifiedPasteLength = 200_000
+    static let maxVerifiedFieldLength = 2_000_000
+
+    /// Line endings unified (CRLF, CR, U+2028/2029 -> LF) and trailing whitespace of the whole text removed.
+    static func normalisedForCompare(_ s: String) -> String {
+        var out = s.replacingOccurrences(of: "\r\n", with: "\n")
+        out = out.replacingOccurrences(of: "\r", with: "\n")
+        out = out.replacingOccurrences(of: "\u{2028}", with: "\n")
+        out = out.replacingOccurrences(of: "\u{2029}", with: "\n")
+        while let last = out.last, last.isWhitespace { out.removeLast() }
+        return out
+    }
+    /// Value (or selected text) of the focused element of the given app, when it exposes one.
+    static func focusedText(pid: pid_t) -> String? {
+        let application = AXUIElementCreateApplication(pid)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+        var value: CFTypeRef?
+        // swiftlint:disable:next force_cast
+        if AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &value) == .success, let text = value as? String {
+            return text
+        }
+        return nil
+    }
+
+    /// P30-093: pastes into exactly the app that was in front when the question was asked. The text is put on the
+    /// clipboard with a full snapshot of every clipboard item and type; Cmd+V goes only to that process and only while it
+    /// is in front. "replaced" is reported only when the app's focused field shows the answer afterwards; otherwise the
+    /// result is "unverified" (pasted, please check) or "copiedOnly" (nothing sent; the answer stays on the clipboard
+    /// for a conscious Cmd+V). The previous clipboard is restored only if nobody changed the clipboard meanwhile.
+    @MainActor
+    static func paste(_ text: String, into app: NSRunningApplication?) async -> PasteResult {
         let board = NSPasteboard.general
-        let previous = board.string(forType: .string)
+        var original: [NSPasteboardItem] = []
+        var snapshotComplete = true
+        for item in board.pasteboardItems ?? [] {
+            let snapshot = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type), snapshot.setData(data, forType: type) { continue }
+                snapshotComplete = false
+            }
+            original.append(snapshot)
+        }
         board.clearContents()
         board.setString(text, forType: .string)
-        guard trusted, let app = app else { return false }
+        let ownCount = board.changeCount
+        guard trusted, let app = app, !app.isTerminated else { return .copiedOnly }
+        let pid = app.processIdentifier
         app.activate(options: [])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            let source = CGEventSource(stateID: .combinedSessionState)
-            let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
-            down?.flags = .maskCommand
-            let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-            up?.flags = .maskCommand
-            down?.post(tap: .cghidEventTap)
-            up?.post(tap: .cghidEventTap)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                if let previous = previous {
-                    board.clearContents()
-                    board.setString(previous, forType: .string)
-                }
-            }
+        var inFront = false
+        for _ in 0..<80 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { inFront = true; break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        return true
+        // A focus change to another app (or the user switching) must not receive the text.
+        guard inFront, board.changeCount == ownCount else { return .copiedOnly }
+        let before = focusedText(pid: pid)
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else { return .copiedOnly }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .copiedOnly }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        var result = PasteResult.unverified
+        // BUG-10096: "replaced" only when the whole inserted text is in the field (line endings normalised).
+        // A matching beginning is not enough; very long texts are reported as unverified with the hint.
+        let expected = normalisedForCompare(text)
+        let canVerify = !expected.isEmpty && expected.utf16.count <= maxVerifiedPasteLength
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard canVerify, let after = focusedText(pid: pid), after != before,
+                  after.utf16.count <= maxVerifiedFieldLength else { continue }
+            if normalisedForCompare(after).contains(expected) { result = .replaced; break }
+        }
+        // Give the target app time to read the clipboard, then restore it only if it is still our own content.
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        if board.changeCount == ownCount, snapshotComplete {
+            board.clearContents()
+            if !original.isEmpty { board.writeObjects(original) }
+        }
+        return result
     }
 }
 
@@ -703,11 +766,22 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     @objc private func replaceSelection() {
-        if Selection.paste(answerPlain, into: targetApp) {
-            window?.orderOut(nil)
-            NotificationHint.show(L.t("replaced"))
-        } else {
-            statusLabel.stringValue = L.t("pasteHint")
+        let text = answerPlain
+        let target = targetApp
+        replaceButton.isEnabled = false
+        Task { @MainActor in
+            let result = await Selection.paste(text, into: target)
+            updateButtons()
+            switch result {
+            case .replaced:
+                window?.orderOut(nil)
+                NotificationHint.show(L.t("replaced"))
+            case .unverified:
+                window?.orderOut(nil)
+                NotificationHint.show(L.t("pasteUnverified"))
+            case .copiedOnly:
+                statusLabel.stringValue = L.t("pasteHint")
+            }
         }
     }
 
