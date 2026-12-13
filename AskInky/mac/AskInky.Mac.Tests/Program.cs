@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.4"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.7"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -508,10 +508,10 @@ string Offer(string version, byte[] zip, string? url = null, string arch = "x64"
         ["fileName"] = $"Ask-Inky-{version}-macOS-{arch}.zip", ["sha256"] = sha ?? Sha(zip), ["size"] = zip.Length,
         ["downloadUrl"] = url ?? $"https://redink.ai/apps/components/Ask-Inky-{version}-macOS-{arch}.zip",
     }.ToJsonString();
-(Updater U, FakeHelper Helper, FakeHelper Web, FakeUpdateSystem Sys, ConfigStore Store) NewUpdater(string offerJson, byte[] zip, Func<DateTimeOffset>? clock = null)
+(Updater U, FakeHelper Helper, FakeHelper Web, FakeUpdateSystem Sys, ConfigStore Store) NewUpdater(string offerJson, byte[] zip, Func<DateTimeOffset>? clock = null, Func<HttpResponseMessage>? offerAnswer = null)
 {
     var helper = new FakeHelper();
-    helper.On("GET", "/askinky/mac-update.json", _ => FakeHelper.Json(offerJson));
+    helper.On("GET", "/askinky/mac-update.json", _ => offerAnswer != null ? offerAnswer() : FakeHelper.Json(offerJson));
     var web = new FakeHelper();
     web.On("GET", "/apps/components/", _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) });
     var sys = new FakeUpdateSystem();
@@ -651,9 +651,12 @@ await CheckAsync("w628: confirm by the new version; rollback reported to the old
     await u.InstallAsync("2.2.5", app, default);
     u.Apply("2.2.5", app, 4242, 0, true);
     var oldStart = u.Confirm(app);                       // the swap is still running: nothing to report
-    var newApp = InstalledApp("2.2.5");
-    var confirmed = u.Confirm(newApp);
-    var ok1 = confirmed["updated"]?.GetValue<string>() == "2.2.5" && File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && !File.Exists(u.PendingFile)
+    var otherCopy = InstalledApp("2.2.5");               // another copy of the new version elsewhere: never confirms
+    var other = u.Confirm(otherCopy);
+    var otherOk = !other.ContainsKey("updated") && !File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && File.Exists(u.PendingFile);
+    File.WriteAllText(Path.Combine(app, "Contents", "Info.plist"), PlistXml("ai.redink.askinky", "2.2.5"));   // the swap replaced the app
+    var confirmed = u.Confirm(app);
+    var ok1 = otherOk && confirmed["updated"]?.GetValue<string>() == "2.2.5" && File.Exists(Path.Combine(u.Work("2.2.5"), "confirmed")) && !File.Exists(u.PendingFile)
         && !oldStart.ContainsKey("updated") && !oldStart.ContainsKey("rolledBack");
     // three rollbacks of a new offer 2.2.6
     var z6 = AppZip("2.2.6");
@@ -672,6 +675,71 @@ await CheckAsync("w628: confirm by the new version; rollback reported to the old
     return ok1 && last!["rolledBack"]?.GetValue<string>() == "2.2.6" && last["reason"]?.GetValue<string>() == "no-start"
         && !auto["ask"]!.GetValue<bool>() && manual["ask"]!.GetValue<bool>();
 });
+// P35-105 (BUG-9729): the Helper is asked again right before download and before the swap.
+foreach (var (name, answer, key) in new (string, Func<HttpResponseMessage>, string)[]
+{
+    ("self-update switched off", () => FakeHelper.Json("{\"code\":\"ASKINKY_SELF_UPDATE_DISABLED\"}", HttpStatusCode.NotFound), "update.withdrawn"),
+    ("other file offered now", () => FakeHelper.Json(Offer("2.2.5", AppZip("2.2.5", extraEntry: "Ask Inky.app/Contents/y"))), "update.withdrawn"),
+    ("helper not reachable", () => new HttpResponseMessage(HttpStatusCode.BadGateway), "update.recheckFailed"),
+})
+{
+    await CheckAsync("w703g: apply refused when the offer was withdrawn - " + name, async () =>
+    {
+        var current = (Func<HttpResponseMessage>)(() => FakeHelper.Json(Offer("2.2.5", zip225)));
+        var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225, offerAnswer: () => current());
+        var app = InstalledApp();
+        await u.CheckAsync(app, true, false, "de", default, "x64");
+        await u.InstallAsync("2.2.5", app, default);
+        current = answer;
+        try { await u.ApplyCheckedAsync("2.2.5", app, 4242, 0, true, default); return false; }
+        catch (HelperFailure f) when (f.Key == key) { return sys.Script == null && !File.Exists(u.PendingFile); }
+    });
+    await CheckAsync("w703g: install refused when the offer was withdrawn - " + name, async () =>
+    {
+        var current = (Func<HttpResponseMessage>)(() => FakeHelper.Json(Offer("2.2.5", zip225)));
+        var (u, _, web, _, _) = NewUpdater(Offer("2.2.5", zip225), zip225, offerAnswer: () => current());
+        var app = InstalledApp();
+        await u.CheckAsync(app, true, false, "de", default, "x64");
+        current = answer;
+        try { await u.InstallAsync("2.2.5", app, default); return false; }
+        catch (HelperFailure f) when (f.Key == key) { return web.Requests.Count == 0 && !Directory.Exists(u.Work("2.2.5")); }
+    });
+}
+await CheckAsync("w703g: apply checked with an unchanged offer starts the swap", async () =>
+{
+    var (u, _, _, sys, _) = NewUpdater(Offer("2.2.5", zip225), zip225);
+    var app = InstalledApp();
+    await u.CheckAsync(app, true, false, "de", default, "x64");
+    await u.InstallAsync("2.2.5", app, default);
+    var a = await u.ApplyCheckedAsync("2.2.5", app, 4242, 0, true, default);
+    return a["ok"]!.GetValue<bool>() && sys.Script != null;
+});
+
+// P35-102 (BUG-9728): a second decision after a failed exchange keeps the first, not yet confirmed revocation.
+Check("w703g: pending revocation survives a later decision and the optimistic view", SharingPendingKept());
+bool SharingPendingKept()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir);
+    var host = new SharingHost(files, () => true);
+    host.OnShares(new JsonArray(
+        new JsonObject { ["id"] = "s1", ["name"] = "Anna Muster", ["kind"] = "person", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" },
+        new JsonObject { ["id"] = "s2", ["name"] = "Team Recht", ["kind"] = "group", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s1", approve: false);
+    Thread.Sleep(20);
+    host.State();                         // the agent loads the decision; the exchange then fails:
+    host.Publish("error", "offline");    // the view written now hides s1
+    files.Decide("s2", approve: true);    // second normal decision of the owner
+    Thread.Sleep(20);
+    var refused = host.State()["refused"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+    var guard = host.Guard(new JsonObject { ["viaShare"] = "s1" }) != null;
+    // helper confirms: s1 gone -> revocation dropped
+    host.OnShares(new JsonArray(new JsonObject { ["id"] = "s2", ["name"] = "Team Recht", ["kind"] = "group", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    files.Decide("s2", approve: true);
+    var cleaned = files.ReadDecisions().Refused.Count == 0;
+    return refused.Contains("s1") && guard && cleaned;
+}
+
 Check("w628 (BUG-8480): every command the shell sends with a request reads stdin", ShellCommandsReadInput());
 bool ShellCommandsReadInput()
 {
@@ -696,6 +764,105 @@ bool AgentFixes()
     var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
     return s.Contains("kVK_ANSI_O") && s.Contains("serviceWorking") && s.Contains("final class StatusTextDrop") && s.Contains("guard !setupFinished else { return }")
         && s.Contains("busyCount = max(0,") && s.Contains("ScreenText.recognize(image, lang: lang)") && !s.Contains("ScreenText.recognize(image)\n");
+}
+// ---------------------------------------------------------------------- W734 (P18V36 audit): 2.2.6
+// P36-035 (BUG-10094): pending share decisions belong to one device connection.
+Check("w734: decisions of another connection stay and are not acknowledged by a foreign share list", SharingPerConnection());
+bool SharingPerConnection()
+{
+    var dir = Temp();
+    var bindA = SharingFiles.BindingOf("https://a.example.test/", "user-a");
+    var bindB = SharingFiles.BindingOf("https://B.example.test", "user-b");
+    var sameA = SharingFiles.BindingOf("https://A.example.test", "user-a") == bindA;
+    var appA = new SharingFiles(dir) { Binding = bindA };
+    appA.Decide("s1", approve: false);                       // connection A removes s1 (helper not yet confirmed)
+    var hostB = new SharingHost(new SharingFiles(dir), () => true);
+    hostB.SetConnection(bindB);
+    hostB.OnShares(new JsonArray(new JsonObject { ["id"] = "s9", ["name"] = "X", ["kind"] = "person", ["mode"] = "READ", ["state"] = "ACTIVE", ["by"] = "owner" }), "connected", null);
+    var bSeesNothing = hostB.State()["refused"]!.AsArray().Count == 0;
+    var appB = new SharingFiles(dir) { Binding = bindB };
+    appB.Decide("s9", approve: false);                       // B's own decision; B's share list must not prune A's entry
+    var aKept = appA.ReadDecisions().Refused.SetEquals(new[] { "s1" });
+    var bOwn = appB.ReadDecisions().Refused.SetEquals(new[] { "s9" });
+    // A's own (confirmed) share list without s1 removes it, B stays
+    var hostA = new SharingHost(new SharingFiles(dir), () => true);
+    hostA.SetConnection(bindA);
+    hostA.OnShares(new JsonArray(), "connected", null);
+    appA.Decide("s2", approve: true);
+    var aCleaned = !appA.ReadDecisions().Refused.Contains("s1");
+    var bStill = appB.ReadDecisions().Refused.Contains("s9");
+    return sameA && bindA != bindB && bSeesNothing && aKept && bOwn && aCleaned && bStill;
+}
+Check("w734: a version-1 decisions file is taken over by the reading connection", SharingV1());
+bool SharingV1()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir) { Binding = SharingFiles.BindingOf("https://a.example.test", "u") };
+    File.WriteAllText(files.DecisionsFile, "{\"approved\":[],\"refused\":[\"old\"]}");
+    var read = files.ReadDecisions().Refused.Contains("old");
+    files.Decide("new", approve: false);
+    var o = JsonNode.Parse(File.ReadAllText(files.DecisionsFile))!.AsObject();
+    var entry = o["connections"]![files.Binding]!["refused"]!.AsArray().Select(n => n!.GetValue<string>()).ToHashSet();
+    return read && o["version"]!.GetValue<int>() == 2 && entry.SetEquals(new[] { "old", "new" });
+}
+Check("w734: unreadable decisions file is never overwritten by a decision", SharingNoOverwrite());
+bool SharingNoOverwrite()
+{
+    var dir = Temp();
+    var files = new SharingFiles(dir) { Binding = "b" };
+    File.WriteAllText(files.DecisionsFile, "{ broken");
+    try { files.Decide("s1", approve: false); return false; }
+    catch (IOException) { return File.ReadAllText(files.DecisionsFile) == "{ broken"; }
+}
+// P36-053 (BUG-10095): parallel decisions of two windows are all kept, no temp file is left over.
+Check("w734: parallel decisions all kept, no temp files", SharingParallel());
+bool SharingParallel()
+{
+    var dir = Temp();
+    var ids = Enumerable.Range(0, 24).Select(i => "p" + i).ToList();
+    Parallel.ForEach(ids, new ParallelOptions { MaxDegreeOfParallelism = 6 }, id => new SharingFiles(dir) { Binding = "b" }.Decide(id, approve: false));
+    var all = new SharingFiles(dir) { Binding = "b" }.ReadDecisions().Refused.SetEquals(ids);
+    var tmp = Directory.GetFiles(dir, "*.tmp").Length == 0;
+    return all && tmp;
+}
+// P36-090 (BUG-10097): metadata answers are read with one bound.
+await CheckAsync("w734: metadata reader accepts BOM and refuses oversized answers", async () =>
+{
+    var bom = new ByteArrayContent(new byte[] { 0xEF, 0xBB, 0xBF }.Concat(Encoding.UTF8.GetBytes("{\"a\":\"ä\"}")).ToArray());
+    var okBom = await HelperApi.ReadBoundedAsync(bom, HelperApi.MetadataMaxBytes, default) == "{\"a\":\"ä\"}";
+    var exact = new ByteArrayContent(new byte[HelperApi.MetadataMaxBytes]);
+    var okExact = (await HelperApi.ReadBoundedAsync(exact, HelperApi.MetadataMaxBytes, default)).Length == HelperApi.MetadataMaxBytes;
+    var announced = new ByteArrayContent(new byte[HelperApi.MetadataMaxBytes + 1]);
+    var refusedAnnounced = false;
+    try { await HelperApi.ReadBoundedAsync(announced, HelperApi.MetadataMaxBytes, default); } catch (HelperFailure f) { refusedAnnounced = f.Key == "answerTooLarge"; }
+    var streamed = new StreamContent(new MemoryStream(new byte[HelperApi.MetadataMaxBytes + 10]));
+    streamed.Headers.ContentLength = null;
+    var refusedStream = false;
+    try { await HelperApi.ReadBoundedAsync(streamed, HelperApi.MetadataMaxBytes, default); } catch (HelperFailure f) { refusedStream = f.Key == "answerTooLarge"; }
+    return okBom && okExact && refusedAnnounced && refusedStream;
+});
+await CheckAsync("w734: oversized capabilities answer gives a clear message, never a cut document", async () =>
+{
+    var fake = new FakeHelper();
+    fake.On("GET", "/runtime/v1/interactive/capabilities", _ => FakeHelper.Json("{\"desktopClientVersion\":1,\"pad\":\"" + new string('x', 70000) + "\"}"));
+    try { await Fast(fake).GetCapabilitiesAsync(Signed(), default); return false; }
+    catch (HelperFailure f) { return f.Key == "answerTooLarge" && CoreCommands.Failure(f, "de")["message"]!.GetValue<string>().Contains("unerwartet gross"); }
+});
+// P36-045 (BUG-10096): the shell reports "replaced" only when the whole text is in the field.
+Check("w734: paste check compares the whole text, not a prefix", PasteCheck());
+bool PasteCheck()
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("normalisedForCompare(after).contains(expected)") && !s.Contains("text.prefix(200)")
+        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.7");
+}
+Check("w744: version 2.2.7 in plist, project and client", MacVersion());
+bool MacVersion()
+{
+    var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
+    var plist = File.ReadAllText(Path.Combine(root, "AskInkyMac", "Info.plist"));
+    var proj = File.ReadAllText(Path.Combine(root, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
+    return plist.Contains("<string>2.2.7</string>") && !plist.Contains("<string>2.2.6</string>") && proj.Contains("<Version>2.2.7</Version>") && HelperApi.ClientVersion == "2.2.7";
 }
 Console.WriteLine();
 Console.WriteLine($"{passed} passed, {failed.Count} failed");

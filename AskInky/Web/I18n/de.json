@@ -152,6 +152,7 @@
   "desktop.dropHint": "Datei hier ablegen",
   "desktop.fileReading": "Datei wird gelesen …",
   "desktop.fileRead": "Text aus «{name}» übernommen.",
+  "desktop.answerTooLarge": "Die Antwort des Helpers ist unerwartet gross und wurde nicht gelesen. Bitte prüfe die Helper-Adresse oder melde es der Administration.",
   "desktop.fileTooLarge": "Die Datei ist zu gross oder nicht lesbar (höchstens 25 MB).",
   "desktop.fileUnreadable": "Aus dieser Datei liess sich kein Text lesen.",
   "desktop.mode.agent": "Agent",

@@ -1,0 +1,179 @@
+﻿' Part of "Red Ink for Outlook"
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+' =============================================================================
+' File: OfficeWorkerGuard.vb
+' Purpose: Bound unattended Office modal waits while preserving interactive Office sessions.
+' Architecture: Pin the private process identified by its COM window. Observe native
+' windows from a timer independent of the STA, including while a COM call blocks.
+' =============================================================================
+Option Strict On
+
+Friend NotInheritable Class OfficeWorkerGuard
+    Implements System.IDisposable
+    Private Delegate Function WindowCallback(window As System.IntPtr, state As System.IntPtr) As Boolean
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function EnumWindows(callback As WindowCallback, state As System.IntPtr) As Boolean
+    End Function
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function GetWindowThreadProcessId(window As System.IntPtr, ByRef pid As UInteger) As UInteger
+    End Function
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function IsWindowEnabled(window As System.IntPtr) As Boolean
+    End Function
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function IsWindowVisible(window As System.IntPtr) As Boolean
+    End Function
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function GetWindow(window As System.IntPtr, command As UInteger) As System.IntPtr
+    End Function
+    <System.Runtime.InteropServices.DllImport("user32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
+    Private Shared Function GetClassName(window As System.IntPtr, name As System.Text.StringBuilder, capacity As Integer) As Integer
+    End Function
+    <System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError:=True)>
+    Private Shared Function TerminateProcess(handle As System.IntPtr, code As UInteger) As Boolean
+    End Function
+
+    <System.Runtime.InteropServices.DllImport("user32.dll")>
+    Private Shared Function IsHungAppWindow(window As System.IntPtr) As Boolean
+    End Function
+
+    <System.Runtime.InteropServices.DllImport("user32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
+    Private Shared Function GetWindowText(window As System.IntPtr, title As System.Text.StringBuilder, capacity As Integer) As Integer
+    End Function
+
+    Private ReadOnly gate As New Object()
+    Private ReadOnly elapsed As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
+    Private ReadOnly worker As System.Diagnostics.Process
+    Private ReadOnly handle As System.IntPtr
+    Private ReadOnly monitorMainWindow As System.Boolean
+    Private ReadOnly mainWindow As System.IntPtr
+    Private ReadOnly workerId As UInteger
+    Private timer As System.Threading.Timer
+    Private dialogSince As Long = -1
+    Private hungSince As Long = -1
+    Private stoppedReason As String
+    Private disposed As Boolean
+    Public Sub New(window As System.IntPtr, expectedProcess As System.String, beforeActivation As System.DateTime)
+        monitorMainWindow = expectedProcess.Equals("EXCEL", System.StringComparison.OrdinalIgnoreCase)
+        mainWindow = window
+        Dim pid As UInteger
+        If mainWindow = System.IntPtr.Zero OrElse GetWindowThreadProcessId(mainWindow, pid) = 0 Then
+            Throw New System.InvalidOperationException("Office did not provide a worker window.")
+        End If
+        workerId = pid
+        worker = System.Diagnostics.Process.GetProcessById(CInt(pid))
+        Try
+            If Not worker.ProcessName.Equals(expectedProcess, System.StringComparison.OrdinalIgnoreCase) OrElse
+               worker.StartTime.ToUniversalTime() < beforeActivation Then
+                Throw New System.InvalidOperationException("Office did not start a separate worker process.")
+            End If
+            handle = worker.Handle
+            timer = New System.Threading.Timer(AddressOf Observe, Nothing, 500, 500)
+        Catch
+            worker.Dispose()
+            Throw
+        End Try
+    End Sub
+
+    Public ReadOnly Property Failure As System.String
+        Get
+            SyncLock gate
+                Return stoppedReason
+            End SyncLock
+        End Get
+    End Property
+
+    Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application) As OfficeWorkerGuard
+        Dim started = System.DateTime.UtcNow
+        app = New Microsoft.Office.Interop.Word.Application()
+        app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
+        app.Visible = False
+        app.ScreenUpdating = False
+        ' Word exposes HWND on Window. Obtain it before opening any task document.
+        Dim probe As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim window As Microsoft.Office.Interop.Word.Window = Nothing
+        Dim guard As OfficeWorkerGuard = Nothing
+        Try
+            probe = app.Documents.Add(Visible:=False)
+            window = probe.Windows(1)
+            guard = New OfficeWorkerGuard(New System.IntPtr(window.Hwnd), "WINWORD", started)
+            probe.Close(SaveChanges:=False)
+            Return guard
+        Catch
+            If guard IsNot Nothing Then guard.Dispose()
+            Throw
+        Finally
+            If window IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(window)
+            If probe IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(probe)
+        End Try
+    End Function
+
+    Private Function HasDialog(ByRef detail As System.String) As Boolean
+        Dim found As Boolean
+        Dim description As System.String = Nothing
+        EnumWindows(Function(window, unused)
+                        Dim pid As UInteger
+                        GetWindowThreadProcessId(window, pid)
+                        If monitorMainWindow AndAlso window = mainWindow Then Return True
+                        Dim owner = GetWindow(window, 4UI) ' GW_OWNER
+                        Dim visible = IsWindowVisible(window)
+                        Dim ownerPid As UInteger
+                        If owner <> System.IntPtr.Zero Then GetWindowThreadProcessId(owner, ownerPid)
+                        Dim blockedOwner = ownerPid = workerId AndAlso Not IsWindowEnabled(owner)
+                        If pid <> workerId AndAlso Not blockedOwner Then Return True
+                        Dim name As New System.Text.StringBuilder(128)
+                        GetClassName(window, name, name.Capacity)
+                        ' A disabled Office main window can also own hidden non-modal helpers.
+                        found = (name.ToString() = "#32770" AndAlso (visible OrElse blockedOwner)) OrElse
+                                (blockedOwner AndAlso visible AndAlso IsWindowEnabled(window))
+                        If found Then
+                            Dim title As New System.Text.StringBuilder(256)
+                            GetWindowText(window, title, title.Capacity)
+                            description = "class=" & name.ToString() & ", title=" & title.ToString().Replace(vbCr, " ").Replace(vbLf, " ")
+                        End If
+                        Return Not found
+                    End Function, System.IntPtr.Zero)
+        detail = description
+        Return found
+    End Function
+
+    Private Sub Observe(state As Object)
+        SyncLock gate
+            If disposed OrElse stoppedReason IsNot Nothing Then Return
+            Try
+                If worker.HasExited Then Return
+                Dim now = elapsed.ElapsedMilliseconds
+                Dim reason As String = Nothing
+                Dim windowDetail As System.String = Nothing
+                If HasDialog(windowDetail) Then
+                    If dialogSince < 0 Then dialogSince = now
+                    If now - dialogSince >= 3000 Then reason = worker.ProcessName & " requested input in an unattended operation."
+                Else
+                    dialogSince = -1
+                End If
+                Dim currentPid As UInteger
+                If monitorMainWindow AndAlso GetWindowThreadProcessId(mainWindow, currentPid) <> 0 AndAlso currentPid = workerId AndAlso IsHungAppWindow(mainWindow) Then
+                    If hungSince < 0 Then hungSince = now
+                    If now - hungSince >= 30L * 60 * 1000 Then reason = worker.ProcessName & " stopped responding for 30 minutes."
+                Else
+                    hungSince = -1
+                End If
+                If reason IsNot Nothing Then
+                    System.Diagnostics.Trace.WriteLine("[AutoPilot Office] " & reason & " " & windowDetail)
+                    If TerminateProcess(handle, 1UI) Then stoppedReason = reason
+                End If
+            Catch ex As System.Exception
+                System.Diagnostics.Debug.WriteLine("[AutoPilot Office] " & ex.Message)
+            End Try
+        End SyncLock
+    End Sub
+
+    Public Sub Dispose() Implements System.IDisposable.Dispose
+        SyncLock gate
+            If disposed Then Return
+            disposed = True
+            timer.Dispose()
+            worker.Dispose()
+        End SyncLock
+    End Sub
+End Class

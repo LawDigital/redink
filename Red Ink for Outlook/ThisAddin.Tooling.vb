@@ -3097,6 +3097,7 @@ Partial Public Class ThisAddIn
                         End If
                         Dim toolResponse As ToolResponse = Nothing
                         Dim legacyCompatibilityRoots As System.Collections.Generic.List(Of String) = Nothing
+                        Dim currentPublishedDeltas As New System.Collections.Generic.List(Of System.String)()
                         Dim legacyCompatibilitySnapshot As System.Collections.Generic.Dictionary(Of String, String) = Nothing
 
                         Dim hasNonTerminalExplicitOperation As Boolean =
@@ -3264,7 +3265,8 @@ Partial Public Class ThisAddIn
                                     legacyCompatibilityRoots,
                                     legacyCompatibilitySnapshot,
                                     GetOutlookLegacyCompatibilityExcludedPaths(),
-                                    toolResponse.HostPublishedOutputPaths)
+                                    toolResponse.HostPublishedOutputPaths,
+                                    currentPublishedDeltas:=currentPublishedDeltas)
                             End If
                         End If
                         If toolResponse IsNot Nothing AndAlso
@@ -3419,7 +3421,7 @@ Partial Public Class ThisAddIn
                                                 tc.ToolName, context.SequencingState, recoveryScopeKey, toolResponse.Response)
                                         End If
                                         context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
-                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
+                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity, currentPublishedDeltas)
 
                                         Dim recoveredFailureSummary As System.String =
                                             SharedLibrary.Agents.ToolCallSequencing.ConsumeRecoveredFailureSummary(context.SequencingState)

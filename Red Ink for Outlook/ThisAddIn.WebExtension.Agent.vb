@@ -449,18 +449,20 @@ Partial Public Class ThisAddIn
             Next
         End If
 
-        Dim normalizedOutput As String = If(partialModelOutput, "").Trim()
+        Dim normalizedOutput As String = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(partialModelOutput)
 
         sb.AppendLine("⚠️ The agent run stopped before completion.")
         sb.AppendLine()
 
         If normalizedOutput.StartsWith("Tool execution failed:", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
-            sb.AppendLine(RedactLogText(normalizedOutput))
+            Dim detail = BrowserFailureDetail(RedactLogText(normalizedOutput))
+            sb.AppendLine(If(detail.Length > 0, detail, "The tool could not finish this step."))
             sb.AppendLine()
         ElseIf normalizedOutput.StartsWith("Aborting because the same failing tool call was repeated", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
-            sb.AppendLine(RedactLogText(normalizedOutput))
+            Dim detail = BrowserFailureDetail(RedactLogText(normalizedOutput))
+            sb.AppendLine(If(detail.Length > 0, detail, "The tool could not finish this step."))
             sb.AppendLine()
         ElseIf normalizedOutput.Equals("Operation was canceled by the user.", StringComparison.OrdinalIgnoreCase) Then
             sb.AppendLine("### Failure reason")
@@ -489,10 +491,11 @@ Partial Public Class ThisAddIn
                     line &= $" ({elapsedSeconds}s)"
                 End If
 
-                sb.AppendLine(RedactLogText(line))
+                sb.AppendLine(BrowserFailureDetail(RedactLogText(line)))
 
                 If Not String.IsNullOrWhiteSpace(entry.ResultExcerpt) Then
-                    sb.AppendLine("  - Result: " & entry.ResultExcerpt.Trim())
+                    Dim detail = BrowserFailureDetail(entry.ResultExcerpt)
+                    If detail.Length > 0 Then sb.AppendLine("  - Result: " & detail)
                 End If
             Next
             sb.AppendLine()
@@ -510,7 +513,7 @@ Partial Public Class ThisAddIn
                     line &= " — " & entry.ParamSummary.Trim()
                 End If
 
-                sb.AppendLine(RedactLogText(line))
+                sb.AppendLine(BrowserFailureDetail(RedactLogText(line)))
             Next
             sb.AppendLine()
         End If

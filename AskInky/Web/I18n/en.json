@@ -152,6 +152,7 @@
   "desktop.dropHint": "Drop the file here",
   "desktop.fileReading": "Reading the file …",
   "desktop.fileRead": "Text taken from “{name}”.",
+  "desktop.answerTooLarge": "The Helper's answer is unexpectedly large and was not read. Please check the Helper address or tell your administration.",
   "desktop.fileTooLarge": "The file is too large or unreadable (25 MB at most).",
   "desktop.fileUnreadable": "No text could be read from this file.",
   "desktop.mode.agent": "Agent",

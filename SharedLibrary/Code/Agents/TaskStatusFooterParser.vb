@@ -333,6 +333,35 @@ Namespace Agents
             Return cleaned
         End Function
 
+        ' Browser display also receives truncated drafts. Recognize a final unclosed JSON
+        ' footer at a protocol line start without weakening strict model-turn validation.
+        Public Function StripBrowserFooter(text As System.String) As System.String
+            Dim visible = Strip(If(text, System.String.Empty))
+            ' Some model/provider responses spell the tag with a space or HTML-escape it.
+            ' Normalize only a standalone trailing envelope with a JSON status member.
+            Dim footerMatch As System.Text.RegularExpressions.Match = System.Text.RegularExpressions.Regex.Match(visible,
+                "(?im)^[ ]{0,3}(?:<|&lt;)TASK[ _]STATUS(?:>|&gt;)[ \t]*(?<body>\{[^\r\n]*\})[ \t]*(?:<|&lt;)/TASK[ _]STATUS(?:>|&gt;)\s*\z")
+            If footerMatch.Success AndAlso Not IsInsideMarkdownFence(visible, footerMatch.Index) Then
+                Try
+                    Dim bodyObject = Newtonsoft.Json.Linq.JObject.Parse(System.Net.WebUtility.HtmlDecode(footerMatch.Groups("body").Value))
+                    If bodyObject("status") IsNot Nothing Then Return Strip(visible.Substring(0, footerMatch.Index))
+                Catch ex As Newtonsoft.Json.JsonReaderException
+                    ' Leave unrecognized prose and examples intact.
+                End Try
+            End If
+            Dim start = visible.LastIndexOf(OpenTag, System.StringComparison.OrdinalIgnoreCase)
+            If start >= 0 AndAlso IsAcceptableProtocolStart(visible, start) AndAlso
+               Not IsInsideMarkdownFence(visible, start) Then
+                Dim body = visible.Substring(start + OpenTag.Length).Trim()
+                If body.Length = 0 OrElse (body.StartsWith("{") AndAlso
+                   body.IndexOf(CloseTag, System.StringComparison.OrdinalIgnoreCase) < 0 AndAlso
+                   (IsCompleteJsonObject(body) OrElse body.IndexOfAny(New System.Char() {ControlChars.Cr, ControlChars.Lf}) < 0)) Then
+                    Return Strip(visible.Substring(0, start))
+                End If
+            End If
+            Return visible
+        End Function
+
         ''' <summary>Returns the prose part (everything BEFORE real trailing protocol footer(s), else the whole text).</summary>
         Public Function ExtractProse(text As String) As String
             If String.IsNullOrEmpty(text) Then Return ""

@@ -911,21 +911,8 @@ Partial Public Class ThisAddIn
                     CreateCalendarDrafts(readMail, GetOutlookWindowOwner(readInspector), readInspector)
                 Else
                     If sourceExplorer Is Nothing Then sourceExplorer = Application.ActiveExplorer()
-                    Dim selected As Microsoft.Office.Interop.Outlook.Selection = Nothing
-                    Dim item As System.Object = Nothing
-                    Try
-                        If sourceExplorer IsNot Nothing Then selected = sourceExplorer.Selection
-                        If selected IsNot Nothing AndAlso selected.Count = 1 Then item = selected.Item(1)
-                        Dim source = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
-                        If source Is Nothing Then
-                            SLib.ShowCustomMessageBox("Select one mail message to create a calendar item.")
-                            Return
-                        End If
-                        CreateCalendarDrafts(source, GetOutlookWindowOwner(sourceExplorer))
-                    Finally
-                        ReleaseCalendarReference(item)
-                        ReleaseCalendarReference(selected)
-                    End Try
+                    If sourceExplorer Is Nothing Then Return
+                    CreateCalendarDrafts(Nothing, GetOutlookWindowOwner(sourceExplorer), sourceExplorer:=sourceExplorer)
                 End If
                 Return
             End If

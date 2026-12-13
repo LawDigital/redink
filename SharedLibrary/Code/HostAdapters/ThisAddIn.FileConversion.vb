@@ -167,16 +167,28 @@ Partial Public Class ThisAddIn
         End If
         Dim beside As System.String = "Beside each source file"
         Dim mirrored As System.String = "In " & ConversionOutputFolder & " (keep subfolders)"
-        Dim destination As New Slib.InputParameter("Save extracts", If(filesToProcess.Count > 1, mirrored, beside), {mirrored, beside})
+        Dim mirrorDirectory = System.IO.Path.Combine(sourceRoot, ConversionOutputFolder)
+        Dim defaultDestination = If(filesToProcess.Count > 1, mirrored, beside)
+        If filesToProcess.Count = 1 Then
+            Dim source = filesToProcess(0)
+            If System.String.Equals(System.IO.Path.GetExtension(source), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+                Dim mirrorStem = MirroredExtractStem(source, sourceRoot, mirrorDirectory)
+                If (System.IO.File.Exists(mirrorStem & ".txt") OrElse System.IO.File.Exists(mirrorStem & ".md")) AndAlso
+                        Not (System.IO.File.Exists(source & ".txt") OrElse System.IO.File.Exists(source & ".md")) Then
+                    defaultDestination = mirrored
+                End If
+            End If
+        End If
+        Dim destination As New Slib.InputParameter("Save extracts", defaultDestination, {mirrored, beside})
         Dim reuse As New Slib.InputParameter("Skip sources with an existing extract", True)
         Dim details As New Slib.InputParameter("Open separate OCR detail windows", False)
         Dim options As Slib.InputParameter() = {destination, reuse, details}
-        Dim instructions = "Reuse checks the selected destination for a non-empty .txt or .md extract at least as recent as its source. Either format counts. Clear the checkbox to extract again. With Flatten enabled, the next dialog lets you choose a full PDF rerun or reuse." &
+        Dim instructions = "Reuse checks the selected destination for a non-empty .txt or .md extract at least as recent as its source. Either format counts. Clear the checkbox to extract again. Flatten follows your reuse choice. To OCR every PDF again, select a full rerun in the next PDF OCR dialog." &
             System.Environment.NewLine & System.Environment.NewLine & "For background OCR, leave separate detail windows off. Minimize Convert to Text and restore it from the Windows taskbar whenever you want to see progress or cancel."
         If Not Slib.ShowCustomVariableInputForm(instructions, AN & " Convert to Text", options) Then Return
         Dim useSubdirectory = CStr(destination.Value) = mirrored
         If isDirectory AndAlso useSubdirectory Then
-            Dim destinationPrefix = System.IO.Path.Combine(sourceRoot, ConversionOutputFolder) & System.IO.Path.DirectorySeparatorChar
+            Dim destinationPrefix = mirrorDirectory & System.IO.Path.DirectorySeparatorChar
             filesToProcess.RemoveAll(Function(path) path.StartsWith(destinationPrefix, System.StringComparison.OrdinalIgnoreCase))
             unsupportedFiles.RemoveAll(Function(path) path.StartsWith(destinationPrefix, System.StringComparison.OrdinalIgnoreCase))
             legacyDocFilesSkipped.RemoveAll(Function(path) path.StartsWith(destinationPrefix, System.StringComparison.OrdinalIgnoreCase))
@@ -266,7 +278,7 @@ Partial Public Class ThisAddIn
             fields.Add(flatten)
             Const fresh As System.String = "Flatten and OCR every PDF again"
             Const resumeChoice As System.String = "Reuse current extracts and OCR the remaining PDFs"
-            Dim scope As New Slib.InputParameter("When Flatten is on", fresh, {fresh, resumeChoice}) With {
+            Dim scope As New Slib.InputParameter("When Flatten is on", resumeChoice, {resumeChoice, fresh}) With {
                 .ToolTipText = "A full run verifies every physical page in this run. Reuse skips current extracts and lists them separately."}
             If reuseExtracts Then fields.Add(scope)
             Dim menu = WindowsOcrLanguageMenu(languages)
@@ -337,11 +349,7 @@ Partial Public Class ThisAddIn
         ' Create output subdirectory if needed
         Dim outputBaseDir As String = ""
         If useSubdirectory Then
-            If isDirectory Then
-                outputBaseDir = IO.Path.Combine(selectedPath, ConversionOutputFolder)
-            Else
-                outputBaseDir = IO.Path.Combine(IO.Path.GetDirectoryName(selectedPath), ConversionOutputFolder)
-            End If
+            outputBaseDir = mirrorDirectory
 
             Try
                 If Not IO.Directory.Exists(outputBaseDir) Then
@@ -370,7 +378,7 @@ Partial Public Class ThisAddIn
         Dim markdownPdfCount As Integer = 0
         Dim markdownDocxCount As Integer = 0
         ' Collected successfully-extracted content for the optional combine/index step.
-        Dim extractedDocuments As New System.Collections.Generic.List(Of (Name As String, OutputPath As String))()
+        Dim outputBySource(filesToProcess.Count - 1) As System.String
         Dim singleExtractedOutputPath As String = Nothing
 
         Using progress As New Slib.OcrChunkStatusDialog("Convert to Text", System.String.Empty, allowMinimize:=True),
@@ -384,12 +392,53 @@ Partial Public Class ThisAddIn
                 ShowConversionReport(report, ex.Message)
                 Return
             End Try
-            progress.SetProgress(0, filesToProcess.Count)
-            For i As Integer = 0 To filesToProcess.Count - 1
+            Dim remainingIndices As New System.Collections.Generic.List(Of System.Int32)(filesToProcess.Count)
+            If reuseExtracts AndAlso filesToProcess.Count > 1 Then
+                ' Resolve reuse before timing conversion. Keep original indices for output order.
+                progress.SetPhase("Checking for current extracts")
+                Await System.Threading.Tasks.Task.Run(
+                    Sub()
+                        For index As System.Int32 = 0 To filesToProcess.Count - 1
+                            If run.IsCancellationRequested OrElse report.WriteIssue.Length > 0 Then Exit For
+                            Dim source = filesToProcess(index)
+                            Dim suffix = System.IO.Path.GetExtension(source).ToLowerInvariant()
+                            progress.UpdateStatus($"Checking extract {index + 1} of {filesToProcess.Count}: {System.IO.Path.GetFileName(source)}")
+                            Dim prior As System.String = Nothing
+                            If Not (freshPdfOcr AndAlso suffix = ".pdf") Then
+                                Try
+                                    Dim stem = If(useSubdirectory, MirroredExtractStem(source, sourceRoot, outputBaseDir), source)
+                                    prior = FindReusableExtract(source, stem, suffix = ".pdf" OrElse suffix = ".docx", run.Token)
+                                Catch ex As System.OperationCanceledException When run.IsCancellationRequested
+                                    Exit For
+                                Catch ex As System.Exception
+                                    ' Retry in the normal per-file path, which reports persistent errors.
+                                End Try
+                            End If
+                            If prior Is Nothing Then
+                                remainingIndices.Add(index)
+                            Else
+                                Dim reusedEntry = report.Items(source)
+                                reusedEntry.SetOutcome(ConversionReport.Reused, prior & " (no fresh page verification)")
+                                report.Checkpoint(reusedEntry)
+                                outputBySource(index) = prior
+                                reusedCount += 1
+                            End If
+                        Next
+                    End Sub)
+            Else
+                remainingIndices.AddRange(System.Linq.Enumerable.Range(0, filesToProcess.Count))
+            End If
+            If reusedCount > 0 Then
+                progress.StartMixedConversionWork(remainingIndices.Count)
+            Else
+                progress.SetProgress(0, remainingIndices.Count)
+            End If
+            For position As System.Int32 = 0 To remainingIndices.Count - 1
+                Dim i = remainingIndices(position)
                 If run.IsCancellationRequested OrElse report.WriteIssue.Length > 0 Then Exit For
                 Dim filePath As String = filesToProcess(i)
                 Dim fileName As String = System.IO.Path.GetFileName(filePath)
-                progress.UpdateStatus($"File {i + 1} of {filesToProcess.Count}: {fileName}")
+                progress.UpdateStatus($"File {position + 1} of {remainingIndices.Count}: {fileName}")
                 progress.SetPhase("Checking destination")
                 Dim entry = report.Items(filePath)
                 Dim conversionDiagnostics = entry.Details
@@ -402,8 +451,7 @@ Partial Public Class ThisAddIn
                     Dim useOcrForThisFile As Boolean = isPdf AndAlso doOcr
                     Dim outputStem As System.String = filePath
                     If useSubdirectory Then
-                        Dim relative = filePath.Substring(sourceRoot.TrimEnd(System.IO.Path.DirectorySeparatorChar).Length).TrimStart(System.IO.Path.DirectorySeparatorChar)
-                        outputStem = System.IO.Path.Combine(outputBaseDir, relative)
+                        outputStem = MirroredExtractStem(filePath, sourceRoot, outputBaseDir)
                     End If
                     If isPdf Then
                         For Each suffix In New System.String() {".txt", ".md"}
@@ -417,8 +465,7 @@ Partial Public Class ThisAddIn
                         Dim prior = Await System.Threading.Tasks.Task.Run(Function() FindReusableExtract(filePath, outputStem, isPdf OrElse isDocx, run.Token), run.Token)
                         If prior IsNot Nothing Then
                             entry.SetOutcome(ConversionReport.Reused, prior & " (no fresh page verification)")
-                            extractedDocuments.Add((fileName, prior))
-                            singleExtractedOutputPath = prior
+                            outputBySource(i) = prior
                             reusedCount += 1
                             reusedThisFile = True
                             Continue For
@@ -577,10 +624,9 @@ Partial Public Class ThisAddIn
                                 Continue For
                             End If
                             entry.SetOutcome(ConversionReport.Reused, existing & " (no fresh page verification)")
-                            extractedDocuments.Add((fileName, existing))
-                            singleExtractedOutputPath = existing
+                            outputBySource(i) = existing
                             reusedCount += 1
-                            reusedThisFile = True
+                            ' This file already incurred conversion work before publication.
                             Continue For
                         End If
                         entry.SetOutcome(If(isPdf AndAlso fileRead.PdfMayBeIncomplete, ConversionReport.PartialText, ConversionReport.Converted),
@@ -602,10 +648,7 @@ Partial Public Class ThisAddIn
                             End If
                         End If
 
-                        extractedDocuments.Add((fileName, outputPath))
-                        If successCount = 1 Then
-                            singleExtractedOutputPath = outputPath
-                        End If
+                        outputBySource(i) = outputPath
                         If Not System.String.IsNullOrEmpty(fileRead.OcrCleanupReport) Then
                             ' Keep optional raw-copy errors separate from the published extract.
                             If useMarkdownForThisFile AndAlso markdownPreparation IsNot Nothing AndAlso markdownPreparation.SaveRawCopy AndAlso
@@ -652,7 +695,7 @@ Partial Public Class ThisAddIn
                     conversionDiagnostics.AppendLine()
                 Finally
                     report.Checkpoint(entry)
-                    progress.SetProgress(i + 1, filesToProcess.Count, reusedThisFile)
+                    progress.SetProgress(position + 1, remainingIndices.Count, reusedThisFile)
                 End Try
             Next
         End Using
@@ -663,6 +706,13 @@ Partial Public Class ThisAddIn
         Dim combinedSaved As System.Boolean = False
         Dim indexOutputPath As String = Nothing
 
+        Dim extractedDocuments As New System.Collections.Generic.List(Of (Name As System.String, OutputPath As System.String))()
+        For index As System.Int32 = 0 To outputBySource.Length - 1
+            If outputBySource(index) IsNot Nothing Then
+                extractedDocuments.Add((System.IO.Path.GetFileName(filesToProcess(index)), outputBySource(index)))
+            End If
+        Next
+        If extractedDocuments.Count = 1 Then singleExtractedOutputPath = extractedDocuments(0).OutputPath
         If extractedDocuments.Count > 1 Then
             Dim combineChoice As Integer = ShowCustomYesNoBox(
                 $"{extractedDocuments.Count:N0} extracts are available (including {reusedCount:N0} reused)." & vbCrLf & vbCrLf &
@@ -1146,6 +1196,11 @@ Partial Public Class ThisAddIn
                 System.String.Equals(parent, mirror, System.StringComparison.OrdinalIgnoreCase)) AndAlso
             (System.String.Equals(leaf, folderName & ".combined", System.StringComparison.OrdinalIgnoreCase) OrElse
              System.String.Equals(leaf, folderName & ".indexed", System.StringComparison.OrdinalIgnoreCase))
+    End Function
+
+    Private Shared Function MirroredExtractStem(source As System.String, sourceRoot As System.String, mirrorDirectory As System.String) As System.String
+        Dim relative = source.Substring(sourceRoot.TrimEnd(System.IO.Path.DirectorySeparatorChar).Length).TrimStart(System.IO.Path.DirectorySeparatorChar)
+        Return System.IO.Path.Combine(mirrorDirectory, relative)
     End Function
 
     Private Shared Function FindReusableExtract(source As System.String, stem As System.String, allowMarkdown As System.Boolean,
