@@ -83,7 +83,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.5";
+    public const string ClientVersion = "2.2.7";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -127,8 +127,31 @@ public sealed class HelperApi
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         using var req = Request(config, HttpMethod.Get, path);
         using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
-        var body = await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-        return ((int)res.StatusCode, body.Length > 65536 ? body[..65536] : body);
+        var body = await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false);
+        return ((int)res.StatusCode, body);
+    }
+
+    /// <summary>BUG-10097: discovery, status, options and update metadata are small JSON documents. One bounded
+    /// reader for all of them: the announced length is checked first, then at most 64 KiB are read from the
+    /// stream (UTF-8 with or without BOM). A larger answer is refused with "answerTooLarge" and never cut.
+    /// Chat answers and downloads keep their own limits.</summary>
+    public const int MetadataMaxBytes = 65536;
+
+    public static async Task<string> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength is long announced && announced > maxBytes) throw new HelperFailure("answerTooLarge");
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buffer = new byte[maxBytes + 1];
+        var total = 0;
+        while (total <= maxBytes)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(total, maxBytes + 1 - total), ct).ConfigureAwait(false);
+            if (read == 0) break;
+            total += read;
+        }
+        if (total > maxBytes) throw new HelperFailure("answerTooLarge");
+        var start = total >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF ? 3 : 0;
+        return System.Text.Encoding.UTF8.GetString(buffer, start, total - start);
     }
 
     /// <summary>P18 W628: a download from the signed-in Helper (same origin only, with the device sign-in).</summary>
@@ -190,7 +213,7 @@ public sealed class HelperApi
             using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
             if ((int)res.StatusCode is 401 or 403 or 402) throw StatusFailure(res.StatusCode);
             if (!res.IsSuccessStatusCode) return null;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+            using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false));
             return ParseCapabilities(doc.RootElement);
         }
         catch (HelperFailure) { throw; }
@@ -230,7 +253,7 @@ public sealed class HelperApi
         using var req = Request(config, HttpMethod.Get, "llm/models");
         using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
         if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
-        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false));
         if (!doc.RootElement.TryGetProperty("models", out var records) || records.ValueKind != JsonValueKind.Array) throw new HelperFailure("invalidResponse");
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var list = new List<ModelCapability>();
@@ -450,8 +473,7 @@ public sealed class HelperApi
         {
             using var res = await http.GetAsync(url, ct).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
-            var text = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (text.Length > 65536) return null;
+            var text = await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(text);
             return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
         }
@@ -643,8 +665,8 @@ public sealed class HelperApi
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
             var status = (int)res.StatusCode;
-            var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (status == 200 && body.Length <= 65536)
+            var body = await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false);
+            if (status == 200)
             {
                 using var doc = JsonDocument.Parse(body);
                 var p = doc.RootElement;

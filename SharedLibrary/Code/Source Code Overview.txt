@@ -41,12 +41,12 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Paths and project memberships were checked on 2026-12-04.
+'   described separately. Inventory check on 2026-12-13 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    513 hand-maintained VB source files and the embedded Markdown editor.
+' Scope:    516 hand-maintained VB source files and the embedded Markdown editor.
 '           The 22 generated or designer-maintained VB files are listed separately.
 ' Headers:  Start each new or revised hand-maintained .vb file with the product,
 '           copyright and license notice, then a delimited block containing the
@@ -62,7 +62,7 @@
 '
 ' Project inventory (explicit Compile entries in the current .vbproj files):
 '   SharedLibrary                  - 299 hand-maintained + 5 generated = 304 Compile entries.
-'   Red Ink for Word               - 88 hand-maintained + 6 generated = 94 Compile entries.
+'   Red Ink for Word               - 91 hand-maintained + 6 generated = 97 Compile entries.
 '   Red Ink for Outlook            - 99 hand-maintained + 5 generated = 104 Compile entries.
 '   Red Ink for Excel              - 30 hand-maintained + 6 generated = 36 Compile entries.
 '   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
@@ -336,7 +336,7 @@
 ' [Core\Definitions]
 '   SharedContext.vb                            - Cross-cutting shared context implementation and configuration bridge.
 '   SharedMethods.Constants.OwnBuild.Security.vb - Security-related constants and own-build-sensitive values.
-'   SharedMethods.Constants.vb                  - Application-wide constants, triggers, paths, prompts, and defaults.
+'   SharedMethods.Constants.vb                  - Application-wide constants, triggers, paths, prompts, and defaults. Word guidance R24 covers whole-plan checks against original text and the optional, non-executable alternatives and unresolved lists in JSON v1.
 '
 ' [Core\IO]
 '   GeneratedOutputRegistry.Namespaces.vb       - Immutable protocol markers for recognizing shared generated-artifact namespaces.
@@ -449,7 +449,10 @@
 '   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading and tool integration.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
-'   Form1.vb                                    - Main Word chat UI with selection-scoped numbering, bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling.
+'   Form1.vb                                    - Main Word chat UI with selection-scoped numbering, bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling. The chat defaults to Inky Memory and TopMost and respects saved preferences.
+'   Form1.BatchSafety.vb                         - Word project. Pins original occurrences and insertion anchors as live ranges. Isolates failed writes, checks each independent target, and guards scope, cancellation and dependent actions. Uses existing Word interop and WordSearchHelper.
+'   Form1.CommandRecovery.vb                     - Word project. Validates individual v1 instructions, normalizes supported JSON variations and reports confirmed choices, alternatives, omissions and model questions with original text and protected literal values. Localizes the report after execution so runtime issues share the same language as planning issues.
+'   Form1.ReplacementPlan.vb                     - Word project. Groups original Word text spans, combines compatible deltas, resolves conflicting edits by comment date or later command, isolates unsafe edits, preserves independent hits and verifies live targets. The three Form1 partials reuse the existing Word interop, DiffPlex, Newtonsoft.Json, System.Text.Json and Markdig references. No new deployment dependency.
 '   LogWindow.vb                                - Word-local logging/review window.
 '   Ribbon1.vb                                  - Word ribbon callbacks and command wiring, including Improve > Dynamic cross-references.
 '   ThisAddIn.AgentHost.vb                      - Word ISubAgentHost implementation with explicit task/artifact contracts, narrowed tools, special-model scope and isolated tooling loop.
@@ -476,7 +479,7 @@
 '   ThisAddIn.Processing.HTMLToWord.vb          - HtmlAgilityPack-node to Word-content conversion.
 '   ThisAddIn.Processing.KnowledgeRAG.vb        - Knowledge Store-backed grounding for Word processing flows.
 '   ThisAddIn.Processing.SearchGrounding.vb     - Search-term generation and web-grounding aggregation.
-'   ThisAddIn.Processing.SurgicalInsert.vb      - Precise insertion and anchoring helpers for generated Word edits.
+'   ThisAddIn.Processing.SurgicalInsert.vb      - Precise insertion and anchoring for Word edits. Rechecks uncertain Word chat read-back against a wider live range, unchanged neighbours and the complete native reference sequence without another write.
 '   ThisAddIn.Processing.Tooling.Logging.vb     - File-based tooling-session logging with nested-session tracking.
 '   ThisAddIn.Processing.Tooling.M365.vb        - Word host adapter for shared Microsoft 365 tools.
 '   ThisAddIn.Processing.Tooling.Memory.vb      - Memory-grounding mode resolution and validation.
@@ -745,8 +748,8 @@
 ' NOTES
 ' =============================================================================
 '
-' - Inventory verified against 535 VB files on disk and 542 Compile entries.
-'   These entries resolve to 532 distinct source paths after deduplicating linked project entries.
+' - Inventory covers 538 VB files on disk and 545 Compile entries.
+'   These entries resolve to 536 distinct source paths after deduplicating linked project entries.
 ' - On case-sensitive hosts, Outlook project reference ThisAddIn.Tooling.vb
 '   differs in case from on-disk ThisAddin.Tooling.vb; Windows lookup is case-insensitive.
 ' - Shared logic stays independent of Office host, organization, template and model;

@@ -1,5 +1,19 @@
 # Tasks
 
+## 2026-12-13 — Word chat execution after a failed read-back (WordChat 03, V.131226)
+
+- Input checkpoint WordChat 02. Its runtime loop stopped all remaining commands when Word could have written any part of an unverified replacement or insertion. Planning tests missed that execution path. An injected narrow-range discrepancy now reproduces the 1/28 result and 26 skipped commands with the previous check and stop branch. The actual cause of the Word discrepancy remains unknown without the live document.
+- Form1.BatchSafety.vb and the Word project bind eligible original hits to live ranges. Form1.vb checks the original target before each action, continues independent hits, isolates uncertain ranges and dependent actions, and retains cancellation, document, selection and native-object protection. ThisAddIn.Processing.SurgicalInsert.vb verifies a narrow mismatch using unchanged neighbours and native reference identity before confirming a result. The host never repeats the uncertain write. Form1.CommandRecovery.vb accounts for runtime problems before report localization. This replaces the blanket stop after an uncertain edit described in earlier checkpoints.
+- Verification uses the prior planning suite plus a moving-range and tracked-deletion simulation. A recoverable discrepancy produces 28/28 verified actions. A true mismatch leaves 27/28 confirmed, with only the affected occurrence open. Roslyn also compiled the isolated batch and writer against .NET Framework 4.8 and Word interop references. The inventory includes the new partial and existing dependencies. All three entry points retain the same release date and qualifier.
+- Next check on Windows with Visual Studio 2022, Word, original model output and a copy of a commented contract. Confirm the two original occurrences, comments, tracked revisions, undo, cancellation and the final report. No live VSTO or Office run took place here.
+
+## 2026-12-13 — Word chat edit planning, priority and partial results (V.131226)
+
+- Input checkpoint WordChat 01. One malformed instruction or one failed fragment reconciliation could cancel the entire batch. Keep the existing selection, native note, object, revision and stale-source safeguards and both saved chat preferences.
+- WordChat 02. SharedMethods.Constants.vb and Word Form1.vb now ask for a single coherent result per original passage before the first response. Word upgrades existing guidance in memory. The Word project includes Form1.CommandRecovery.vb and Form1.ReplacementPlan.vb. They recover unambiguous JSON variations, isolate unsafe instructions, combine compatible changes and retain independent edits. For contradictions, explicit user priorities govern the initial plan. Otherwise the latest dated comment wins when the mapping is clear, with later instruction order as fallback. Word reports alternatives separately and confirms each choice only after a successful command. This supersedes the interim decision to omit both conflicting proposals.
+- Verification covered synthetic overlaps at both reported offsets, damaged envelopes, conflict priority, protected targets, original command numbering, report rendering and preference persistence. Roslyn checked the changed VB sources and compiled isolated routines against .NET Framework 4.8 references. The inventory includes the two Word partials, existing dependencies and all three entry point versions. See external QA for fixtures and limitations.
+- Next check on Windows with Visual Studio 2022 and Word. Exercise a long annotated document, real model responses, tracked changes, undo, document drift and the chat preferences. No Office integration test ran here.
+
 ## 2026-12-11 — Bootstrap routing and recovery feedback
 
 - Preflight and resolver prompts compare workflow purpose with the requested action and result. Shared repair guidance surfaces outstanding mutation steps and directs a retryable failure to recovery or a truthful blocked response.

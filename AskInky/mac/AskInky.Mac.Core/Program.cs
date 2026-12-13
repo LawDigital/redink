@@ -421,7 +421,8 @@ public sealed class CoreCommands
             {
                 var pick = Dialog.Choose(title, Texts.Get("folders.removeAsk", Language), roots.Select(r => r.Label).ToArray());
                 var root = roots.FirstOrDefault(r => r.Label == pick);
-                if (root != null) grants.Remove(root.Id);
+                // P36-053 (BUG-10095): a busy or unreadable list is refused with a message instead of ending the program.
+                if (root != null) { try { grants.Remove(root.Id); } catch (JailException e) { Dialog.Alert(title, e.Message); } }
             }
             else return new JsonObject { ["ok"] = true, ["folders"] = grants.Roots.Count };
         }
@@ -438,6 +439,7 @@ public sealed class CoreCommands
         while (true)
         {
             var c = store.Load();
+            files.Binding = SharingFiles.BindingOf(c.HelperUrl, c.UserId);   // P36-035 (BUG-10094)
             var (_, _, shares) = files.ReadShares();
             var (approved, refused) = files.ReadDecisions();
             var visible = (shares ?? new List<ShareInfo>()).Where(s => !refused.Contains(s.Id))
@@ -457,13 +459,13 @@ public sealed class CoreCommands
             {
                 var pick = Dialog.Choose(title, Texts.Get("sharing.pick", Language), pending.Select(s => ShareLine(s, Language)).ToArray());
                 var share = pending.FirstOrDefault(s => ShareLine(s, Language) == pick);
-                if (share != null) files.Decide(share.Id, approve: true);
+                if (share != null) { try { files.Decide(share.Id, approve: true); } catch (Exception e) when (e is IOException or JailException) { Dialog.Alert(title, Texts.Get("sharing.saveFailed", Language)); } }
             }
             else if (choice == Texts.Get("sharing.removeOne", Language))
             {
                 var pick = Dialog.Choose(title, Texts.Get("sharing.pick", Language), visible.Select(s => ShareLine(s, Language)).ToArray());
                 var share = visible.FirstOrDefault(s => ShareLine(s, Language) == pick);
-                if (share != null) files.Decide(share.Id, approve: false);
+                if (share != null) { try { files.Decide(share.Id, approve: false); } catch (Exception e) when (e is IOException or JailException) { Dialog.Alert(title, Texts.Get("sharing.saveFailed", Language)); } }
             }
             else if (choice == Texts.Get("sharing.switchOff", Language) || choice == Texts.Get("sharing.switchOn", Language))
             {

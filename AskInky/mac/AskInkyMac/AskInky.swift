@@ -1,8 +1,9 @@
-// Ask Inky for macOS 2.2.5 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.7 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
-//  in-app update: "Neue Version verfügbar" -> download, check, swap with rollback, all done by askinky-core.)
+//  in-app update: "Neue Version verfügbar" -> download, check, swap with rollback, all done by askinky-core.
+//  P18 W734 2.2.6: "replaced" only when the whole inserted text is in the field, never on a matching beginning.)
 //
 // This file only draws: the menu-bar item, the Services entries ("Ask Inky: Verbessern" ...), the global shortcut
 // Ctrl+Option+K and the question window. Everything that talks to the Red Ink Helper (sign-in, questions, files,
@@ -292,6 +293,19 @@ enum Selection {
 
     enum PasteResult { case replaced, unverified, copiedOnly }
 
+    /// Upper bounds for the after-paste check (characters, UTF-16), so a huge field never blocks the UI.
+    static let maxVerifiedPasteLength = 200_000
+    static let maxVerifiedFieldLength = 2_000_000
+
+    /// Line endings unified (CRLF, CR, U+2028/2029 -> LF) and trailing whitespace of the whole text removed.
+    static func normalisedForCompare(_ s: String) -> String {
+        var out = s.replacingOccurrences(of: "\r\n", with: "\n")
+        out = out.replacingOccurrences(of: "\r", with: "\n")
+        out = out.replacingOccurrences(of: "\u{2028}", with: "\n")
+        out = out.replacingOccurrences(of: "\u{2029}", with: "\n")
+        while let last = out.last, last.isWhitespace { out.removeLast() }
+        return out
+    }
     /// Value (or selected text) of the focused element of the given app, when it exposes one.
     static func focusedText(pid: pid_t) -> String? {
         let application = AXUIElementCreateApplication(pid)
@@ -346,10 +360,15 @@ enum Selection {
         down.postToPid(pid)
         up.postToPid(pid)
         var result = PasteResult.unverified
-        let probe = String(text.prefix(200))
+        // BUG-10096: "replaced" only when the whole inserted text is in the field (line endings normalised).
+        // A matching beginning is not enough; very long texts are reported as unverified with the hint.
+        let expected = normalisedForCompare(text)
+        let canVerify = !expected.isEmpty && expected.utf16.count <= maxVerifiedPasteLength
         for _ in 0..<40 {
             try? await Task.sleep(nanoseconds: 25_000_000)
-            if let after = focusedText(pid: pid), after != before, !probe.isEmpty, after.contains(probe) { result = .replaced; break }
+            guard canVerify, let after = focusedText(pid: pid), after != before,
+                  after.utf16.count <= maxVerifiedFieldLength else { continue }
+            if normalisedForCompare(after).contains(expected) { result = .replaced; break }
         }
         // Give the target app time to read the clipboard, then restore it only if it is still our own content.
         try? await Task.sleep(nanoseconds: 700_000_000)

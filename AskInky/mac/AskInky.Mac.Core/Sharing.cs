@@ -18,13 +18,19 @@ public sealed class SharingFiles
     public string SharesFile => Path.Combine(dir, "shares.json");
     public string DecisionsFile => Path.Combine(dir, "sharing-decisions.json");
 
-    static void WriteAtomic(string path, string text)
+    /// <summary>P36-035 (BUG-10094): the device connection (helper + user) the decisions belong to. Pending decisions
+    /// of other connections stay in the file untouched and are only removed by that connection's own share list.</summary>
+    public string Binding { get; set; } = "";
+
+    public static string BindingOf(string? helperUrl, string? userId)
     {
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, text);
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.Move(tmp, path, true);
+        if (string.IsNullOrEmpty(userId)) return "";
+        var raw = System.Text.Encoding.UTF8.GetBytes((helperUrl ?? "").Trim().TrimEnd('/').ToLowerInvariant() + "|" + userId);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(raw)).ToLowerInvariant();
     }
+
+    // P36-053 (BUG-10095): unique temp name per write (shared helper of the Lesedienst core).
+    static void WriteAtomic(string path, string text) => RedInk.Lesedienst.LocalFileLock.WriteAtomic(path, text);
 
     // ---- decisions (app -> agent)
     public (HashSet<string> Approved, HashSet<string> Refused) ReadDecisions()
@@ -34,7 +40,9 @@ public sealed class SharingFiles
     }
 
     /// <summary>P18 W576 (BUG-7681): false when the decisions file exists but cannot be read, so the caller can keep
-    /// the last known revocations instead of replacing them with an empty list. A missing file is a valid empty state.</summary>
+    /// the last known revocations instead of replacing them with an empty list. A missing file is a valid empty state.
+    /// P36-035 (BUG-10094): returns only the decisions of the current connection (Binding). A file of version 1 (no
+    /// connection map) belongs to the connection that reads it first.</summary>
     public bool TryReadDecisions(out HashSet<string> approved, out HashSet<string> refused)
     {
         var a = new HashSet<string>(StringComparer.Ordinal);
@@ -44,34 +52,62 @@ public sealed class SharingFiles
         try
         {
             if (JsonNode.Parse(File.ReadAllText(DecisionsFile)) is not JsonObject o) return false;
-            foreach (var n in o["approved"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) a.Add(s);
-            foreach (var n in o["refused"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) r.Add(s);
+            var entry = EntryOf(o, Binding);
+            if (entry == null) return true;
+            foreach (var n in entry["approved"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) a.Add(s);
+            foreach (var n in entry["refused"] as JsonArray ?? new JsonArray()) if (n?.GetValue<string>() is { Length: > 0 } s) r.Add(s);
             return true;
         }
         catch (Exception) { a.Clear(); r.Clear(); return false; }
     }
 
+    static JsonObject? EntryOf(JsonObject file, string binding)
+    {
+        if (file["connections"] is JsonObject map) return map[binding] as JsonObject;
+        return file;   // version 1: one list without connection
+    }
+
+    /// <summary>Writes the decisions of the current connection; entries of other connections stay as they are.</summary>
     public void WriteDecisions(IEnumerable<string> approved, IEnumerable<string> refused)
     {
-        var o = new JsonObject
+        using var _ = RedInk.Lesedienst.LocalFileLock.Acquire(DecisionsFile);
+        WriteDecisionsLocked(approved, refused);
+    }
+
+    void WriteDecisionsLocked(IEnumerable<string> approved, IEnumerable<string> refused)
+    {
+        var map = new JsonObject();
+        if (File.Exists(DecisionsFile))
         {
-            ["version"] = 1,
-            ["approved"] = new JsonArray(approved.Distinct().Select(x => (JsonNode)x).ToArray()),
-            ["refused"] = new JsonArray(refused.Distinct().Select(x => (JsonNode)x).ToArray()),
-        };
-        WriteAtomic(DecisionsFile, o.ToJsonString());
+            JsonObject? old;
+            try { old = JsonNode.Parse(File.ReadAllText(DecisionsFile)) as JsonObject; }
+            catch (Exception) { throw new IOException("sharing decisions unreadable; not overwritten"); }
+            if (old?["connections"] is JsonObject oldMap)
+                foreach (var kv in oldMap) if (kv.Key != Binding && kv.Value is JsonObject v) map[kv.Key] = v.DeepClone();
+        }
+        var a = approved.Distinct().ToList();
+        var r = refused.Distinct().ToList();
+        if (a.Count + r.Count > 0)
+            map[Binding] = new JsonObject
+            {
+                ["approved"] = new JsonArray(a.Select(x => (JsonNode)x).ToArray()),
+                ["refused"] = new JsonArray(r.Select(x => (JsonNode)x).ToArray()),
+            };
+        WriteAtomic(DecisionsFile, new JsonObject { ["version"] = 2, ["connections"] = map }.ToJsonString());
     }
 
     /// <summary>Records the owner's decision and drops decisions the helper's list already shows as done.</summary>
     public void Decide(string id, bool approve)
     {
-        var (a, r) = ReadDecisions();
+        using var _ = RedInk.Lesedienst.LocalFileLock.Acquire(DecisionsFile);
+        if (!TryReadDecisions(out var a, out var r)) throw new IOException("sharing decisions unreadable; not overwritten");
         if (approve) { r.Remove(id); a.Add(id); } else { a.Remove(id); r.Add(id); }
         // P35-102: prune only against the helper's own, unchanged share list. The optimistic view in shares.json
         // hides refused shares and must never count as the helper's confirmation.
+        // P36-035 (BUG-10094): and only when that list belongs to the same connection.
         var helperShares = ReadHelperShares();
         if (helperShares != null) Prune(a, r, helperShares);
-        WriteDecisions(a, r);
+        WriteDecisionsLocked(a, r);
     }
 
     public static void Prune(HashSet<string> approved, HashSet<string> refused, IReadOnlyList<ShareInfo> shares)
@@ -91,7 +127,7 @@ public sealed class SharingFiles
     public void WriteShares(string state, string? error, IEnumerable<ShareInfo> shares, IEnumerable<ShareInfo>? helperShares = null)
     {
         var o = new JsonObject { ["updated"] = DateTimeOffset.UtcNow.ToString("O"), ["state"] = state, ["error"] = error, ["shares"] = ToArray(shares) };
-        if (helperShares != null) o["helperShares"] = ToArray(helperShares);
+        if (helperShares != null) { o["helperShares"] = ToArray(helperShares); o["binding"] = Binding; }
         WriteAtomic(SharesFile, o.ToJsonString());
     }
 
@@ -103,6 +139,8 @@ public sealed class SharingFiles
             if (!File.Exists(SharesFile)) return null;
             if (JsonNode.Parse(File.ReadAllText(SharesFile)) is not JsonObject o) return null;
             if (o["helperShares"] is not JsonArray arr) return null;
+            // P36-035 (BUG-10094): the list of another connection is never a confirmation for this one.
+            if ((o["binding"]?.GetValue<string>() ?? "") != Binding) return null;
             return arr.OfType<JsonObject>().Select(FromJson).Where(x => x.Id.Length > 0).ToList();
         }
         catch (Exception) { return null; }
@@ -136,19 +174,41 @@ public sealed class SharingHost
     HashSet<string> approved = new(StringComparer.Ordinal);
     HashSet<string> refused = new(StringComparer.Ordinal);
     DateTime decisionsStamp = DateTime.MinValue;
+    string decisionsBinding = "";
     public List<ShareInfo> Shares { get; private set; } = new();
     bool helperListReceived;
 
     public SharingHost(SharingFiles files, Func<bool> allowOthers) { this.files = files; this.allowOthers = allowOthers; }
 
+    /// <summary>P36-035 (BUG-10094): the agent switched to another device connection (helper + user). The share list of
+    /// the former connection is dropped here; its pending decisions stay in the file for that connection.</summary>
+    public void SetConnection(string binding)
+    {
+        lock (gate)
+        {
+            if (files.Binding == binding) return;
+            files.Binding = binding;
+            Shares = new();
+            helperListReceived = false;
+            Reload();
+        }
+    }
+
     void Reload()
     {
         var stamp = File.Exists(files.DecisionsFile) ? File.GetLastWriteTimeUtc(files.DecisionsFile) : DateTime.MinValue;
-        if (stamp == decisionsStamp) return;
+        if (stamp == decisionsStamp && decisionsBinding == files.Binding) return;
+        if (decisionsBinding != files.Binding)
+        {
+            // P36-035 (BUG-10094): another connection: the decisions and the share list of the former one do not apply.
+            approved = new(StringComparer.Ordinal); refused = new(StringComparer.Ordinal);
+            decisionsBinding = files.Binding; decisionsStamp = DateTime.MinValue;
+        }
         // P18 W576 (BUG-7681): an unreadable file keeps the last known decisions (revocations stay in force);
         // the stamp is not taken, so the next call reads the file again.
         if (!files.TryReadDecisions(out var a, out var r)) return;
         decisionsStamp = stamp;
+        decisionsBinding = files.Binding;
         approved = a; refused = r;
     }
 

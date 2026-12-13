@@ -28,6 +28,7 @@ Friend NotInheritable Class LesedienstHost
     ' list confirms them (OnShares).
     Private Shared decisionsLoaded As Boolean = False
     Private Shared decisionsBinding As String = ""
+    Private Shared clientBinding As String = ""
 
     Private Shared Function DecisionsFile() As String
         Return System.IO.Path.Combine(StoragePaths.Root, "lesedienst-share-decisions.json")
@@ -39,7 +40,32 @@ Friend NotInheritable Class LesedienstHost
         Return System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(raw)).ToLowerInvariant()
     End Function
 
-    ''' <summary>Loads pending decisions once per connection (caller holds Gate). A file of another connection is ignored.</summary>
+    ''' <summary>Reads the connections map of the decisions file. v1 files (one connection) are taken over under
+    ''' their own binding. Missing file = empty map. An unreadable file throws, so it is never overwritten.</summary>
+    Private Shared Function ReadConnections(path As String) As System.Text.Json.Nodes.JsonObject
+        Dim map As New System.Text.Json.Nodes.JsonObject()
+        If Not System.IO.File.Exists(path) Then Return map
+        Dim root = TryCast(System.Text.Json.Nodes.JsonNode.Parse(System.IO.File.ReadAllText(path)), System.Text.Json.Nodes.JsonObject)
+        If root Is Nothing Then Throw New System.IO.InvalidDataException("decisions file is not a JSON object")
+        Dim connections = TryCast(root("connections"), System.Text.Json.Nodes.JsonObject)
+        If connections IsNot Nothing Then
+            For Each kv In connections.ToList()
+                Dim entry = TryCast(kv.Value, System.Text.Json.Nodes.JsonObject)
+                If entry IsNot Nothing AndAlso kv.Key.Length > 0 Then map(kv.Key) = entry.DeepClone()
+            Next
+            Return map
+        End If
+        Dim oldBinding = Str(root, "binding")
+        If oldBinding.Length > 0 Then
+            map(oldBinding) = New System.Text.Json.Nodes.JsonObject From {
+                {"refused", If(root("refused")?.DeepClone(), New System.Text.Json.Nodes.JsonArray())},
+                {"approved", If(root("approved")?.DeepClone(), New System.Text.Json.Nodes.JsonArray())}}
+        End If
+        Return map
+    End Function
+
+    ''' <summary>Loads pending decisions once per connection (caller holds Gate). Entries of other connections stay
+    ''' in the file untouched (BUG-10094).</summary>
     Private Shared Sub LoadDecisions(binding As String)
         If decisionsLoaded AndAlso binding = decisionsBinding Then Return
         ' Another account on this PC: its pending decisions do not apply here. A decision taken before the first
@@ -50,46 +76,52 @@ Friend NotInheritable Class LesedienstHost
         End If
         decisionsLoaded = True
         decisionsBinding = binding
-        If binding.Length > 0 AndAlso (refusedIds.Count + approvedIds.Count) > 0 AndAlso Not System.IO.File.Exists(DecisionsFile()) Then SaveDecisions()
         If binding.Length = 0 Then Return
+        Dim hadPending As Boolean = (refusedIds.Count + approvedIds.Count) > 0
         Try
-            Dim path = DecisionsFile()
-            If Not System.IO.File.Exists(path) Then Return
-            Dim root = TryCast(System.Text.Json.Nodes.JsonNode.Parse(System.IO.File.ReadAllText(path)), System.Text.Json.Nodes.JsonObject)
-            If root Is Nothing OrElse Str(root, "binding") <> binding Then Return
-            For Each n In If(TryCast(root("refused"), System.Text.Json.Nodes.JsonArray), New System.Text.Json.Nodes.JsonArray())
-                Dim id = If(n Is Nothing, "", n.GetValue(Of String)())
-                If id.Length > 0 Then refusedIds.Add(id)
-            Next
-            For Each n In If(TryCast(root("approved"), System.Text.Json.Nodes.JsonArray), New System.Text.Json.Nodes.JsonArray())
-                Dim id = If(n Is Nothing, "", n.GetValue(Of String)())
-                If id.Length > 0 AndAlso Not refusedIds.Contains(id) Then approvedIds.Add(id)
-            Next
+            Dim entry = TryCast(ReadConnections(DecisionsFile())(binding), System.Text.Json.Nodes.JsonObject)
+            If entry IsNot Nothing Then
+                For Each n In If(TryCast(entry("refused"), System.Text.Json.Nodes.JsonArray), New System.Text.Json.Nodes.JsonArray())
+                    Dim id = If(n Is Nothing, "", n.GetValue(Of String)())
+                    If id.Length > 0 AndAlso Not approvedIds.Contains(id) Then refusedIds.Add(id)
+                Next
+                For Each n In If(TryCast(entry("approved"), System.Text.Json.Nodes.JsonArray), New System.Text.Json.Nodes.JsonArray())
+                    Dim id = If(n Is Nothing, "", n.GetValue(Of String)())
+                    If id.Length > 0 AndAlso Not refusedIds.Contains(id) Then approvedIds.Add(id)
+                Next
+            End If
         Catch ex As System.Exception
             ClientLog.Write("lesedienst.decisions.unreadable", ex)
+            Return
         End Try
-        If refusedIds.Count + approvedIds.Count > 0 Then SaveDecisions()
+        If hadPending Then SaveDecisions()
     End Sub
 
-    ''' <summary>Writes the pending decisions atomically (caller holds Gate).</summary>
+    ''' <summary>Stores the pending decisions of the current connection (caller holds Gate). The file is changed
+    ''' under a cross-process lock; entries of other connections are kept, an empty entry is removed, and an
+    ''' unreadable file is not overwritten (BUG-10094).</summary>
     Private Shared Sub SaveDecisions()
         If decisionsBinding.Length = 0 Then Return
         Try
-            Dim refused As New System.Text.Json.Nodes.JsonArray()
-            For Each id As String In refusedIds : refused.Add(id) : Next
-            Dim approved As New System.Text.Json.Nodes.JsonArray()
-            For Each id As String In approvedIds : approved.Add(id) : Next
-            Dim doc As New System.Text.Json.Nodes.JsonObject From {
-                {"version", 1}, {"binding", decisionsBinding}, {"refused", refused}, {"approved", approved}}
             Dim path = DecisionsFile()
-            Dim tmp = path & ".tmp"
-            System.IO.File.WriteAllText(tmp, doc.ToJsonString())
-            System.IO.File.Move(tmp, path, True)
+            Using RedInk.Lesedienst.LocalFileLock.Acquire(path)
+                Dim map = ReadConnections(path)
+                If refusedIds.Count + approvedIds.Count = 0 Then
+                    map.Remove(decisionsBinding)
+                Else
+                    Dim refused As New System.Text.Json.Nodes.JsonArray()
+                    For Each id As String In refusedIds : refused.Add(id) : Next
+                    Dim approved As New System.Text.Json.Nodes.JsonArray()
+                    For Each id As String In approvedIds : approved.Add(id) : Next
+                    map(decisionsBinding) = New System.Text.Json.Nodes.JsonObject From {{"refused", refused}, {"approved", approved}}
+                End If
+                Dim doc As New System.Text.Json.Nodes.JsonObject From {{"version", 2}, {"connections", map}}
+                RedInk.Lesedienst.LocalFileLock.WriteAtomic(path, doc.ToJsonString())
+            End Using
         Catch ex As System.Exception
             ClientLog.Write("lesedienst.decisions.save_failed", ex)
         End Try
     End Sub
-
     Private Shared Function SharingState() As System.Text.Json.Nodes.JsonObject
         SyncLock Gate
             Dim approved As New System.Text.Json.Nodes.JsonArray()
@@ -145,6 +177,8 @@ Friend NotInheritable Class LesedienstHost
         ' Decisions are kept until the helper's share list shows them (refused gone, approved ACTIVE).
         Dim shares = CurrentShares()
         SyncLock Gate
+            ' BUG-10094: a share list acknowledges only decisions of the connection it came from.
+            If clientBinding <> decisionsBinding Then Return
             Dim before = refusedIds.Count + approvedIds.Count
             refusedIds.RemoveWhere(Function(id) Not shares.Any(Function(s) Str(s, "id") = id))
             approvedIds.RemoveWhere(Function(id) shares.Any(Function(s) Str(s, "id") = id AndAlso Str(s, "state") = "ACTIVE") OrElse Not shares.Any(Function(s) Str(s, "id") = id))
@@ -215,6 +249,7 @@ Friend NotInheritable Class LesedienstHost
                     .HelperUrl = config.HelperUrl, .UserId = config.UserId,
                     .DeviceToken = Function() ConfigStore.Reveal(tokenProtected), .ApiKey = apiKey}
                 client = New RedInk.Lesedienst.LesedienstClient(connection, AddressOf Roots, AddressOf WriteAudit)
+                clientBinding = decisionsBinding
                 client.SharingState = AddressOf SharingState
                 client.SharedGuard = AddressOf SharedGuard
                 AddHandler client.StateChanged, AddressOf OnClientState

@@ -603,7 +603,28 @@ internal sealed unsafe class MacFs : INativeFs
     static extern int renameatx_np(int fromfd, byte* from, int tofd, byte* to, uint flags);
     const uint RENAME_EXCL = 0x4;
 
-    public SafeFileHandle OpenForCommit(string fullPath) => Open(fullPath, NativeOpen.ReadExisting);
+    [DllImport("libc", SetLastError = true)]
+    static extern int flock(SafeFileHandle fd, int operation);
+
+    // P18 W744 (Mac 2.2.7): macOS has no Windows sharing modes. While a temporary file is committed, the commit
+    // holds an exclusive advisory lock (flock). Programs that also lock - .NET FileStream does for every open
+    // file on macOS, FileShare.None as LOCK_EX, otherwise LOCK_SH - make the commit refuse with FILE_IN_USE.
+    // Programs that never lock are not seen (advisory locks only); the size and SHA-256 checks still apply.
+    public SafeFileHandle OpenForCommit(string fullPath)
+    {
+        const int LOCK_EX = 2, LOCK_NB = 4, EINTR = 4, EWOULDBLOCK = 35;
+        var handle = Open(fullPath, NativeOpen.ReadExisting);
+        while (flock(handle, LOCK_EX | LOCK_NB) != 0)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == EINTR) continue;
+            handle.Dispose();
+            if (error == EWOULDBLOCK)
+                throw new JailException("FILE_IN_USE", "The file is in use by another program.");
+            throw Map(error);
+        }
+        return handle;
+    }
 
     public void RenameByHandle(SafeFileHandle handle, string sourceFull, string targetFull, bool replace)
     {
