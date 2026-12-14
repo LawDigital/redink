@@ -583,6 +583,16 @@ Partial Public Class ThisAddIn
             context.Log("Bootstrap request language unclear; configured language fallback applied: " & context.SequencingState.UserLanguage, "diag")
         End If
 
+        If context.SequencingState IsNot Nothing Then
+            Dim state = context.SequencingState
+            state.RequireWholeSources = decision.RequireWholeSources
+            state.RequireAgentInvocation = decision.RequireAgentInvocation
+            If decision.RequestedDesign.Length > 0 AndAlso
+               If(context.LatestUserRequestRaw, "").IndexOf(decision.RequestedDesign, System.StringComparison.OrdinalIgnoreCase) >= 0 Then
+                state.RequestedDesign = decision.RequestedDesign
+            End If
+            context.Log($"Bootstrap requirements: wholeSources={state.RequireWholeSources}; agentInvocation={state.RequireAgentInvocation}; explicitDesign={state.RequestedDesign.Length > 0}", "diag")
+        End If
         If decision.SourceFormatAuthorityValid AndAlso context.SequencingState IsNot Nothing Then
             context.SequencingState.UserSuppliedSourceFormatAuthority = decision.SourceFormatAuthority
             context.SequencingState.UserSuppliedSourceFormatAuthorityReason = decision.SourceFormatAuthorityReason
@@ -1012,6 +1022,11 @@ Partial Public Class ThisAddIn
             End If
 
             context.SequencingState.HostOutputPublications = parentToolingContext.SequencingState.HostOutputPublications
+            If subAgentMode Then
+                context.SequencingState.UserSuppliedSourceFormatAuthority = parentToolingContext.SequencingState.UserSuppliedSourceFormatAuthority
+                context.SequencingState.UserSuppliedSourceFormatAuthorityReason = parentToolingContext.SequencingState.UserSuppliedSourceFormatAuthorityReason
+                context.SequencingState.RequestedDesign = parentToolingContext.SequencingState.RequestedDesign
+            End If
 
             ' ExpectedDeliverableSlots is intentionally NOT shared with nested runs.
             ' Expected output completeness is scoped to the current tooling run,
@@ -2176,6 +2191,15 @@ Partial Public Class ThisAddIn
                 End If
 
                 context.Log($"Response received ({currentResponse.Length} chars)")
+                If context.SequencingState IsNot Nothing AndAlso context.SequencingState.RequireWholeSources Then
+                    For Each evidenceItem As ToolResponse In context.AllToolResponses
+                        If evidenceItem Is Nothing OrElse Not evidenceItem.Success Then Continue For
+                        context.ContextProgress.ObserveSourceReplay(evidenceItem.ToolName, evidenceItem.Response,
+                            evidenceItem.ModelReplayContent, evidenceItem.PreservedResultRef)
+                    Next
+                    context.SequencingState.MissingSourceRanges = context.ContextProgress.MissingRanges()
+                    If context.SequencingState.MissingSourceRanges <> "" Then context.Log("Whole-source gaps: " & context.SequencingState.MissingSourceRanges, "diag")
+                End If
 
                 Dim detectionPattern = context.ToolingModel.ToolCallDetectionPattern
 
@@ -2668,7 +2692,9 @@ Partial Public Class ThisAddIn
                                     "subagent_task_terminal",
                                     syntheticSubAgentTerminal.ErrorMessage,
                                     terminal:=True,
-                                    recoveryScopeKey:=recoveryScopeKey)
+                                    recoveryScopeKey:="terminal_preflight:" & subAgentTaskId,
+                                    retryCorrelationArguments:=tc.Arguments,
+                                    rejectedBeforeExecution:=True)
 
                                 context.PendingContinuationGuardPrompt =
                                     BuildToolFailureReassessmentGuardPrompt(tc.ToolName)
@@ -3097,6 +3123,10 @@ Partial Public Class ThisAddIn
                         End If
                         Dim toolResponse As ToolResponse = Nothing
                         Dim legacyCompatibilityRoots As System.Collections.Generic.List(Of String) = Nothing
+                        If context.SequencingState IsNot Nothing Then
+                            context.SequencingState.CompletedAnalysisContent = Nothing
+                            context.SequencingState.CompletedAnalysisSnapshot = Nothing
+                        End If
                         Dim currentPublishedDeltas As New System.Collections.Generic.List(Of System.String)()
                         Dim legacyCompatibilitySnapshot As System.Collections.Generic.Dictionary(Of String, String) = Nothing
 
@@ -3295,6 +3325,9 @@ Partial Public Class ThisAddIn
                         toolResponse.OriginalCallJson = tc.RawJson
                         toolResponse.NormalizedCallSignature = normalizedToolCallSignature
                         If toolResponse.Success AndAlso Not toolResponse.WasDuplicateReplay AndAlso context.SequencingState IsNot Nothing Then
+                            If context.SequencingState.RequireWholeSources Then
+                                context.ContextProgress.RecordFullAnalysis(context.SequencingState.CompletedAnalysisContent, context.SequencingState.CompletedAnalysisSnapshot)
+                            End If
                             toolResponse.MutationTaskStatus = context.SequencingState.RecordBatchMutationResult(
                                 tc.ToolName, tc.Arguments, toolResponse.Response)
                         End If

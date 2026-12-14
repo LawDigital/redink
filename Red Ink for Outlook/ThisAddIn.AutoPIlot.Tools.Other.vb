@@ -559,6 +559,19 @@ Partial Public Class ThisAddIn
 
                         context.Log($"Reading attachment: {fileName}")
                         body = Await ReadSingleAttachmentText(att, context, readAsMarkdown, status)
+                        If fileNames.Count = 1 AndAlso Not readAsMarkdown AndAlso Not HasDirectAttachmentText(ext) AndAlso
+                           System.String.IsNullOrWhiteSpace(body) AndAlso status.Code = "attachment_empty_text" Then
+                            ' Bind only the failed text selection. A successful export must prove complete coverage.
+                            Try
+                                Dim failedHash = Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(source)
+                                requirement = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                                    source, failedHash, New System.IO.FileInfo(source).Length, requestKey, Function(actual) False,
+                                    "Export the same working file with complete text extraction (including OCR if needed), then read or analyze the export. Source=" &
+                                    Newtonsoft.Json.JsonConvert.SerializeObject(source), allowVerifiedExport:=True)
+                            Catch ex As System.Exception
+                                context.Log("No version for alternate extraction. " & Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex), "diag")
+                            End Try
+                        End If
                         If Not System.String.IsNullOrWhiteSpace(body) Then
                             ' Determine exact-retry identity only for a pending versioned failure.
                             If version IsNot Nothing AndAlso context.SequencingState IsNot Nothing AndAlso

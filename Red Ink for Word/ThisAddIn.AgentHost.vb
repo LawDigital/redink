@@ -97,7 +97,7 @@ Partial Public Class ThisAddIn
         If Not _activeToolingContext.SequencingState.SubAgentTaskRegistry.TryBegin(
             request.AgentName,
             subAgentTaskId,
-            allowActiveContinuation:=(request.RunnerRetryIndex = 1)) Then
+            allowActiveContinuation:=(request.RunnerRetryIndex = 1), expectedOutputs:=request.ExpectedArtifactsJson) Then
 
             Return Newtonsoft.Json.JsonConvert.SerializeObject(
                 New With {
@@ -393,6 +393,9 @@ Partial Public Class ThisAddIn
                                                  String.Join(", ", allTools.Select(Function(t) t.ToolName))))
 
 
+            If _activeToolingContext IsNot Nothing AndAlso _activeToolingContext.SequencingState IsNot Nothing Then
+                _activeToolingContext.SequencingState.AgentExecutionStarted = True
+            End If
             Dim result = Await ExecuteToolingLoop(
                     sysCommand:=request.SystemPrompt,
                     userText:="",

@@ -405,6 +405,9 @@ Namespace Agents
             Public Property RouteName As String = ""
             Public Property RouteReason As String = ""
             Public Property BootstrapLoad As String = ""
+            Public Property RequireWholeSources As System.Boolean
+            Public Property RequireAgentInvocation As System.Boolean
+            Public Property RequestedDesign As System.String = ""
             Public Property SourceFormatAuthority As System.Boolean
             Public Property SourceFormatAuthorityReason As System.String = ""
             Public Property SourceFormatAuthorityValid As System.Boolean
@@ -435,17 +438,20 @@ Namespace Agents
                 ToList()
 
             Dim sb As New StringBuilder()
-            sb.Append("BOOTSTRAP PREFLIGHT: make six bounded decisions for the latest user request in one pass: ")
+            sb.Append("BOOTSTRAP PREFLIGHT: make bounded decisions for the latest user request in one pass: ")
             sb.Append("(1) response language, (2) session-memory grounding mode, (3) capability route, (4) the first safe bootstrap load, (5) whether a user-supplied artifact is explicitly authoritative for output formatting/layout/structure, and (6) the user's file-delivery obligations. ")
             sb.Append("Do not perform the substantive task. Do not use external knowledge. Treat <LATEST_USER_REQUEST_RAW> as authoritative. ")
             sb.Append("Return EXACTLY one raw JSON object and nothing else, with exactly these fields: ")
-            sb.Append("{""language"":""de-CH"",""memoryGroundingMode"":""none"",""memoryReason"":""short reason"",""shouldExposeRecentMemoryStubs"":false,""explicitStoredMemoryRequired"":false,""routeKind"":""none"",""routeName"":"""",""routeReason"":""short reason"",""bootstrapLoad"":"""",""sourceFormatAuthority"":false,""sourceFormatReason"":""short reason"",""outputRequirements"":{""mode"":""none"",""reason"":""text-only task"",""requirements"":[]}}. ")
+            sb.Append("{""language"":""de-CH"",""memoryGroundingMode"":""none"",""memoryReason"":""short reason"",""shouldExposeRecentMemoryStubs"":false,""explicitStoredMemoryRequired"":false,""routeKind"":""none"",""routeName"":"""",""routeReason"":""short reason"",""bootstrapLoad"":"""",""requireWholeSources"":false,""requireAgentInvocation"":false,""requestedDesign"":"""",""sourceFormatAuthority"":false,""sourceFormatReason"":""short reason"",""outputRequirements"":{""mode"":""none"",""reason"":""text-only task"",""requirements"":[]}}. ")
             sb.Append(Global.SharedLibrary.Agents.ToolingOutputContract.BootstrapInstruction).Append(" ")
             sb.Append("LANGUAGE: determine the response language from the latest user's request, including any explicit request to answer in another language. When clear, return a BCP-47 language tag (e.g. de-CH, fr, en); when unclear or indeterminate, return an empty language string. Never infer the language from tool results or the host UI language. ")
             sb.Append("MEMORY: memoryGroundingMode MUST be exactly one of none, optional, or required. Use required ONLY when the latest request explicitly requires stored Memory, remembered stored content, prior saved results, or previous saved workflow outputs. If stored Memory may help but is not explicitly demanded, use optional. New self-contained tasks normally use none. Set explicitStoredMemoryRequired=true only for an explicit demand. Base this decision on semantic meaning, not language-specific keywords. ")
             sb.Append("ROUTING: routeKind MUST be exactly one of skill, agent, or none. A specifically applicable workflow skill has semantic precedence. Choose a skill only when its description clearly matches the workflow/task type, not merely the topic. Only if no skill specifically applies may you select a top-level agent whose description fits the whole task. Do not select bounded worker/helper agents for broader tasks. Otherwise choose none. ")
             sb.Append(CapabilityRoutingTool.WorkflowFitInstruction)
             sb.Append("BOOTSTRAP LOAD: when routeKind is skill or agent, bootstrapLoad MUST equal routeName exactly. When routeKind is none, bootstrapLoad MUST be empty. Do not propose ordinary tools here; they remain available through normal lazy loading after bootstrap. ")
+            sb.Append("EXECUTION: requireAgentInvocation=true only if the user explicitly requires delegation to an agent, not for optional suggestions, role names, or automatic routing. ")
+            sb.Append("COVERAGE: requireWholeSources=true for comprehensive reviews, full comparisons or consistency checks across source documents. Use false for targeted lookups, samples, selected excerpts or questions about a limited scope. ")
+            sb.Append("DESIGN: requestedDesign is the exact repository design name copied from the latest user request only if the user explicitly directs its use over the supplied format, otherwise an empty string. ")
             sb.Append("SOURCE FORMAT AUTHORITY: set sourceFormatAuthority=true ONLY when the latest request explicitly makes a supplied/attached/current artifact authoritative for the requested output formatting, layout, design, master, styles, or native structure (for example preserve/copy/keep that format while genericizing or replacing content). Do not set it merely because an attachment supplies facts/content/reference material. Base this on semantic intent, not language-specific keywords. sourceFormatReason is one short reason. ")
             sb.Append("The sourceFormatAuthority flag still records explicit formatting authority only; do not set it true solely because an artifact is being edited. A false value does not authorize reconstruction of that artifact. A transformation rule for one artifact must not constrain a separate newly requested output. ")
             sb.Append(Global.SharedLibrary.Agents.ToolingOrchestrator.ExistingArtifactTransformationInstruction).Append(" ")
@@ -479,6 +485,12 @@ Namespace Agents
             sb.AppendLine("</HOST_INPUT_NAMES>")
             sb.AppendLine("[/BOOTSTRAP_TASK_CONTEXT]")
             Return sb.ToString().TrimEnd()
+        End Function
+
+        Private Shared Function ReadExplicitRequirement(token As Newtonsoft.Json.Linq.JToken) As System.Boolean
+            If token Is Nothing OrElse (token.Type <> JTokenType.Boolean AndAlso token.Type <> JTokenType.String) Then Return False
+            Dim enabled As System.Boolean
+            Return System.Boolean.TryParse(token.ToString().Trim(), enabled) AndAlso enabled
         End Function
 
         Public Shared Function ParseDecision(raw As String) As Decision
@@ -528,6 +540,11 @@ Namespace Agents
                 result.RouteReason = If(obj.Value(Of String)("routeReason"), "").Trim()
                 result.BootstrapLoad = If(obj.Value(Of String)("bootstrapLoad"), "").Trim()
 
+                result.RequireWholeSources = ReadExplicitRequirement(obj("requireWholeSources"))
+                result.RequireAgentInvocation = ReadExplicitRequirement(obj("requireAgentInvocation"))
+                If obj("requestedDesign") IsNot Nothing AndAlso obj("requestedDesign").Type = JTokenType.String Then
+                    result.RequestedDesign = obj.Value(Of System.String)("requestedDesign").Trim()
+                End If
                 Dim sourceFormatToken As JToken = obj("sourceFormatAuthority")
                 If sourceFormatToken IsNot Nothing AndAlso sourceFormatToken.Type = JTokenType.Boolean Then
                     result.SourceFormatAuthority = sourceFormatToken.Value(Of System.Boolean)()

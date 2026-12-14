@@ -70,7 +70,7 @@ Namespace Agents
             End If
 
             If TextTools.IsTextTool(toolName) Then
-                Return Await TextTools.ExecuteAsync(toolName, arguments, sharedContext, cancellationToken).ConfigureAwait(False)
+                Return Await TextTools.ExecuteWithEvidenceAsync(toolName, arguments, sharedContext, cancellationToken, runState).ConfigureAwait(False)
             End If
 
             If FileTools.IsFileTool(toolName) Then

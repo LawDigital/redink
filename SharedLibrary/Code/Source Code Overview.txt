@@ -41,7 +41,7 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Inventory check on 2026-12-13 across all five projects.
+'   described separately. Inventory check on 2026-12-14 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
@@ -55,6 +55,26 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2026-12-14 — V.141226. Collection Analyzer evidence recovery.
+' SharedLibrary: CollectionAnalysisService validates inclusive part-local ranges,
+' splits longer spans, verifies literal fallback quotes and retries only failed slots.
+' Excel: ThisAddIn.CollectionAnalyzer reports incomplete packages with verified findings.
+' All project entries, dependencies and version qualifiers remain unchanged.
+'
+' 2026-12-14 — V.141226. No project membership or deployed dependency changes.
+' SharedLibrary: ToolLoaderTool classifies review scope, delegation and design authority.
+' AgentToolRouter, TextTools, TextTools.Analyze, ToolResultStore and ContextProgressPolicy
+' link complete analysis receipts and exact source windows to completion checks.
+' ToolCallSequencing, ExplicitSubAgentTaskRegistry and ArtifactDelivery check original
+' delegation contracts, ordered split edits and unique equivalent producer retries.
+' TextFileSnapshot verifies alternate extraction evidence. WordTools preserves native
+' tabs in search, edit and revision projections and supplies edit partition evidence.
+' Word and Outlook: both tooling loops and AgentHost implementations enforce the same
+' requirements. Word also applies bootstrap decisions in Tooling.UserRequestResolution.
+' Outlook Office creators and attachment readers check design authority and failed
+' source identity. The comparison skill owns output creation and the comparator
+' uses optional attachment readers. Excel only receives the synchronized version.
 '
 ' Recovery links unslotted retry outputs to the current producer publication and bounded file delta in both Office hosts. Shared evidence guidance covers partial reads and candidate selection. No new deployment dependencies.
 '
@@ -156,7 +176,7 @@
 '   WorkspaceState.vb                           - Workspace-scoped runtime state and permissions tracking.
 '   WorkspaceTools.vb                           - Shared `workspace_*` tools for workspace inventory and file operations.
 '
-'   CollectionAnalysisService.vb                    - Host-agnostic collection analysis with evidence and job-scoped checkpoints.
+'   CollectionAnalysisService.vb                    - Validates part-local evidence, repairs failed slots and resumes collection analysis.
 '   PromptCoachingAdvice.vb                         - Evidence-bound coaching advice contracts, validation and HTML rendering.
 '   ToolingOriginalRequestLog.vb                    - Immutable host input and checksummed, optionally redacted tooling-log headers.
 '   ToolResultDiagnostics.vb                        - Tool result/source metadata, service errors and bounded capability descriptions for delegated failures.

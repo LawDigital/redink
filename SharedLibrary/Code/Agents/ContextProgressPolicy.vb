@@ -30,6 +30,114 @@ Namespace Agents
             Public Start As System.Int32
             Public Finish As System.Int32
         End Class
+        ' Keep delivery history independent of the current prompt and the churn budget.
+        Private ReadOnly _required As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)(System.StringComparer.Ordinal)
+        Private ReadOnly _delivered As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of Span))(System.StringComparer.Ordinal)
+        Private ReadOnly _analyzed As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+        Private ReadOnly _hashes As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+
+        Private ReadOnly _fullHashes As New System.Runtime.CompilerServices.ConditionalWeakTable(Of System.String, System.String)()
+
+        Public Sub RecordFullAnalysis(contentHash As System.String, fileHash As System.String)
+            If System.String.IsNullOrEmpty(contentHash) Then Return
+            _analyzed.Add(contentHash)
+            If Not System.String.IsNullOrEmpty(fileHash) Then _analyzed.Add("file:" & fileHash)
+        End Sub
+
+        Public Sub ObserveSourceReplay(toolName As System.String, raw As System.String, visible As System.String, preservedRef As System.String)
+            If System.String.IsNullOrEmpty(visible) Then Return
+            Dim expansion = ContextExpandTool.IsContextExpandTool(toolName)
+            If Not expansion AndAlso Not ToolCallSequencing.IsSourceRead(toolName) Then Return
+            Dim intact = System.String.Equals(raw, visible, System.StringComparison.Ordinal)
+            Try
+                Dim stored As ToolResultStore.StoredResult = Nothing
+                If intact AndAlso Not expansion Then
+                    _analyzed.Add(_fullHashes.GetValue(raw, AddressOf ToolResultStore.ComputeContentHash))
+                End If
+                ' A compacted window is still only a window. Bind the obligation to
+                ' its underlying snapshot even if the model sees a reference wrapper.
+                If Not expansion AndAlso Not System.String.IsNullOrEmpty(raw) AndAlso raw.TrimStart().StartsWith("{", System.StringComparison.Ordinal) Then
+                    Dim fileWindow = System.String.Equals(toolName, TextTools.ToolRead, System.StringComparison.OrdinalIgnoreCase)
+                    If fileWindow OrElse raw.IndexOf("""source_preview""", System.StringComparison.Ordinal) >= 0 Then
+                        Dim body = Newtonsoft.Json.Linq.JObject.Parse(raw)
+                        If fileWindow Then
+                            Dim digest = If(body.Value(Of System.String)("snapshot_sha256"), "").ToLowerInvariant()
+                            If digest.Length <> 64 Then Return
+                            Dim key = "file:" & digest
+                            Dim total = body.Value(Of System.Int32)("total_chars")
+                            Dim offset = body.Value(Of System.Int32)("start_char")
+                            Dim length = If(body.Value(Of System.String)("text"), "").Length
+                            If total > 0 AndAlso offset >= 0 AndAlso length <= total - offset AndAlso length = body.Value(Of System.Int32)("returned_chars") Then
+                                _required(key) = total
+                                _hashes(key) = key
+                                If intact Then AddSpan(_delivered, key, offset, offset + length)
+                            End If
+                            Return
+                        End If
+                        If Not intact AndAlso body.Value(Of System.String)("representation") = "source_preview" Then
+                            Dim inner = body.Value(Of System.String)("result_ref")
+                            If ToolResultStore.TryGetForWorkflow(inner, WorkflowContinuity.CurrentWorkflowId, stored) AndAlso stored IsNot Nothing AndAlso
+                               System.String.Equals(stored.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) Then
+                                _required(inner) = stored.TotalChars
+                                _hashes(inner) = stored.ContentHash
+                                Return
+                            End If
+                        End If
+                    End If
+                End If
+                If Not visible.TrimStart().StartsWith("{", System.StringComparison.Ordinal) OrElse
+                   visible.IndexOf("""result_ref""", System.StringComparison.Ordinal) < 0 Then Return
+                Dim obj = Newtonsoft.Json.Linq.JObject.Parse(visible)
+                Dim reference = obj.Value(Of System.String)("result_ref")
+                If System.String.IsNullOrEmpty(reference) Then Return
+                If expansion Then
+                    If Not intact OrElse obj.Value(Of System.String)("representation") <> "source_window" Then Return
+                ElseIf intact Then
+                    If obj.Value(Of System.String)("representation") <> "source_preview" Then Return
+                ElseIf Not System.String.Equals(preservedRef, reference, System.StringComparison.Ordinal) Then
+                    Return
+                End If
+                If Not ToolResultStore.TryGetForWorkflow(reference, WorkflowContinuity.CurrentWorkflowId, stored) OrElse stored Is Nothing Then Return
+                If Not expansion Then
+                    If Not System.String.Equals(stored.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) Then Return
+                    _required(reference) = stored.TotalChars
+                    _hashes(reference) = stored.ContentHash
+                End If
+                Dim start = If(expansion, obj.Value(Of System.Int32)("start_char"), 0)
+                Dim fragment = obj.Value(Of System.String)(If(expansion, "content_window", If(intact, "text", "preview")))
+                If System.String.IsNullOrEmpty(fragment) OrElse start < 0 OrElse fragment.Length > stored.TotalChars - start Then Return
+                If System.String.CompareOrdinal(stored.FullContent, start, fragment, 0, fragment.Length) = 0 Then
+                    AddSpan(_delivered, reference, start, start + fragment.Length)
+                End If
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Cannot verify source window: " & ex.GetType().Name)
+            End Try
+        End Sub
+
+        Public Function MissingRanges() As System.String
+            Dim gaps As New System.Collections.Generic.List(Of System.String)()
+            For Each source In _required
+                If _analyzed.Contains(_hashes(source.Key)) Then Continue For
+                Dim missing = CountNewCharacters(_delivered, source.Key, 0, source.Value)
+                If missing <= 0 Then Continue For
+                Dim first As System.Int32 = 0
+                Dim limit As System.Int32 = source.Value
+                Dim spans As System.Collections.Generic.List(Of Span) = Nothing
+                If _delivered.TryGetValue(source.Key, spans) Then
+                    For Each segment In spans
+                        If segment.Start > first Then
+                            limit = segment.Start
+                            Exit For
+                        End If
+                        first = segment.Finish
+                    Next
+                End If
+                gaps.Add($"{source.Key} start_char={first} end={limit} missing={missing} total={source.Value}")
+                If gaps.Count >= 8 Then Exit For
+            Next
+            Return System.String.Join(" | ", gaps)
+        End Function
+
         Private ReadOnly _coverage As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of Span))(System.StringComparer.OrdinalIgnoreCase)
         ' One complete verification pass over already delivered ranges is legitimate,
         ' regardless of page size. Attempts consume this allowance even if visibility

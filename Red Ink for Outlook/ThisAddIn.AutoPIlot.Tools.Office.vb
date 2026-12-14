@@ -103,6 +103,13 @@ Partial Public Class ThisAddIn
         Dim repositoryDefaultsExplicitlyDisabled As System.Boolean =
             Not GetArgBool(args, "use_repository_default_design", True)
 
+        Dim userDesign = context.SequencingState.RequestedDesign
+        Dim authorizedDesign = explicitRepositoryDesign AndAlso Not System.String.IsNullOrWhiteSpace(userDesign) AndAlso
+            System.String.Equals(userDesign, GetArgString(args, "design_name").Trim(), System.StringComparison.OrdinalIgnoreCase)
+        context.Log($"Source format routing: application={applicationName}; namedDesign={explicitRepositoryDesign}; userAuthorized={authorizedDesign}; externalTemplate={explicitExternalTemplateCarrier}; defaultDisabled={repositoryDefaultsExplicitlyDisabled}", "diag")
+        If explicitRepositoryDesign AndAlso Not authorizedDesign Then
+            Return "The supplied source controls the design. Remove design_name and preserve the source. For a necessary reconstruction disable the repository default explicitly."
+        End If
         If explicitRepositoryDesign OrElse explicitExternalTemplateCarrier OrElse repositoryDefaultsExplicitlyDisabled Then
             Return System.String.Empty
         End If
@@ -504,6 +511,18 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+            End If
+
+            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "PowerPoint", context)
+            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
+                response.Success = False
+                response.ErrorMessage = sourceFormatRoutingError
+                response.Response = sourceFormatRoutingError
+                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
+                Return response
+            End If
+
+            If context IsNot Nothing Then
                 If Not String.IsNullOrWhiteSpace(requestedDesignName) Then context.RequiredPowerPointDesignName = requestedDesignName
                 If Not String.IsNullOrWhiteSpace(requestedTemplateAttachmentName) Then context.RequiredPowerPointTemplateAttachmentName = requestedTemplateAttachmentName
             End If
@@ -514,15 +533,6 @@ Partial Public Class ThisAddIn
                 New String() {"style_preset", "accent_color", "secondary_color", "font_name", "aspect_ratio", "footer_text", "show_slide_numbers", "text_color", "muted_color", "light_color", "line_color", "green_color", "red_color", "amber_color", "preserve_template_slides"},
                 New String() {".pptx", ".potx"},
                 context)
-
-            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "PowerPoint", context)
-            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
-                response.Success = False
-                response.ErrorMessage = sourceFormatRoutingError
-                response.Response = sourceFormatRoutingError
-                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
-                Return response
-            End If
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
@@ -6233,13 +6243,6 @@ Partial Public Class ThisAddIn
                 sheetObjs.Add(Nothing)
             End If
 
-            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
-                toolCall.Arguments,
-                "Excel",
-                New String() {"professional_layout", "style_preset", "accent_color", "secondary_color", "font_name", "smart_format", "header_row", "show_gridlines", "zoom", "text_color", "light_color", "line_color", "band_color"},
-                New String() {".xltx"},
-                context)
-
             Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Excel", context)
             If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
                 response.Success = False
@@ -6248,6 +6251,13 @@ Partial Public Class ThisAddIn
                 If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
                 Return response
             End If
+
+            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
+                toolCall.Arguments,
+                "Excel",
+                New String() {"professional_layout", "style_preset", "accent_color", "secondary_color", "font_name", "smart_format", "header_row", "show_gridlines", "zoom", "text_color", "light_color", "line_color", "band_color"},
+                New String() {".xltx"},
+                context)
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
@@ -11767,13 +11777,6 @@ Partial Public Class ThisAddIn
             End If
             ct.ThrowIfCancellationRequested()
 
-            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
-                toolCall.Arguments,
-                "Word",
-                New String() {"base_font_name", "base_font_size", "page_orientation", "professional_layout", "style_preset", "accent_color", "secondary_color", "text_color", "muted_color", "light_color", "line_color", "table_style_name", "header_text", "footer_text", "show_page_numbers", "use_template_styles"},
-                New String() {".dotx", ".dotm", ".docx"},
-                context)
-
             Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Word", context)
             If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
                 response.Success = False
@@ -11782,6 +11785,13 @@ Partial Public Class ThisAddIn
                 If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
                 Return response
             End If
+
+            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
+                toolCall.Arguments,
+                "Word",
+                New String() {"base_font_name", "base_font_size", "page_orientation", "professional_layout", "style_preset", "accent_color", "secondary_color", "text_color", "muted_color", "light_color", "line_color", "table_style_name", "header_text", "footer_text", "show_page_numbers", "use_template_styles"},
+                New String() {".dotx", ".dotm", ".docx"},
+                context)
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
