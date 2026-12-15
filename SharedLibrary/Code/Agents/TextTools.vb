@@ -69,10 +69,17 @@ Namespace Agents
             Return ExecuteAsync(toolName, arguments, Nothing, CancellationToken.None).GetAwaiter().GetResult()
         End Function
 
-        Public Shared Async Function ExecuteAsync(toolName As String,
-                                                  arguments As IDictionary(Of String, Object),
-                                                  context As ISharedContext,
-                                                  Optional cancellationToken As CancellationToken = Nothing) As Task(Of String)
+        Public Shared Function ExecuteAsync(toolName As String,
+                                             arguments As IDictionary(Of String, Object),
+                                             context As ISharedContext,
+                                             Optional cancellationToken As CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
+            Return ExecuteWithEvidenceAsync(toolName, arguments, context, cancellationToken, Nothing)
+        End Function
+
+        Friend Shared Async Function ExecuteWithEvidenceAsync(toolName As System.String,
+                arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+                context As ISharedContext, cancellationToken As System.Threading.CancellationToken,
+                runState As ToolCallSequencing.ToolingRunState) As System.Threading.Tasks.Task(Of System.String)
             Try
                 Select Case toolName
                     Case ToolRead
@@ -86,7 +93,7 @@ Namespace Agents
 
                     Case Else
                         Dim analyzeResult As String =
-                            Await ExecuteAnalyzeAsync(toolName, arguments, context, cancellationToken).ConfigureAwait(False)
+                            Await ExecuteAnalyzeAsync(toolName, arguments, context, cancellationToken, runState).ConfigureAwait(False)
 
                         If analyzeResult IsNot Nothing Then
                             Return analyzeResult

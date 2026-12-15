@@ -768,6 +768,25 @@ Namespace Agents
             Return result
         End Function
 
+        ' Descriptive data only. An inspection neither invokes a skill nor normalizes
+        ' its arguments, registers slots, activates tools or changes session state.
+        Friend Shared Function InspectRegisteredSkill(toolName As System.String) As Newtonsoft.Json.Linq.JObject
+            Dim selected As SkillDescriptor = Nothing
+            For Each candidate In AgentResources.Skills
+                If candidate Is Nothing OrElse Not System.String.Equals(ToolRegistryBuilder.BuildSkillToolName(candidate.Name), toolName,
+                    System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                If selected IsNot Nothing Then Return Nothing
+                selected = candidate
+            Next
+            If selected Is Nothing Then Return Nothing
+            Return New Newtonsoft.Json.Linq.JObject(
+                New Newtonsoft.Json.Linq.JProperty("mode", "inspection_only"),
+                New Newtonsoft.Json.Linq.JProperty("skill", selected.Name),
+                New Newtonsoft.Json.Linq.JProperty("directory", selected.DirectoryPath),
+                New Newtonsoft.Json.Linq.JProperty("reference_text", selected.LoadBody()),
+                New Newtonsoft.Json.Linq.JProperty("references", Newtonsoft.Json.Linq.JArray.FromObject(InventoryDir(selected.ReferencesDir))))
+        End Function
+
         Private Shared Function InventoryDir(dir As String) As List(Of Object)
             Dim list As New List(Of Object)
             If String.IsNullOrWhiteSpace(dir) OrElse Not Directory.Exists(dir) Then Return list

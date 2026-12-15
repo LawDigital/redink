@@ -286,7 +286,8 @@ Namespace Agents
         Private Function BuildFallbackRequiredGuardPrompt(untriedFallbackToolNames As IReadOnlyList(Of String)) As String
             Dim sb As New StringBuilder()
             sb.AppendLine("HOST FALLBACK REVIEW: No requested deliverable has been produced. The following untried tools are possible alternatives; their presence does not prove suitability or current exposure.")
-            sb.AppendLine("Review these candidates. Invoke an authorized suitable alternative if one can satisfy the remaining requirement; use the normal loader if needed. If none is usable, return blocked with the concrete limitation. Do not claim completion or promise future work.")
+            sb.AppendLine("Check whether one candidate or a sequence of authorized tools can meet the original requirements. For example, when reconstruction is permitted, a complete source read followed by creation and verification in the requested format may work. Preserve required structure and layout. Do not repeat completed writes.")
+            sb.AppendLine("If a suitable path exists, make its first necessary tool call now, using the normal loader if needed. Otherwise identify the concrete constraint that prevents using these candidates before returning blocked. Do not claim completion or promise future work.")
 
             For Each name As String In untriedFallbackToolNames
                 If String.IsNullOrWhiteSpace(name) Then Continue For

@@ -427,6 +427,7 @@ Namespace Agents
                                 Key .find = t.Find,
                                 Key .applied = False,
                                 Key .reason = "multi_paragraph_find",
+                                Key .partition_plan = PartitionProof(t, op, True),
                                 Key .error = "multi_paragraph_find",
                                 Key .message =
                                     "'find' spans more than one paragraph. Split into one task per paragraph; to merge two paragraphs, replace the first and use op 'delete_paragraph' on the second."
@@ -526,6 +527,7 @@ Namespace Agents
                                 Key .op = op,
                                 Key .find = t.Find,
                                 Key .applied = True,
+                                Key .partition_part = PartitionProof(t, op, False),
                                 Key .matches = count
                             })
                     Else
@@ -596,8 +598,8 @@ Namespace Agents
                             "Tool call completed with " &
                             failedCount.ToString() &
                             " unresolved task(s). Inspect each failed tasks[].reason/error. " &
-                            "For no_match, re-read the CURRENT text and retry only the affected operation using the same operation_id. " &
-                            "For missing_find or multi_paragraph_find, correct the task shape before retrying. " &
+                            "Before final save, re-read a missing anchor in the current file. Retry only failed tasks with their original operation_id and step_id. A checkpoint cannot resolve a failure. " &
+                            "Correct missing_find. For multi_paragraph_find on a default step, send the complete ordered split together under the same operation_id with distinct explicit step_ids, one per original paragraph. Preserve the exact anchors and replacement parts. " &
                             "Do not exceed the per-operation retry cap.")
                 })
         End Function
@@ -617,10 +619,10 @@ Namespace Agents
         '
         ' Unlike ApplyTextOpToParagraph, this NEVER rebuilds a paragraph from plain text.
         ' The paragraph is flattened into an ordered atom stream:
-        '   - TextChar atoms: one per character, carrying a cloned rPr and existing
+        '   - TextChar atoms: one per character (including native tabs), carrying a cloned rPr and existing
         '     ins/del state, and
         '   - Opaque atoms: any non-text inline content (footnote/endnote references,
-        '     fields, drawings/images, tabs, breaks, comment marks, bookmarks, symbols),
+        '     fields, drawings/images, breaks, comment marks, bookmarks, symbols),
         '     cloned verbatim and re-emitted so it is never lost.
         ' Only the matched span is diffed and rewritten. Word-level diff is used by
         ' default; heavily rewritten spans collapse to a single delete+insert using the
@@ -809,7 +811,7 @@ Namespace Agents
 
             ' Pure special run (footnote/endnote reference alone, drawing, field char, deleted
             ' text, etc.): no editable text, so keep the whole run opaque and formatting intact.
-            If hasSpecial AndAlso Not hasText Then
+            If hasSpecial AndAlso Not hasText AndAlso Not run.Elements(Of W.TabChar)().Any() Then
                 atoms.Add(New ParaAtom With {
                     .Kind = AtomKind.Opaque,
                     .OpaqueNode = CType(run.CloneNode(True), OpenXmlElement),
@@ -859,6 +861,11 @@ Namespace Agents
                             .InExistingDel = inDel
                         })
                     Next
+                ElseIf TypeOf child Is W.TabChar Then
+                    ' Use the same character as search. Keep the run formatting and revision flags.
+                    atoms.Add(New ParaAtom With {
+                        .Kind = AtomKind.TextChar, .Ch = Microsoft.VisualBasic.ChrW(9),
+                        .RunProps = CloneRPr(rPr), .InExistingIns = inIns, .InExistingDel = inDel})
                 Else
                     Dim wrap As New W.Run()
                     If rPr IsNot Nothing Then wrap.AppendChild(CloneRPr(rPr))
@@ -976,6 +983,13 @@ Namespace Agents
             End Sub
 
             Public Sub AddChar(ch As Char, rPr As W.RunProperties, mode As Integer)
+                If ch = Microsoft.VisualBasic.ChrW(9) Then
+                    Dim tabRun As New W.Run()
+                    If rPr IsNot Nothing Then tabRun.AppendChild(CloneRPr(rPr))
+                    tabRun.AppendChild(New W.TabChar())
+                    AddOpaque(tabRun, mode = 2, mode = 3)
+                    Return
+                End If
                 Dim xml As String = If(rPr Is Nothing, String.Empty, rPr.OuterXml)
                 If _sb.Length > 0 AndAlso (_mode <> mode OrElse Not String.Equals(_rPrXml, xml, StringComparison.Ordinal)) Then
                     Flush()
@@ -2339,7 +2353,7 @@ Namespace Agents
 
         Private Shared Function ParagraphTextFragment(el As OpenXmlElement) As System.String
             If TypeOf el Is W.Text Then Return If(DirectCast(el, W.Text).Text, System.String.Empty)
-            If TypeOf el Is W.TabChar Then Return vbTab
+            If TypeOf el Is W.TabChar AndAlso Not el.Ancestors(Of W.DeletedRun)().Any() Then Return vbTab
             If TypeOf el Is W.Break OrElse TypeOf el Is W.CarriageReturn Then Return vbLf
             Return System.String.Empty
         End Function
@@ -2476,6 +2490,27 @@ Namespace Agents
             End If
 
             Return r
+        End Function
+
+        ' A default-step split can replace the original edit only when the ordered
+        ' child operations reproduce every anchor and replacement, including deletions.
+        Private Shared Function PartitionProof(task As MarkupTask, op As System.String, plan As System.Boolean) As System.String
+            If op <> "replace" AndAlso op <> "delete_paragraph" Then Return Nothing
+            If Not plan AndAlso System.String.IsNullOrWhiteSpace(task.StepId) Then Return Nothing
+            Dim anchors = SplitLines(task.Find)
+            Dim changes = SplitLines(If(task.Text, ""))
+            If anchors.Length = 0 OrElse plan <> (anchors.Length > 1) Then Return Nothing
+            If op = "replace" AndAlso changes.Length <> anchors.Length Then Return Nothing
+            Dim parts As New System.Collections.Generic.List(Of System.String)()
+            Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            For i As System.Int32 = 0 To anchors.Length - 1
+                If System.String.IsNullOrWhiteSpace(anchors(i)) OrElse Not seen.Add(anchors(i)) Then Return Nothing
+                Dim change = If(op = "replace", changes(i), "")
+                parts.Add(ToolCallSequencing.ComputeToolCallAuditSha256(Newtonsoft.Json.JsonConvert.SerializeObject(
+                    New System.Object() {op, anchors(i), change, task.OnlyFirst})))
+            Next
+            If Not plan Then Return parts(0)
+            Return ToolCallSequencing.ComputeToolCallAuditSha256(System.String.Join("|", parts))
         End Function
 
         Private Shared Function SplitLines(text As String) As String()

@@ -136,7 +136,7 @@ Namespace Agents
 
         ' Snapshots are private to the Windows user, immutable, workflow-scoped and
         ' integrity checked. Failure retains the full active body; callers must not shelve it.
-        Private Shared Function ComputeContentHash(body As System.String) As System.String
+        Friend Shared Function ComputeContentHash(body As System.String) As System.String
             Using algorithm As System.Security.Cryptography.SHA256 = System.Security.Cryptography.SHA256.Create()
                 Return System.Convert.ToBase64String(algorithm.ComputeHash(System.Text.Encoding.UTF8.GetBytes(body)))
             End Using

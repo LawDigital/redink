@@ -171,9 +171,12 @@ Partial Public Class ThisAddIn
                 Not GetArgBool(toolCall.Arguments, "include_protection_details", False) AndAlso
                 Not GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
             Dim inputVersion = If(dataOnly, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), Nothing)
-            response = Await SwitchToUi(Function()
-                                            Return APExcelReadLiveRangeCore(toolCall, att)
-                                        End Function)
+            response = Await ReadExcelRangeWithRecoveryAsync(
+                Function() SwitchToUi(Function()
+                                          ct.ThrowIfCancellationRequested()
+                                          Return APExcelReadLiveRangeCore(toolCall, att)
+                                      End Function),
+                Sub(message) context.Log(message, "diag"), ct)
 
             If response.Success Then
                 If inputVersion IsNot Nothing AndAlso System.String.Equals(inputVersion,
@@ -189,16 +192,41 @@ Partial Public Class ThisAddIn
             End If
         Catch ex As OperationCanceledException
             response.Success = False
+            response.ErrorCode = "excel_range_read_cancelled"
             response.ErrorMessage = "Operation was cancelled."
             response.Response = response.ErrorMessage
         Catch ex As Exception
             response.Success = False
+            response.ErrorCode = "excel_range_dispatch_failed"
             response.ErrorMessage = ex.Message
             response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         End Try
 
         Return response
+    End Function
+
+    Private Const ExcelReadRpcUnavailable As System.String = "excel_range_rpc_unavailable"
+
+    ' The read core closes its private workbook and disposes the Excel worker
+    ' in Finally. A new dispatch opens the same attachment read-only from scratch.
+    Private Shared Async Function ReadExcelRangeWithRecoveryAsync(
+            readRange As System.Func(Of System.Threading.Tasks.Task(Of ToolResponse)),
+            trace As System.Action(Of System.String), ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
+        ct.ThrowIfCancellationRequested()
+        Dim first = Await readRange()
+        If first.Success OrElse first.ErrorCode <> ExcelReadRpcUnavailable Then Return first
+        trace("Excel range read failed. HRESULT=0x800706BA phase=" & first.DiagnosticCode & " recovery=fresh_read_only_worker retry=1/1")
+        Await System.Threading.Tasks.Task.Delay(250, ct)
+        ct.ThrowIfCancellationRequested()
+        Dim retry = Await readRange()
+        trace("Excel range read retry=1/1 success=" & retry.Success.ToString() & " code=" & retry.ErrorCode)
+        Return retry
+    End Function
+
+    Private Shared Function ExcelReadErrorCode(failure As System.Exception) As System.String
+        If TypeOf failure Is System.Runtime.InteropServices.COMException AndAlso failure.HResult = &H800706BAI Then Return ExcelReadRpcUnavailable
+        Return "excel_range_read_failed"
     End Function
 
     Private Async Function ExecuteExcelCompleteLiveWorkbookTool(
@@ -373,6 +401,7 @@ Partial Public Class ThisAddIn
         Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
         Dim targetRange As Microsoft.Office.Interop.Excel.Range = Nothing
 
+        Dim phase As System.String = "excel_read_arguments"
         Try
             Dim worksheetName As String = GetArgString(toolCall.Arguments, "worksheet_name")
             Dim rangeAddress As String = GetArgString(toolCall.Arguments, "range_address")
@@ -384,10 +413,13 @@ Partial Public Class ThisAddIn
             Dim includeProtectionDetails As Boolean = GetArgBool(toolCall.Arguments, "include_protection_details", False)
             Dim includeConditionalFormatting As Boolean = GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
 
+            phase = "excel_read_worker"
             session = New UnattendedExcel(useAutomaticCalculation:=True)
             excelApp = session.App
+            phase = "excel_read_open"
             wb = session.OpenWorkbook(att.TempFilePath, True)
 
+            phase = "excel_read_sheet"
             ws = APExcelFindWorksheet(wb, worksheetName)
             If ws Is Nothing Then
                 response.Success = False
@@ -398,6 +430,7 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
+            phase = "excel_read_range"
             targetRange = APExcelResolveTargetRange(ws, rangeAddress)
             If targetRange Is Nothing Then
                 response.Success = False
@@ -430,6 +463,7 @@ Partial Public Class ThisAddIn
                     End If
                 Next
 
+                phase = "excel_read_cells"
                 Dim payload As New JObject()
                 payload("attachment_name") = att.OriginalFileName
                 payload("workbook_path") = att.TempFilePath
@@ -467,6 +501,8 @@ Partial Public Class ThisAddIn
             End Try
         Catch ex As Exception
             response.Success = False
+            response.ErrorCode = ExcelReadErrorCode(ex)
+            response.DiagnosticCode = phase
             response.ErrorMessage = ex.Message
             response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
