@@ -203,6 +203,16 @@ Partial Public Class ThisAddIn
             context.Log("Bootstrap request language unclear; configured language fallback applied: " & context.SequencingState.UserLanguage, "diag")
         End If
 
+        If context.SequencingState IsNot Nothing Then
+            Dim state = context.SequencingState
+            state.RequireWholeSources = decision.RequireWholeSources
+            state.RequireAgentInvocation = decision.RequireAgentInvocation
+            If decision.RequestedDesign.Length > 0 AndAlso
+               If(context.LatestUserRequestRaw, "").IndexOf(decision.RequestedDesign, System.StringComparison.OrdinalIgnoreCase) >= 0 Then
+                state.RequestedDesign = decision.RequestedDesign
+            End If
+            context.Log($"Bootstrap requirements: wholeSources={state.RequireWholeSources}; agentInvocation={state.RequireAgentInvocation}; explicitDesign={state.RequestedDesign.Length > 0}", "diag")
+        End If
         If decision.SourceFormatAuthorityValid AndAlso context.SequencingState IsNot Nothing Then
             context.SequencingState.UserSuppliedSourceFormatAuthority = decision.SourceFormatAuthority
             context.SequencingState.UserSuppliedSourceFormatAuthorityReason = decision.SourceFormatAuthorityReason

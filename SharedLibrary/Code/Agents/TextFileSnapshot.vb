@@ -119,11 +119,14 @@ Namespace Agents
 
         Public Shared Function VerifyCompleteTextRead(toolName As System.String, state As ToolCallSequencing.ToolingRunState, scope As System.String,
                                                       json As System.String) As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
-            If state Is Nothing OrElse Not System.String.Equals(toolName, TextTools.ToolRead, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
+            If state Is Nothing Then Return Nothing
+            Dim isExport = System.String.Equals(toolName, TextTools.ToolExportToText, System.StringComparison.OrdinalIgnoreCase)
+            If Not isExport AndAlso Not System.String.Equals(toolName, TextTools.ToolRead, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
             Dim pending = state.PendingInputReads(Nothing, scope)
             If pending.Count = 0 Then Return Nothing
             Try
                 Dim data = Newtonsoft.Json.Linq.JObject.Parse(json)
+                If isExport Then Return VerifyCompleteExport(pending, data)
                 Dim body = data("text")
                 If body Is Nothing OrElse body.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse
                    Not data.Value(Of System.Boolean)("content_complete") OrElse data.Value(Of System.Boolean)("truncated") OrElse
@@ -135,6 +138,35 @@ Namespace Agents
             Catch ex As System.Exception
                 Return Nothing
             End Try
+        End Function
+
+        Private Shared Function VerifyCompleteExport(pending As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement),
+                                                     data As Newtonsoft.Json.Linq.JObject) As System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)
+            Dim items = TryCast(data("items"), Newtonsoft.Json.Linq.JArray)
+            If items Is Nothing OrElse items.Count <> 1 OrElse data.Value(Of System.Int32)("failed_count") <> 0 Then Return Nothing
+            Dim item = TryCast(items(0), Newtonsoft.Json.Linq.JObject)
+            If item Is Nothing OrElse item.Value(Of System.String)("output_format") <> "text" OrElse
+               Not item.Value(Of System.Boolean?)("source_association_verified").GetValueOrDefault() OrElse
+               Not item.Value(Of System.Boolean?)("extraction_complete").GetValueOrDefault() Then Return Nothing
+            Dim status = item.Value(Of System.String)("status")
+            If status <> "converted" AndAlso (status <> "skipped_existing" OrElse
+               item.Value(Of System.String)("reuse_validation") <> "session_resource_verified") Then Return Nothing
+            Dim source = item.Value(Of System.String)("source_path")
+            Dim version = item.Value(Of System.String)("source_sha256")
+            Dim digest = item.Value(Of System.String)("snapshot_sha256")
+            If System.String.IsNullOrWhiteSpace(version) OrElse System.String.IsNullOrWhiteSpace(digest) Then Return Nothing
+            Dim verified As New System.Collections.Generic.List(Of ToolCallSequencing.InputReadRequirement)()
+            For Each request In pending
+                If Not request.AllowVerifiedExport OrElse Not System.String.Equals(request.SourcePath, source, System.StringComparison.OrdinalIgnoreCase) OrElse
+                   request.SourceSha256 <> version OrElse request.SourceLength <> item.Value(Of System.Int64)("source_byte_count") Then Continue For
+                If verified.Count = 0 Then
+                    If ComputeFileHash(source) <> version Then Return Nothing
+                    Dim snapshot = Read(item.Value(Of System.String)("output_path"), strictDecoding:=True, expectedSha256:=digest)
+                    If System.String.IsNullOrWhiteSpace(snapshot.Content) OrElse snapshot.Content.Length <> item.Value(Of System.Int32)("char_count") Then Return Nothing
+                End If
+                verified.Add(request)
+            Next
+            Return verified
         End Function
 
         Private Shared Function DecodeStrictUnicode(bytes As System.Byte()) As System.String

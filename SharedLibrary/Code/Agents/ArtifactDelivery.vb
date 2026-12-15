@@ -1244,6 +1244,61 @@ Namespace Agents
             End If
         End Sub
 
+        ' Compare every package member including formulas, styles, relationships and
+        ' metadata. ZIP entry timestamps and compression alone can vary across writes.
+        Private Shared Function RetryPackageSignature(path As System.String) As System.String
+            Dim members As New System.Collections.Generic.SortedDictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+            Using input As New System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
+                If input.ReadByte() <> 80 OrElse input.ReadByte() <> 75 Then Return ""
+                input.Position = 0
+                Using archive As New System.IO.Compression.ZipArchive(input, System.IO.Compression.ZipArchiveMode.Read)
+                    If archive.Entries.Count = 0 OrElse archive.Entries.Count > 4096 OrElse archive.GetEntry("[Content_Types].xml") Is Nothing Then Return ""
+                    Dim remaining As System.Int64 = 64L * 1024L * 1024L
+                    For Each entry In archive.Entries
+                        If entry.Length > remaining OrElse members.ContainsKey(entry.FullName) Then Return ""
+                        remaining -= entry.Length
+                        Using stream = entry.Open(), hash = System.Security.Cryptography.SHA256.Create()
+                            members.Add(entry.FullName, System.Convert.ToBase64String(hash.ComputeHash(stream)))
+                        End Using
+                    Next
+                End Using
+            End Using
+            Return ComputeSha256Text(Newtonsoft.Json.JsonConvert.SerializeObject(members))
+        End Function
+
+        ' A late contract may account for a prior default step only with matching
+        ' production inputs, immutable original bytes and a unique equivalent Final.
+        Private Shared Function HasVerifiedProducerRetry(state As ToolCallSequencing.ToolingRunState,
+                                                        prior As ToolCallSequencing.DeliverableArtifact) As System.Boolean
+            If System.String.IsNullOrEmpty(prior.ProducerRetryHash) OrElse System.String.IsNullOrEmpty(prior.OriginalLegacyHash) Then Return False
+            Try
+                Dim replacement As ToolCallSequencing.DeliverableArtifact = Nothing
+                For Each item In state.RegisteredDeliverableArtifacts
+                    If item Is Nothing OrElse item.ProducerRetryHash <> prior.ProducerRetryHash OrElse
+                       Not System.String.Equals(item.SourceTool, prior.SourceTool, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                    If Not item.IsExplicitContract Then
+                        If Not System.String.Equals(item.SessionPath, prior.SessionPath, System.StringComparison.OrdinalIgnoreCase) Then Return False
+                        Continue For
+                    End If
+                    If Not item.IsFinalDeliverable OrElse item.LifecycleState <> ArtifactLifecycleState.Final Then Continue For
+                    If replacement IsNot Nothing Then Return False
+                    replacement = item
+                Next
+                If replacement Is Nothing OrElse System.String.IsNullOrEmpty(replacement.VerifiedContentSha256) OrElse
+                   Not state.IsQualifiedFinalArtifactForDelivery(replacement) OrElse
+                   Not state.IsExpectedDeliverableSlotSatisfied(replacement.LogicalDeliverableId, replacement.OutputSlotId) OrElse
+                   TextFileSnapshot.ComputeFileHash(prior.SessionPath) <> prior.OriginalLegacyHash OrElse
+                   Not System.String.Equals(System.IO.Path.GetExtension(prior.SessionPath), System.IO.Path.GetExtension(replacement.SessionPath),
+                                            System.StringComparison.OrdinalIgnoreCase) Then Return False
+                If System.String.Equals(prior.OriginalLegacyHash, replacement.VerifiedContentSha256, System.StringComparison.OrdinalIgnoreCase) Then Return True
+                Dim signature = RetryPackageSignature(prior.SessionPath)
+                Return signature <> "" AndAlso signature = RetryPackageSignature(replacement.SessionPath)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Output retry proof unavailable: " & ex.GetType().Name)
+                Return False
+            End Try
+        End Function
+
         ' Detects outputs hidden by a late model-declared expected-artifact contract.
         ' This is a completion repair obligation, not a new delivery path or identity rule.
         ' Locked caller contracts and intentionally empty contracts remain authoritative.
@@ -1275,7 +1330,7 @@ Namespace Agents
                    System.String.IsNullOrWhiteSpace(item.SessionPath) Then Continue For
                 Try
                     Dim path As System.String = System.IO.Path.GetFullPath(item.SessionPath)
-                    If Not accounted.Contains(path) AndAlso seen.Add(path) Then result.Add(path)
+                    If Not accounted.Contains(path) AndAlso Not HasVerifiedProducerRetry(runState, item) AndAlso seen.Add(path) Then result.Add(path)
                 Catch ex As System.Exception
                     System.Diagnostics.Trace.TraceWarning("Cannot normalize legacy output during delivery reconciliation: " & ex.Message)
                 End Try
@@ -1297,6 +1352,7 @@ Namespace Agents
                     New Newtonsoft.Json.Linq.JProperty("producer", item.SourceTool),
                     New Newtonsoft.Json.Linq.JProperty("open", Not item.LegacyFileDeleted AndAlso openPaths.Contains(item.SessionPath)),
                     New Newtonsoft.Json.Linq.JProperty("deleted", item.LegacyFileDeleted),
+                    New Newtonsoft.Json.Linq.JProperty("verified_retry", HasVerifiedProducerRetry(runState, item)),
                     New Newtonsoft.Json.Linq.JProperty("producer_source_matched", item.LegacySourceAccountedFor)))
             Next
             Dim slots As New Newtonsoft.Json.Linq.JArray()
@@ -2377,6 +2433,8 @@ Namespace Agents
                 .SourceTool = If(source.SourceTool, ""),
                 .LegacyCompatibilityEligible = source.LegacyCompatibilityEligible,
                 .LegacyFileDeleted = source.LegacyFileDeleted,
+                .ProducerRetryHash = source.ProducerRetryHash,
+                .OriginalLegacyHash = source.OriginalLegacyHash,
                 .LegacySourceAccountedFor = source.LegacySourceAccountedFor,
                 .WasObservedLegacyFileDelta = source.WasObservedLegacyFileDelta,
                 .IsFinalDeliverable = source.IsFinalDeliverable,

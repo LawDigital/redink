@@ -270,11 +270,360 @@ Namespace Agents
             Return Middle(widths)
         End Function
 
+        ' A cover or contents page may not have enough consecutive body lines to
+        ' establish a pitch. Compare strokes within the same size range instead.
+        Private Shared Sub MeasureSparseTypography(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
+                scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
+            Dim widths As New System.Collections.Generic.Dictionary(Of ScanRow, System.Double)()
+            For Each row In rows
+                cancel()
+                If row.Source.Length < 3 OrElse row.Geometry.Height <= 0 Then Continue For
+                Dim stroke = ScanStroke(bitmap, row.Geometry.WordBoxes)
+                If stroke > 0 Then widths.Add(row, stroke)
+            Next
+            For Each entry In widths
+                Dim row = entry.Key
+                Dim h = row.Geometry.Height
+                Dim peers = widths.Where(Function(pair) pair.Key.Geometry.Height >= h * 0.75 AndAlso pair.Key.Geometry.Height <= h * 1.32).
+                    OrderBy(Function(pair) pair.Value).ToArray()
+                If peers.Length < 4 Then Continue For
+                Dim regular = peers(peers.Length \ 4).Value
+                row.Anchor.Strong = entry.Value >= 1.4 * regular AndAlso entry.Value >= regular + 1
+                If row.Anchor.Strong OrElse row.Anchor.Centre >= 0 OrElse row.Anchor.RightEdge >= 0 Then
+                    Dim reference = Middle(peers.Select(Function(pair) pair.Key.Geometry.Height))
+                    row.Anchor.ScanPointSize = System.Math.Round(2 * System.Math.Min(h * 1.32, reference * 1.15) * scaleY) / 2
+                End If
+            Next
+            trace($"scan typography sparse samples={widths.Count} bold={rows.Where(Function(r) r.Anchor.Strong).Count()}")
+        End Sub
+
+        ' A raised reference can be part of the final OCR box even when its
+        ' transcription ends at the full stop. Keep the visible mark as a small
+        ' inline graphic. Its identity never has to be guessed by the translator.
+        Private NotInheritable Class ScanEndMark
+            Public Sample As System.Drawing.Color(,)
+            Public Rise As System.Int32
+            Public Gap As System.Int32
+            Public ReadOnly Property Advance As System.Int32
+                Get
+                    Return Gap + Sample.GetLength(0)
+                End Get
+            End Property
+        End Class
+
+        Private Shared Sub CaptureScanEndMarks(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
+                number As System.Int32, cancel As System.Action, trace As System.Action(Of System.String), page As UglyToad.PdfPig.Content.Page)
+            ' When OCR omitted even the stop, use the search layer only to locate
+            ' a possible stop. Both the dot and the raised ink must still be visible.
+            Dim hints As New System.Collections.Generic.List(Of System.Drawing.Point)()
+            If page IsNot Nothing Then
+                For Each group In ScanProofWords(page.Letters.Where(Function(g) IsInvisibleText(g)))
+                    Dim term = System.String.Concat(group.Select(Function(g) g.Value))
+                    If group.Count <> term.Length OrElse Not System.Text.RegularExpressions.Regex.IsMatch(term, "\p{L}\.[0-9]{1,3}\z") Then Continue For
+                    Dim stopGlyph = group(term.LastIndexOf("."c))
+                    hints.Add(New System.Drawing.Point(CInt((stopGlyph.StartBaseLine.X + stopGlyph.EndBaseLine.X) * 0.5 * bitmap.Width / page.Width),
+                        CInt((page.Height - stopGlyph.StartBaseLine.Y) * bitmap.Height / page.Height)))
+                Next
+            End If
+            For Each row In rows
+                cancel()
+                If row.Anchor.Leader IsNot Nothing OrElse row.Geometry.WordBoxes.Count = 0 Then Continue For
+                Dim word = row.Geometry.WordBoxes.Last()
+                Dim suffix = System.Text.RegularExpressions.Regex.Match(row.Source, "(?<=\p{L}\.)\s*(?:[0-9⁰¹²³⁴⁵⁶⁷⁸⁹]{0,3}|[Il|])\z")
+                Dim missingStop = Not suffix.Success
+                If missingStop Then
+                    If Not hints.Any(Function(p) word.Contains(p)) Then Continue For
+                    suffix = System.Text.RegularExpressions.Regex.Match(row.Source, "(?<=\p{L})[0-9⁰¹²³⁴⁵⁶⁷⁸⁹]{0,3}\z")
+                    If Not suffix.Success Then Continue For
+                End If
+                Dim h = word.Height
+                If h < 15 OrElse word.Width < h Then Continue For
+                Dim tail = System.Drawing.Rectangle.FromLTRB(System.Math.Max(word.Left, word.Right - 3 * h), word.Top, word.Right, word.Bottom)
+                Dim parts = ScanInkColumns(bitmap, tail)
+                Dim start = parts.Count
+                While start > 0 AndAlso parts(start - 1).Bottom <= word.Bottom - 0.24 * h
+                    start -= 1
+                End While
+                Dim count = parts.Count - start
+                If start < 2 OrElse count < 1 OrElse count > 3 OrElse (suffix.Value.Trim().Length > 0 AndAlso suffix.Value.Trim().Length <> count) Then Continue For
+                Dim dot = parts(start - 1)
+                If dot.Width > 0.27 * h OrElse dot.Height > 0.27 * h OrElse dot.Width < 0.06 * h OrElse dot.Height < 0.06 * h OrElse
+                    dot.Bottom < word.Bottom - 0.16 * h OrElse parts(start - 2).Height < 0.4 * h Then Continue For
+                If missingStop AndAlso Not hints.Any(Function(p) System.Math.Abs(p.X - dot.Left - 0.5 * dot.Width) <= 0.32 * h AndAlso
+                    System.Math.Abs(p.Y - dot.Bottom) <= 0.25 * h) Then Continue For
+                Dim marks = parts.Skip(start).ToArray()
+                If marks.Any(Function(m) m.Width < 0.1 * h OrElse m.Width > 0.6 * h OrElse m.Height < 0.3 * h OrElse
+                    m.Height > 0.69 * h OrElse m.Top > word.Top + 0.27 * h OrElse dot.Bottom - m.Bottom < 0.2 * h) Then Continue For
+                Dim ink = marks.Aggregate(Function(a, b) System.Drawing.Rectangle.Union(a, b))
+                If ink.Left - dot.Right > 0.46 * h OrElse ink.Width > 0.65 * count * h Then Continue For
+                ink.Inflate(2, 2)
+                ink.Intersect(word)
+                If ink.Left <= dot.Right Then Continue For
+                Dim sample(ink.Width - 1, ink.Height - 1) As System.Drawing.Color
+                For x As System.Int32 = 0 To ink.Width - 1
+                    For y As System.Int32 = 0 To ink.Height - 1
+                        sample(x, y) = bitmap.GetPixel(ink.X + x, ink.Y + y)
+                    Next
+                Next
+                row.EndMark = New ScanEndMark With {.Sample = sample, .Rise = dot.Bottom - ink.Bottom, .Gap = System.Math.Max(1, CInt(0.07 * h))}
+                row.Source = row.Source.Substring(0, suffix.Index) & If(missingStop, ".", "")
+                trace($"scan end mark page={number} row={row.Number} sourcePx={ink} ocrChars={suffix.Length} stopRecovered={missingStop} mode=preserve_pixels")
+            Next
+        End Sub
+
+        Private Shared Function MarkAdvance(mark As ScanEndMark) As System.Int32
+            Return If(mark Is Nothing, 0, mark.Advance)
+        End Function
+
+        Private Shared Sub PaintScanEndMarks(bitmap As System.Drawing.Bitmap, plan As System.Collections.Generic.List(Of ScanPlacement),
+                graphics As PdfSharp.Drawing.XGraphics, sx As System.Double, sy As System.Double, number As System.Int32,
+                mask As System.Collections.Generic.List(Of System.Drawing.RectangleF), trace As System.Action(Of System.String))
+            For Each item In plan
+                Dim mark = item.EndMark
+                If mark Is Nothing Then Continue For
+                Dim area = item.Area
+                Dim width = CInt(System.Math.Ceiling(graphics.MeasureString(item.Text, item.Typeface).Width * item.Ratio / sx))
+                Dim bottom = CInt(System.Math.Round(area.Bottom - 0.13 * area.Height)) - mark.Rise
+                Dim top = System.Math.Max(area.Top, bottom - mark.Sample.GetLength(1))
+                Dim target As New System.Drawing.Rectangle(area.Left + width + mark.Gap, top, mark.Sample.GetLength(0), mark.Sample.GetLength(1))
+                If target.Right > item.Right OrElse target.Right > bitmap.Width OrElse target.Bottom > area.Bottom OrElse
+                    plan.Any(Function(p) p IsNot item AndAlso target.IntersectsWith(System.Drawing.Rectangle.FromLTRB(p.Area.Left, p.Area.Top,
+                        p.Area.Left + CInt(System.Math.Ceiling(graphics.MeasureString(p.Text, p.Typeface).Width * p.Ratio / sx)) + MarkAdvance(p.EndMark), p.Area.Bottom))) Then
+                    Throw New System.IO.InvalidDataException($"Page {number}, OCR line {item.Number}: no room for raised reference.")
+                End If
+                For x As System.Int32 = 0 To target.Width - 1
+                    For y As System.Int32 = 0 To target.Height - 1
+                        If Not LightPaper(bitmap.GetPixel(target.Left + x, target.Top + y)) Then
+                            Throw New System.IO.InvalidDataException($"Page {number}, OCR line {item.Number}: ink obstructs raised reference.")
+                        End If
+                        bitmap.SetPixel(target.Left + x, target.Top + y, mark.Sample(x, y))
+                    Next
+                Next
+                mask.Add(New System.Drawing.RectangleF(CSng(target.Left * sx), CSng(target.Top * sy), CSng(target.Width * sx), CSng(target.Height * sy)))
+                trace($"scan end mark page={number} row={item.Number} targetPx={target} result=restored")
+            Next
+        End Sub
+
+        ' A dotted tab stop is a layout constraint. OCR frequently omits both
+        ' the dots and the page reference. Keep the reference in the source image.
+        Private NotInheritable Class ScanLeader
+            Public LastRow As System.Int32
+            Public Strip As System.Drawing.Rectangle
+            Public Pitch As System.Double
+            Public Dot As System.Drawing.Rectangle
+            Public Baseline As System.Int32
+            Public ReferenceLeft As System.Int32
+            Public Sample As System.Drawing.Color(,)
+        End Class
+
+        Private Shared Function FindScanLeader(row As ScanRow, bitmap As System.Drawing.Bitmap) As ScanLeader
+            Dim g = row.Geometry
+            If g.WordBoxes.Count = 0 OrElse row.Source.Length < 2 OrElse g.Height < 10 Then Return Nothing
+            Dim h = g.Height
+            Dim left = g.WordBoxes.Max(Function(b) b.Right)
+            If bitmap.Width - left < 1.5 * h Then Return Nothing
+            Dim top = System.Math.Max(0, CInt(g.Top + 0.12 * h))
+            Dim bottom = System.Math.Min(bitmap.Height, CInt(g.Top + h * 1.12))
+            Dim dots As New System.Collections.Generic.List(Of System.Drawing.Rectangle)()
+            Dim segment As System.Drawing.Rectangle = System.Drawing.Rectangle.Empty
+            Dim reference As System.Drawing.Rectangle = System.Drawing.Rectangle.Empty
+            Dim last = left
+            For x As System.Int32 = left To bitmap.Width - 1
+                If x - last > 1.25 * h Then Return Nothing
+                Dim start = bottom
+                Dim finish = top
+                For y As System.Int32 = top To bottom - 1
+                    If bitmap.GetPixel(x, y).GetBrightness() >= 0.63F Then Continue For
+                    start = System.Math.Min(start, y)
+                    finish = y + 1
+                Next
+                If finish > start Then
+                    Dim slice As New System.Drawing.Rectangle(x, start, 1, finish - start)
+                    segment = If(segment.IsEmpty, slice, System.Drawing.Rectangle.Union(segment, slice))
+                    last = x
+                    If segment.Width > 1.4 * h Then Return Nothing
+                ElseIf Not segment.IsEmpty Then
+                    If segment.Height >= h * 0.46 Then
+                        reference = segment
+                        Exit For
+                    End If
+                    If segment.Width > 0.35 * h OrElse segment.Height > 0.35 * h OrElse segment.Top < g.Top + h * 0.44 OrElse
+                        segment.Width < 0.055 * h OrElse segment.Height < 0.055 * h Then Return Nothing
+                    dots.Add(segment)
+                    segment = System.Drawing.Rectangle.Empty
+                End If
+            Next
+            If dots.Count < 4 OrElse reference.IsEmpty Then Return Nothing
+            Dim firstDot = dots.First()
+            Dim lastDot = dots.Last()
+            Dim pitch = (lastDot.Left - firstDot.Left) / (dots.Count - 1)
+            Dim mid = dots(dots.Count \ 2)
+            If pitch < 0.19 * h OrElse pitch > 0.82 * h OrElse reference.Left - lastDot.Right < 4 OrElse
+                System.Math.Abs(reference.Bottom - mid.Bottom) > h * 0.22 Then Return Nothing
+            For i As System.Int32 = 0 To dots.Count - 1
+                Dim dot = dots(i)
+                If System.Math.Abs(dot.Left - firstDot.Left - i * pitch) > 0.26 * pitch OrElse
+                    System.Math.Abs(dot.Bottom - mid.Bottom) > 0.12 * h OrElse
+                    System.Math.Abs(dot.Height - mid.Height) > 0.1 * h OrElse dot.Width >= 0.78 * pitch Then Return Nothing
+            Next
+            Dim pad = System.Math.Max(3, CInt(System.Math.Ceiling(h * 0.08)))
+            Dim strip = System.Drawing.Rectangle.FromLTRB(System.Math.Max(left, firstDot.Left - pad), dots.Min(Function(d) d.Top) - pad,
+                System.Math.Min(reference.Left - 2, lastDot.Right + pad), dots.Max(Function(d) d.Bottom) + pad)
+            If strip.Top < 1 OrElse strip.Bottom >= bitmap.Height Then Return Nothing
+            For x As System.Int32 = strip.Left To strip.Right - 1
+                If bitmap.GetPixel(x, strip.Top - 1).GetBrightness() < 0.84F OrElse bitmap.GetPixel(x, strip.Bottom).GetBrightness() < 0.84F Then Return Nothing
+            Next
+            Return New ScanLeader With {.LastRow = row.Number, .Strip = strip, .Pitch = pitch, .Dot = lastDot,
+                .Baseline = reference.Bottom, .ReferenceLeft = reference.Left}
+        End Function
+
         Private Shared Sub MeasureScanTypography(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
+                scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
+            MeasureScanBodyType(rows, bitmap, scaleY, cancel, trace)
+            Dim found As New System.Collections.Generic.Dictionary(Of ScanRow, ScanLeader)()
+            For Each row In rows
+                cancel()
+                Dim leader = FindScanLeader(row, bitmap)
+                If leader IsNot Nothing Then found.Add(row, leader)
+            Next
+            If found.Count < 3 Then Return
+            For Each pair In found
+                Dim row = pair.Key
+                Dim tab = pair.Value
+                Dim g = row.Geometry
+                Dim peers = found.Where(Function(p) System.Math.Abs(p.Value.ReferenceLeft - tab.ReferenceLeft) < 1.3 * g.Height AndAlso
+                    System.Math.Abs(p.Value.Pitch - tab.Pitch) < 0.22 * tab.Pitch AndAlso
+                    System.Math.Abs(p.Key.Geometry.Height - g.Height) < 0.4 * g.Height).ToArray()
+                If peers.Length < 3 OrElse peers.Max(Function(p) p.Key.Geometry.Top) - peers.Min(Function(p) p.Key.Geometry.Top) < 2 * g.Height Then Continue For
+                Dim sample = peers.Select(Function(p) p.Key.Geometry.Height).OrderBy(Function(v) v).ToArray()
+                Dim size = System.Math.Round(2 * sample((sample.Length - 1) * 3 \ 4) * scaleY * 1.08) / 2
+                Dim entry As New System.Collections.Generic.List(Of ScanRow) From {row}
+                Dim index = rows.IndexOf(row)
+                If index > 0 AndAlso row.Marker.Length = 0 AndAlso Not row.Anchor.StartsItem Then
+                    Dim prior = rows(index - 1)
+                    Dim gap = g.Top - prior.Geometry.Top
+                    If Not found.ContainsKey(prior) AndAlso prior.Source.Length > 0 AndAlso
+                        prior.Anchor.Strong = row.Anchor.Strong AndAlso System.Math.Abs(prior.Geometry.Left - g.Left) <= 0.4 * g.Height AndAlso
+                        gap >= 0.9 * g.Height AndAlso gap <= 1.68 * g.Height Then entry.Add(prior)
+                End If
+                For Each part In entry
+                    part.Anchor.Leader = tab
+                    part.Anchor.Centre = -1
+                    part.Anchor.BodyLeft = -1
+                    part.Anchor.RightEdge = -1
+                    part.Anchor.ScanPointSize = size
+                Next
+                trace(System.FormattableString.Invariant($"scan leader row={row.Number} bands={entry.Count} tabPx={tab.ReferenceLeft} pitchPx={tab.Pitch:F2} sizePt={size:F2}"))
+            Next
+        End Sub
+
+        Private Shared Sub ClearScanLeader(bitmap As System.Drawing.Bitmap, tab As ScanLeader,
+                mask As System.Collections.Generic.List(Of System.Drawing.RectangleF), sx As System.Double, sy As System.Double)
+            Dim strip = tab.Strip
+            Dim dot = tab.Dot
+            Dim stamp(dot.Width - 1, dot.Height - 1) As System.Drawing.Color
+            For x As System.Int32 = 0 To dot.Width - 1
+                For y As System.Int32 = 0 To dot.Height - 1
+                    stamp(x, y) = bitmap.GetPixel(dot.Left + x, dot.Top + y)
+                Next
+            Next
+            tab.Sample = stamp
+            For x As System.Int32 = strip.Left To strip.Right - 1
+                Dim paper = bitmap.GetPixel(x, strip.Bottom)
+                If Not LightPaper(paper) Then paper = System.Drawing.Color.White
+                For y As System.Int32 = strip.Top To strip.Bottom - 1
+                    bitmap.SetPixel(x, y, paper)
+                Next
+            Next
+            mask.Add(New System.Drawing.RectangleF(CSng(strip.Left * sx), CSng(strip.Top * sy), CSng(strip.Width * sx), CSng(strip.Height * sy)))
+        End Sub
+
+        ' Keep one physical reference per entry. Never borrow rows from an
+        ' adjacent entry or move its number when the translation is longer.
+        Private Shared Sub FitLeaderEntry(lines As System.Collections.Generic.List(Of ScanPlacement),
+                measure As PdfSharp.Drawing.XGraphics, sx As System.Double, page As System.Int32)
+            Dim last = lines.Last()
+            If last.Leader.LastRow <> last.Number Then Throw New System.IO.InvalidDataException($"Page {page}: incomplete dotted entry at row {last.Number}.")
+            Dim text = System.String.Join(" ", lines.Select(Function(p) p.Text)).Trim()
+            If lines.Count = 2 AndAlso last.Passage > 0 AndAlso lines.First().Passage = last.Passage Then
+                Dim first = lines.First()
+                Dim ideal = first.Area.Width / CDbl(first.Area.Width + last.Area.Width)
+                Dim best = System.Double.MaxValue
+                Dim split As System.Int32 = -1
+                For k As System.Int32 = 1 To text.Length - 2
+                    If Not System.Char.IsWhiteSpace(text(k)) Then Continue For
+                    Dim a = measure.MeasureString(text.Substring(0, k), first.Typeface).Width
+                    Dim b = measure.MeasureString(text.Substring(k + 1), last.Typeface).Width
+                    Dim stretch = System.Math.Max(a / ((first.Right - first.Area.Left) * sx), b / ((last.Right - last.Area.Left) * sx))
+                    Dim score = System.Math.Max(0, stretch - 1) * 10 + System.Math.Abs(a / (a + b) - ideal)
+                    If score < best Then
+                        best = score
+                        split = k
+                    End If
+                Next
+                first.Text = If(split > 0, text.Substring(0, split).Trim(), "")
+                last.Text = If(split > 0, text.Substring(split + 1).Trim(), text)
+            End If
+            If last.Text.Length = 0 OrElse CanonicalText(text) <> CanonicalText(System.String.Concat(lines.Select(Function(p) p.Text))) Then
+                Throw New System.IO.InvalidDataException($"Page {page}: missing text in dotted entry at row {last.Number}.")
+            End If
+            Dim ratio = 1.0
+            For Each item In lines
+                If item.Text.Length = 0 Then Continue For
+                ratio = System.Math.Min(ratio, (item.Right - item.Area.Left) * sx / System.Math.Max(0.01, measure.MeasureString(item.Text, item.Typeface).Width))
+            Next
+            If ratio < 0.79 Then
+                Dim factor = System.Math.Max(0.85, ratio / 0.86)
+                For Each item In lines
+                    Dim selected As System.String = Nothing
+                    If ratio / factor < 0.79 OrElse item.Typeface.Size * factor < 7 Then Throw New System.IO.InvalidDataException($"Page {page}: no legible fit before the reference at row {last.Number}.")
+                    item.Typeface = ResolveFont(If(item.IsStrong, "Arial-Bold", "Arial"), item.Typeface.Size * factor,
+                        If(item.IsStrong, PdfSharp.Drawing.XFontStyleEx.Bold, PdfSharp.Drawing.XFontStyleEx.Regular), selected)
+                Next
+                ratio /= factor
+            End If
+            For Each item In lines
+                item.Ratio = ratio
+            Next
+        End Sub
+
+        Private Shared Sub PaintScanLeaders(bitmap As System.Drawing.Bitmap, plan As System.Collections.Generic.List(Of ScanPlacement),
+                measure As PdfSharp.Drawing.XGraphics, sx As System.Double, sy As System.Double, page As System.Int32,
+                mask As System.Collections.Generic.List(Of System.Drawing.RectangleF), trace As System.Action(Of System.String))
+            For Each item In plan
+                Dim tab = item.Leader
+                If tab Is Nothing OrElse tab.LastRow <> item.Number Then Continue For
+                Dim endX = item.Area.Left + measure.MeasureString(item.Text, item.Typeface).Width * item.Ratio / sx
+                Dim dot = tab.Dot
+                Dim count = CInt(System.Math.Floor((dot.Left - endX - tab.Pitch * 0.7) / tab.Pitch)) + 1
+                If count < 2 Then Throw New System.IO.InvalidDataException($"Page {page}: no space before the reference at row {item.Number}.")
+                Dim start = dot.Left - CInt(System.Math.Round((count - 1) * tab.Pitch))
+                For x As System.Int32 = start To dot.Right - 1
+                    For y As System.Int32 = dot.Top To dot.Bottom - 1
+                        If bitmap.GetPixel(x, y).GetBrightness() < 0.84F Then Throw New System.IO.InvalidDataException($"Page {page}: ink obstructs the dotted tab at row {item.Number}.")
+                    Next
+                Next
+                For i As System.Int32 = 0 To count - 1
+                    Dim left = dot.Left - CInt(System.Math.Round(i * tab.Pitch))
+                    For x As System.Int32 = 0 To dot.Width - 1
+                        For y As System.Int32 = 0 To dot.Height - 1
+                            bitmap.SetPixel(left + x, dot.Top + y, tab.Sample(x, y))
+                        Next
+                    Next
+                Next
+                mask.Add(New System.Drawing.RectangleF(CSng(start * sx), CSng(dot.Top * sy), CSng((dot.Right - start) * sx), CSng(dot.Height * sy)))
+                trace($"scan leader page={page} row={item.Number} dots={count} startPx={start} endPx={dot.Right} referencePx={tab.ReferenceLeft}")
+            Next
+        End Sub
+
+        Private Shared Sub MeasureScanBodyType(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
                 scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
             Dim evidence = rows.Where(Function(r) r.Geometry.WordBoxes.Count >= 4 AndAlso r.Anchor.Centre < 0).
                 OrderBy(Function(r) r.Geometry.Top).ToArray()
-            If evidence.Length < 5 Then Return
+            If evidence.Length < 5 Then
+                MeasureSparseTypography(rows, bitmap, scaleY, cancel, trace)
+                Return
+            End If
             Dim height = Middle(evidence.Select(Function(r) r.Geometry.Height))
             Dim spacings As New System.Collections.Generic.List(Of System.Double)()
             For i As System.Int32 = 1 To evidence.Length - 1
@@ -283,9 +632,11 @@ Namespace Agents
                 Dim stepY = b.Top + b.Height / 2 - a.Top - a.Height / 2
                 If stepY >= 0.92 * height AndAlso stepY <= 1.8 * height AndAlso System.Math.Abs(b.Left - a.Left) <= height * 2 Then spacings.Add(stepY)
             Next
-            If spacings.Count < 4 Then Return
             Dim pitch = Middle(spacings)
-            If spacings.Where(Function(s) System.Math.Abs(s - pitch) <= pitch * 0.12).Count() < spacings.Count * 0.7 Then Return
+            If spacings.Count < 4 OrElse spacings.Where(Function(s) System.Math.Abs(s - pitch) <= pitch * 0.12).Count() < spacings.Count * 0.7 Then
+                MeasureSparseTypography(rows, bitmap, scaleY, cancel, trace)
+                Return
+            End If
             Dim strokes As New System.Collections.Generic.Dictionary(Of ScanRow, System.Double)()
             For Each row In rows
                 cancel()
@@ -293,7 +644,7 @@ Namespace Agents
             Next
             Dim stroke = Middle(evidence.Where(Function(r) strokes(r) > 0 AndAlso System.Math.Abs(r.Geometry.Height - height) < height * 0.25).
                 Select(Function(r) strokes(r)))
-            Dim pointSize = System.Math.Round(2 * 0.81 * pitch * scaleY, System.MidpointRounding.AwayFromZero) / 2
+            Dim pointSize = System.Math.Round(2 * System.Math.Min(0.76 * pitch, 1.18 * height) * scaleY, System.MidpointRounding.AwayFromZero) / 2
             If stroke <= 0 OrElse pointSize <= 0 Then Return
             For Each row In rows
                 If row.Anchor.Centre >= 0 OrElse row.Geometry.Height < height * 0.62 OrElse row.Geometry.Height > height * 1.23 Then Continue For
@@ -495,7 +846,8 @@ Namespace Agents
                 cancel()
                 Dim term = System.String.Concat(hint.Select(Function(g) g.Value))
                 Dim digit = System.Text.RegularExpressions.Regex.IsMatch(term, "\A[0-9]\z")
-                If Not digit AndAlso (term.Length < 3 OrElse term.Length > 40 OrElse Not System.Text.RegularExpressions.Regex.IsMatch(term, "\A\p{L}+\z") OrElse
+                Dim sectionSign = term = "§"
+                If Not digit AndAlso Not sectionSign AndAlso (term.Length < 3 OrElse term.Length > 40 OrElse Not System.Text.RegularExpressions.Regex.IsMatch(term, "\A\p{L}+\z") OrElse
                     Not System.Text.RegularExpressions.Regex.IsMatch(term.Normalize(System.Text.NormalizationForm.FormD), "\p{M}")) Then Continue For
                 Dim identifier = Not digit AndAlso System.Text.RegularExpressions.Regex.IsMatch(term, "\p{Ll}\p{Lu}")
                 Dim x = (hint.First().StartBaseLine.X + hint.Last().EndBaseLine.X) * 0.5 * sx
@@ -526,6 +878,9 @@ Namespace Agents
                         If identifier AndAlso System.String.Equals(current, term, System.StringComparison.Ordinal) Then identifiers.Add(term)
                         If digit Then
                             If Not System.Text.RegularExpressions.Regex.IsMatch(current, "\A[Il|]\z") Then Continue For
+                        ElseIf sectionSign Then
+                            If Not System.Text.RegularExpressions.Regex.IsMatch(current, "\A[5Ss$]\z") OrElse at + 1 >= terms.Count OrElse
+                                Not System.Char.IsDigit(terms(at + 1).Value(0)) Then Continue For
                         Else
                             If term.Length <> current.Length OrElse System.Linq.Enumerable.Range(0, term.Length).
                                 Count(Function(j) term(j) <> current(j)) <> 1 Then Continue For
@@ -581,7 +936,11 @@ Namespace Agents
                         Next
                     Next
                 End Using
-                If Not confirmed AndAlso (digit OrElse identifier) AndAlso inspect IsNot Nothing Then
+                If Not confirmed AndAlso sectionSign AndAlso HasScanSectionSign(bitmap, region) Then
+                    confirmed = True
+                    trace($"scan proof page={page.Number} x={region.Left} y={region.Top} confirmed=section_shape")
+                End If
+                If Not confirmed AndAlso (digit OrElse identifier OrElse sectionSign) AndAlso inspect IsNot Nothing Then
                     ' Send visible neighbouring words and point to the disputed word without suggesting an answer.
                     Dim span = region
                     If position > 0 Then span = System.Drawing.Rectangle.Union(span, found.WordBoxes(position - 1))
@@ -717,7 +1076,8 @@ Namespace Agents
             Return ink
         End Function
 
-        Private Shared Function ConfirmRaisedSeparators(bitmap As System.Drawing.Bitmap, word As System.Drawing.Rectangle, candidate As System.String) As System.Boolean
+        ' Use the same ink projection for punctuation, numeric separators and small references.
+        Private Shared Function ScanInkColumns(bitmap As System.Drawing.Bitmap, word As System.Drawing.Rectangle) As System.Collections.Generic.List(Of System.Drawing.Rectangle)
             Dim marks As New System.Collections.Generic.List(Of System.Drawing.Rectangle)()
             Dim part As System.Drawing.Rectangle = System.Drawing.Rectangle.Empty
             For x As System.Int32 = word.Left To word.Right - 1
@@ -738,6 +1098,45 @@ Namespace Agents
                 End If
             Next
             If Not part.IsEmpty Then marks.Add(part)
+            Return marks
+        End Function
+
+        ' An isolated section sign has an open top and bottom curve around a central
+        ' loop. Require all three strokes and their handedness, not just a hole in a 5.
+        Private Shared Function HasScanSectionSign(bitmap As System.Drawing.Bitmap, region As System.Drawing.Rectangle) As System.Boolean
+            Dim parts = ScanInkColumns(bitmap, region)
+            If parts.Count <> 1 Then Return False
+            Dim box = parts(0)
+            If box.Height < 15 OrElse box.Width < 0.3 * box.Height OrElse box.Width > 0.84 * box.Height Then Return False
+            Dim upper As System.Int32 = 0
+            Dim lower As System.Int32 = 0
+            Dim middleRows As System.Int32 = 0
+            Dim bars(3) As System.Boolean
+            For y As System.Int32 = 0 To box.Height - 1
+                Dim left = False, right = False, centre = False
+                For x As System.Int32 = 0 To box.Width - 1
+                    If bitmap.GetPixel(box.Left + x, box.Top + y).GetBrightness() >= 0.55F Then Continue For
+                    Dim u = (x + 0.5) / box.Width
+                    If u < 0.36 Then left = True
+                    If u > 0.64 Then right = True
+                    If u >= 0.43 AndAlso u <= 0.57 Then centre = True
+                Next
+                Dim v = (y + 0.5) / box.Height
+                If left AndAlso Not right AndAlso Not centre AndAlso v < 0.32 Then upper += 1
+                If right AndAlso Not left AndAlso Not centre AndAlso v > 0.68 Then lower += 1
+                If left AndAlso right AndAlso Not centre AndAlso v > 0.32 AndAlso v < 0.68 Then middleRows += 1
+                If centre Then
+                    If v < 0.15 Then bars(0) = True
+                    If v > 0.2 AndAlso v < 0.45 Then bars(1) = True
+                    If v > 0.55 AndAlso v < 0.8 Then bars(2) = True
+                    If v > 0.85 Then bars(3) = True
+                End If
+            Next
+            Return bars.All(Function(b) b) AndAlso upper >= 0.07 * box.Height AndAlso lower >= 0.07 * box.Height AndAlso middleRows >= 0.1 * box.Height
+        End Function
+
+        Private Shared Function ConfirmRaisedSeparators(bitmap As System.Drawing.Bitmap, word As System.Drawing.Rectangle, candidate As System.String) As System.Boolean
+            Dim marks = ScanInkColumns(bitmap, word)
             If marks.Count <> candidate.Length Then Return False
             Dim digits = marks.Where(Function(m, i) System.Char.IsDigit(candidate(i))).ToArray()
             Dim height = Middle(digits.Select(Function(m) CDbl(m.Height)))

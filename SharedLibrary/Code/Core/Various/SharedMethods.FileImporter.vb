@@ -59,6 +59,7 @@ Namespace SharedLibrary
         ''' </summary>
         Public Class FileReadResult
             Public Property PdfPageCoverage As System.String = System.String.Empty
+            Public Property UsedWindowsOcr As System.Boolean
             Public Property ReadError As System.String
             ' Populated only after an explicitly requested OCR cleanup. Never used by default.
             Public Property OcrCleanupRawContent As System.String = System.String.Empty
@@ -286,13 +287,20 @@ Namespace SharedLibrary
         ''' Optional alternate-model task flag (e.g. "ImageExtraction", "AudioTranscription").
         ''' </param>
         ''' <returns>Text returned by the LLM, or an empty string on failure.</returns>
-        Public Shared Async Function ReadBinaryFileViaLLM(filePath As String,
+        Public Shared Function ReadBinaryFileViaLLM(filePath As String,
                                                           context As ISharedContext,
                                                           Optional systemPrompt As String = "",
                                                           Optional askUser As Boolean = True,
                                                           Optional taskFlag As String = Nothing,
                                                           Optional cancellationToken As System.Threading.CancellationToken = Nothing,
-                                                          Optional allowOcrEngineChoice As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+                                                          Optional allowOcrEngineChoice As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
+            Return ReadBinaryMediaAsync(filePath, context, systemPrompt, askUser, taskFlag, cancellationToken, allowOcrEngineChoice)
+        End Function
+
+        Private Shared Async Function ReadBinaryMediaAsync(filePath As System.String, context As ISharedContext,
+                systemPrompt As System.String, askUser As System.Boolean, taskFlag As System.String,
+                cancellationToken As System.Threading.CancellationToken, allowOcrEngineChoice As System.Boolean,
+                Optional imageOcrPrompt As System.String = Nothing) As System.Threading.Tasks.Task(Of System.String)
             cancellationToken.ThrowIfCancellationRequested()
             askUser = askUser AndAlso Not IsHeadlessExecution
             If System.String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then Return System.String.Empty
@@ -305,7 +313,7 @@ Namespace SharedLibrary
                 If localText IsNot Nothing Then Return localText
             End If
 #End If
-            Dim propagateFailure As System.Boolean = TypeOf context Is IsolatedModelCallContext
+            Dim propagateFailure As System.Boolean = TypeOf context Is IsolatedModelCallContext OrElse imageOcrPrompt IsNot Nothing
 
             Try
                 If Not hasModel Then
@@ -333,17 +341,34 @@ Namespace SharedLibrary
                 End If
 
                 Dim sysPrompt As String =
-                    If(String.IsNullOrWhiteSpace(systemPrompt), context.SP_InsertClipboard, systemPrompt)
+                    If(String.IsNullOrWhiteSpace(systemPrompt), If(imageOcrPrompt, context.SP_InsertClipboard), systemPrompt)
 
-                Dim result As String =
-                    Await LLM(context, sysPrompt, "", "", "", timeOut * 2, useSecondAPI, Not askUser, "", filePath, cancellationToken)
-
+                Dim result As System.String = Nothing
+                Dim reason As System.String = "empty"
+                Try
+                    result = Await LLM(context, sysPrompt, "", "", "", If(IsWindowsOcrImage(ext), DocumentModelTimeout(timeOut), timeOut * 2), useSecondAPI, Not askUser, "", filePath, cancellationToken)
+                Catch ex As System.Exception When localImage AndAlso (TypeOf ex Is System.TimeoutException OrElse
+                        TypeOf ex Is LlmTransientTransportException OrElse TypeOf ex Is System.Net.Http.HttpRequestException)
+                    reason = ex.GetType().Name
+                End Try
+                cancellationToken.ThrowIfCancellationRequested()
+#If PDF_LAYOUT_WINRT Then
+                If localImage AndAlso System.String.IsNullOrWhiteSpace(result) Then
+                    System.Diagnostics.Trace.TraceWarning($"image_ocr_fallback: model={reason}, engine=windows")
+                    result = Await ReadWindowsImageOrSelectModelAsync(filePath, False, False, cancellationToken).ConfigureAwait(False)
+                    cancellationToken.ThrowIfCancellationRequested()
+                    If System.String.IsNullOrWhiteSpace(result) OrElse (New WindowsOcrReading(result)).Noisy Then
+                        Throw New System.IO.InvalidDataException("Windows OCR could not recover reliable image text.")
+                    End If
+                End If
+#End If
                 Return If(result, "")
 
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As System.Exception
                 If propagateFailure Then Throw
+                System.Diagnostics.Trace.TraceWarning("ReadBinaryFileViaLLM failed: " & ex.GetType().Name)
                 Debug.WriteLine("ReadBinaryFileViaLLM failed: " & ex.Message)
                 Return ""
             End Try
@@ -880,7 +905,8 @@ Namespace SharedLibrary
                     Dim ocrTimer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
                     Dim selectiveOcr As SelectivePdfOcrResult = Nothing
                     Try
-                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken, AllowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag)
+                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken, AllowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag,
+                            allowWindowsRecovery:=Not returnMarkdown AndAlso If(agentPolicy Is Nothing, Not selectedRoute.HasValue OrElse selectedRoute.Value = OcrRoute.ModelThenWindows, agentPolicy.Mode <> "llm"))
                     Finally
                         ocrTimer.Stop()
                         result.OcrDurationMilliseconds = ocrTimer.ElapsedMilliseconds
@@ -1086,7 +1112,8 @@ Namespace SharedLibrary
             Dim timer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
             Dim fallback As SelectivePdfOcrResult = Nothing
             Try
-                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken, allowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag).ConfigureAwait(False)
+                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken, allowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag,
+                            allowWindowsRecovery:=Not returnMarkdown AndAlso If(agentPolicy Is Nothing, Not selectedRoute.HasValue OrElse selectedRoute.Value = OcrRoute.ModelThenWindows, agentPolicy.Mode <> "llm")).ConfigureAwait(False)
             Finally
                 timer.Stop()
                 result.OcrDurationMilliseconds = timer.ElapsedMilliseconds
@@ -1326,7 +1353,7 @@ Namespace SharedLibrary
             Dim interactive As System.Boolean = Not route.HasValue AndAlso Not IsHeadlessExecution
             Dim selected = Await PerformSelectivePdfOcr(path, nativePages, candidates, context, False,
                 showProgressWindow:=interactive, ocrBatchPages:=1, cancellationToken:=cancellationToken,
-                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag).ConfigureAwait(False)
+                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag, allowWindowsRecovery:=(Not route.HasValue OrElse route.Value = OcrRoute.ModelThenWindows)).ConfigureAwait(False)
             output.PageTexts = selected.PageTexts
             output.OcrUsed = selected.RetainedOcrPageCount > 0
             output.UsedWindowsOcr = selected.UsedWindowsOcr
@@ -1353,7 +1380,7 @@ Namespace SharedLibrary
             Dim emptyText = System.Linq.Enumerable.Repeat(System.String.Empty, sourcePageCount).ToList()
             If batchPages = -1 Then batchPages = System.Math.Max(0, context.INI_ChunkOCR)
             Dim recognized = Await PerformSelectivePdfOcr(path, emptyText, pages, context, False, instruction, showProgress,
-                batchPages, token, False, route, language).ConfigureAwait(False)
+                batchPages, token, False, route, language, allowWindowsRecovery:=(route = OcrRoute.ModelThenWindows)).ConfigureAwait(False)
             token.ThrowIfCancellationRequested()
 
             Dim verified As New System.Collections.Generic.HashSet(Of System.Int32)()
@@ -1380,7 +1407,7 @@ Namespace SharedLibrary
             If verified.Count < sourcePageCount Then coverage &= " Unverified pages: " & FormatPageRanges(pages.Except(verified)) & "."
             If blanks.Count > 0 Then coverage &= " OCR reported blank pages: " & FormatPageRanges(blanks) & "."
             Dim result As New FileReadResult With {.PdfMayBeIncomplete = Not complete, .PdfPageCoverage = coverage,
-                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText}
+                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText, .UsedWindowsOcr = recognized.UsedWindowsOcr}
             If Not System.String.IsNullOrEmpty(recognized.LanguageError) Then result.ReadError = recognized.LanguageError
             If complete AndAlso Not System.String.IsNullOrWhiteSpace(result.Content) Then
                 Dim pdf As New PdfReadResult With {.Content = result.Content, .PageCount = sourcePageCount, .OcrUsed = True,
@@ -1394,6 +1421,39 @@ Namespace SharedLibrary
             Return result
         End Function
 
+        ' The transport uses 30 seconds when no timeout is configured. Keep the
+        ' extended budget local to document calls and within CancelAfter's range.
+        Friend Shared Function DocumentModelTimeout(configured As System.Int64) As System.Int64
+            Return 2L * System.Math.Min(If(configured > 0, configured, 30000L), System.Int32.MaxValue \ 2)
+        End Function
+
+        Private Shared Sub MergeWindowsRecovery(result As SelectivePdfOcrResult,
+                chunks As System.Collections.Generic.List(Of SelectivePdfOcrRangeResult),
+                pending As System.Collections.Generic.List(Of System.Int32), pageCount As System.Int32, local As SelectivePdfOcrResult)
+            result.LanguageError = local.LanguageError
+            result.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(result.Warnings.Take(1).Concat(local.Warnings).Concat(result.Warnings.Skip(1)))
+            If local.PageTexts.Count <> pageCount Then
+                result.Warnings.Insert(0, "windows_ocr_recovery_failed: incomplete page map.")
+                Return
+            End If
+            Dim accepted As New System.Collections.Generic.List(Of System.Int32)()
+            For Each item In local.ProcessedRanges
+                Dim number = item.StartPage
+                If number < 1 OrElse number > pageCount OrElse item.EndPage <> number OrElse Not pending.Contains(number) OrElse
+                    chunks.Any(Function(chunk) chunk.StartPage = number AndAlso chunk.IsComplete) Then Continue For
+                Dim text = local.PageTexts(number - 1)
+                If System.String.IsNullOrWhiteSpace(text) Then Continue For
+                chunks.RemoveAll(Function(chunk) chunk.StartPage = number)
+                chunks.Add(New SelectivePdfOcrRangeResult With {.StartPage = number, .EndPage = number, .Text = text})
+                result.ProcessedRanges.Add(item)
+                accepted.Add(number)
+            Next
+            result.UsedWindowsOcr = accepted.Count > 0
+            If result.UsedWindowsOcr Then result.Warnings.Insert(0, "windows_ocr_recovered_pages: " & FormatPageRanges(accepted))
+            result.ProcessedRanges.Sort(Function(a, b) a.StartPage.CompareTo(b.StartPage))
+            result.Warnings.Insert(0, $"windows_ocr_recovery: accepted={accepted.Count}/{pending.Count}")
+        End Sub
+
         Private Shared Async Function PerformSelectivePdfOcr(ByVal pdfPath As System.String,
                                                               nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
                                                               candidatePages As System.Collections.Generic.IEnumerable(Of System.Int32),
@@ -1405,7 +1465,8 @@ Namespace SharedLibrary
                                                               Optional cancellationToken As System.Threading.CancellationToken = Nothing,
                                                               Optional allowOcrEngineChoice As System.Boolean = False,
                                                               Optional selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
-                                                              Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+                                                              Optional windowsOcrLanguageTag As System.String = Nothing,
+                                                              Optional allowWindowsRecovery As System.Boolean = False) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
             Dim result As New SelectivePdfOcrResult()
             If nativePageTexts Is Nothing Then Throw New System.ArgumentNullException(NameOf(nativePageTexts))
             Dim candidates As System.Collections.Generic.List(Of System.Int32) = If(candidatePages, System.Linq.Enumerable.Empty(Of System.Int32)()).Distinct().OrderBy(Function(value As System.Int32) value).ToList()
@@ -1416,6 +1477,7 @@ Namespace SharedLibrary
             End If
             If candidates.Any(Function(page As System.Int32) page < 1 OrElse page > nativePageTexts.Count) Then Throw New System.ArgumentOutOfRangeException(NameOf(candidatePages))
             Dim route As OcrRoute = If(selectedRoute, ChoosePdfOcrRoute(pdfPath, context, allowOcrEngineChoice, candidates.Count))
+            If route = OcrRoute.ModelThenWindows Then route = OcrRoute.Model
             If route = OcrRoute.Model AndAlso context IsNot Nothing Then context = CreateIsolatedModelCallContext(context)
 #If PDF_LAYOUT_WINRT Then
             If route = OcrRoute.Windows Then
@@ -1508,13 +1570,21 @@ Namespace SharedLibrary
                             covered.Add(pageNumber)
                         Next
                     Next
-                    If candidates.Any(Function(pageNumber As System.Int32) Not covered.Contains(pageNumber)) Then
-                        PreserveSelectivePdfOcrProgress(result, nativePageTexts, chunks)
-                        Return result
+                    Dim pending = candidates.Where(Function(pageNumber) Not covered.Contains(pageNumber)).ToList()
+#If PDF_LAYOUT_WINRT Then
+                    If pending.Count > 0 AndAlso allowWindowsRecovery AndAlso WindowsOcrLanguage().Length > 0 Then
+                        processingStage = "windows_recovery"
+                        result.Warnings.Insert(0, "ocr_model_to_windows_pages: " & FormatPageRanges(pending))
+                        If statusDialog IsNot Nothing Then statusDialog.SetPhase("Windows OCR: recovering unverified pages...")
+                        Dim local = Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, pending, False, additionalInstruction,
+                            operationToken, windowsOcrLanguageTag, reviewForModel:=True).ConfigureAwait(False)
+                        ThrowIfOcrCancelled(statusDialog, operationToken)
+                        MergeWindowsRecovery(result, chunks, pending, nativePageTexts.Count, local)
                     End If
-
+#End If
                     PreserveSelectivePdfOcrProgress(result, nativePageTexts, chunks)
-                    result.Success = True
+                    Dim verifiedPages As New System.Collections.Generic.HashSet(Of System.Int32)(result.ProcessedRanges.Select(Function(item) item.StartPage))
+                    result.Success = candidates.All(Function(number) verifiedPages.Contains(number))
                     Return result
                 End Using
             Catch ex As System.OperationCanceledException
@@ -1555,7 +1625,7 @@ Namespace SharedLibrary
             Dim recovered As SelectivePdfOcrResult
             Try
                 recovered = Await PerformSelectivePdfOcr(pdfPath, baseline, retryPages, context, False, additionalInstruction,
-                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model).ConfigureAwait(False)
+                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model, allowWindowsRecovery:=False).ConfigureAwait(False)
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As Global.SharedLibrary.SharedLibrary.SharedMethods.HeadlessInteractionRequiredException
@@ -1842,7 +1912,7 @@ Namespace SharedLibrary
                     CreatePdfChunkForOcr(pdfPath, temporaryPath, startPage, endPage, cancellationToken)
                     requestStage = "model_request"
                     If statusDialog IsNot Nothing Then statusDialog.BeginModelWait()
-                    response = Await LLM(context, BuildPdfOcrPagePrompt(systemPrompt, pageCount), "", "", "", timeOut * 2, useSecondAPI, True, "", temporaryPath,
+                    response = Await LLM(context, BuildPdfOcrPagePrompt(systemPrompt, pageCount), "", "", "", DocumentModelTimeout(timeOut), useSecondAPI, True, "", temporaryPath,
                         cancellationToken:=cancellationToken).ConfigureAwait(False)
                     ThrowIfOcrCancelled(statusDialog, cancellationToken)
                 Catch ex As System.OperationCanceledException

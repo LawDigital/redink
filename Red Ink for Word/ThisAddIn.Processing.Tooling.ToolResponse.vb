@@ -125,6 +125,7 @@ Partial Public Class ThisAddIn
         ''' </summary>
         Public Property BoundOutputTarget As Global.SharedLibrary.Agents.OptionalToolArtifactMetadata
         Public Property AllowCrossScopeAlternativeRecovery As Boolean
+        Public Property RequireSameToolRecovery As System.Boolean
 
         ''' <summary>Optional artifact extension (for example .docx) that a replacement deliverable must satisfy before cross-scope recovery can clear this failure.</summary>
         Public Property AlternativeRecoveryRequiredArtifactExtension As System.String

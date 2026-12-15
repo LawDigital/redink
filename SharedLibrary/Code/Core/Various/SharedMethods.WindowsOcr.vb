@@ -27,6 +27,7 @@ Namespace SharedLibrary
             Windows
             Ask
             WindowsThenModel
+            ModelThenWindows
         End Enum
 
         Public Const AgentPdfOcrSchema As System.String =
@@ -356,7 +357,12 @@ Namespace SharedLibrary
             Return System.String.Empty
         End Function
 
-        Public Shared Async Function TryReadOcrClipboardAsync(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext) As System.Threading.Tasks.Task(Of System.String)
+        Public Shared Function TryReadOcrClipboardAsync(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext) As System.Threading.Tasks.Task(Of System.String)
+            Return TryReadOcrClipboardAsync(context, Nothing)
+        End Function
+
+        Public Shared Async Function TryReadOcrClipboardAsync(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext,
+                imageOcrPrompt As System.String) As System.Threading.Tasks.Task(Of System.String)
             If IsHeadlessExecution OrElse WindowsOcrLanguage().Length = 0 Then Return Nothing
             Dim mime As System.String = Nothing
             Dim payload As System.String = Nothing
@@ -373,9 +379,12 @@ Namespace SharedLibrary
                 Case "image/gif" : extension = ".gif"
                 Case Else : Return Nothing
             End Select
-            If extension <> ".pdf" AndAlso extension <> ".tiff" AndAlso extension <> ".gif" AndAlso
+            ' Use the same captured bytes for model and local recovery. Keep the
+            ' primary endpoint for single-frame clipboard images as before.
+            Dim primary = extension <> ".pdf" AndAlso extension <> ".tiff" AndAlso extension <> ".gif" AndAlso
                 context IsNot Nothing AndAlso MediaObjectAcceptsExtension(context.INI_APICall_Object, extension) AndAlso IsPrimaryOcrModelUsable(context) AndAlso
-                Not PreferWindowsOcr() Then Return Nothing
+                Not PreferWindowsOcr()
+            If primary AndAlso imageOcrPrompt Is Nothing Then Return Nothing
 
             Dim path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & extension)
             Try
@@ -389,7 +398,8 @@ Namespace SharedLibrary
                     End If
                     Return If(read.Content, System.String.Empty)
                 End If
-                Return Await ReadBinaryFileViaLLM(path, context, askUser:=True, taskFlag:="ImageExtraction").ConfigureAwait(False)
+                Return Await ReadBinaryMediaAsync(path, context, System.String.Empty, True, If(primary, Nothing, "ImageExtraction"),
+                    System.Threading.CancellationToken.None, False, If(primary, imageOcrPrompt, Nothing)).ConfigureAwait(False)
             Finally
                 Try
                     System.IO.File.Delete(path)
