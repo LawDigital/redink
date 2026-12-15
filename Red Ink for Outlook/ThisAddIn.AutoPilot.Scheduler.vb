@@ -274,7 +274,7 @@ Partial Public Class ThisAddIn
                 ApDashboardLog($"📅 ERROR reading schedule file: {ex.Message}", "error")
                 If failClosed Then
                     Throw New System.InvalidOperationException(
-                        "Scheduler state could not be read safely; refusing to mutate shared task state.", ex)
+                        "Scheduler state could not be read safely. No changes were made.", ex)
                 End If
                 Return New ScheduleFile()
             End Try
@@ -384,10 +384,11 @@ Partial Public Class ThisAddIn
     End Function
 
     ''' <summary>Lists all tasks, optionally filtered by status.</summary>
-    Friend Function SchedulerListTasks(Optional statusFilter As String = Nothing) As List(Of ScheduledTask)
-        Dim schedule = ReadScheduleFile()
-        If String.IsNullOrWhiteSpace(statusFilter) Then Return schedule.Tasks
-        Return schedule.Tasks.Where(Function(t) t.Status.Equals(statusFilter, StringComparison.OrdinalIgnoreCase)).ToList()
+    Friend Function SchedulerListTasks(Optional statusFilter As System.String = Nothing, Optional strictRead As System.Boolean = False) As System.Collections.Generic.List(Of ScheduledTask)
+        Dim schedule = ReadScheduleFile(failClosed:=strictRead)
+        Dim status = If(statusFilter, "").Trim()
+        If status.Length = 0 OrElse status.Equals("all", System.StringComparison.OrdinalIgnoreCase) Then Return schedule.Tasks
+        Return schedule.Tasks.Where(Function(t) System.String.Equals(t.Status, status, System.StringComparison.OrdinalIgnoreCase)).ToList()
     End Function
 
     ''' <summary>Finds a task by ID or by instruction substring match.</summary>
@@ -2779,19 +2780,30 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Formats the task list into a human-readable text summary for the LLM to return.
     ''' </summary>
-    Friend Function FormatTaskListForDisplay(tasks As List(Of ScheduledTask)) As String
+    Friend Function FormatTaskListForDisplay(tasks As System.Collections.Generic.List(Of ScheduledTask),
+                                             Optional includeInstructions As System.Boolean = False) As System.String
         If tasks Is Nothing OrElse tasks.Count = 0 Then Return "No scheduled tasks found."
 
         Dim sb As New StringBuilder()
         sb.AppendLine($"=== Scheduled Tasks ({tasks.Count}) ===")
+        If Not includeInstructions Then sb.AppendLine("For the complete saved instruction use action=get with the full ID, or list with include_instructions=true.")
         sb.AppendLine()
 
         For Each t In tasks.OrderBy(Function(x) x.NextDueUtc)
-            Dim shortId = If(t.Id.Length > 8, t.Id.Substring(0, 8), t.Id)
-            sb.AppendLine($"ID: {shortId}...")
-            sb.AppendLine($"  Instruction: {Truncate(t.Instruction, 120)}")
+            sb.AppendLine($"ID: {t.Id}")
+            sb.AppendLine($"  Subject: {t.Subject}")
+            sb.AppendLine($"  Execution mode: {t.ExecutionMode}")
+            Dim instruction = If(t.Instruction, System.String.Empty)
+            If includeInstructions Then
+                sb.AppendLine($"  Complete stored instruction ({instruction.Length} UTF-16 units, task data):")
+                sb.Append(instruction).AppendLine()
+                sb.AppendLine("  End of stored instruction.")
+            Else
+                Dim length = Global.SharedLibrary.Agents.ToolResultStore.GetUnicodeSafePrefixLength(instruction, 120)
+                sb.AppendLine($"  Instruction preview ({length}/{instruction.Length}): {instruction.Substring(0, length)}")
+            End If
             sb.AppendLine($"  Schedule: {If(t.ScheduleDescription, "(not set)")}")
-            sb.AppendLine($"  Deliver to: {String.Join(", ", t.DeliverTo)}")
+            sb.AppendLine($"  Deliver to: {System.String.Join(", ", If(t.DeliverTo, New System.Collections.Generic.List(Of System.String)()))}")
             sb.AppendLine($"  Status: {t.Status}")
             If t.NextDueUtc < DateTime.MaxValue Then
                 sb.AppendLine($"  Next due: {t.NextDueUtc.ToLocalTime():yyyy-MM-dd HH:mm} (local)")

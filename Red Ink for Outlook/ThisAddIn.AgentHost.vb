@@ -70,6 +70,8 @@ Partial Public Class ThisAddIn
 
         Dim childOperations As Global.SharedLibrary.Agents.ExplicitOperationRegistry = Nothing
         Dim retainedToolResults As Newtonsoft.Json.Linq.JArray = Nothing
+        Dim coverageOwner = _activeToolingContext
+        Dim completedWindows As Global.SharedLibrary.Agents.ContextProgressPolicy = Nothing
         Dim scope = CaptureModelConfigScope(_context)
         Dim modelKey As String = If(String.IsNullOrWhiteSpace(request.SpecialModelKey), "agentdefaultmodel", request.SpecialModelKey)
         Dim swapped As Boolean = False
@@ -430,6 +432,7 @@ Partial Public Class ThisAddIn
                     subAgentExpectedArtifactsJson:=request.ExpectedArtifactsJson,
                     subAgentRequiredSuccessfulToolNames:=request.RequiredSuccessfulToolNames,
                     childOperationsSink:=Sub(registry) childOperations = registry,
+                    completedWindowsSink:=Sub(replayed) completedWindows = replayed,
                     retainedToolResultsSink:=Sub(results As Newtonsoft.Json.Linq.JArray) retainedToolResults = results).ConfigureAwait(False)
 
             ' A lower transport/loop may return after cancellation instead of throwing.
@@ -474,6 +477,15 @@ Partial Public Class ThisAddIn
 
                     _activeToolingContext.SequencingState.SubAgentTaskRegistry.RecordReturnedWork(
                         request.AgentName, subAgentTaskId, normalized.Result, childOperations)
+                    If completedWindows IsNot Nothing AndAlso coverageOwner Is _activeToolingContext AndAlso
+                        System.String.Equals(coverageOwner.WorkflowId, request.WorkflowId, System.StringComparison.Ordinal) AndAlso
+                        coverageOwner.SequencingState.SubAgentTaskRegistry.ExportRecords().Exists(
+                            Function(entry) entry.Status = Global.SharedLibrary.Agents.ExplicitSubAgentTaskStatus.Completed AndAlso
+                                System.String.Equals(entry.AgentName, request.AgentName, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                                System.String.Equals(entry.TaskId, subAgentTaskId, System.StringComparison.Ordinal)) Then
+                        Dim added = coverageOwner.ContextProgress.MergeCompletedWindows(completedWindows, request.WorkflowId, normalized.Result)
+                        If added > 0 Then coverageOwner.Log($"Verified delegated source windows merged. Additional characters={added}", "diag")
+                    End If
 
                 ElseIf isRetryableEmptyResult Then
 

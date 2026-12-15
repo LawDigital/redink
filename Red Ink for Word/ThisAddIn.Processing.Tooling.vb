@@ -281,7 +281,8 @@ Partial Public Class ThisAddIn
         Optional workflowContinuationRetentionDays As System.Int32 = 0,
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
         Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
-        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing,
+        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing) As System.Threading.Tasks.Task(Of String)
 
 
         ' Capture the original host input before archive cleanup, prompt enrichment,
@@ -298,6 +299,8 @@ Partial Public Class ThisAddIn
         Try
 
         Dim parentToolingContext = _activeToolingContext
+        Dim delegatedWindows = If(subAgentMode AndAlso completedWindowsSink IsNot Nothing AndAlso
+            If(parentToolingContext?.SequencingState?.RequireWholeSources, False), New Global.SharedLibrary.Agents.ContextProgressPolicy(), Nothing)
         Dim parentStagingRoot As String = SharedLibrary.Agents.PathPolicy.SessionStagingRoot
         Dim workflowScope As IDisposable = Nothing
         Dim acceptedFinalStatus As String = ""
@@ -1558,6 +1561,12 @@ Partial Public Class ThisAddIn
                 End If
 
                 context.Log($"Response received ({currentResponse.Length} chars)")
+                If delegatedWindows IsNot Nothing Then
+                    For Each replayWindow As ToolResponse In context.AllToolResponses
+                        If replayWindow Is Nothing OrElse Not replayWindow.Success OrElse Not Global.SharedLibrary.Agents.ContextExpandTool.IsContextExpandTool(replayWindow.ToolName) Then Continue For
+                        delegatedWindows.ObserveSourceReplay(replayWindow.ToolName, replayWindow.Response, replayWindow.ModelReplayContent, replayWindow.PreservedResultRef)
+                    Next
+                End If
                 If context.SequencingState IsNot Nothing AndAlso context.SequencingState.RequireWholeSources Then
                     For Each evidenceItem As ToolResponse In context.AllToolResponses
                         If evidenceItem Is Nothing OrElse Not evidenceItem.Success Then Continue For
@@ -2711,7 +2720,8 @@ Partial Public Class ThisAddIn
                                                     rejectedBeforeExecution:=toolResponse.RejectedBeforeExecution,
                                                     serviceErrorDetails:=toolResponse.ServiceErrorDetails,
                                                     boundOutputTarget:=toolResponse.BoundOutputTarget,
-                                                    inputRead:=toolResponse.InputRead)
+                                                    inputRead:=toolResponse.InputRead,
+                                                    requireSameToolRecovery:=toolResponse.RequireSameToolRecovery)
                                     If ToolingFileLogger.IsEnabled Then
                                         ToolingFileLogger.LogDiag(context.SequencingState.DescribeFailureIncident(
                                             normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
@@ -3719,6 +3729,9 @@ Partial Public Class ThisAddIn
                                     currentResponse,
                                     turnValidation.InvalidReason)
 
+                            If SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceRepair(turnValidation.InvalidReason, 2) <> 0 Then
+                                invalidTurnSignature &= "|" & context.AllToolResponses.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            End If
                             If String.Equals(
                                 context.LastInvalidAssistantTurnSignature,
                                 invalidTurnSignature,
@@ -3751,7 +3764,10 @@ Partial Public Class ThisAddIn
                                 Exit While
                             End If
 
-                            If context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
+                            Dim evidenceRepair = SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceRepair(
+                                turnValidation.InvalidReason, context.LastInvalidTurnRepeatCount)
+                            If evidenceRepair = 2 Then context.Log("Stopping repeated completion without new tool evidence.", "diag")
+                            If evidenceRepair <> 2 AndAlso context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
                                 context.PrematureTextRetryCount += 1
                                 context.PendingContinuationGuardPrompt =
                                     If(
@@ -3761,6 +3777,8 @@ Partial Public Class ThisAddIn
                                             context.SequencingState,
                                             turnValidation.InvalidReason,
                                             turnValidation))
+                                If evidenceRepair = 1 Then context.PendingContinuationGuardPrompt &= System.Environment.NewLine &
+                                    SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceReminder
                                 If SharedLibrary.Agents.ToolCallSequencing.TryBeginFooterOnlyRepair(
                                     context.SequencingState, currentResponse, turnValidation.InvalidReason) Then
                                     context.PendingContinuationGuardPrompt = SharedLibrary.Agents.ToolCallSequencing.BuildFooterOnlyRepairPrompt()
@@ -4331,6 +4349,10 @@ Partial Public Class ThisAddIn
             ' and must not be reported as a successful session, even when it carries
             ' substantive prose (which leaves context.FinalizationBlocked unset).
             Dim sessionSucceeded As Boolean = (Not context.EmptyMainModelResponse) AndAlso (Not context.FinalizationBlocked) AndAlso Not String.Equals(acceptedFinalStatus, "blocked", StringComparison.OrdinalIgnoreCase)
+            If sessionSucceeded AndAlso delegatedWindows IsNot Nothing AndAlso Not cancellationToken.IsCancellationRequested AndAlso
+                System.String.Equals(context.WorkflowId, parentToolingContext.WorkflowId, System.StringComparison.Ordinal) Then
+                completedWindowsSink(delegatedWindows)
+            End If
             ToolingFileLogger.EndSession(sessionSucceeded, $"Iterations: {iteration}, Tool calls: {context.AllToolResponses.Count}, Success: {successCount}, Failed: {failedCount}" & If(deferredCount > 0, $", Deferred: {deferredCount}", ""))
 
             Return currentResponse

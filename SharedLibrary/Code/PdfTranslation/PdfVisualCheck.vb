@@ -148,7 +148,12 @@ Namespace Agents
                                 trace($"Page {number} masked rendering: {delta.Describe(actualWidth, actualHeight)}")
                                 If delta.IsMaterial(actualScale) Then
                                     If scanMasks.ContainsKey(number) Then
-                                        review(number, $"Page {number}: pixels differ outside the replaced scan text.")
+                                        Dim raster As System.Byte() = Nothing
+                                        If scanOriginals.TryGetValue(number, raster) AndAlso SameScanBackground(newPage, raster, scanMasks(number), cancel, trace) Then
+                                            trace($"Page {number}: rendered difference resolved by exact saved scan comparison.")
+                                        Else
+                                            review(number, $"Page {number}: pixels differ outside the replaced scan text.")
+                                        End If
                                         Continue For
                                     End If
                                     candidates.Add(number)
@@ -252,6 +257,63 @@ Namespace Agents
             End Using
         End Sub
 
+#End If
+
+        ' Some renderers resample a full-page image differently on a page
+        ' containing text than in an image-only reference PDF. Resolve a material
+        ' discrepancy only for a single, unrotated, opaque image plus verified
+        ' text. Compare the saved samples on the original OCR grid, without a
+        ' contrast allowance, glyph masks or extra padding around changed pixels.
+        Private Shared Function SameScanBackground(page As UglyToad.PdfPig.Content.Page, original As System.Byte(),
+                masks As System.Collections.Generic.List(Of System.Drawing.RectangleF), cancel As System.Action,
+                trace As System.Action(Of System.String)) As System.Boolean
+            Try
+                cancel()
+                Dim images = page.GetImages().ToArray()
+                If images.Length <> 1 OrElse page.Paths.Count > 0 Then Return False
+                For Each op In page.Operations
+                    Select Case op.[Operator]
+                        Case "q", "Q", "cm", "gs", "rg", "RG", "g", "G", "Do", "BT", "ET", "Tf", "Td", "Tm", "Tj", "TJ", "Tc", "Tw", "Tz"
+                        Case Else
+                            trace($"scan grid page={page.Number} unsupported operator={op.[Operator]}")
+                            Return False
+                    End Select
+                Next
+                Dim picture = images(0)
+                If picture.IsImageMask OrElse picture.MaskImage IsNot Nothing OrElse picture.BitsPerComponent <> 8 Then Return False
+                Dim bounds = picture.BoundingBox
+                If System.Math.Abs(bounds.BottomLeft.X) > 0.001 OrElse System.Math.Abs(bounds.BottomLeft.Y) > 0.001 OrElse
+                    System.Math.Abs(bounds.TopLeft.X) > 0.001 OrElse System.Math.Abs(bounds.TopLeft.Y - page.Height) > 0.001 OrElse
+                    System.Math.Abs(bounds.BottomRight.X - page.Width) > 0.001 OrElse System.Math.Abs(bounds.BottomRight.Y) > 0.001 Then Return False
+                Dim saved As System.Byte() = Nothing
+                If Not picture.TryGetPng(saved) OrElse saved Is Nothing Then Return False
+                cancel()
+                Using input As New System.IO.MemoryStream(original, False), output As New System.IO.MemoryStream(saved, False),
+                        before As New System.Drawing.Bitmap(input), after As New System.Drawing.Bitmap(output)
+                    If before.Size <> after.Size OrElse before.Width <> picture.WidthInSamples OrElse before.Height <> picture.HeightInSamples Then Return False
+                    Dim sx = before.Width / page.Width
+                    Dim sy = before.Height / page.Height
+                    Using a = System.Drawing.Graphics.FromImage(before), b = System.Drawing.Graphics.FromImage(after)
+                        For Each area In masks
+                            Dim box = System.Drawing.Rectangle.FromLTRB(CInt(System.Math.Round(area.Left * sx)), CInt(System.Math.Round(area.Top * sy)),
+                                CInt(System.Math.Round(area.Right * sx)), CInt(System.Math.Round(area.Bottom * sy)))
+                            a.FillRectangle(System.Drawing.Brushes.White, box)
+                            b.FillRectangle(System.Drawing.Brushes.White, box)
+                        Next
+                    End Using
+                    Dim delta = MeasurePixels(before, after, cancel, 0)
+                    trace($"scan grid page={page.Number} size={before.Width}x{before.Height} changedOutsideMasks={delta.Count} peak={delta.Peak}")
+                    Return delta.Count = 0
+                End Using
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                cancel()
+                trace($"scan grid page={page.Number} unavailable={ex.GetType().Name}")
+                Return False
+            End Try
+        End Function
+
         Private Class PixelDifference
             Public Count As System.Int32
             Public Peak As System.Int32
@@ -309,6 +371,5 @@ Namespace Agents
                 a.UnlockBits(left)
             End Try
         End Function
-#End If
     End Class
 End Namespace

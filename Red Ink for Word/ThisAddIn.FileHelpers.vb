@@ -137,6 +137,7 @@ Partial Public Class ThisAddIn
                         result.OcrCleanupRawContent = pdfResult.OcrCleanupRawContent
                         result.OcrCleanupReport = pdfResult.OcrCleanupReport
                         result.MarkdownPreparationSkipped = pdfResult.MarkdownPreparationSkipped
+                        result.UsedWindowsOcr = pdfResult.UsedWindowsOcr
                         result.ExtractionWarnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(pdfResult.ExtractionWarnings)
                         If Not System.String.IsNullOrEmpty(pdfResult.ErrorCode) Then result.ReadError = pdfResult.ErrorCode & ": " & pdfResult.ErrorMessage
                         If Not System.String.IsNullOrEmpty(pdfResult.UnverifiedOcrPages) Then result.PdfPageCoverage = "Unverified OCR pages: " & pdfResult.UnverifiedOcrPages & "."

@@ -107,12 +107,47 @@ Namespace Agents
                 Dim fragment = obj.Value(Of System.String)(If(expansion, "content_window", If(intact, "text", "preview")))
                 If System.String.IsNullOrEmpty(fragment) OrElse start < 0 OrElse fragment.Length > stored.TotalChars - start Then Return
                 If System.String.CompareOrdinal(stored.FullContent, start, fragment, 0, fragment.Length) = 0 Then
+                    If expansion Then
+                        Dim prior As System.String = Nothing
+                        If _hashes.TryGetValue(reference, prior) AndAlso Not System.String.Equals(prior, stored.ContentHash, System.StringComparison.Ordinal) Then Return
+                        _hashes(reference) = stored.ContentHash
+                    End If
                     AddSpan(_delivered, reference, start, start + fragment.Length)
                 End If
             Catch ex As System.Exception
                 System.Diagnostics.Trace.TraceWarning("Cannot verify source window: " & ex.GetType().Name)
             End Try
         End Sub
+
+        ' Only replayed windows from a completed child may add evidence. The parent
+        ' keeps its own obligations, churn budget and visibility history.
+        Public Function MergeCompletedWindows(child As ContextProgressPolicy, workflowId As System.String,
+                                               result As Newtonsoft.Json.Linq.JToken) As System.Int64
+            If child Is Nothing OrElse child Is Me OrElse result Is Nothing OrElse result.Type = Newtonsoft.Json.Linq.JTokenType.Null OrElse
+                System.String.IsNullOrEmpty(workflowId) OrElse Not System.String.Equals(workflowId, WorkflowContinuity.CurrentWorkflowId, System.StringComparison.Ordinal) Then Return 0
+            Dim outcome = TryCast(result, Newtonsoft.Json.Linq.JObject)
+            If outcome IsNot Nothing Then
+                Dim state = If(outcome("status")?.ToString(), "").Trim().ToLowerInvariant()
+                If state = "partial" OrElse state = "blocked" OrElse state = "failed" OrElse state = "error" OrElse
+                    If(outcome("unresolved_operations")?.HasValues, False) Then Return 0
+            End If
+            Dim added As System.Int64 = 0
+            For Each source In _required
+                Dim spans As System.Collections.Generic.List(Of Span) = Nothing
+                Dim hash As System.String = Nothing
+                Dim stored As ToolResultStore.StoredResult = Nothing
+                If Not child._delivered.TryGetValue(source.Key, spans) OrElse Not child._hashes.TryGetValue(source.Key, hash) OrElse
+                    System.String.IsNullOrEmpty(hash) OrElse Not System.String.Equals(hash, _hashes(source.Key), System.StringComparison.Ordinal) OrElse
+                    Not ToolResultStore.TryGetForWorkflow(source.Key, workflowId, stored) OrElse stored Is Nothing OrElse
+                    Not System.String.Equals(hash, stored.ContentHash, System.StringComparison.Ordinal) OrElse stored.TotalChars <> source.Value Then Continue For
+                For Each part In spans
+                    If part.Start < 0 OrElse part.Finish > source.Value OrElse part.Start >= part.Finish Then Continue For
+                    added += CountNewCharacters(_delivered, source.Key, part.Start, part.Finish)
+                    AddSpan(_delivered, source.Key, part.Start, part.Finish)
+                Next
+            Next
+            Return added
+        End Function
 
         Public Function MissingRanges() As System.String
             Dim gaps As New System.Collections.Generic.List(Of System.String)()

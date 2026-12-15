@@ -3364,7 +3364,7 @@ SkipPromptWin:
     Private Async Function InsertClipboard() As System.Threading.Tasks.Task
         Try
             Await EnsureUIThread()
-            Dim result As System.String = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context)
+            Dim result As System.String = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context, InterpolateAtRuntime(SP_InsertClipboard))
             If result Is Nothing Then
                 If System.String.IsNullOrWhiteSpace(INI_APICall_Object) Then
                     SLib.ShowCustomMessageBox($"Your model ({INI_Model}) is not configured to process clipboard data (binary/object).")

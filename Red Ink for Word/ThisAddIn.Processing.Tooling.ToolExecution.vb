@@ -462,6 +462,9 @@ Partial Public Class ThisAddIn
                 Dim describeRegistry As SharedLibrary.Agents.ToolRegistry =
                     If(context.AuthoritativeToolRegistrySnapshot,
                        If(context.AuthoritativeToolRegistry, context.AllowedToolRegistry))
+                If Global.SharedLibrary.Agents.ToolDescribeTool.IsSkillInspection(toolCall.Arguments) Then
+                    describeRegistry = context.AllowedToolRegistry
+                End If
                 response.Response = SharedLibrary.Agents.ToolDescribeTool.Execute(toolCall.Arguments, describeRegistry)
                 response.Success = Not String.IsNullOrWhiteSpace(response.Response)
                 ToolingFileLogger.LogRawResponseStub($"Internal tool ({toolCall.ToolName})", response.Response)

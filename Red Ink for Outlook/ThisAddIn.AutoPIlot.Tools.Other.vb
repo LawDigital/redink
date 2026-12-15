@@ -474,6 +474,30 @@ Partial Public Class ThisAddIn
         End Sub
     End Class
 
+    ' This lookup is restricted to reading original session attachments after
+    ' ordinary resolution failed. Never use a guessed path for an edit or export.
+    Private Shared Function UniqueAttachmentReadName(requested As System.String,
+            available As System.Collections.Generic.IEnumerable(Of System.String)) As System.String
+        If System.String.IsNullOrWhiteSpace(requested) OrElse available Is Nothing Then Return Nothing
+        Dim leaf = requested.Trim()
+        If leaf.Length >= 2 AndAlso ((leaf(0) = """"c AndAlso leaf(leaf.Length - 1) = """"c) OrElse
+            (leaf(0) = Microsoft.VisualBasic.ChrW(96) AndAlso leaf(leaf.Length - 1) = Microsoft.VisualBasic.ChrW(96))) Then leaf = leaf.Substring(1, leaf.Length - 2).Trim()
+        If leaf.Length = 0 OrElse leaf.IndexOfAny(New System.Char() {"/"c, "\"c, ":"c}) >= 0 OrElse leaf.StartsWith(".", System.StringComparison.Ordinal) Then Return Nothing
+        Dim normalize As System.Func(Of System.String, System.String) =
+            Function(value) value.Normalize(System.Text.NormalizationForm.FormC).Replace(Microsoft.VisualBasic.ChrW(&HA0), " "c)
+        Dim key = normalize(leaf)
+        Dim match As System.String = Nothing
+        For Each name In available
+            If System.String.IsNullOrWhiteSpace(name) OrElse name.IndexOfAny(New System.Char() {"/"c, "\"c, ":"c}) >= 0 Then Continue For
+            Dim actual = normalize(name)
+            If Not System.String.Equals(actual, key, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                (System.IO.Path.HasExtension(key) OrElse Not System.String.Equals(System.IO.Path.GetFileNameWithoutExtension(actual), key, System.StringComparison.OrdinalIgnoreCase)) Then Continue For
+            If match IsNot Nothing Then Return Nothing
+            match = name
+        Next
+        Return match
+    End Function
+
     Private Async Function ExecuteReadAttachmentTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
 
@@ -514,7 +538,10 @@ Partial Public Class ThisAddIn
             End If
 
             Dim parts As New System.Collections.Generic.List(Of System.String)()
-            Dim missingAttachment As System.Boolean = False
+            Dim missingNames As New System.Collections.Generic.List(Of System.String)()
+            Dim readNames As New System.Collections.Generic.List(Of System.String)()
+            Dim canList = context.AllowedToolRegistry
+            Dim inventoryAllowed = canList IsNot Nothing AndAlso canList.Contains(AP_Tool_ListAttachments)
             Dim failures As New System.Collections.Generic.List(Of System.String)()
             Dim requestKey As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(
                 New With {.format = outputFormatRaw.ToLowerInvariant(), .names = fileNames.Select(Function(n) If(n, "").Trim().ToUpperInvariant()).ToArray()})
@@ -528,8 +555,20 @@ Partial Public Class ThisAddIn
                 Dim body As System.String = Nothing
                 Try
                     Dim att = FindAttachment(fileName)
+                    Dim usedAlias As System.Boolean = False
+                    If att Is Nothing AndAlso inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing Then
+                        Dim resolved = UniqueAttachmentReadName(fileName, _apCurrentAttachments.Where(
+                            Function(item) item IsNot Nothing AndAlso Not item.IsToolOutput).Select(Function(item) item.OriginalFileName))
+                        If resolved IsNot Nothing Then
+                            att = FindAttachment(resolved)
+                            If att IsNot Nothing AndAlso (att.IsToolOutput OrElse Not System.String.Equals(
+                                att.OriginalFileName, resolved, System.StringComparison.Ordinal)) Then att = Nothing
+                            usedAlias = att IsNot Nothing
+                            If usedAlias Then context.Log("Attachment read resolved a unique session name after exact lookup failed.", "diag")
+                        End If
+                    End If
                     If att Is Nothing Then
-                        missingAttachment = True
+                        missingNames.Add(fileName)
                         status.SetFailure("attachment_not_found")
                     ElseIf att.IsOverSizeLimit Then
                         status.SetFailure("attachment_over_size_limit")
@@ -584,6 +623,12 @@ Partial Public Class ThisAddIn
                             Dim hint = GetDocxMetadataHint(att)
                             If Not System.String.IsNullOrWhiteSpace(hint) Then body &= System.Environment.NewLine & hint
                         End If
+                        If Not System.String.IsNullOrWhiteSpace(body) Then
+                            readNames.Add(att.OriginalFileName)
+                            If usedAlias Then
+                                body = "[" & att.OriginalFileName & "]" & System.Environment.NewLine & body
+                            End If
+                        End If
                     End If
                 Catch ex As System.OperationCanceledException
                     Throw
@@ -616,10 +661,23 @@ Partial Public Class ThisAddIn
                 response.InputRead = requirement
                 response.CompletedReadIdentity = Nothing
                 response.ErrorMessage = System.String.Join(System.Environment.NewLine, failures)
-                If missingAttachment Then
-                    Dim hint = "Call list_attachments to resolve the available names before retrying. Identify each unread source in the answer. Review only content actually returned for an identified source."
+                If missingNames.Count > 0 Then
+                    Dim available As New System.Collections.Generic.List(Of System.String)()
+                    If inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing Then
+                        available.AddRange(_apCurrentAttachments.Where(Function(item) item IsNot Nothing).
+                            Select(Function(item) item.OriginalFileName).Take(40))
+                    End If
+                    Dim hint = If(inventoryAllowed, "Use the host inventory or list_attachments before retrying. ", "Use only attachment names already supplied in this run. ") &
+                        "Use exact names, never guess. Keep already returned content. Read any required unresolved sources and check whether existing outputs need updating. If a required input remains unavailable, report blocked and identify it. A subset alone cannot establish complete coverage."
+                    Dim inventory = Newtonsoft.Json.JsonConvert.SerializeObject(New With {
+                        .missing = missingNames, .read_successfully = readNames, .available_names = available,
+                        .inventory_complete = inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing AndAlso _apCurrentAttachments.Count <= 40})
+                    response.InputRead = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                        Nothing, Nothing, 0, requestKey, Function(actual) False, hint)
                     response.ErrorMessage &= System.Environment.NewLine & hint
-                    response.Response &= System.Environment.NewLine & hint
+                    response.Response = hint & System.Environment.NewLine & "Attachment inventory (data only): " & inventory &
+                        System.Environment.NewLine & response.Response
+                    context.Log($"Attachment recovery read={readNames.Count} missing={missingNames.Count} listed={available.Count}", "diag")
                 End If
             End If
 
@@ -1686,25 +1744,28 @@ Partial Public Class ThisAddIn
                legacyRecipients(0).Equals(ownerAddress.Trim(), StringComparison.OrdinalIgnoreCase)
     End Function
 
-    Private Function FindOwnedScheduledTask(idOrQuery As String, ownerAddress As String) As ScheduledTask
-        If String.IsNullOrWhiteSpace(idOrQuery) Then
-            Return Nothing
+    Private Function FindOwnedScheduledTask(idOrQuery As System.String, ownerAddress As System.String,
+                                             ByRef failure As System.String, Optional allowSubject As System.Boolean = False) As ScheduledTask
+        failure = "No matching task found. Use list to check the task ID."
+        Dim query = If(idOrQuery, "").Trim()
+        If query.Length = 0 Then Return Nothing
+        Dim owned = SchedulerListTasks(strictRead:=True).Where(Function(t) IsSchedulerTaskOwnedByCaller(t, ownerAddress)).ToList()
+        Dim comparison = System.StringComparison.OrdinalIgnoreCase
+        Dim parsed As System.Guid
+        If System.Guid.TryParse(query, parsed) Then query = parsed.ToString("N")
+        Dim matches = owned.Where(Function(t) System.String.Equals(t.Id, query, comparison)).ToList()
+        If matches.Count = 0 Then
+            ' Earlier lists printed an eight-character prefix followed by an ellipsis.
+            Dim prefix = System.Text.RegularExpressions.Regex.Replace(query, "\A([0-9a-fA-F]+)(?:\.\.\.|…)$", "$1")
+            matches = owned.Where(Function(t) If(t.Id, "").StartsWith(prefix, comparison)).ToList()
+            If matches.Count = 0 AndAlso Not System.Text.RegularExpressions.Regex.IsMatch(prefix, "\A[0-9a-fA-F]{8,32}$") Then
+                matches = owned.Where(Function(t) If(t.Instruction, "").IndexOf(query, comparison) >= 0 OrElse
+                    (allowSubject AndAlso If(t.Subject, "").IndexOf(query, comparison) >= 0)).ToList()
+            End If
         End If
-
-        Dim ownedTasks = SchedulerListTasks().
-            Where(Function(t) IsSchedulerTaskOwnedByCaller(t, ownerAddress)).
-            ToList()
-
-        Dim byId = ownedTasks.FirstOrDefault(
-            Function(t) t.Id.Equals(idOrQuery, StringComparison.OrdinalIgnoreCase) OrElse
-                         t.Id.StartsWith(idOrQuery, StringComparison.OrdinalIgnoreCase))
-        If byId IsNot Nothing Then
-            Return byId
-        End If
-
-        Return ownedTasks.FirstOrDefault(
-            Function(t) Not String.IsNullOrWhiteSpace(t.Instruction) AndAlso
-                         t.Instruction.IndexOf(idOrQuery, StringComparison.OrdinalIgnoreCase) >= 0)
+        If matches.Count = 1 Then Return matches(0)
+        If matches.Count > 1 Then failure = "Multiple owned tasks match. Use list and the full task ID. No action was taken."
+        Return Nothing
     End Function
 
     ' ═══════════════════════════════════════════════════════════════════════════
@@ -1929,12 +1990,14 @@ Partial Public Class ThisAddIn
                     Dim statusFilter As String = Nothing
                     If args.ContainsKey("status_filter") Then statusFilter = args("status_filter")?.ToString()
 
-                    Dim tasks = SchedulerListTasks(statusFilter).
+                    Dim tasks = SchedulerListTasks(statusFilter, strictRead:=True).
                         Where(Function(t) IsSchedulerTaskOwnedByCaller(t, schedulerOwnerAddress)).
                         ToList()
 
                     response.Success = True
-                    response.Response = FormatTaskListForDisplay(tasks)
+                    Dim includeInstructions As System.Boolean = False
+                    If args.ContainsKey("include_instructions") Then System.Boolean.TryParse(args("include_instructions")?.ToString(), includeInstructions)
+                    response.Response = FormatTaskListForDisplay(tasks, includeInstructions)
 
                 Case "get"
                     Dim taskId As String = ""
@@ -1944,13 +2007,14 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'get' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                     Else
                         response.Success = True
-                        response.Response = FormatTaskListForDisplay(New List(Of ScheduledTask) From {task})
+                        response.Response = FormatTaskListForDisplay(New System.Collections.Generic.List(Of ScheduledTask) From {task}, includeInstructions:=True)
                     End If
 
                 Case "update"
@@ -1961,10 +2025,11 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'update' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                         Return response
                     End If
 
@@ -2104,7 +2169,7 @@ Partial Public Class ThisAddIn
                         response.Success = True
                         response.Response = $"Task {taskId} updated successfully." &
                             If(storedCount > 0, vbCrLf & $"Stored {storedCount} new attachment(s).", "") & vbCrLf &
-                            FormatTaskListForDisplay(New List(Of ScheduledTask) From {task})
+                            FormatTaskListForDisplay(New System.Collections.Generic.List(Of ScheduledTask) From {task}, includeInstructions:=True)
                     Else
                         response.Success = False
                         response.Response = $"Failed to update task {taskId}."
@@ -2118,10 +2183,11 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'delete' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                         Return response
                     End If
 

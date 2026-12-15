@@ -548,6 +548,10 @@ Partial Public Class ThisAddIn
                             markdownPreparation.ShowProgressWindow = showDetails
                             markdownPreparation.SourceName = "File " & (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & " / " & filesToProcess.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & ": " & fileName
                         End If
+                        ' Preserve explicit model-only and Markdown contracts. Automatic
+                        ' plain-text routes may recover missing pages locally, also after flattening.
+                        If Not useMarkdownForThisFile AndAlso Not conversionRoute.HasValue AndAlso
+                            selectedRoute.HasValue AndAlso selectedRoute.Value = Slib.OcrRoute.Model Then selectedRoute = Slib.OcrRoute.ModelThenWindows
                         ' Reuse the native inspection for plain text. An OCR run uses the selected engine.
                         Dim fileRead As FileReadResult
                         If sourcePages > 0 Then
@@ -637,7 +641,7 @@ Partial Public Class ThisAddIn
                             Continue For
                         End If
                         successCount += 1
-                        If selectedRoute.HasValue AndAlso (selectedRoute.Value = Slib.OcrRoute.Windows OrElse selectedRoute.Value = Slib.OcrRoute.WindowsThenModel) Then windowsTxtCount += 1
+                        If fileRead.UsedWindowsOcr AndAlso Not useMarkdownForThisFile Then windowsTxtCount += 1
 
                         If useMarkdownForThisFile Then
                             markdownOutputCount += 1

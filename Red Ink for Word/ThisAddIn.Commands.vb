@@ -485,7 +485,7 @@ Partial Public Class ThisAddIn
 
         Dim result As System.String
         Try
-            result = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context)
+            result = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context, InterpolateAtRuntime(SP_InsertClipboard))
         Catch ex As System.OperationCanceledException
             Return
         Catch ex As System.Exception

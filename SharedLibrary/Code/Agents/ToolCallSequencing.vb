@@ -2661,7 +2661,8 @@ Namespace Agents
                                Optional retryCorrelationRequiredArgumentNames As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
                                Optional retryCorrelationDisallowsAdditionalArguments As System.Boolean = True,
                                Optional boundOutputTarget As OptionalToolArtifactMetadata = Nothing,
-                               Optional inputRead As InputReadRequirement = Nothing)
+                               Optional inputRead As InputReadRequirement = Nothing,
+                               Optional requireSameToolRecovery As System.Boolean = False)
                 Dim normalizedToolName As String = If(toolName, "").Trim()
                 Dim normalizedHandling As String = If(toolErrorHandling, "").Trim()
                 Dim normalizedRecoveryScopeKey As String = If(recoveryScopeKey, "").Trim()
@@ -2672,6 +2673,9 @@ Namespace Agents
                     terminal,
                     skippedByPolicy,
                     returnedToParent)
+                If requireSameToolRecovery AndAlso Not terminal AndAlso failurePolicy = ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed Then
+                    failurePolicy = ToolFailureRecoveryPolicy.SameToolSuccessOnly
+                End If
 
                 _failureSequence += 1
                 _attemptSequence += 1
@@ -5596,6 +5600,21 @@ Namespace Agents
             End Select
         End Function
 
+        ' A retry budget is an upper bound. Only stop byte-identical completion
+        ' attempts with the same rejection and no intervening tool results.
+        Public Shared Function RepeatedEvidenceRepair(reason As System.String, repeatCount As System.Int32) As System.Int32
+            If repeatCount < 2 Then Return 0
+            Select Case reason
+                Case "complete_with_unresolved_tool_failure", "whole_source_coverage_required"
+                    Return If(repeatCount = 2, 1, 2)
+            End Select
+            Return 0
+        End Function
+
+        Public Const RepeatedEvidenceReminder As System.String =
+            "The identical completion has already been rejected twice. Use a permitted tool to collect the missing evidence now. " &
+            "Do not repeat completed writes. If no permitted action can supply the missing evidence, identify what is missing and finish with a valid blocked status."
+
         Public Shared Function RequiresToolEnabledRepair(invalidReason As String) As Boolean
             Dim reason As System.String = If(invalidReason, System.String.Empty).Trim()
             Return reason.StartsWith("complete_missing_required_successful_tools:", System.StringComparison.OrdinalIgnoreCase) OrElse
@@ -5680,6 +5699,9 @@ Namespace Agents
                     ". Consult the original tool results for the exact target, operation_id and step_id. Re-read the relevant target when an anchor failed. Retry only outstanding steps against their original targets. If a required step cannot be applied, report the completed and unfinished work as blocked."
             End If
             prompt &= runState.BuildRepairReferenceHint(failure.ToolName, failure.RecoveryScopeKey, failure.Sequence)
+            If runState.CanReplaceInputRead(failure) Then
+                Return prompt & " Recover the outstanding input with actual read evidence. An output file or a repeated answer cannot prove the read. Use the optional-attempt review only if offered and the missing input was genuinely unnecessary."
+            End If
             If Not System.String.IsNullOrWhiteSpace(failure.DeliverableTargetCorrelationSignature) Then
                 prompt &= " Failed output identity: " & failure.DeliverableTargetCorrelationSignature & ". " &
                     "For a permitted alternative, retain these exact logical_deliverable_id and output_slot_id values, register the replacement as Final, and satisfy its required effects. Do not reuse the physical artifact_id for a different file."
