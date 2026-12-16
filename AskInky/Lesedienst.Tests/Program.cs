@@ -348,6 +348,52 @@ Check("share check allowed stays allowed", LesedienstClient.CheckShared(new Json
     Check("bug10095: unreadable list refused, not overwritten", code2 == "STORE_UNREADABLE" && File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json")) == "{ broken", code2);
 }
 
+// P18 W757: source checks of Ask Inky Windows (the VB project has no own test harness). Skipped when the Windows
+// sources are not next to this project (e.g. a Mac-only build kit).
+{
+    string? askRoot = null;
+    for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
+        if (File.Exists(Path.Combine(d.FullName, "AskInky.vbproj"))) { askRoot = d.FullName; break; }
+    if (askRoot == null) Skip("w757: Ask Inky Windows source checks", "Windows sources not found");
+    else
+    {
+        string Src(string rel) => File.ReadAllText(Path.Combine(askRoot, rel));
+        // BUG-10348: a share decision that could not be stored is reported and stays open.
+        var host = Src("LesedienstHost.vb");
+        var form = Src("SettingsForm.vb");
+        Check("bug10348: SaveDecisions reports success", host.Contains("Private Shared Function SaveDecisions() As Boolean") && host.Contains("Return False"));
+        Check("bug10348: approve and refuse return whether the decision was saved",
+            host.Contains("Friend Shared Function ApproveShare(id As String) As Boolean") && host.Contains("Friend Shared Function RefuseShare(id As String) As Boolean"));
+        Check("bug10348: unsaved decision stays open in the view and is retried",
+            host.Contains(".unsaved = unsavedNow.Contains") && host.Contains("If unsavedIds.Count > 0 AndAlso decisionsBinding.Length > 0 Then"));
+        Check("bug10348: refusal applies before the save", host.IndexOf("refusedIds.Add(id)", StringComparison.Ordinal) < host.LastIndexOf("saved = SaveDecisions()", StringComparison.Ordinal));
+        Check("bug10348: settings page shows the save failure", form.Contains("LesedienstHost.HasUnsavedDecision(id)") && form.Contains("lesedienst.error.decisionNotSaved"));
+        var texts = new[] { "de", "en", "fr", "it" }.All(l =>
+        {
+            var j = Src(Path.Combine("Web", "I18n", l + ".json"));
+            return j.Contains("\"lesedienst.error.decisionNotSaved\"") && j.Contains("\"lesedienst.shareUnsaved\"");
+        });
+        Check("bug10348: texts in de/en/fr/it", texts && Src(Path.Combine("Web", "settings.js")).Contains("lesedienst.shareUnsaved"));
+        // BUG-10350: every response read with the bounded metadata reader is sent with ResponseHeadersRead.
+        var uses = 0;
+        var allHeadersRead = true;
+        foreach (var file in new[] { "HelperModern.vb", "HelperClient.vb" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(askRoot, file));
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (!lines[i].Contains("ReadMetadataAsync(res") && !lines[i].Contains("ReadMetadataAsync(response")) continue;
+                uses++;
+                var k = i;
+                while (k > 0 && !lines[k].Contains("HttpResponseMessage = Await")) k--;
+                if (!lines[k].Contains("HttpCompletionOption.ResponseHeadersRead")) { allHeadersRead = false; Console.WriteLine($"  not ResponseHeadersRead: {file}:{k + 1}"); }
+            }
+        }
+        Check("bug10350: metadata calls use ResponseHeadersRead before the bounded reader", allHeadersRead && uses >= 7, uses.ToString());
+        Check("bug10350: bounded body read keeps the client timeout", Src("HelperModern.vb").Contains("bodyTimeout.CancelAfter(HelperClient.Http.Timeout)"));
+    }
+}
+
 try { Directory.Delete(linkDir); } catch { }
 try { Directory.Delete(baseDir, true); } catch { }
 Console.WriteLine($"RESULT pass={pass} fail={fail} skip={skip}");

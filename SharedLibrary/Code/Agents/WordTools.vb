@@ -368,6 +368,8 @@ Namespace Agents
                     doc.MainDocumentPart.Document.Body
 
                 Using revisionScope As System.IDisposable = BeginRevisionIdScope(doc)
+                Dim mergeTail As DocumentFormat.OpenXml.Wordprocessing.Paragraph = Nothing
+                Dim mergeTailIndex As System.Int32 = -1
                 For Each t As MarkupTask In tasks
                     taskIndex += 1
                     currentTask = t
@@ -427,10 +429,10 @@ Namespace Agents
                                 Key .find = t.Find,
                                 Key .applied = False,
                                 Key .reason = "multi_paragraph_find",
-                                Key .partition_plan = PartitionProof(t, op, True),
+                                Key .partition_plan = PartitionProof(t, op, True, allowMerge:=Not asMarkup),
                                 Key .error = "multi_paragraph_find",
                                 Key .message =
-                                    "'find' spans more than one paragraph. Split into one task per paragraph; to merge two paragraphs, replace the first and use op 'delete_paragraph' on the second."
+                                    "'find' spans more than one paragraph. Split into one task per paragraph. For a plain merge, first verify both full adjacent paragraphs in the body. Only use replace then delete_paragraph for that exact verified pair in word_write. Preserve tracking requirements."
                             })
 
                         Continue For
@@ -449,6 +451,13 @@ Namespace Agents
                     End If
 
                     Dim count As Integer = 0
+                    Dim verifiedMergeTail As System.Boolean = False
+                    Dim checkPair = Not asMarkup AndAlso op = "replace" AndAlso t.OnlyFirst AndAlso
+                        Not System.String.IsNullOrWhiteSpace(t.StepId) AndAlso taskIndex < tasks.Count AndAlso
+                        tasks(taskIndex).Op = "delete_paragraph" AndAlso tasks(taskIndex).OnlyFirst AndAlso
+                        System.String.Equals(tasks(taskIndex).OperationId, t.OperationId, System.StringComparison.Ordinal) AndAlso
+                        Not System.String.IsNullOrWhiteSpace(tasks(taskIndex).StepId) AndAlso
+                        Not System.String.Equals(tasks(taskIndex).StepId, t.StepId, System.StringComparison.Ordinal)
 
                     For Each sp As StoryParagraph In EnumerateStoryParagraphs(doc)
                         Dim para As W.Paragraph = sp.Para
@@ -467,11 +476,14 @@ Namespace Agents
                                 Continue For
                             End If
 
+                            Dim isTail = taskIndex = mergeTailIndex AndAlso para Is mergeTail AndAlso
+                                IsPlainBodyParagraph(para, t.Find)
                             MarkParagraphDeleted(
                                 para,
                                 asMarkup,
                                 author,
                                 sp.Scope)
+                            verifiedMergeTail = isTail AndAlso para.Parent Is Nothing
 
                             done = True
                         ElseIf op = "insert_paragraph_after" OrElse op = "insert_paragraph_before" Then
@@ -500,6 +512,7 @@ Namespace Agents
 
                             done = True
                         Else
+                            Dim exactHead = checkPair AndAlso IsPlainBodyParagraph(para, t.Find)
                             done =
                                 ApplyMarkupOpToParagraphSurgical(
                                     para,
@@ -509,6 +522,10 @@ Namespace Agents
                                     asMarkup,
                                     author,
                                     sp.Scope)
+                            If done AndAlso exactHead AndAlso IsPlainBodyParagraph(para, t.Text) Then
+                                mergeTail = TryCast(para.NextSibling(), DocumentFormat.OpenXml.Wordprocessing.Paragraph)
+                                mergeTailIndex = taskIndex + 1
+                            End If
                         End If
 
                         If done Then
@@ -527,7 +544,7 @@ Namespace Agents
                                 Key .op = op,
                                 Key .find = t.Find,
                                 Key .applied = True,
-                                Key .partition_part = PartitionProof(t, op, False),
+                                Key .partition_part = PartitionProof(t, op, False, allowMerge:=verifiedMergeTail),
                                 Key .matches = count
                             })
                     Else
@@ -599,7 +616,7 @@ Namespace Agents
                             failedCount.ToString() &
                             " unresolved task(s). Inspect each failed tasks[].reason/error. " &
                             "Before final save, re-read a missing anchor in the current file. Retry only failed tasks with their original operation_id and step_id. A checkpoint cannot resolve a failure. " &
-                            "Correct missing_find. For multi_paragraph_find on a default step, send the complete ordered split together under the same operation_id with distinct explicit step_ids, one per original paragraph. Preserve the exact anchors and replacement parts. " &
+                            "Correct missing_find. For multi_paragraph_find on a default step, send the complete ordered split together under the same operation_id with distinct explicit step_ids, one per original paragraph. Preserve the exact anchors and replacement parts. Only a nonempty partition_plan supports automatic split reconciliation. Never repeat successful edits. " &
                             "Do not exceed the per-operation retry cap.")
                 })
         End Function
@@ -2492,22 +2509,49 @@ Namespace Agents
             Return r
         End Function
 
+        ' Only plain adjacent body paragraphs can support a merge proof. This
+        ' check observes the existing edits and never initiates an extra mutation.
+        Private Shared Function IsPlainBodyParagraph(para As DocumentFormat.OpenXml.Wordprocessing.Paragraph,
+                                                    literal As System.String) As System.Boolean
+            If para Is Nothing OrElse Not TypeOf para.Parent Is DocumentFormat.OpenXml.Wordprocessing.Body OrElse
+               System.String.IsNullOrWhiteSpace(literal) Then Return False
+            For Each child In para.ChildElements
+                If TypeOf child Is DocumentFormat.OpenXml.Wordprocessing.ParagraphProperties Then
+                    If child.Elements(Of DocumentFormat.OpenXml.Wordprocessing.SectionProperties)().Any() OrElse
+                       child.Elements(Of DocumentFormat.OpenXml.Wordprocessing.NumberingProperties)().Any() Then Return False
+                    Continue For
+                End If
+                If Not TypeOf child Is DocumentFormat.OpenXml.Wordprocessing.Run Then Return False
+                For Each element In child.ChildElements
+                    If Not TypeOf element Is DocumentFormat.OpenXml.Wordprocessing.RunProperties AndAlso
+                       Not TypeOf element Is DocumentFormat.OpenXml.Wordprocessing.Text AndAlso
+                       Not TypeOf element Is DocumentFormat.OpenXml.Wordprocessing.TabChar Then Return False
+                Next
+            Next
+            Return System.String.Equals(GetParagraphText(para), literal, System.StringComparison.Ordinal)
+        End Function
+
         ' A default-step split can replace the original edit only when the ordered
         ' child operations reproduce every anchor and replacement, including deletions.
-        Private Shared Function PartitionProof(task As MarkupTask, op As System.String, plan As System.Boolean) As System.String
+        Private Shared Function PartitionProof(task As MarkupTask, op As System.String, plan As System.Boolean,
+                                               Optional allowMerge As System.Boolean = False) As System.String
             If op <> "replace" AndAlso op <> "delete_paragraph" Then Return Nothing
             If Not plan AndAlso System.String.IsNullOrWhiteSpace(task.StepId) Then Return Nothing
             Dim anchors = SplitLines(task.Find)
             Dim changes = SplitLines(If(task.Text, ""))
             If anchors.Length = 0 OrElse plan <> (anchors.Length > 1) Then Return Nothing
-            If op = "replace" AndAlso changes.Length <> anchors.Length Then Return Nothing
+            Dim mergePlan = allowMerge AndAlso plan AndAlso op = "replace" AndAlso task.OnlyFirst AndAlso
+                anchors.Length = 2 AndAlso changes.Length = 1 AndAlso Not System.String.IsNullOrWhiteSpace(changes(0))
+            If op = "replace" AndAlso changes.Length <> anchors.Length AndAlso Not mergePlan Then Return Nothing
             Dim parts As New System.Collections.Generic.List(Of System.String)()
             Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
             For i As System.Int32 = 0 To anchors.Length - 1
                 If System.String.IsNullOrWhiteSpace(anchors(i)) OrElse Not seen.Add(anchors(i)) Then Return Nothing
-                Dim change = If(op = "replace", changes(i), "")
+                Dim mergedDeletion = (mergePlan AndAlso i = 1) OrElse (Not plan AndAlso allowMerge AndAlso op = "delete_paragraph")
+                Dim proofOp = If(mergedDeletion, "verified_adjacent_deletion", op)
+                Dim change = If(proofOp = "replace", changes(i), "")
                 parts.Add(ToolCallSequencing.ComputeToolCallAuditSha256(Newtonsoft.Json.JsonConvert.SerializeObject(
-                    New System.Object() {op, anchors(i), change, task.OnlyFirst})))
+                    New System.Object() {proofOp, anchors(i), change, task.OnlyFirst})))
             Next
             If Not plan Then Return parts(0)
             Return ToolCallSequencing.ComputeToolCallAuditSha256(System.String.Join("|", parts))

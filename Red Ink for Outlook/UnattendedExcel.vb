@@ -15,6 +15,18 @@ Friend NotInheritable Class UnattendedExcel
     Private cleanupDetail As System.String
     Private guard As OfficeWorkerGuard
     Private disposed As System.Boolean
+    Friend ReadOnly Property ProcessIdentity As System.UInt32
+        Get
+            Return If(guard Is Nothing, 0UI, guard.ProcessIdentity)
+        End Get
+    End Property
+
+    Friend ReadOnly Property WatchdogStoppedWorker As System.Boolean
+        Get
+            Return guard IsNot Nothing AndAlso guard.Failure IsNot Nothing
+        End Get
+    End Property
+
     Public ReadOnly Property App As Microsoft.Office.Interop.Excel.Application
 
     Public Sub New(Optional useAutomaticCalculation As Boolean = False)

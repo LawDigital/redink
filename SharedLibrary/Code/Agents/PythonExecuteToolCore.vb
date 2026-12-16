@@ -798,6 +798,23 @@ Namespace Agents
                     If data IsNot Nothing Then result.VerifiedReads = ToolCallSequencing.ToolingRunState.VerifyReturnedRead(
                         options.PendingReads, witnessInput.SourcePath, witnessInput.StagedReadVersion, data)
                 End If
+                If options.PendingReads IsNot Nothing AndAlso options.PendingReads.Count > 0 Then
+                    Dim verifiedCount As System.Int32 = If(result.VerifiedReads Is Nothing, 0, result.VerifiedReads.Count)
+                    Dim proofOutcome As System.String
+                    If Not result.Success OrElse result.ExitCode <> 0 Then
+                        proofOutcome = "reader_failed"
+                    ElseIf witnessInput Is Nothing Then
+                        proofOutcome = "source_not_bound"
+                    ElseIf runResult.Outputs IsNot Nothing AndAlso runResult.Outputs.Count > 0 Then
+                        proofOutcome = "includes_outputs"
+                    ElseIf runResult.Result Is Nothing OrElse Not TypeOf runResult.Result.Value Is Newtonsoft.Json.Linq.JObject Then
+                        proofOutcome = "read_data_missing"
+                    Else
+                        proofOutcome = If(verifiedCount = 0, "version_or_coverage_mismatch", "verified_input_read")
+                    End If
+                    SafeLog(logDiag, "Recovery evidence; phase=read_proof; outcome=" & proofOutcome &
+                        "; expectedCount=" & options.PendingReads.Count.ToString() & "; satisfiedCount=" & verifiedCount.ToString())
+                End If
                 If result.Success Then
                     SafeLog(logStep, "Python script finished (exit " & result.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture) & ", " & duration.ToString(System.Globalization.CultureInfo.InvariantCulture) & " ms).")
                 Else

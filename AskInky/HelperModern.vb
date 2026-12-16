@@ -96,7 +96,7 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(20))
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web")
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                         If Not res.IsSuccessStatusCode Then Return Nothing
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Return ParseCapabilities(doc.RootElement)
@@ -352,6 +352,15 @@ Public NotInheritable Class HelperModern
 
     ' Reads at most maxBytes + 1 bytes; returns Nothing when the body is larger than maxBytes.
     Friend Shared Async Function ReadCappedUtf8Async(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        ' BUG-10350: callers send with ResponseHeadersRead, so the HttpClient timeout no longer covers the body.
+        ' The body read keeps the same 120-second bound (or the caller's shorter one).
+        Using bodyTimeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
+            bodyTimeout.CancelAfter(HelperClient.Http.Timeout)
+            Return Await ReadCappedUtf8CoreAsync(content, maxBytes, bodyTimeout.Token)
+        End Using
+    End Function
+
+    Private Shared Async Function ReadCappedUtf8CoreAsync(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
         Using stream As System.IO.Stream = Await content.ReadAsStreamAsync(cancellation)
             Dim buffer(maxBytes) As Byte
             Dim total As Integer = 0
@@ -380,7 +389,7 @@ Public NotInheritable Class HelperModern
         Try
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
-                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     If res.IsSuccessStatusCode Then
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim signIn, pairing As System.Text.Json.JsonElement
@@ -396,7 +405,7 @@ Public NotInheritable Class HelperModern
         Try
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
-                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     If res.IsSuccessStatusCode Then
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim desktop As System.Text.Json.JsonElement
@@ -642,7 +651,7 @@ Public NotInheritable Class HelperModern
                     form.Add(content, "file", System.IO.Path.GetFileName(fileName))
                     form.Add(New System.Net.Http.StringContent("true"), "allow_ocr")
                     req.Content = form
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                         If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
                             Dim success As System.Text.Json.JsonElement
@@ -678,7 +687,7 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(20))
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "askinky/update.json")
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                         If CInt(res.StatusCode) = 404 Then outcome.Answered = True
                         If Not res.IsSuccessStatusCode Then Return outcome
                         outcome.Answered = True

@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 14.12.2026
+' 16.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -77,7 +77,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.141226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.161226" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"

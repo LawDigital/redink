@@ -13904,9 +13904,27 @@ Partial Public Class ThisAddIn
                 If conversionFailureDetail.Length = 0 Then conversionFailureDetail = "Microsoft Word did not produce the requested DOCX through its configured conversion environment."
                 response.ErrorMessage = conversionFailureDetail
                 response.AllowCrossScopeAlternativeRecovery = True
+                Dim outputSet As System.String = Nothing
                 response.AlternativeRecoveryRequiredArtifactExtension = PdfConversionRecoveryFormat(
-                    context.SequencingState, toolCall.Arguments, att.OriginalFileName, conversionMode)
-                context.Log("PDF conversion recovery requires verified output format=" & response.AlternativeRecoveryRequiredArtifactExtension, "diag")
+                    context.SequencingState, toolCall.Arguments, att.OriginalFileName, conversionMode, outputSet)
+                If Not System.String.IsNullOrEmpty(outputSet) Then
+                    Try
+                        Dim sourcePath = System.IO.Path.GetFullPath(att.TempFilePath)
+                        Dim sourceVersion = Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(sourcePath)
+                        response.AlternativeSourceRead = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                            sourcePath, sourceVersion, New System.IO.FileInfo(sourcePath).Length, outputSet, Function(actual) False,
+                            "Use a complete verified text export of the same source before creating every required output. Preserve any layout and format requirements.",
+                            allowVerifiedExport:=True)
+                        response.AlternativeOutputSet = outputSet
+                    Catch snapshotFailure As System.Exception
+                        outputSet = Nothing
+                        response.AlternativeRecoveryRequiredArtifactExtension = ".docx"
+                        System.Diagnostics.Trace.WriteLine("No source proof for conversion " & snapshotFailure.GetType().Name)
+                    End Try
+                End If
+                context.Log("PDF conversion recovery requires verified output format=" & response.AlternativeRecoveryRequiredArtifactExtension &
+                    "; phase=conversion_recovery; outputSetBound=" & (Not System.String.IsNullOrEmpty(outputSet)).ToString() &
+                    "; expectedFormat=" & response.AlternativeRecoveryRequiredArtifactExtension.TrimStart("."c), "diag")
                 response.Response = BuildPdfWordConversionResponse(
                     fileName,
                     outputName,
@@ -13914,7 +13932,8 @@ Partial Public Class ThisAddIn
                     "none",
                     True,
                     response.ErrorCode,
-                    conversionFailureDetail & " The workflow may continue with an explicit reconstruction fallback.")
+                    conversionFailureDetail & " The workflow may continue with an explicit reconstruction fallback." &
+                    If(response.AlternativeSourceRead Is Nothing, System.String.Empty, " " & response.AlternativeSourceRead.RecoveryHint))
                 Return response
             End If
 
@@ -14021,15 +14040,17 @@ Partial Public Class ThisAddIn
     End Function
 
     ' A failed conversion may be an internal detour. Never reinterpret an explicit
-    ' DOCX target, an ambiguous source, an authoritative layout or a multi-output job.
-    Private Shared Function PdfConversionRecoveryFormat(state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState,
+    ' DOCX target, an ambiguous source or an authoritative layout. Multiple
+    ' outputs require an explicit intermediate role and a pinned single source.
+    Private Function PdfConversionRecoveryFormat(state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState,
             arguments As System.Collections.Generic.Dictionary(Of System.String, System.Object),
-            source As System.String, mode As System.String) As System.String
+            source As System.String, mode As System.String, ByRef outputSet As System.String) As System.String
+        outputSet = Nothing
         If state Is Nothing OrElse mode <> "auto" OrElse state.UserSuppliedSourceFormatAuthority OrElse
             state.OutputContractReviewRequired OrElse Not state.OutputContractPinned OrElse
             (state.RequiredSuccessfulTools IsNot Nothing AndAlso state.RequiredSuccessfulTools.Contains(AP_Tool_PdfToWord)) OrElse
             (state.RequiredSuccessfulToolsBeforeFinalMutation IsNot Nothing AndAlso state.RequiredSuccessfulToolsBeforeFinalMutation.Contains(AP_Tool_PdfToWord)) OrElse
-            state.ExpectedDeliverableSlots Is Nothing OrElse state.ExpectedDeliverableSlots.Count <> 1 OrElse
+            state.ExpectedDeliverableSlots Is Nothing OrElse state.ExpectedDeliverableSlots.Count = 0 OrElse
             System.String.IsNullOrWhiteSpace(source) OrElse arguments Is Nothing Then Return ".docx"
         For Each key In New System.String() {"logical_deliverable_id", "output_slot_id", "supersedes_artifact_id", "expected_artifacts"}
             If Not System.String.IsNullOrWhiteSpace(GetArgString(arguments, key)) Then Return ".docx"
@@ -14038,6 +14059,13 @@ Partial Public Class ThisAddIn
         Dim intent = If(GetArgString(arguments, "artifact_delivery_intent"), "").Trim().ToLowerInvariant()
         If (role <> "" AndAlso role <> "intermediate") OrElse (intent <> "" AndAlso intent <> "none") Then Return ".docx"
         If role <> "intermediate" AndAlso Not System.String.IsNullOrWhiteSpace(GetArgString(arguments, "artifact_id")) Then Return ".docx"
+        If state.ExpectedDeliverableSlots.Count > 1 Then
+            If role <> "intermediate" OrElse _apCurrentAttachments Is Nothing OrElse
+               _apCurrentAttachments.Where(Function(item) item IsNot Nothing AndAlso
+                   System.String.Equals(item.OriginalFileName, source, System.StringComparison.OrdinalIgnoreCase)).Take(2).Count() <> 1 Then Return ".docx"
+            outputSet = state.PinnedAlternativeOutputSet(".pdf", source)
+            Return If(System.String.IsNullOrEmpty(outputSet), ".docx", ".pdf")
+        End If
         Dim slot = state.ExpectedDeliverableSlots(0)
         If slot Is Nothing OrElse Not System.String.Equals(slot.RequiredFileExtension, ".pdf", System.StringComparison.OrdinalIgnoreCase) OrElse
             System.String.IsNullOrWhiteSpace(slot.LogicalDeliverableId) OrElse System.String.IsNullOrWhiteSpace(slot.OutputSlotId) Then Return ".docx"
@@ -14067,7 +14095,7 @@ Partial Public Class ThisAddIn
         Dim convertedDoc As Microsoft.Office.Interop.Word.Document = Nothing
 
         Try
-            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, phase)
             If wordApp Is Nothing Then
                 errorCode = "word_automation_instance_missing"
                 errorMessage = "Microsoft Word automation could not create an Application instance."

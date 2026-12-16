@@ -83,7 +83,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.7";
+    public const string ClientVersion = "2.2.8";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -126,7 +126,7 @@ public sealed class HelperApi
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         using var req = Request(config, HttpMethod.Get, path);
-        using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
         var body = await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false);
         return ((int)res.StatusCode, body);
     }
@@ -137,9 +137,16 @@ public sealed class HelperApi
     /// Chat answers and downloads keep their own limits.</summary>
     public const int MetadataMaxBytes = 65536;
 
+    /// <summary>BUG-10350: metadata calls send with ResponseHeadersRead, so the HttpClient timeout (120 s) no longer
+    /// covers the body. The body read keeps the same bound (or the caller's shorter one).</summary>
+    public static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(120);
+
     public static async Task<string> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
     {
         if (content.Headers.ContentLength is long announced && announced > maxBytes) throw new HelperFailure("answerTooLarge");
+        using var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bodyTimeout.CancelAfter(BodyReadTimeout);
+        ct = bodyTimeout.Token;
         await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         var buffer = new byte[maxBytes + 1];
         var total = 0;
@@ -210,7 +217,7 @@ public sealed class HelperApi
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
             using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web");
-            using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+            using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if ((int)res.StatusCode is 401 or 403 or 402) throw StatusFailure(res.StatusCode);
             if (!res.IsSuccessStatusCode) return null;
             using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false));
@@ -251,7 +258,7 @@ public sealed class HelperApi
     public async Task<List<ModelCapability>> GetModelsAsync(AskInkyConfig config, CancellationToken ct)
     {
         using var req = Request(config, HttpMethod.Get, "llm/models");
-        using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
         using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false));
         if (!doc.RootElement.TryGetProperty("models", out var records) || records.ValueKind != JsonValueKind.Array) throw new HelperFailure("invalidResponse");
@@ -471,7 +478,7 @@ public sealed class HelperApi
     {
         try
         {
-            using var res = await http.GetAsync(url, ct).ConfigureAwait(false);
+            using var res = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
             var text = await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(text);
@@ -663,7 +670,7 @@ public sealed class HelperApi
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, root + "/askinky/setup/preview?setup_token=" + Uri.EscapeDataString(token));
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
+            using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             var status = (int)res.StatusCode;
             var body = await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false);
             if (status == 200)

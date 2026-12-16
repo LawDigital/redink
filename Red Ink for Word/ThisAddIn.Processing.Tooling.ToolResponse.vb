@@ -129,6 +129,10 @@ Partial Public Class ThisAddIn
 
         ''' <summary>Optional artifact extension (for example .docx) that a replacement deliverable must satisfy before cross-scope recovery can clear this failure.</summary>
         Public Property AlternativeRecoveryRequiredArtifactExtension As System.String
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Friend Property AlternativeOutputSet As System.String
+        <Newtonsoft.Json.JsonIgnoreAttribute()>
+        Friend Property AlternativeSourceRead As Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement
 
         ''' <summary>
         ''' Host-internal verified effects produced by this concrete successful execution.

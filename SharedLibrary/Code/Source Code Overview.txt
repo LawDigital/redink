@@ -41,7 +41,7 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Inventory check on 2026-12-14 across all five projects.
+'   described separately. Inventory check on 2026-12-16 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
@@ -55,6 +55,32 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2026-12-16 — V.161226. AutoPilot recovery and diagnostics (AP1).
+' SharedLibrary keeps source and output proofs separate in ToolCallSequencing.
+' TextFileSnapshot verifies the complete exported source. WorkbookReadEvidence
+' compares literal cells and rejects duplicate aliases. WordTools binds a plain
+' two-paragraph merge to the actual adjacent deletion. PythonExecuteToolCore
+' reports read proof gaps. SharedMethods.MCP tracks SSE phases and can reconnect
+' once if initialization returns 404 before tool dispatch.
+' Outlook and Word share proof and partial-result reporting, prompt guidance
+' and MCP progress through the existing tooling loops and tool response types.
+' Outlook OfficeWorkerGuard validates the Word probe. UnattendedExcel exposes
+' process and watchdog state for bounded range reads. Office tools pin eligible
+' intermediate conversions. LogDiagnostics retains bounded recovery facts.
+' All five projects keep their compile membership and deployed dependencies.
+'
+' 2026-12-16 — V.161226. Word dialogue archive R2.
+' DiscussInky.vb preserves XML-incompatible UTF-16 units across comparison,
+' sessions, archive files, index references and per-dialogue string settings.
+' The reader validates marked text before replacing live session data.
+' All five projects keep the same compile entries and deployed dependencies.
+'
+' 2026-12-16 — V.161226. Word dialogue archive.
+' DiscussInky keeps the archive list available when the live session comparison
+' fails. It checks for unsaved changes before switching and distinguishes scan,
+' display, comparison and status errors. The archive XML and index layout stay intact.
+' Word, Excel and Outlook share the new release date. No project or dependency changes.
 '
 ' 2026-12-14 — V.141226. Collection Analyzer evidence recovery.
 ' SharedLibrary: CollectionAnalysisService validates inclusive part-local ranges,
@@ -466,7 +492,7 @@
 '   ThisAddIn.OcrMarkdownCleanup.vb             - Offers optional OCR Markdown cleanup and publishes a separate file or Word document.
 '   BridgeSubs.vb                               - COM-visible automation bridge exposing selected Word add-in commands.
 '   ComparisonHtmlViewerForm.vb                 - WebView2 viewer for prepared Word comparison HTML, revision formatting and action-button callbacks.
-'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading and tool integration.
+'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading, tool integration and independent archive listing and change checks.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
 '   Form1.vb                                    - Main Word chat UI with selection-scoped numbering, bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling. The chat defaults to Inky Memory and TopMost and respects saved preferences.

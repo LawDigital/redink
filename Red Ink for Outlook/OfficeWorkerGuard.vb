@@ -75,6 +75,12 @@ Friend NotInheritable Class OfficeWorkerGuard
         End Try
     End Sub
 
+    Friend ReadOnly Property ProcessIdentity As System.UInt32
+        Get
+            Return workerId
+        End Get
+    End Property
+
     Public ReadOnly Property Failure As System.String
         Get
             SyncLock gate
@@ -83,7 +89,9 @@ Friend NotInheritable Class OfficeWorkerGuard
         End Get
     End Property
 
-    Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application) As OfficeWorkerGuard
+    Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application,
+                                     Optional ByRef phase As System.String = Nothing) As OfficeWorkerGuard
+        phase = "word_worker_create"
         Dim started = System.DateTime.UtcNow
         app = New Microsoft.Office.Interop.Word.Application()
         app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
@@ -91,22 +99,50 @@ Friend NotInheritable Class OfficeWorkerGuard
         app.ScreenUpdating = False
         ' Word exposes HWND on Window. Obtain it before opening any task document.
         Dim probe As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim windows As Microsoft.Office.Interop.Word.Windows = Nothing
         Dim window As Microsoft.Office.Interop.Word.Window = Nothing
         Dim guard As OfficeWorkerGuard = Nothing
         Try
+            phase = "word_worker_probe"
             probe = app.Documents.Add(Visible:=False)
-            window = probe.Windows(1)
+            phase = "word_worker_windows"
+            windows = probe.Windows
+            If windows Is Nothing OrElse windows.Count < 1 Then
+                Throw New System.InvalidOperationException("Word created no window for its private startup document.")
+            End If
+            phase = "word_worker_window"
+            window = windows(1)
+            If window Is Nothing Then Throw New System.InvalidOperationException("Word returned no startup window.")
+            phase = "word_worker_identity"
             guard = New OfficeWorkerGuard(New System.IntPtr(window.Hwnd), "WINWORD", started)
+            phase = "word_worker_close_probe"
             probe.Close(SaveChanges:=False)
             Return guard
         Catch
             If guard IsNot Nothing Then guard.Dispose()
+            If probe IsNot Nothing AndAlso phase <> "word_worker_close_probe" Then
+                Try
+                    probe.Close(SaveChanges:=False)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.WriteLine("[AutoPilot Office] Startup document cleanup HRESULT=" & cleanup.HResult.ToString("X8"))
+                End Try
+            End If
             Throw
         Finally
-            If window IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(window)
-            If probe IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(probe)
+            ReleaseWordProbe(window)
+            ReleaseWordProbe(windows)
+            ReleaseWordProbe(probe)
         End Try
     End Function
+
+    Private Shared Sub ReleaseWordProbe(value As System.Object)
+        If value Is Nothing Then Return
+        Try
+            System.Runtime.InteropServices.Marshal.ReleaseComObject(value)
+        Catch cleanup As System.Exception
+            System.Diagnostics.Trace.WriteLine("[AutoPilot Office] Release probe HRESULT=" & cleanup.HResult.ToString("X8"))
+        End Try
+    End Sub
 
     Private Function HasDialog(ByRef detail As System.String) As Boolean
         Dim found As Boolean
