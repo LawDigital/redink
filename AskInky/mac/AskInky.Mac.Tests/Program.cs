@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.7"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.8"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -854,16 +854,40 @@ bool PasteCheck()
 {
     var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
     return s.Contains("normalisedForCompare(after).contains(expected)") && !s.Contains("text.prefix(200)")
-        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.7");
+        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.8");
 }
-Check("w744: version 2.2.7 in plist, project and client", MacVersion());
+Check("w757: version 2.2.8 in plist, project and client", MacVersion());
 bool MacVersion()
 {
     var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
     var plist = File.ReadAllText(Path.Combine(root, "AskInkyMac", "Info.plist"));
     var proj = File.ReadAllText(Path.Combine(root, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
-    return plist.Contains("<string>2.2.7</string>") && !plist.Contains("<string>2.2.6</string>") && proj.Contains("<Version>2.2.7</Version>") && HelperApi.ClientVersion == "2.2.7";
+    return plist.Contains("<string>2.2.8</string>") && !plist.Contains("<string>2.2.7</string>") && proj.Contains("<Version>2.2.8</Version>") && HelperApi.ClientVersion == "2.2.8";
 }
+// P18 W757 (BUG-10350): every metadata call that uses the bounded reader sends with ResponseHeadersRead, so the
+// whole body is never buffered before the size limit is checked; the body read keeps a 120-second bound.
+Check("w757: metadata calls use ResponseHeadersRead before the bounded reader", HeadersReadBeforeBoundedReader());
+bool HeadersReadBeforeBoundedReader()
+{
+    var lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInky.Mac.Core", "HelperApi.cs"));
+    var uses = 0;
+    for (var i = 0; i < lines.Length; i++)
+    {
+        if (!lines[i].Contains("ReadBoundedAsync(res.Content")) continue;
+        uses++;
+        var j = i;
+        while (j > 0 && !lines[j].Contains("using var res =")) j--;
+        if (!lines[j].Contains("HttpCompletionOption.ResponseHeadersRead")) return false;
+    }
+    return uses >= 5 && HelperApi.BodyReadTimeout == TimeSpan.FromSeconds(120);
+}
+await CheckAsync("w757: bounded reader still refuses a too large answer without length header", async () =>
+{
+    var fake = new FakeHelper();
+    fake.On("GET", "/llm/models", _ => { var r = FakeHelper.Json("{\"models\":[],\"pad\":\"" + new string('x', 70000) + "\"}"); r.Content.Headers.ContentLength = null; return r; });
+    try { await Fast(fake).GetModelsAsync(Signed(), default); return false; }
+    catch (HelperFailure f) { return f.Key == "answerTooLarge"; }
+});
 Console.WriteLine();
 Console.WriteLine($"{passed} passed, {failed.Count} failed");
 foreach (var f in failed) Console.WriteLine("  FAILED: " + f);

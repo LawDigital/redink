@@ -16,7 +16,8 @@
 '  - Retry/Backoff: Tracks per-add-in daily retry state in `My.Settings` and may prompt the user
 '    to pause update checks after repeated failures.
 '  - Installer: Locates `VSTOInstaller.exe`, attempts a silent install first, then falls back
-'    to an interactive install that is brought to the foreground.
+'    to an interactive install that is brought to the foreground. Review releases
+'    only the current check. The host owns any explicitly approved restart.
 '  - Logging: Writes to `%AppData%\{AN2}\RI_Logfile.txt` and trims by size/line count.
 '  - Configuration Updates: Optionally triggers INI configuration refresh via
 '    `SharedMethods.CheckForIniUpdates`.
@@ -72,6 +73,9 @@ Namespace SharedLibrary
         ''' </summary>
         Public Shared MainControl As System.Windows.Forms.Control
 
+        ' The add-in owns the Office application and its shutdown policy.
+        Public Shared Property RestartOfficeAfterUpdate As System.Action
+
         ''' <summary>
         ''' Host window handle used to request foreground focus for dialogs.
         ''' </summary>
@@ -117,7 +121,6 @@ Namespace SharedLibrary
         ''' Shows (or updates) the splash window with the specified message, marshaling to the UI thread when needed.
         ''' </summary>
         Private Shared Sub ShowUpdatingSplash(message As String)
-            ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
             Try
                 If MainControl IsNot Nothing AndAlso MainControl.InvokeRequired Then
                     MainControl.Invoke(Sub() ShowUpdatingSplashCore(message))
@@ -290,16 +293,27 @@ Namespace SharedLibrary
         ''' <param name="caption">Dialog caption.</param>
         Private Shared Sub UIInvokeMessage(msg As String, caption As String)
             If ReviewScheduledInteraction(msg, False) Then Return
-            If MainControl IsNot Nothing AndAlso MainControl.IsHandleCreated Then
-                MainControl.Invoke(
-                    Sub()
-                        NativeMethods.SetForegroundWindow(HostHandle)
-                        SharedMethods.ShowCustomMessageBox(msg, caption)
-                    End Sub)
-            Else
-                ' Fallback: no UI control available — log only
-                WriteUpdateLog($"[UIInvokeMessage] MainControl unavailable, message suppressed: {msg}")
-            End If
+            Dim showMessage As System.Action =
+                Sub()
+                    NativeMethods.SetForegroundWindow(HostHandle)
+                    SharedMethods.ShowCustomMessageBox(msg, caption)
+                End Sub
+            Try
+                If SharedMethods.HasHostUiDispatcher Then
+                    SharedMethods.PostToHostUiAsync(showMessage).GetAwaiter().GetResult()
+                ElseIf scheduledReview.Value Is Nothing AndAlso MainControl IsNot Nothing AndAlso
+                       Not MainControl.IsDisposed AndAlso MainControl.IsHandleCreated Then
+                    MainControl.Invoke(showMessage)
+                Else
+                    WriteUpdateLog($"[UIInvokeMessage] Office UI unavailable: {msg}")
+                End If
+            Catch ex As System.OperationCanceledException
+                WriteUpdateLog("[UIInvokeMessage] Office closed during notification.", ex)
+            Catch ex As System.Exception
+                WriteUpdateLog($"[UIInvokeMessage] notification failed: {msg}", ex)
+                Dim review = scheduledReview.Value
+                If review IsNot Nothing AndAlso SharedMethods.HasHostUiDispatcher Then review.Invoke(msg, False)
+            End Try
         End Sub
 
         ''' <summary>
@@ -392,6 +406,12 @@ Namespace SharedLibrary
         ''' <param name="LocalPath">Optional local update root path. If empty and network deployed, ClickOnce is used.</param>
         ''' <param name="context">Optional shared context used for INI configuration update checks.</param>
         Public Sub CheckAndInstallUpdates(appname As String, LocalPath As String, Optional context As ISharedContext = Nothing)
+            CheckAndInstallUpdates(appname, LocalPath, context, Nothing)
+        End Sub
+
+        Friend Sub CheckAndInstallUpdates(appname As System.String, LocalPath As System.String,
+                                          context As ISharedContext, settingsForm As System.Windows.Forms.Form)
+            Dim installed As System.Boolean = False
             Try
                 Dim currentDate As Date = Date.Now
                 If IsRunningFromMsi(appname) Then
@@ -441,12 +461,7 @@ Namespace SharedLibrary
                             If dialogResult = 1 Then
                                 Dim vstoUrl = deployment.UpdateLocation.AbsoluteUri.Replace(".application", ".vsto")
                                 WriteUpdateLog($"[CheckAndInstallUpdates] user accepted → interactive install '{vstoUrl}'")
-                                ShowUpdatingSplash("Updating …")
-                                Try
-                                    RunVstoInstaller(vstoUrl)
-                                Finally
-                                    CloseUpdatingSplash()
-                                End Try
+                                installed = RunVstoInstaller(vstoUrl, settingsForm)
                             Else
                                 WriteUpdateLog("[CheckAndInstallUpdates] user declined update (manifest fallback)")
                             End If
@@ -494,12 +509,7 @@ Namespace SharedLibrary
 
                         If dialogResult = 1 Then
                             WriteUpdateLog($"[CheckAndInstallUpdates] user accepted update vsto='{vstoUrl}'")
-                            ShowUpdatingSplash("Updating …")
-                            Try
-                                RunVstoInstaller(vstoUrl)
-                            Finally
-                                CloseUpdatingSplash()
-                            End Try
+                            installed = RunVstoInstaller(vstoUrl, settingsForm)
                         Else
                             WriteUpdateLog("[CheckAndInstallUpdates] user declined update")
                         End If
@@ -525,12 +535,7 @@ Namespace SharedLibrary
                             "Yes", "No", $"{SharedMethods.AN} Updater")
                         If dialogResult = 1 Then
                             If File.Exists(vstoFilePath) Then
-                                ShowUpdatingSplash("Updating …")
-                                Try
-                                    RunVstoInstaller(vstoFilePath)
-                                Finally
-                                    CloseUpdatingSplash()
-                                End Try
+                                installed = RunVstoInstaller(vstoFilePath, settingsForm)
                             Else
                                 UIInvokeMessage(
                                     $"Installer not found: '{vstoFilePath}'. Check 'UpdatePath =' in '{SharedMethods.AN2}.ini'.",
@@ -602,6 +607,8 @@ Namespace SharedLibrary
                 UIInvokeMessage(
                     $"Unexpected error during update: {ex.Message}",
                     $"{SharedMethods.AN} Updater")
+            Finally
+                If installed Then OfferOfficeRestart(appname, settingsForm)
             End Try
         End Sub
 
@@ -811,10 +818,16 @@ Namespace SharedLibrary
 
         Private Shared ReadOnly scheduledReview As New System.Threading.AsyncLocal(Of System.Action(Of System.String, System.Boolean))()
 
+        Private Shared ReadOnly reviewOpened As New System.Threading.AsyncLocal(Of System.Boolean)()
+
         Friend Shared Function ReviewScheduledInteraction(message As System.String, Optional needsDecision As System.Boolean = True) As System.Boolean
             Dim review = scheduledReview.Value
             If review Is Nothing Then Return False
+            ' The first decision waits on the worker until the user opens Review update.
+            ' After that, show results directly. Keep the callback for lifetime checks.
+            If Not needsDecision AndAlso reviewOpened.Value Then Return False
             review.Invoke(message, needsDecision)
+            If needsDecision Then reviewOpened.Value = True
             Return True
         End Function
 
@@ -825,12 +838,14 @@ Namespace SharedLibrary
             System.Threading.Tasks.Task.Run(
                 Sub()
                     scheduledReview.Value = review
+                    reviewOpened.Value = False
                     Try
                         PeriodicCheckForUpdatesCore(checkIntervalInDays, appname, LocalPath, context)
                     Catch ex As System.OperationCanceledException
                         WriteUpdateLog("[PeriodicCheck] office session ended.")
                     Finally
                         scheduledReview.Value = Nothing
+                        reviewOpened.Value = False
                     End Try
                 End Sub)
         End Sub
@@ -844,6 +859,7 @@ Namespace SharedLibrary
             LocalPath As String,
             context As ISharedContext)
 
+            Dim installed As System.Boolean = False
             Try
                 _appname = appname
                 _checkIntervalInDays = checkIntervalInDays
@@ -921,12 +937,7 @@ Namespace SharedLibrary
                             If choice = 1 Then
                                 Dim vstoUrl = dep.UpdateLocation.AbsoluteUri.Replace(".application", ".vsto")
                                 WriteUpdateLog($"[PeriodicCheck] user accepted → interactive install '{vstoUrl}'")
-                                ShowUpdatingSplash("Updating …")
-                                Try
-                                    RunVstoInstaller(vstoUrl)
-                                Finally
-                                    CloseUpdatingSplash()
-                                End Try
+                                installed = RunVstoInstaller(vstoUrl)
                                 SaveTimestamp(nowDate)
                             Else
                                 WriteUpdateLog("[PeriodicCheck] user declined update (manifest fallback)")
@@ -950,14 +961,11 @@ Namespace SharedLibrary
                             If lastEx IsNot Nothing AndAlso IsTrustNotGranted(lastEx) AndAlso CanShowInteractiveUi() Then
                                 Dim appUrl = dep.UpdateLocation.AbsoluteUri
                                 Dim vstoUrl = appUrl.Replace(".application", ".vsto")
-                                WriteUpdateLog($"[PeriodicCheck] TrustNotGranted → trying interactive VSTOInstaller on '{vstoUrl}'")
+                                WriteUpdateLog($"[PeriodicCheck] TrustNotGranted → offering interactive VSTOInstaller on '{vstoUrl}'")
 
-                                ShowUpdatingSplash("Updating …")
-                                Try
-                                    RunVstoInstaller(vstoUrl)
-                                Finally
-                                    CloseUpdatingSplash()
-                                End Try
+                                If UIInvokePrompt("The standard update check could not verify permissions. Run the Red Ink installer now?", $"{SharedMethods.AN} Updater") = 1 Then
+                                    installed = RunVstoInstaller(vstoUrl)
+                                End If
 
                                 SaveTimestamp(nowDate)
                                 Dim d As Date = Date.Today : Dim c As Integer = 0 : Dim s As Boolean = False
@@ -1000,12 +1008,7 @@ Namespace SharedLibrary
                                 Dim vstoUrl = appUrl.Replace(".application", ".vsto")
                                 WriteUpdateLog($"[PeriodicCheck] user accepted → installing '{vstoUrl}'")
 
-                                ShowUpdatingSplash("Updating …")
-                                Try
-                                    RunVstoInstaller(vstoUrl)
-                                Finally
-                                    CloseUpdatingSplash()
-                                End Try
+                                installed = RunVstoInstaller(vstoUrl)
 
                                 SaveTimestamp(nowDate)
                             Else
@@ -1056,13 +1059,10 @@ Namespace SharedLibrary
                         Else
                             Dim remoteStr As String = If(remoteVersion IsNot Nothing, remoteVersion.ToString(), "unknown")
                             Dim currentStr As String = If(currentVersion IsNot Nothing, currentVersion.ToString(), "unknown")
-                            WriteUpdateLog($"[PeriodicCheck] local vsto version={remoteStr} current={currentStr} → running installer")
-                            ShowUpdatingSplash("Updating …")
-                            Try
-                                RunVstoInstaller(vstoFile)
-                            Finally
-                                CloseUpdatingSplash()
-                            End Try
+                            WriteUpdateLog($"[PeriodicCheck] local vsto version={remoteStr} current={currentStr} → offering installer")
+                            If UIInvokePrompt($"A local Red Ink update may be available (current: {currentStr}, available: {remoteStr}). Run the installer now?", $"{SharedMethods.AN} Updater") = 1 Then
+                                installed = RunVstoInstaller(vstoFile)
+                            End If
                         End If
                     Else
                         UIInvokeMessage(
@@ -1126,7 +1126,7 @@ Namespace SharedLibrary
                 End If
 
             Finally
-                CloseUpdatingSplash()
+                If installed Then OfferOfficeRestart(appname, Nothing)
             End Try
         End Sub
 
@@ -1138,6 +1138,7 @@ Namespace SharedLibrary
             Dim dep = CType(sender, ApplicationDeployment)
             Dim nowDate As Date = Date.Now
             Dim saved As Boolean = False
+            Dim installed As System.Boolean = False
 
             Try
                 CloseUpdatingSplash()
@@ -1148,17 +1149,14 @@ Namespace SharedLibrary
                     If IsTrustNotGranted(e.Error) AndAlso CanShowInteractiveUi() Then
                         Dim appUrl = dep.UpdateLocation.AbsoluteUri
                         Dim vstoUrl = appUrl.Replace(".application", ".vsto")
-                        WriteUpdateLog($"[OnCheck] TrustNotGranted → trying interactive VSTOInstaller on '{vstoUrl}'")
+                        WriteUpdateLog($"[OnCheck] TrustNotGranted → offering interactive VSTOInstaller on '{vstoUrl}'")
 
-                        ShowUpdatingSplash("Updating …")
-                        Try
-                            RunVstoInstaller(vstoUrl)
-                        Finally
-                            CloseUpdatingSplash()
-                        End Try
+                        If UIInvokePrompt("The standard update check could not verify permissions. Run the Red Ink installer now?", $"{SharedMethods.AN} Updater") = 1 Then
+                            installed = RunVstoInstaller(vstoUrl)
+                        End If
 
                         If _checkIntervalInDays > 0 Then SaveTimestamp(nowDate) : saved = True
-                        ' Reset retries on success path (we attempted install)
+                        ' Reset retries after offering the installer.
                         Dim d As Date = Date.Today : Dim c As Integer = 0 : Dim s As Boolean = False
                         SetRetryStateToSettings(d, c, s)
                         SetUpdateFailureCount(0)
@@ -1184,12 +1182,7 @@ Namespace SharedLibrary
                         Dim vstoUrl = appUrl.Replace(".application", ".vsto")
                         WriteUpdateLog($"[OnCheck] user accepted → installing '{vstoUrl}'")
 
-                        ShowUpdatingSplash("Updating …")
-                        Try
-                            RunVstoInstaller(vstoUrl)
-                        Finally
-                            CloseUpdatingSplash()
-                        End Try
+                        installed = RunVstoInstaller(vstoUrl)
 
                         SaveTimestamp(nowDate) : saved = True
                     Else
@@ -1245,7 +1238,7 @@ Namespace SharedLibrary
                 If pause AndAlso _checkIntervalInDays > 0 Then SaveTimestamp(nowDate) : saved = True
 
             Finally
-                CloseUpdatingSplash()
+                If installed Then OfferOfficeRestart(_appname, Nothing)
                 If _checkIntervalInDays > 0 AndAlso Not saved Then
                     ' Do not force-save a timestamp here unless user chose pause.
                 End If
@@ -1586,139 +1579,120 @@ Namespace SharedLibrary
         End Function
 
 
-        ''' <summary>
-        ''' Runs `VSTOInstaller.exe` to install a `.vsto` from a local path or URL. Attempts a silent install first,
-        ''' and falls back to an interactive install that is brought to the foreground.
-        ''' </summary>
-        ''' <param name="pathOrUrl">Local path or URL to the `.vsto` deployment manifest.</param>
-        Private Shared Sub RunVstoInstaller(pathOrUrl As String)
+        ' All callers use one terminal result. Only exit code zero allows the enclosing
+        ' check to offer a restart after its timestamp, INI and resource work finishes.
+        Private Shared Function RunVstoInstaller(pathOrUrl As System.String,
+                                                 Optional settingsForm As System.Windows.Forms.Form = Nothing) As System.Boolean
             ReviewScheduledInteraction("A Red Ink program update is ready. Choose Review update to continue with installation.")
-            ' Try to locate VSTOInstaller in both x64 and x86 common locations
-            Dim candidates As New List(Of String)
+            Dim failure As System.String = System.String.Empty
             Try
-                Dim base1 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles), "Microsoft Shared", "VSTO")
-                Dim base2 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86), "Microsoft Shared", "VSTO")
-                If Directory.Exists(base1) Then candidates.AddRange(Directory.GetFiles(base1, "VSTOInstaller.exe", SearchOption.AllDirectories))
-                If Directory.Exists(base2) Then candidates.AddRange(Directory.GetFiles(base2, "VSTOInstaller.exe", SearchOption.AllDirectories))
-            Catch
-            End Try
-            Dim installer = candidates.FirstOrDefault()
-
-            If installer Is Nothing Then
-                WriteUpdateLog("[RunVstoInstaller] VSTOInstaller.exe not found")
-                UIInvokeMessage(
-                    "The update could not be completed (VSTOInstaller.exe not found). Please inform your administrator.",
-                    $"{SharedMethods.AN} Updater")
-                Return
-            End If
-
-            WriteUpdateLog($"[RunVstoInstaller] using='{installer}' target='{pathOrUrl}'")
-
-            ' Ensure splash is visible (caller normally showed it, but be defensive)
-            If _splash Is Nothing OrElse _splash.IsDisposed Then
                 ShowUpdatingSplash("Updating …")
-            Else
-                Try : _splash.UpdateMessage("Updating …") : Catch : End Try
-            End If
-
-            ' 1) Silent attempt (fast, no UI)
-            Dim silentOk As Boolean = False
-            Try
-                Dim psiSilent = New ProcessStartInfo(installer, $"/I ""{pathOrUrl}"" /S") With {
-                    .UseShellExecute = False,
-                    .CreateNoWindow = True
-                }
-                Using p = Process.Start(psiSilent)
-                    p.WaitForExit()
-                    WriteUpdateLog($"[RunVstoInstaller] silent exitCode={p.ExitCode}")
-                    silentOk = (p.ExitCode = 0)
-                End Using
-            Catch ex As Exception
-                WriteUpdateLog("[RunVstoInstaller] silent failed", ex)
-                silentOk = False
-            End Try
-
-            If silentOk Then
-                ' Success: close splash, inform user
-                CloseUpdatingSplash()
-                UIInvokeMessage(
-                       "Update completed. It will be active the next time you restart your application (until you do so, your add-in may not work correctly anymore).",
-                      $"{SharedMethods.AN} Updater")
-                Return
-            End If
-
-            ' 2) Interactive fallback (needs trust consent)
-            Try
-                ' Update splash text to indicate fallback; keep it till just before showing installer UI
-                If _splash IsNot Nothing AndAlso Not _splash.IsDisposed Then
-                    Try : _splash.UpdateMessage("Opening installer …") : Catch : End Try
-                End If
-
-                Dim psiUi = New ProcessStartInfo(installer, $"/I ""{pathOrUrl}""") With {
-                    .UseShellExecute = False,
-                    .CreateNoWindow = False
-                }
-
-                ' Close splash so installer window can gain foreground cleanly
-                CloseUpdatingSplash()
-
-                Using p = Process.Start(psiUi)
-                    Dim settingsForm As Form = Nothing
-                    Dim restoreTopMost As Boolean = False
-                    Dim restoreVisible As Boolean = False
-
-                    ' Hide any Settings window to avoid z-order conflicts
+                Dim installer As System.String = Nothing
+                For Each folder In {System.Environment.SpecialFolder.CommonProgramFiles, System.Environment.SpecialFolder.CommonProgramFilesX86}
+                    Dim root = System.Environment.GetFolderPath(folder)
+                    If System.String.IsNullOrWhiteSpace(root) Then Continue For
+                    Dim directoryPath = System.IO.Path.Combine(root, "Microsoft Shared", "VSTO")
                     Try
-                        settingsForm = System.Windows.Forms.Application.OpenForms.Cast(Of Form)().
-                            FirstOrDefault(Function(f) f.Visible AndAlso
-                                                   (f.Name.IndexOf("Setting", StringComparison.OrdinalIgnoreCase) >= 0 OrElse
-                                                    f.Text.IndexOf("Setting", StringComparison.OrdinalIgnoreCase) >= 0))
-                        If settingsForm IsNot Nothing Then
-                            restoreTopMost = settingsForm.TopMost
-                            restoreVisible = settingsForm.Visible
-                            settingsForm.TopMost = False
-                            settingsForm.Hide()
-                            WriteUpdateLog("[RunVstoInstaller] temporarily hid Settings window")
-                        End If
-                    Catch
+                        If Not System.IO.Directory.Exists(directoryPath) Then Continue For
+                        installer = System.IO.Directory.GetFiles(directoryPath, "VSTOInstaller.exe", System.IO.SearchOption.AllDirectories).FirstOrDefault()
+                        If installer IsNot Nothing Then Exit For
+                    Catch ex As System.Exception
+                        WriteUpdateLog("[RunVstoInstaller] installer search failed", ex)
+                    End Try
+                Next
+
+                If installer Is Nothing Then
+                    failure = "Red Ink could not find VSTOInstaller.exe. Repair the Microsoft VSTO Runtime and try again."
+                Else
+                    WriteUpdateLog($"[RunVstoInstaller] using='{installer}' target='{pathOrUrl}'")
+                    Try
+                        Dim silent As New System.Diagnostics.ProcessStartInfo(installer, $"/I ""{pathOrUrl}"" /S") With {
+                            .UseShellExecute = False, .CreateNoWindow = True}
+                        Using process As System.Diagnostics.Process = System.Diagnostics.Process.Start(silent)
+                            process.WaitForExit()
+                            WriteUpdateLog($"[RunVstoInstaller] silent exitCode={process.ExitCode}")
+                            If process.ExitCode = 0 Then Return True
+                        End Using
+                    Catch ex As System.Exception
+                        WriteUpdateLog("[RunVstoInstaller] silent failed", ex)
                     End Try
 
-                    Try : p.WaitForInputIdle(4000) : Catch : End Try
-                    BringProcessWindowToFront(p, "[RunVstoInstaller]")
-
-                    p.WaitForExit()
-                    WriteUpdateLog($"[RunVstoInstaller] interactive exitCode={p.ExitCode}")
-
-                    ' Restore Settings window
-                    If settingsForm IsNot Nothing Then
+                    ' Only the manual caller owns Settings. Never search or manipulate other Office forms.
+                    CloseUpdatingSplash()
+                    Dim restoreTopMost = settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed AndAlso settingsForm.TopMost
+                    Try
+                        If restoreTopMost Then settingsForm.TopMost = False
+                        Dim interactive As New System.Diagnostics.ProcessStartInfo(installer, $"/I ""{pathOrUrl}""") With {
+                            .UseShellExecute = False, .CreateNoWindow = False}
+                        Using process As System.Diagnostics.Process = System.Diagnostics.Process.Start(interactive)
+                            Try
+                                process.WaitForInputIdle(4000)
+                            Catch ex As System.Exception
+                                WriteUpdateLog("[RunVstoInstaller] installer UI did not reach idle", ex)
+                            End Try
+                            BringProcessWindowToFront(process, "[RunVstoInstaller]")
+                            process.WaitForExit()
+                            WriteUpdateLog($"[RunVstoInstaller] interactive exitCode={process.ExitCode}")
+                            If process.ExitCode = 0 Then Return True
+                            failure = $"The installer did not complete the Red Ink update (exit code {process.ExitCode}). " &
+                                      $"A trust prompt or a policy may have prevented installation. Try again or install manually from {SharedMethods.AppsUrl}."
+                        End Using
+                    Finally
                         Try
-                            If restoreVisible Then settingsForm.Show()
-                            settingsForm.TopMost = restoreTopMost
-                        Catch
+                            If restoreTopMost AndAlso Not settingsForm.IsDisposed Then settingsForm.TopMost = True
+                        Catch ex As System.Exception
+                            WriteUpdateLog("[RunVstoInstaller] could not restore Settings window order", ex)
                         End Try
-                    End If
-
-                    If p.ExitCode = 0 Then
-                        UIInvokeMessage(
-                            "Update completed. It will be active the next time you restart your application (until you do so, your add-in may not work correctly anymore).",
-                            $"{SharedMethods.AN} Updater")
-                    Else
-                        UIInvokeMessage(
-                            "The update could not be completed. A required trust confirmation may have been refused or blocked by policy. You can always try a manual install by visiting " & SharedMethods.AppsUrl & ".",
-                            $"{SharedMethods.AN} Updater")
-                    End If
-                End Using
-
-            Catch ex As Exception
-                WriteUpdateLog("[RunVstoInstaller] interactive failed", ex)
-                UIInvokeMessage(
-                    $"The update could not be completed: {ex.Message}. Please inform your administrator. You can always try a manual install by visiting {SharedMethods.AppsUrl}.",
-                    $"{SharedMethods.AN} Updater")
+                    End Try
+                End If
+            Catch ex As System.Exception
+                WriteUpdateLog("[RunVstoInstaller] installation failed", ex)
+                failure = $"Red Ink could not complete the update. Try again or install manually from {SharedMethods.AppsUrl}."
             Finally
                 CloseUpdatingSplash()
             End Try
-        End Sub
+            WriteUpdateLog("[RunVstoInstaller] " & failure)
+            UIInvokeMessage(failure, $"{SharedMethods.AN} Updater")
+            Return False
+        End Function
 
+        Private Shared Sub OfferOfficeRestart(appname As System.String, settingsForm As System.Windows.Forms.Form)
+            Dim host = UpdateHostName(appname)
+            Dim caption = $"{SharedMethods.AN} Updater"
+            Dim message = $"Red Ink installed the update successfully. Restart {host} to use the new version."
+            Try
+                If Not SharedMethods.HasHostUiDispatcher Then
+                    WriteUpdateLog("[Update] Office UI unavailable for restart prompt.")
+                    If scheduledReview.Value Is Nothing Then UIInvokeMessage(message, caption)
+                    Return
+                End If
+                SharedMethods.PostToHostUiAsync(
+                    Sub()
+                        Dim restart = RestartOfficeAfterUpdate
+                        If restart Is Nothing OrElse host.Length = 0 OrElse MainControl Is Nothing OrElse
+                           MainControl.IsDisposed OrElse Not MainControl.IsHandleCreated Then
+                            SharedMethods.ShowCustomMessageBox("Red Ink installed the update successfully. Close and reopen your Office application to use it.", caption)
+                            Return
+                        End If
+                        Dim prompt = message & System.Environment.NewLine & System.Environment.NewLine &
+                                     $"Restart {host} now? This closes all windows in this instance."
+                        If settingsForm IsNot Nothing Then prompt &= " Restart now also closes Settings without applying unsaved edits."
+                        ' Later is the safe default. Closing the dialog never grants permission.
+                        If SharedMethods.ShowCustomYesNoBox(prompt, "Later", "Restart now", caption) <> 2 Then
+                            WriteUpdateLog("[Update] user deferred restart.")
+                            Return
+                        End If
+                        If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then settingsForm.Close()
+                        ' Let the modal Settings loop and its owner scope unwind before touching Office.
+                        MainControl.BeginInvoke(restart)
+                    End Sub).GetAwaiter().GetResult()
+            Catch ex As System.Exception
+                WriteUpdateLog("[Update] restart prompt or dispatch failed", ex)
+                If SharedMethods.HasHostUiDispatcher Then
+                    UIInvokeMessage(message & " Please close and reopen the application manually.", caption)
+                End If
+            End Try
+        End Sub
 
         ''' <summary>
         ''' Persists the last update check timestamp to per-app settings and logs the change.

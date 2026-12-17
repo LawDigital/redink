@@ -304,6 +304,7 @@ Partial Public Class ThisAddIn
         Dim parentStagingRoot As String = SharedLibrary.Agents.PathPolicy.SessionStagingRoot
         Dim workflowScope As IDisposable = Nothing
         Dim acceptedFinalStatus As String = ""
+        Dim completionDetail As System.String = System.String.Empty
         Dim wordDeliveryFailure As System.Exception = Nothing
 
         ' Load only an explicitly persisted Word workspace. An active document folder or
@@ -2683,7 +2684,7 @@ Partial Public Class ThisAddIn
                                 context.ContextProgress.RecordFullAnalysis(context.SequencingState.CompletedAnalysisContent, context.SequencingState.CompletedAnalysisSnapshot)
                             End If
                             toolResponse.MutationTaskStatus = context.SequencingState.RecordBatchMutationResult(
-                                tc.ToolName, tc.Arguments, toolResponse.Response)
+                                tc.ToolName, tc.Arguments, toolResponse.Response, AddressOf ToolingFileLogger.LogDiag)
                         End If
                         AddToolResponseToHistory(context, toolResponse)
 
@@ -2741,7 +2742,7 @@ Partial Public Class ThisAddIn
                                             tc.ToolName,
                                             recoveryScopeKey,
                                             toolResponse.AlternativeRecoveryRequiredArtifactExtension,
-                                            "tool_declared_alternative_path")
+                                            "tool_declared_alternative_path", toolResponse.AlternativeOutputSet, toolResponse.AlternativeSourceRead)
                                         context.Log(
                                             $"Tool failure permits a validated alternative recovery path across opaque operation scopes. host={context.HostKind}; tool={tc.ToolName}; recoveryScope={recoveryScopeKey}",
                                             "diag")
@@ -3603,7 +3604,13 @@ Partial Public Class ThisAddIn
                             End If
                             currentResponse = StripTaskStatus(currentResponse)
                             acceptedFinalStatus = "complete"
-                            context.Log("Final complete response accepted.")
+                            completionDetail = Global.SharedLibrary.Agents.ToolCallSequencing.CompletionDetail(context.SequencingState, turnValidation)
+                            If completionDetail.Length > 0 Then
+                                ToolingFileLogger.LogDiag("Recovery evidence; " & completionDetail)
+                                context.Log("Final response accepted with limitations.")
+                            Else
+                                context.Log("Final complete response accepted.")
+                            End If
                             Exit While
 
                         Case SharedLibrary.Agents.ToolCallSequencing.ActiveToolingTurnKind.FinalBlockedTurn
@@ -3935,7 +3942,13 @@ Partial Public Class ThisAddIn
                                     context.SequencingState,
                                     "host_exposure_recovery")
 
-                                context.Log("Forced no-tool final response accepted as complete.")
+                                completionDetail = Global.SharedLibrary.Agents.ToolCallSequencing.CompletionDetail(context.SequencingState, forcedValidation)
+                                If completionDetail.Length > 0 Then
+                                    ToolingFileLogger.LogDiag("Recovery evidence; " & completionDetail)
+                                    context.Log("Final response accepted with limitations.")
+                                Else
+                                    context.Log("Forced no-tool final response accepted as complete.")
+                                End If
 
                             Case SharedLibrary.Agents.ToolCallSequencing.ActiveToolingTurnKind.FinalBlockedTurn
                                 acceptedFinalStatus = "blocked"
@@ -4353,7 +4366,9 @@ Partial Public Class ThisAddIn
                 System.String.Equals(context.WorkflowId, parentToolingContext.WorkflowId, System.StringComparison.Ordinal) Then
                 completedWindowsSink(delegatedWindows)
             End If
-            ToolingFileLogger.EndSession(sessionSucceeded, $"Iterations: {iteration}, Tool calls: {context.AllToolResponses.Count}, Success: {successCount}, Failed: {failedCount}" & If(deferredCount > 0, $", Deferred: {deferredCount}", ""))
+            ToolingFileLogger.EndSession(sessionSucceeded, $"Iterations: {iteration}, Tool calls: {context.AllToolResponses.Count}, Success: {successCount}, Failed: {failedCount}" &
+                If(deferredCount > 0, $", Deferred: {deferredCount}", "") &
+                If(sessionSucceeded AndAlso completionDetail.Length > 0, "; " & completionDetail, System.String.Empty))
 
             Return currentResponse
 
@@ -7264,6 +7279,7 @@ Partial Public Class ThisAddIn
             sb.AppendLine("When tool work is complete, return only the final raw text payload in the exact caller-defined format.")
         End If
 
+        sb.AppendLine(Global.SharedLibrary.Agents.ToolCallSequencing.FactualEvidenceInstruction)
         sb.AppendLine(SharedLibrary.Agents.ToolCallSequencing.DependentBatchingInstruction)
 
         sb.AppendLine()
@@ -7362,6 +7378,7 @@ Partial Public Class ThisAddIn
         sb.AppendLine("- Use tool_loader only when a needed tool is not yet declared in this turn.")
         sb.AppendLine("- Do NOT append any <TASK_STATUS> footer.")
         sb.AppendLine("- When the work is finished, return exactly one JSON object with keys ""summary"" and ""result"".")
+        sb.AppendLine(Global.SharedLibrary.Agents.ToolCallSequencing.FactualEvidenceInstruction)
         sb.AppendLine(SharedLibrary.Agents.ToolCallSequencing.DependentBatchingInstruction)
         sb.AppendLine()
         sb.AppendLine("Available tools:")

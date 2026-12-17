@@ -205,6 +205,11 @@ Friend NotInheritable Class SettingsForm
                         LesedienstHost.RefuseShare(id)
                 End Select
                 LesedienstHost.Apply(context.Settings())
+                ' BUG-10348: a share decision that could not be stored (also not by the retry in Apply) is reported;
+                ' the share stays shown as open until the decision is saved.
+                If (action = "lesedienstShareApprove" OrElse action = "lesedienstShareRefuse") AndAlso LesedienstHost.HasUnsavedDecision(id) Then
+                    SendView(New With {.[type] = "error", .message = UiStrings.GetText("lesedienst.error.decisionNotSaved", previewLanguage)})
+                End If
             Catch ex As RedInk.Lesedienst.JailException
                 Dim text As String = UiStrings.GetText("lesedienst.error." & ex.Code, previewLanguage)
                 If text.StartsWith("lesedienst.error.", System.StringComparison.Ordinal) Then text = UiStrings.GetText("lesedienst.error.generic", previewLanguage)
