@@ -7624,7 +7624,8 @@ Partial Public Class ThisAddIn
             files = _apCurrentAttachments.ToArray().Where(Function(att) att IsNot Nothing AndAlso Not att.IsOverSizeLimit).
                 Select(Function(att) New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(att.OriginalFileName, att.TempFilePath))
         End If
-        Using scope As New Global.SharedLibrary.Agents.PathPolicy.StagedReadScope(_apCurrentTempDir, files)
+        Dim packageLimit As System.Int64 = If(_apActive AndAlso _apConfig IsNot Nothing, _apConfig.MaxAttachmentBytes, 0L)
+        Using scope As New Global.SharedLibrary.Agents.PathPolicy.StagedReadScope(_apCurrentTempDir, files, packageLimit)
             Return Await ExecuteToolCallCore(toolCall, toolConfig, context, cancellationToken)
         End Using
     End Function
@@ -8516,6 +8517,8 @@ __AfterDispatch:
             SharedLibrary.Agents.AgentResources.EnsureFresh()
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildInspection())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildArchive())
             tools.AddRange(SharedLibrary.Agents.WordTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.BrowserTools.BuildAll(_context))
 
@@ -8655,6 +8658,8 @@ __AfterDispatch:
         If SharedLibrary.Agents.MemoryTools.IsMemoryTool(toolName) OrElse
            SharedLibrary.Agents.TextTools.IsTextTool(toolName) OrElse
            SharedLibrary.Agents.WorkspaceTools.IsWorkspaceTool(toolName) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolArchive, System.StringComparison.OrdinalIgnoreCase) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolInspect, System.StringComparison.OrdinalIgnoreCase) OrElse
            SharedLibrary.Agents.WordTools.IsWordTool(toolName) OrElse
            SharedLibrary.Agents.WordDocTools.IsWordDocTool(toolName) OrElse
            SharedLibrary.Agents.BrowserTools.IsBrowserTool(toolName) OrElse

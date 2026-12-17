@@ -1030,10 +1030,16 @@ Namespace Agents
                 Return False
             End If
 
+            Dim package = runState.PendingPackage
+            runState.PendingPackage = Nothing
             Dim arrays As New List(Of JArray)()
             AddArtifactArray(arrays, rootObject)
             AddArtifactArray(arrays, resultObject)
 
+            If package IsNot Nothing AndAlso (arrays.Count <> 1 OrElse arrays(0).Count <> 1) Then
+                RejectRegistration(rejection, "artifact_array_invalid", "artifacts", "The verified package must have exactly one matching output.")
+                Return False
+            End If
             If arrays.Count = 0 Then
                 RejectRegistration(rejection, "artifact_array_invalid", "artifacts", "The producer must supply a JSON array.")
                 Return False
@@ -1121,6 +1127,17 @@ Namespace Agents
                     End If
 
                     registeredArtifact.SourceTool = If(sourceTool, "")
+                    If package IsNot Nothing Then
+                        If Not System.String.Equals(registeredArtifact.ArtifactId, package.ArtifactId, System.StringComparison.Ordinal) OrElse
+                           Not registeredArtifact.IsFinalDeliverable OrElse
+                           Not System.String.Equals(registeredArtifact.SessionPath, package.Path, System.StringComparison.OrdinalIgnoreCase) OrElse
+                           Not System.String.Equals(registeredArtifact.VerifiedContentSha256, package.Digest, System.StringComparison.OrdinalIgnoreCase) Then
+                            RejectRegistration(rejection, "artifact_revision_changed", "path", "The registered package differs from the host-verified output.")
+                            RestoreArtifactSnapshot(runState.RegisteredDeliverableArtifacts, snapshot)
+                            Return False
+                        End If
+                        registeredArtifact.VerifiedPackageSources = package.Sources
+                    End If
                 Next
             Next
 
@@ -1313,6 +1330,20 @@ Namespace Agents
                runState.RegisteredDeliverableArtifacts Is Nothing Then Return result
 
             Dim accounted As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            ' Count only exact members of current, qualified final packages. A model
+            ' response, an earlier revision or a filename alone cannot hide an output.
+            Dim packaged As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.HashSet(Of System.String))(System.StringComparer.OrdinalIgnoreCase)
+            For Each output In runState.RegisteredDeliverableArtifacts
+                If output Is Nothing OrElse output.VerifiedPackageSources Is Nothing OrElse Not output.IsExplicitContract OrElse
+                   Not output.IsFinalDeliverable OrElse output.LifecycleState <> ArtifactLifecycleState.Final OrElse
+                   System.String.IsNullOrEmpty(output.VerifiedContentSha256) OrElse Not runState.IsQualifiedFinalArtifactForDelivery(output) OrElse
+                   Not IsVerifiedArtifactRevisionCurrent(output) Then Continue For
+                For Each member In output.VerifiedPackageSources
+                    If Not packaged.ContainsKey(member.Key) Then packaged.Add(member.Key,
+                        New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase))
+                    packaged(member.Key).Add(member.Value)
+                Next
+            Next
             For Each item As ToolCallSequencing.DeliverableArtifact In runState.RegisteredDeliverableArtifacts
                 If item Is Nothing OrElse Not item.IsExplicitContract OrElse System.String.IsNullOrWhiteSpace(item.SessionPath) Then Continue For
                 Try
@@ -1330,6 +1361,15 @@ Namespace Agents
                    System.String.IsNullOrWhiteSpace(item.SessionPath) Then Continue For
                 Try
                     Dim path As System.String = System.IO.Path.GetFullPath(item.SessionPath)
+                    If packaged.ContainsKey(path) AndAlso System.IO.File.Exists(path) Then
+                        Try
+                            Dim version = ComputeFileSha256(path)
+                            If packaged(path).Contains(version) AndAlso (System.String.IsNullOrEmpty(item.OriginalLegacyHash) OrElse
+                               System.String.Equals(item.OriginalLegacyHash, version, System.StringComparison.OrdinalIgnoreCase)) Then Continue For
+                        Catch ex As System.Exception
+                            System.Diagnostics.Trace.TraceWarning("Cannot prove package membership. " & ex.GetType().FullName)
+                        End Try
+                    End If
                     If Not accounted.Contains(path) AndAlso Not HasVerifiedProducerRetry(runState, item) AndAlso seen.Add(path) Then result.Add(path)
                 Catch ex As System.Exception
                     System.Diagnostics.Trace.TraceWarning("Cannot normalize legacy output during delivery reconciliation: " & ex.Message)
@@ -2435,6 +2475,8 @@ Namespace Agents
                 .LegacyFileDeleted = source.LegacyFileDeleted,
                 .ProducerRetryHash = source.ProducerRetryHash,
                 .OriginalLegacyHash = source.OriginalLegacyHash,
+                .VerifiedPackageSources = If(source.VerifiedPackageSources Is Nothing, Nothing,
+                    New System.Collections.Generic.Dictionary(Of System.String, System.String)(source.VerifiedPackageSources, System.StringComparer.OrdinalIgnoreCase)),
                 .LegacySourceAccountedFor = source.LegacySourceAccountedFor,
                 .WasObservedLegacyFileDelta = source.WasObservedLegacyFileDelta,
                 .IsFinalDeliverable = source.IsFinalDeliverable,

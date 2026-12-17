@@ -13679,7 +13679,8 @@ Partial Public Class ThisAddIn
 
     Private Async Function ExecuteWordToPdfTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
-        Dim response As New ToolResponse() With {.CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = System.DateTime.UtcNow}
+        ' Success requires a verified, published PDF registered on the attachment.
+        Dim response As New ToolResponse() With {.Success = False, .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = System.DateTime.UtcNow}
         Dim attempt As WordPdfConversionAttempt = Nothing
         Try
             Dim fileName As System.String = GetArgString(toolCall.Arguments, "attachment_name")

@@ -193,6 +193,8 @@ Partial Public Class ThisAddIn
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.WorkspaceTools.BuildAll())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildInspection())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildArchive())
             tools.AddRange(SharedLibrary.Agents.WordTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.BrowserTools.BuildAll(_context))
             tools.AddRange(SharedLibrary.Agents.WordDocTools.BuildAll())
@@ -325,6 +327,8 @@ Partial Public Class ThisAddIn
         If SharedLibrary.Agents.MemoryTools.IsMemoryTool(toolName) OrElse
            SharedLibrary.Agents.TextTools.IsTextTool(toolName) OrElse
            SharedLibrary.Agents.WorkspaceTools.IsWorkspaceTool(toolName) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolArchive, System.StringComparison.OrdinalIgnoreCase) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolInspect, System.StringComparison.OrdinalIgnoreCase) OrElse
            SharedLibrary.Agents.WordTools.IsWordTool(toolName) OrElse
            SharedLibrary.Agents.WordDocTools.IsWordDocTool(toolName) OrElse
            SharedLibrary.Agents.BrowserTools.IsBrowserTool(toolName) OrElse

@@ -360,6 +360,12 @@ Namespace Agents
             Dim results As New List(Of Object)()
             anyApplied = False
             Dim failedCount As Integer = 0
+            Dim candidates As New System.Collections.Generic.List(Of System.Int32)()
+            Dim singleRetry = tasks.Count = 1 AndAlso tasks(0).Op = "replace" AndAlso
+                Not System.String.IsNullOrWhiteSpace(tasks(0).StepId) AndAlso
+                Not ContainsParagraphBreak(tasks(0).Find) AndAlso Not ContainsParagraphBreak(tasks(0).Text)
+            Dim inputVersion = If(singleRetry OrElse tasks.Any(Function(item) item.Op = "replace" AndAlso
+                System.String.IsNullOrWhiteSpace(item.StepId) AndAlso ContainsParagraphBreak(item.Find)), StageVersion(stagedPath), Nothing)
 
             Using doc As WordprocessingDocument =
                 WordprocessingDocument.Open(stagedPath, isEditable:=True)
@@ -420,21 +426,17 @@ Namespace Agents
 
                     If ContainsParagraphBreak(t.Find) Then
                         failedCount += 1
-
-                        results.Add(
-                            New With {
-                                Key .operation_id = t.OperationId,
-                                Key .step_id = t.StepId,
-                                Key .op = op,
-                                Key .find = t.Find,
-                                Key .applied = False,
-                                Key .reason = "multi_paragraph_find",
-                                Key .partition_plan = PartitionProof(t, op, True, allowMerge:=Not asMarkup),
-                                Key .error = "multi_paragraph_find",
-                                Key .message =
-                                    "'find' spans more than one paragraph. Split into one task per paragraph. For a plain merge, first verify both full adjacent paragraphs in the body. Only use replace then delete_paragraph for that exact verified pair in word_write. Preserve tracking requirements."
-                            })
-
+                        Dim plan = PartitionProof(t, op, True, allowMerge:=Not asMarkup)
+                        Dim isDefault = System.String.IsNullOrWhiteSpace(t.StepId)
+                        Dim advice As System.String = "Re-read the current region. No verified split is available. Do not send a partial replacement or repeat a successful edit. Report the unresolved step if a complete correction is unsafe."
+                        If isDefault AndAlso plan IsNot Nothing Then
+                            advice = "Send the entire ordered split together with distinct explicit step_ids under the same operation_id. Preserve exact anchors, replacements, only_first and tracking. For a plain merge, first verify both full adjacent paragraphs in the body. Only use replace then delete_paragraph for that exact verified pair in word_write."
+                        End If
+                        If isDefault AndAlso op = "replace" Then candidates.Add(taskIndex - 1)
+                        results.Add(Newtonsoft.Json.Linq.JObject.FromObject(New With {
+                            Key .operation_id = t.OperationId, Key .step_id = t.StepId, Key .op = op,
+                            Key .find = t.Find, Key .applied = False, Key .reason = "multi_paragraph_find",
+                            Key .partition_plan = plan, Key .error = "multi_paragraph_find", Key .message = advice}))
                         Continue For
                     End If
 
@@ -451,6 +453,8 @@ Namespace Agents
                     End If
 
                     Dim count As Integer = 0
+                    Dim provenPositions = If(singleRetry, New System.Collections.Generic.List(Of System.Int32)(), Nothing)
+                    Dim storyIndex As System.Int32 = -1
                     Dim verifiedMergeTail As System.Boolean = False
                     Dim checkPair = Not asMarkup AndAlso op = "replace" AndAlso t.OnlyFirst AndAlso
                         Not System.String.IsNullOrWhiteSpace(t.StepId) AndAlso taskIndex < tasks.Count AndAlso
@@ -460,6 +464,7 @@ Namespace Agents
                         Not System.String.Equals(tasks(taskIndex).StepId, t.StepId, System.StringComparison.Ordinal)
 
                     For Each sp As StoryParagraph In EnumerateStoryParagraphs(doc)
+                        storyIndex += 1
                         Dim para As W.Paragraph = sp.Para
                         Dim done As Boolean = False
 
@@ -512,7 +517,7 @@ Namespace Agents
 
                             done = True
                         Else
-                            Dim exactHead = checkPair AndAlso IsPlainBodyParagraph(para, t.Find)
+                            Dim exactHead = (checkPair OrElse singleRetry) AndAlso IsPlainBodyParagraph(para, t.Find)
                             done =
                                 ApplyMarkupOpToParagraphSurgical(
                                     para,
@@ -522,7 +527,11 @@ Namespace Agents
                                     asMarkup,
                                     author,
                                     sp.Scope)
-                            If done AndAlso exactHead AndAlso IsPlainBodyParagraph(para, t.Text) Then
+                            If done AndAlso exactHead AndAlso singleRetry AndAlso
+                               System.String.Equals(GetParagraphText(para), t.Text, System.StringComparison.Ordinal) Then
+                                provenPositions.Add(storyIndex)
+                            End If
+                            If done AndAlso exactHead AndAlso checkPair AndAlso IsPlainBodyParagraph(para, t.Text) Then
                                 mergeTail = TryCast(para.NextSibling(), DocumentFormat.OpenXml.Wordprocessing.Paragraph)
                                 mergeTailIndex = taskIndex + 1
                             End If
@@ -545,6 +554,8 @@ Namespace Agents
                                 Key .find = t.Find,
                                 Key .applied = True,
                                 Key .partition_part = PartitionProof(t, op, False, allowMerge:=verifiedMergeTail),
+                                Key .single_step_part = If(singleRetry AndAlso inputVersion IsNot Nothing AndAlso provenPositions.Count = count,
+                                    ReplacementProof(inputVersion, asMarkup, author, t.Find, t.Text, t.OnlyFirst, provenPositions), Nothing),
                                 Key .matches = count
                             })
                     Else
@@ -587,6 +598,27 @@ Namespace Agents
                 End Using
             End Using
 
+            If candidates.Count > 0 Then
+                ' With no applied edits the original remains untouched, even if OpenXML
+                ' rewrote the disposable stage on close. Otherwise the stage is published.
+                Dim version = If(anyApplied, StageVersion(stagedPath), inputVersion)
+                If version IsNot Nothing Then
+                    Try
+                        Using current = DocumentFormat.OpenXml.Packaging.WordprocessingDocument.Open(stagedPath, False)
+                            Dim stories = EnumerateStoryParagraphs(current)
+                            For Each index As System.Int32 In candidates
+                                DescribeSingleReplacement(tasks(index), DirectCast(results(index), Newtonsoft.Json.Linq.JObject),
+                                    stories, version, asMarkup, author)
+                            Next
+                        End Using
+                    Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse
+                        TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is DocumentFormat.OpenXml.Packaging.OpenXmlPackageException OrElse
+                        TypeOf ex Is System.Xml.XmlException
+                        System.Diagnostics.Trace.TraceWarning("Word single-step readback unavailable. " & ex.GetType().FullName)
+                    End Try
+                End If
+            End If
+
             Dim appliedCount As Integer =
                 tasks.Count - failedCount
 
@@ -615,8 +647,8 @@ Namespace Agents
                             "Tool call completed with " &
                             failedCount.ToString() &
                             " unresolved task(s). Inspect each failed tasks[].reason/error. " &
-                            "Before final save, re-read a missing anchor in the current file. Retry only failed tasks with their original operation_id and step_id. A checkpoint cannot resolve a failure. " &
-                            "Correct missing_find. For multi_paragraph_find on a default step, send the complete ordered split together under the same operation_id with distinct explicit step_ids, one per original paragraph. Preserve the exact anchors and replacement parts. Only a nonempty partition_plan supports automatic split reconciliation. Never repeat successful edits. " &
+                            "Re-read the current target. Retry only failed tasks with the original operation_id and step_id. Correct missing_find. " &
+                            "For multi_paragraph_find on a default step follow its message. Only a single_step_plan permits one explicit replacement. Only a partition_plan supports an ordered split. Without either plan, do not invent child steps. A save cannot resolve a failure. Never repeat successful edits. " &
                             "Do not exceed the per-operation retry cap.")
                 })
         End Function
@@ -1916,14 +1948,17 @@ Namespace Agents
                     Return Err_("not_found", "No comments part.")
                 End If
 
-                Dim cmt As W.Comment = part.Comments.Elements(Of W.Comment)().
-                    FirstOrDefault(Function(c) c.Id IsNot Nothing AndAlso c.Id.Value = id)
-
-                If cmt Is Nothing Then
+                Dim matches = part.Comments.Elements(Of DocumentFormat.OpenXml.Wordprocessing.Comment)().
+                    Where(Function(c) c.Id IsNot Nothing AndAlso System.String.Equals(c.Id.Value, id, System.StringComparison.Ordinal)).
+                    Take(2).ToList()
+                If matches.Count = 0 Then
                     Return Err_("not_found", "No comment with id '" & id & "'.")
                 End If
+                If matches.Count > 1 Then
+                    Return Err_("ambiguous_comment_id", "More than one comment has the requested id. No comment was removed.")
+                End If
 
-                cmt.Remove()
+                matches(0).Remove()
 
                 For Each n As W.CommentRangeStart In main.Document.Body.Descendants(Of W.CommentRangeStart)().
                     Where(Function(x) x.Id IsNot Nothing AndAlso x.Id.Value = id).ToList()
@@ -1937,8 +1972,12 @@ Namespace Agents
 
                 For Each n As W.CommentReference In main.Document.Body.Descendants(Of W.CommentReference)().
                     Where(Function(x) x.Id IsNot Nothing AndAlso x.Id.Value = id).ToList()
-                    If n.Parent IsNot Nothing Then
-                        n.Parent.Remove()
+                    ' A single run can also contain text, fields, drawings or other references.
+                    Dim run = TryCast(n.Parent, DocumentFormat.OpenXml.Wordprocessing.Run)
+                    n.Remove()
+                    If run IsNot Nothing AndAlso
+                       Not run.ChildElements.Any(Function(child) Not TypeOf child Is DocumentFormat.OpenXml.Wordprocessing.RunProperties) Then
+                        run.Remove()
                     End If
                 Next
 
@@ -2509,12 +2548,13 @@ Namespace Agents
             Return r
         End Function
 
-        ' Only plain adjacent body paragraphs can support a merge proof. This
-        ' check observes the existing edits and never initiates an extra mutation.
+        ' Only plain adjacent body paragraphs can support a merge or replacement proof.
+        ' Empty context is permitted only for unchanged lines of a replacement plan.
         Private Shared Function IsPlainBodyParagraph(para As DocumentFormat.OpenXml.Wordprocessing.Paragraph,
-                                                    literal As System.String) As System.Boolean
+                                                    literal As System.String,
+                                                    Optional allowEmptyContext As System.Boolean = False) As System.Boolean
             If para Is Nothing OrElse Not TypeOf para.Parent Is DocumentFormat.OpenXml.Wordprocessing.Body OrElse
-               System.String.IsNullOrWhiteSpace(literal) Then Return False
+               (Not allowEmptyContext AndAlso System.String.IsNullOrWhiteSpace(literal)) Then Return False
             For Each child In para.ChildElements
                 If TypeOf child Is DocumentFormat.OpenXml.Wordprocessing.ParagraphProperties Then
                     If child.Elements(Of DocumentFormat.OpenXml.Wordprocessing.SectionProperties)().Any() OrElse
@@ -2530,6 +2570,75 @@ Namespace Agents
             Next
             Return System.String.Equals(GetParagraphText(para), literal, System.StringComparison.Ordinal)
         End Function
+
+        ' The Word engine owns both sides of this proof. No input argument can supply a digest.
+        ' Bind a replacement to the exact published package, the mode, the reviewer and every
+        ' changed paragraph in story order. Only internal paths from the existing stage are used.
+        Private Shared Function StageVersion(stagedPath As System.String) As System.String
+            Try
+                Using stream As System.IO.FileStream = System.IO.File.OpenRead(stagedPath)
+                    Using algorithm As System.Security.Cryptography.SHA256 = System.Security.Cryptography.SHA256.Create()
+                        Return System.Convert.ToBase64String(algorithm.ComputeHash(stream))
+                    End Using
+                End Using
+            Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse
+                TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is System.Security.Cryptography.CryptographicException
+                System.Diagnostics.Trace.TraceWarning("Word single-step version unavailable. " & ex.GetType().FullName)
+                Return Nothing
+            End Try
+        End Function
+
+        Private Shared Function ReplacementProof(version As System.String, asMarkup As System.Boolean, author As System.String,
+            find As System.String, replacement As System.String, onlyFirst As System.Boolean,
+            positions As System.Collections.Generic.List(Of System.Int32)) As System.String
+            Return ToolCallSequencing.ComputeToolCallAuditSha256(Newtonsoft.Json.JsonConvert.SerializeObject(
+                New System.Object() {"replace", version, asMarkup, If(asMarkup, author, ""), find, replacement, onlyFirst, positions}))
+        End Function
+
+        ' A multiline request can describe a single replacement surrounded by unchanged context.
+        ' Re-evaluate against the final state of the batch, including successful sibling edits.
+        Private Shared Sub DescribeSingleReplacement(task As MarkupTask, result As Newtonsoft.Json.Linq.JObject,
+            stories As System.Collections.Generic.List(Of StoryParagraph), version As System.String,
+            asMarkup As System.Boolean, author As System.String)
+            Dim anchors = SplitLines(task.Find)
+            Dim changes = SplitLines(If(task.Text, ""))
+            If anchors.Length < 2 OrElse anchors.Length <> changes.Length OrElse anchors.Length > stories.Count Then Return
+            Dim offsets As New System.Collections.Generic.List(Of System.Int32)()
+            For i As System.Int32 = 0 To anchors.Length - 1
+                If System.String.Equals(anchors(i), changes(i), System.StringComparison.Ordinal) Then Continue For
+                If System.String.IsNullOrWhiteSpace(anchors(i)) OrElse System.String.IsNullOrWhiteSpace(changes(i)) Then Return
+                If offsets.Count > 0 AndAlso (task.OnlyFirst OrElse
+                    Not System.String.Equals(anchors(i), anchors(offsets(0)), System.StringComparison.Ordinal) OrElse
+                    Not System.String.Equals(changes(i), changes(offsets(0)), System.StringComparison.Ordinal)) Then Return
+                offsets.Add(i)
+            Next
+            If offsets.Count = 0 Then Return
+
+            Dim first = offsets(0)
+            Dim positions As New System.Collections.Generic.List(Of System.Int32)()
+            For i As System.Int32 = 0 To stories.Count - 1
+                Dim start As System.Int32, length As System.Int32
+                If Not TryFindInText(GetParagraphText(stories(i).Para), anchors(first), start, length) Then Continue For
+                If start <> 0 OrElse length <> anchors(first).Length OrElse Not IsPlainBodyParagraph(stories(i).Para, anchors(first)) Then Return
+                positions.Add(i)
+                If task.OnlyFirst Then Exit For
+                If positions.Count > offsets.Count Then Return
+            Next
+            If positions.Count <> offsets.Count Then Return
+            Dim blockStart = positions(0) - first
+            If blockStart < 0 OrElse blockStart > stories.Count - anchors.Length Then Return
+            For i As System.Int32 = 0 To offsets.Count - 1
+                If positions(i) <> blockStart + offsets(i) Then Return
+            Next
+            For i As System.Int32 = 0 To anchors.Length - 1
+                Dim paragraph = stories(blockStart + i).Para
+                If i > 0 AndAlso stories(blockStart + i - 1).Para.NextSibling() IsNot paragraph Then Return
+                If Not IsPlainBodyParagraph(paragraph, anchors(i), allowEmptyContext:=True) Then Return
+            Next
+            result("single_step_plan") = ReplacementProof(version, asMarkup, author, anchors(first), changes(first), task.OnlyFirst, positions)
+            result("single_step_line") = first + 1
+            result("message") = "Re-read this exact block. Retry only the replacement at single_step_line (one-based in the original find and text) as one task in its own call with the same tool, path, operation_id, author and only_first and a distinct explicit step_id. All intended hits must match. Keep the other paragraphs intact."
+        End Sub
 
         ' A default-step split can replace the original edit only when the ordered
         ' child operations reproduce every anchor and replacement, including deletions.
@@ -3319,7 +3428,7 @@ Namespace Agents
                     "Batch related edits in one call via 'tasks'. Every logical operation MUST have an explicit opaque operation_id; each batched task needs its own operation_id. Preserve it unchanged, including retries. " &
                     "The result 'status' may be complete, partial, or none: partial/none is NOT a block or failure. " &
                     "Every find anchor MUST come from the CURRENT DOCX being edited. Do not use text copied only from a source PDF, OCR export, earlier document version, or external reconstruction as a find anchor unless the same text was verified in the current DOCX. " &
-                    "When status is partial/none, re-read the document to get the CURRENT text and retry ONLY the failed tasks[].find values; then report completion normally. For broad semantic rewrites where exact current-document anchors are not the right abstraction, prefer process_word_document instead of reconstructing the document. " &
+                    "When status is partial/none, re-read the CURRENT text and retry only unresolved work. For multi_paragraph_find follow the returned task message and supplied plan. Never repeat applied changes. Report any unverified work. For broad semantic rewrites where exact current-document anchors are not the right abstraction, prefer process_word_document instead of reconstructing the document. " &
                     "Prefer the Outlook and Autopilot tools (like process_word_document) when they can accomplish the task; only fall back to word_* tools when those tools are not suitable, or when a skill or the user explicitly asks to use word_* tools."
             }
         End Function
@@ -3363,7 +3472,7 @@ Namespace Agents
                     "Batch related edits in one call via 'tasks'. Every logical operation MUST have an explicit opaque operation_id; each batched task needs its own operation_id. Preserve it unchanged, including retries. " &
                     "The result 'status' may be complete, partial, or none: partial/none is NOT a block or failure. " &
                     "Every find anchor MUST come from the CURRENT DOCX being edited. Do not use text copied only from a source PDF, OCR export, earlier document version, or external reconstruction as a find anchor unless the same text was verified in the current DOCX. " &
-                    "When status is partial/none, re-read the document to get the CURRENT text and retry ONLY the failed tasks[].find values; then report completion normally. For broad semantic rewrites where exact current-document anchors are not the right abstraction, prefer process_word_document instead of reconstructing the document. " &
+                    "When status is partial/none, re-read the CURRENT text and retry only unresolved work. For multi_paragraph_find follow the returned task message and supplied plan. Never repeat applied changes. Report any unverified work. For broad semantic rewrites where exact current-document anchors are not the right abstraction, prefer process_word_document instead of reconstructing the document. " &
                     "Prefer the Outlook and Autopilot tools when they can accomplish the task; only fall back to word_* tools when those tools are not suitable, or when a skill or the user explicitly asks to use word_* tools."
             }
         End Function
@@ -3424,7 +3533,7 @@ Namespace Agents
                 .ToolErrorHandling = "skip",
                 .ModelDescription = "Word (comment remove)",
                 .ToolDefinition = "{""name"":""" & ToolCommentRemove & """,""description"":""Remove a Word comment by id (also strips its range markers and reference)."",""parameters"":{""type"":""object"",""properties"":{""path"":{""type"":""string""},""id"":{""type"":""string""}},""required"":[""path"",""id""]}}",
-                .ToolInstructionsPrompt = ToolCommentRemove & ": Remove a Word comment by id."
+                .ToolInstructionsPrompt = ToolCommentRemove & ": Remove only requested comments. Confirm each id with word_comment_list on the current copy before removal and verify afterwards."
             }
         End Function
 

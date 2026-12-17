@@ -14,7 +14,7 @@
 '   the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 16.12.2026
+' 17.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -83,7 +83,7 @@ Partial Public Class ThisAddIn
     Public Const AN4 As String = "redink_"
     Public Const AN3 As String = "redink"
 
-    Public Shared Version As String = "V.161226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.171226" & SharedMethods.VersionQualifier
 
     Public Const ShortenPercent As Integer = 20
     Public Const SummaryPercent As Integer = 20
@@ -779,8 +779,29 @@ Partial Public Class ThisAddIn
         Global.SharedLibrary.SharedLibrary.MarkdownEditorForm.HostClosing("Outlook")
     End Sub
 
+    Private Sub QuitOfficeForUpdate()
+        ' Outlook.Quit discards unsaved changes. Keep inline replies intact and
+        ' let Outlook prompt for each inspector before requesting session shutdown.
+        Dim outlookApp = DirectCast(Me.Application, Microsoft.Office.Interop.Outlook._Application)
+        Dim explorers As Microsoft.Office.Interop.Outlook.Explorers = outlookApp.Explorers
+        For index As System.Int32 = 1 To explorers.Count
+            If explorers.Item(index).ActiveInlineResponse IsNot Nothing Then
+                Throw New System.InvalidOperationException("Outlook has an active inline reply.")
+            End If
+        Next
+        Dim inspectors As Microsoft.Office.Interop.Outlook.Inspectors = outlookApp.Inspectors
+        For index As System.Int32 = inspectors.Count To 1 Step -1
+            inspectors.Item(index).Close(Microsoft.Office.Interop.Outlook.OlInspectorClose.olPromptForSave)
+            If IsHostModelessClosing Then Return
+            If inspectors.Count >= index Then Throw New System.OperationCanceledException("Outlook kept an inspector open.")
+        Next
+        If inspectors.Count > 0 Then Throw New System.OperationCanceledException("Outlook opened another inspector.")
+        outlookApp.Quit()
+    End Sub
+
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
         startupStopping = True
+        UpdateHandler.RestartOfficeAfterUpdate = Nothing
         System.Threading.Volatile.Write(startupAvailable, False)
         PrepareAutoPilotForHostExit()
         CancelActiveToolingForHostExit()
