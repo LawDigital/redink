@@ -75,6 +75,12 @@ Friend NotInheritable Class OfficeWorkerGuard
         End Try
     End Sub
 
+    Friend ReadOnly Property ProcessIdentity As System.UInt32
+        Get
+            Return workerId
+        End Get
+    End Property
+
     Public ReadOnly Property Failure As System.String
         Get
             SyncLock gate
@@ -83,7 +89,9 @@ Friend NotInheritable Class OfficeWorkerGuard
         End Get
     End Property
 
-    Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application) As OfficeWorkerGuard
+    Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application,
+                                     Optional ByRef phase As System.String = Nothing) As OfficeWorkerGuard
+        phase = "word_worker_create"
         Dim started = System.DateTime.UtcNow
         app = New Microsoft.Office.Interop.Word.Application()
         app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
@@ -91,22 +99,83 @@ Friend NotInheritable Class OfficeWorkerGuard
         app.ScreenUpdating = False
         ' Word exposes HWND on Window. Obtain it before opening any task document.
         Dim probe As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim windows As Microsoft.Office.Interop.Word.Windows = Nothing
         Dim window As Microsoft.Office.Interop.Word.Window = Nothing
         Dim guard As OfficeWorkerGuard = Nothing
+        Dim startupComplete As System.Boolean = False
+        Dim elapsedStartup = System.Diagnostics.Stopwatch.StartNew()
+        Dim attempt As System.Int32 = 0
+        Dim windowCount As System.Int32 = 0
         Try
+            phase = "word_worker_probe"
             probe = app.Documents.Add(Visible:=False)
-            window = probe.Windows(1)
-            guard = New OfficeWorkerGuard(New System.IntPtr(window.Hwnd), "WINWORD", started)
+            ' Re-query the same probe on its owning STA. Never create a second application,
+            ' borrow an active window or infer a process from a process-list difference.
+            Dim hwnd As System.Int32 = 0
+            Dim wait = System.Diagnostics.Stopwatch.StartNew()
+            For Each delay As System.Int32 In New System.Int32() {0, 50, 100, 200, 400}
+                If delay > 0 Then
+                    If wait.ElapsedMilliseconds + delay > 1000 Then Exit For
+                    System.Threading.Thread.Sleep(delay)
+                End If
+                attempt += 1
+                phase = "word_worker_windows"
+                windows = probe.Windows
+                windowCount = If(windows Is Nothing, 0, windows.Count)
+                If windowCount > 0 Then
+                    phase = "word_worker_window"
+                    window = windows(1)
+                    If window IsNot Nothing Then
+                        phase = "word_worker_identity"
+                        hwnd = window.Hwnd
+                        If hwnd <> 0 Then Exit For
+                    End If
+                End If
+                ReleaseWordProbe(window)
+                window = Nothing
+                ReleaseWordProbe(windows)
+                windows = Nothing
+            Next
+            If windowCount < 1 Then Throw New System.InvalidOperationException("Word created no window for its private startup document.")
+            If hwnd = 0 Then Throw New System.InvalidOperationException("Word returned no usable startup window.")
+            guard = New OfficeWorkerGuard(New System.IntPtr(hwnd), "WINWORD", started)
+            phase = "word_worker_close_probe"
             probe.Close(SaveChanges:=False)
+            startupComplete = True
             Return guard
         Catch
             If guard IsNot Nothing Then guard.Dispose()
+            If probe IsNot Nothing AndAlso phase <> "word_worker_close_probe" Then
+                Try
+                    probe.Close(SaveChanges:=False)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.WriteLine("[AutoPilot Office] Startup document cleanup HRESULT=" & cleanup.HResult.ToString("X8"))
+                End Try
+            End If
             Throw
         Finally
-            If window IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(window)
-            If probe IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(probe)
+            ReleaseWordProbe(window)
+            ReleaseWordProbe(windows)
+            ReleaseWordProbe(probe)
+            Try
+                ThisAddIn.ToolingFileLogger.LogDiag("Recovery evidence; phase=word_worker_start; stage=" & phase &
+                    "; attempt=" & attempt.ToString() & "; windowCount=" & windowCount.ToString() &
+                    "; elapsedMs=" & elapsedStartup.ElapsedMilliseconds.ToString() &
+                    "; success=" & startupComplete.ToString())
+            Catch logError As System.Exception
+                System.Diagnostics.Trace.TraceWarning(logError.GetType().FullName)
+            End Try
         End Try
     End Function
+
+    Private Shared Sub ReleaseWordProbe(value As System.Object)
+        If value Is Nothing Then Return
+        Try
+            System.Runtime.InteropServices.Marshal.ReleaseComObject(value)
+        Catch cleanup As System.Exception
+            System.Diagnostics.Trace.WriteLine("[AutoPilot Office] Release probe HRESULT=" & cleanup.HResult.ToString("X8"))
+        End Try
+    End Sub
 
     Private Function HasDialog(ByRef detail As System.String) As Boolean
         Dim found As Boolean

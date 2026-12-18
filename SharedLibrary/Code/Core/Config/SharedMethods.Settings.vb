@@ -718,13 +718,13 @@ Namespace SharedLibrary
                                           End Sub
 
             If ApplicationDeployment.IsNetworkDeployed OrElse Not String.IsNullOrWhiteSpace(CapturedContext.INI_UpdatePath) OrElse (context.INI_UpdateIniSilentMode = 0 AndAlso context.INI_UpdateIni) Then
-                AddHandler updateButton.Click, Sub(sender, e)
-
-
-
-                                                   Dim updater As New UpdateHandler()
-                                                   updater.CheckAndInstallUpdates(CapturedContext.RDV, CapturedContext.INI_UpdatePath, CapturedContext)
-                                               End Sub
+                AddHandler updateButton.Click,
+                    Sub(sender, e)
+                        Using dialogOwner As System.IDisposable = SharedMethods.PushDialogOwner(settingsForm)
+                            Dim updater As New UpdateHandler()
+                            updater.CheckAndInstallUpdates(CapturedContext.RDV, CapturedContext.INI_UpdatePath, CapturedContext, settingsForm)
+                        End Using
+                    End Sub
             End If
 
             AddHandler okButton.Click, Sub(sender, e)

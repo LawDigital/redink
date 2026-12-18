@@ -819,6 +819,7 @@ __AfterDispatch:
                 ToolingFileLogger.LogStep($"SSE round-trip for {toolCall.ToolName} at {sseBase}")
                 ToolingFileLogger.LogStep($"SSE request body: {apiCall}")
 
+                Dim sseProgress As New Global.SharedLibrary.SharedLibrary.SharedMethods.McpSseProgress()
                 Dim sseAttemptedRefresh As Boolean = False
                 Dim sseEx As Exception = Nothing
                 Dim sseDone As Boolean = False
@@ -829,11 +830,12 @@ __AfterDispatch:
 
                     Try
                         cancellationToken.ThrowIfCancellationRequested()
-                        Dim rawResult = Await SharedMethods.ExecuteMCPSSEToolCall(
+                        Dim rawResult = Await SharedMethods.ExecuteTrackedMCPSSEToolCall(
                             _context,
                             sseBase, apiCall,
                             If(toolConfig.HeaderA, ""), resolvedHeaderB,
-                            CInt(Math.Min(If(toolConfig.Timeout > 0, toolConfig.Timeout, 60000L), Integer.MaxValue)))
+                            CInt(System.Math.Min(If(toolConfig.Timeout > 0, toolConfig.Timeout, 60000L), System.Int32.MaxValue)),
+                            sseProgress, cancellationToken)
 
                         ToolingFileLogger.LogRawResponseStub($"SSE tool result ({toolCall.ToolName})", rawResult)
 
@@ -859,8 +861,14 @@ __AfterDispatch:
 
                         sseDone = True
 
-                    Catch ex As Exception
+                    Catch ex As System.Exception
                         sseEx = ex
+                    Finally
+                        Try
+                            context.Log(sseProgress.Describe(sseEx), "diag")
+                        Catch loggingFailure As System.Exception
+                            System.Diagnostics.Trace.WriteLine("MCP transport diagnostic unavailable " & loggingFailure.GetType().Name)
+                        End Try
                     End Try
 
                     If sseDone Then Exit Do
@@ -879,6 +887,8 @@ __AfterDispatch:
 
                 If Not sseDone AndAlso sseEx IsNot Nothing Then
                     response.Success = False
+                    response.DiagnosticCode = sseProgress.FailurePhase
+                    response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(sseEx)
                     response.ErrorMessage = $"SSE tool call failed: {sseEx.Message}"
                     ToolingFileLogger.LogError("SSE tool call failed.",
                         details:=$"ToolName='{toolCall.ToolName}'; SseBase='{sseBase}'", ex:=sseEx)

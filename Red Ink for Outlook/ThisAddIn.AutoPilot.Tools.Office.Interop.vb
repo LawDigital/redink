@@ -172,10 +172,10 @@ Partial Public Class ThisAddIn
                 Not GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
             Dim inputVersion = If(dataOnly, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), Nothing)
             response = Await ReadExcelRangeWithRecoveryAsync(
-                Function() SwitchToUi(Function()
-                                          ct.ThrowIfCancellationRequested()
-                                          Return APExcelReadLiveRangeCore(toolCall, att)
-                                      End Function),
+                Function(attempt) SwitchToUi(Function()
+                                                 ct.ThrowIfCancellationRequested()
+                                                 Return APExcelReadLiveRangeCore(toolCall, att, attempt)
+                                             End Function),
                 Sub(message) context.Log(message, "diag"), ct)
 
             If response.Success Then
@@ -188,6 +188,12 @@ Partial Public Class ThisAddIn
             Else
                 response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(att.TempFilePath, inputVersion,
                     GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
+                Dim coverage = If(Not dataOnly, "extended_properties", If(inputVersion Is Nothing, "version_unavailable",
+                    If(response.InputRead Is Nothing, "unsupported_selection", "captured")))
+                TraceExcelRead(Sub(message) context.Log(message, "diag"),
+                    "Office read evidence; phase=excel_read_evidence; readProof=" & coverage &
+                    "; explicitRange=" & (Not System.String.IsNullOrWhiteSpace(GetArgString(toolCall.Arguments, "range_address"))).ToString() &
+                    "; colorRequested=" & GetArgBool(toolCall.Arguments, "include_color", True).ToString())
                 ApDashboardLog($"⚠ Could not read live Excel range: {fileName}", "warn")
             End If
         Catch ex As OperationCanceledException
@@ -207,25 +213,53 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Const ExcelReadRpcUnavailable As System.String = "excel_range_rpc_unavailable"
+    Private Const ExcelReadRpcFailed As System.String = "excel_range_rpc_call_failed"
 
-    ' The read core closes its private workbook and disposes the Excel worker
-    ' in Finally. A new dispatch opens the same attachment read-only from scratch.
+    Private NotInheritable Class ExcelReadAttempt
+        Friend ProcessIdentity As System.UInt32
+        Friend WatchdogStopped As System.Boolean
+    End Class
+
+    Private Shared Sub TraceExcelRead(trace As System.Action(Of System.String), message As System.String)
+        Try
+            trace(message)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] Read diagnostic unavailable " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    ' The read core closes its private read-only workbook before the next dispatch.
     Private Shared Async Function ReadExcelRangeWithRecoveryAsync(
-            readRange As System.Func(Of System.Threading.Tasks.Task(Of ToolResponse)),
+            readRange As System.Func(Of ExcelReadAttempt, System.Threading.Tasks.Task(Of ToolResponse)),
             trace As System.Action(Of System.String), ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
-        ct.ThrowIfCancellationRequested()
-        Dim first = Await readRange()
-        If first.Success OrElse first.ErrorCode <> ExcelReadRpcUnavailable Then Return first
-        trace("Excel range read failed. HRESULT=0x800706BA phase=" & first.DiagnosticCode & " recovery=fresh_read_only_worker retry=1/1")
-        Await System.Threading.Tasks.Task.Delay(250, ct)
-        ct.ThrowIfCancellationRequested()
-        Dim retry = Await readRange()
-        trace("Excel range read retry=1/1 success=" & retry.Success.ToString() & " code=" & retry.ErrorCode)
-        Return retry
+        Dim previous As System.UInt32 = 0UI
+        For attemptNumber As System.Int32 = 1 To 2
+            ct.ThrowIfCancellationRequested()
+            Dim attempt As New ExcelReadAttempt()
+            Dim timer = System.Diagnostics.Stopwatch.StartNew()
+            Dim result = Await readRange(attempt)
+            If attemptNumber = 1 AndAlso result.Success Then Return result
+            Dim retry = attemptNumber = 1 AndAlso Not result.Success AndAlso Not attempt.WatchdogStopped AndAlso
+                (result.ErrorCode = ExcelReadRpcUnavailable OrElse result.ErrorCode = ExcelReadRpcFailed)
+            Dim workerChange = If(previous = 0UI OrElse attempt.ProcessIdentity = 0UI, "unknown",
+                If(previous = attempt.ProcessIdentity, "same", "different"))
+            TraceExcelRead(trace, "Office range read; phase=" & If(result.DiagnosticCode, "excel_read") &
+                "; attempt=" & attemptNumber.ToString() & "; elapsedMs=" & timer.ElapsedMilliseconds.ToString() &
+                "; success=" & result.Success.ToString() & "; errorCode=" & If(result.ErrorCode, "none") &
+                "; workerChange=" & workerChange & "; watchdogStopped=" & attempt.WatchdogStopped.ToString() &
+                "; retryable=" & retry.ToString() & If(result.DiagnosticException, System.String.Empty))
+            If Not retry Then Return result
+            previous = attempt.ProcessIdentity
+            Await System.Threading.Tasks.Task.Delay(250, ct)
+        Next
+        Throw New System.InvalidOperationException("Unexpected Excel read attempt count.")
     End Function
 
     Private Shared Function ExcelReadErrorCode(failure As System.Exception) As System.String
-        If TypeOf failure Is System.Runtime.InteropServices.COMException AndAlso failure.HResult = &H800706BAI Then Return ExcelReadRpcUnavailable
+        If TypeOf failure Is System.Runtime.InteropServices.COMException Then
+            If failure.HResult = &H800706BAI Then Return ExcelReadRpcUnavailable
+            If failure.HResult = &H800706BEI Then Return ExcelReadRpcFailed
+        End If
         Return "excel_range_read_failed"
     End Function
 
@@ -387,7 +421,8 @@ Partial Public Class ThisAddIn
 
     Private Function APExcelReadLiveRangeCore(
             toolCall As ToolCall,
-            att As AutoPilotAttachmentInfo) As ToolResponse
+            att As AutoPilotAttachmentInfo,
+            attempt As ExcelReadAttempt) As ToolResponse
 
         Dim response As New ToolResponse() With {
             .CallId = toolCall.CallId,
@@ -415,6 +450,7 @@ Partial Public Class ThisAddIn
 
             phase = "excel_read_worker"
             session = New UnattendedExcel(useAutomaticCalculation:=True)
+            attempt.ProcessIdentity = session.ProcessIdentity
             excelApp = session.App
             phase = "excel_read_open"
             wb = session.OpenWorkbook(att.TempFilePath, True)
@@ -447,9 +483,11 @@ Partial Public Class ThisAddIn
             Catch
             End Try
 
+            phase = "excel_read_protection"
             Dim lockInfo As APExcelLiftlockInfo = APExcelTryLiftProtection(ws)
 
             Try
+                phase = "excel_read_writability"
                 Dim nonWritableCells As JArray = APExcelGetNonWritableCells(targetRange, worksheetProtectedBeforeLift)
                 Dim nonWritableCellAddresses As New JArray()
 
@@ -463,7 +501,7 @@ Partial Public Class ThisAddIn
                     End If
                 Next
 
-                phase = "excel_read_cells"
+                phase = "excel_read_range_metadata"
                 Dim payload As New JObject()
                 payload("attachment_name") = att.OriginalFileName
                 payload("workbook_path") = att.TempFilePath
@@ -483,6 +521,7 @@ Partial Public Class ThisAddIn
                 payload("non_writable_cell_count") = nonWritableCells.Count
                 payload("non_writable_cells") = nonWritableCells
                 payload("non_writable_cell_addresses") = nonWritableCellAddresses
+                phase = "excel_read_cells"
                 payload("content") = APExcelConvertRangeToString(
                     targetRange, ws, wb,
                     includeFormulas,
@@ -492,7 +531,7 @@ Partial Public Class ThisAddIn
                     includeStructure,
                     includeProtectionDetails,
                     includeConditionalFormatting,
-                    worksheetProtectedBeforeLift)
+                    worksheetProtectedBeforeLift, phase)
 
                 response.Success = True
                 response.Response = payload.ToString(Formatting.None)
@@ -509,7 +548,10 @@ Partial Public Class ThisAddIn
         Finally
             APExcelReleaseComObject(targetRange)
             APExcelReleaseComObject(ws)
-            If session IsNot Nothing Then APExcelCloseWithDiagnostics(session, wb, response)
+            If session IsNot Nothing Then
+                APExcelCloseWithDiagnostics(session, wb, response)
+                attempt.WatchdogStopped = session.WatchdogStoppedWorker
+            End If
         End Try
 
         Return response
@@ -1249,7 +1291,8 @@ Partial Public Class ThisAddIn
             includeStructure As Boolean,
             includeProtectionDetails As Boolean,
             includeConditionalFormatting As Boolean,
-            sheetProtectedBeforeLift As Boolean) As String
+            sheetProtectedBeforeLift As Boolean,
+            ByRef readPhase As System.String) As String
 
         If cellRange Is Nothing Then
             Return String.Empty
@@ -1289,6 +1332,7 @@ Partial Public Class ThisAddIn
                 sb.AppendLine()
             End If
 
+            readPhase = "excel_read_value_block"
             Dim rawVals As Object = cellRange.Value2
             Dim vals(,) As Object
 
@@ -1304,6 +1348,7 @@ Partial Public Class ThisAddIn
             Dim colLB As Integer = vals.GetLowerBound(1)
             Dim colUB As Integer = vals.GetUpperBound(1)
 
+            readPhase = "excel_read_cell_details"
             For r As Integer = rowLB To rowUB
                 For c As Integer = colLB To colUB
                     Dim raw As Object = vals(r, c)

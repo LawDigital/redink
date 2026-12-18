@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.7 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.8 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the

@@ -123,6 +123,7 @@ Namespace Agents
             Dim isExport = System.String.Equals(toolName, TextTools.ToolExportToText, System.StringComparison.OrdinalIgnoreCase)
             If Not isExport AndAlso Not System.String.Equals(toolName, TextTools.ToolRead, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
             Dim pending = state.PendingInputReads(Nothing, scope)
+            If isExport Then state.AddPendingExportProofs(pending)
             If pending.Count = 0 Then Return Nothing
             Try
                 Dim data = Newtonsoft.Json.Linq.JObject.Parse(json)

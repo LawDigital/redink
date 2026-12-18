@@ -27,31 +27,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_618528F24159269176654E34F2643F07"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
-        "MsmKey" = "8:_3A73080DB19235DDF47798F51A1DA985"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
         "MsmKey" = "8:_4613E66D05B3AD8893FA1E039668647B"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
-        "MsmKey" = "8:_750CB05BA160A50DC26D6487703A3176"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
-        "MsmKey" = "8:_7F1D9239274B150BAABD8B33CE49369F"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -417,6 +393,30 @@
         }
         "Entry"
         {
+        "MsmKey" = "8:_4BC763BDBB2B26960EB4B44BB1F3A18B"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_581D7939A6993423EACBFF2899B1A9BB"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_F6716EAF512B9B59622F15F0C65190C6"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_43EBE775D09D7296D4CC16E932394D5D"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
         "MsmKey" = "8:_13658DD93D78FBA158B675AA9C2B38D9"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
@@ -447,7 +447,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_FFB01CFC46A68308F6FBBDB02E6FADE7"
+        "MsmKey" = "8:_B6DAD29C56999B883F9F57CDD5F55CD8"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -483,13 +483,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_F0D2625910C8DA2F071D88AEF119217A"
+        "MsmKey" = "8:_BBCBAD966543A2F7D9FEC8FAB3367EC7"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_5FBA9D47564138DCAF682E10D7C45F86"
+        "MsmKey" = "8:_F0D2625910C8DA2F071D88AEF119217A"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -531,7 +531,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_2334DA1F0167771D9023C3B18B9F8581"
+        "MsmKey" = "8:_904A5D1F456D4CB35C4971A32291B7FD"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -549,7 +549,7 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_444CF078C8996E7327CC9940F49BAF39"
+        "MsmKey" = "8:_E14402AE7C7FC2FABDF9678BFB21693E"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -573,31 +573,43 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_410A60B9AED4C8D9F1BF47A91C6511C9"
+        "MsmKey" = "8:_D730F21D2D7DAD548E1C239E222497AD"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_BBBBC2ED5C1CDDC9EB5BA6C232F3393D"
+        "MsmKey" = "8:_E40A3DCD041ADB1D0070EBA9C690AAF5"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_8B00ACE5C1B7BC08707F0364933E75A1"
+        "MsmKey" = "8:_047119498E28759F007446553EF8F472"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_BCF7EA3D57C73FEA7D436A3E16CD1AC3"
+        "MsmKey" = "8:_ADF21FB1994E426C5D5044E002071CCA"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_E7E30AA137E1DFCCBE2E294E2671F34F"
+        "MsmKey" = "8:_0941FF4F0F5578FD4B5329DF1CC960D1"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_EB02073B2B486316D667938973DFADCD"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_CB5B6D42587B1C41B113D33035387EFB"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -615,19 +627,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_BD4E1FF6C7261A5A2172649E4D650195"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
         "MsmKey" = "8:_16D93C71D4E3965C3BF06278D195741C"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_D9A5333AE6BF62FC526ADEE13A3D283A"
+        "MsmKey" = "8:_2348CD237D2BFC1AFD2A3EDF84A1B5B1"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -651,7 +657,13 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_C18AE246A716F5A5894C619B3154D535"
+        "MsmKey" = "8:_FCF7F2E5125A49A4334106F16F8ECDDE"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_CB716305599C0243DED59813BBB8BEDF"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -669,19 +681,37 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_6D514355605A0A5074AE16EB31DAFFA2"
+        "MsmKey" = "8:_98181149EB73DC3C5E7D63A24D4FAED8"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
-        "MsmKey" = "8:_C80DAD082EF2DA017EA43791379703EA"
+        "MsmKey" = "8:_2D0A70A9F1A4E3839B5E91F6169361B9"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
         "Entry"
         {
         "MsmKey" = "8:_F34D1CDD27E87811BA645FC71519B8E7"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_90552B46554E8568587DDE21A32B39B2"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_FEA42E38ECEFF41138714268046E10D5"
+        "OwnerKey" = "8:_UNDEFINED"
+        "MsmSig" = "8:_UNDEFINED"
+        }
+        "Entry"
+        {
+        "MsmKey" = "8:_B55062071492CEB1ADAEFC968B2920EE"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -2544,92 +2574,12 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_618528F24159269176654E34F2643F07"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\node\\darwin-arm64\\node"
-            "TargetName" = "8:node"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_33FA6F4EA64F97F06A0D8D25CA89EF9A"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_3A73080DB19235DDF47798F51A1DA985"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\node\\darwin-x64\\node"
-            "TargetName" = "8:node"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_77B7EDD3CD420C6AD4D8AD8E4C210328"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_4613E66D05B3AD8893FA1E039668647B"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\node\\LICENSE"
             "TargetName" = "8:LICENSE"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_B26D5C9BB381225A3C57C680B4EF8AF5"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_750CB05BA160A50DC26D6487703A3176"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\node\\linux-arm64\\node"
-            "TargetName" = "8:node"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_2D7914A889B34D354E88590566EBB5A4"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_7F1D9239274B150BAABD8B33CE49369F"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\node\\linux-x64\\node"
-            "TargetName" = "8:node"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_3DE827AB62C3AAE629413E5FEFFADCD3"
             "Condition" = "8:"
             "Transitive" = "11:FALSE"
             "Vital" = "11:TRUE"
@@ -3844,6 +3794,86 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_4BC763BDBB2B26960EB4B44BB1F3A18B"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\tools\\skills\\playwright-component-testing\\templates\\react\\button.spec.ts"
+            "TargetName" = "8:button.spec.ts"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_7E7D06F1C175CACA05584146DFB20340"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_581D7939A6993423EACBFF2899B1A9BB"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\tools\\skills\\playwright-component-testing\\templates\\react\\Button.story.tsx"
+            "TargetName" = "8:Button.story.tsx"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_7E7D06F1C175CACA05584146DFB20340"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_F6716EAF512B9B59622F15F0C65190C6"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\tools\\skills\\playwright-component-testing\\templates\\vue\\button.spec.ts"
+            "TargetName" = "8:button.spec.ts"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_DF2D27FA3CEF508EEEDE336687EA1F5D"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_43EBE775D09D7296D4CC16E932394D5D"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\tools\\skills\\playwright-component-testing\\templates\\vue\\Button.story.ts"
+            "TargetName" = "8:Button.story.ts"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_DF2D27FA3CEF508EEEDE336687EA1F5D"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_13658DD93D78FBA158B675AA9C2B38D9"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\tools\\skills\\playwright-trace\\SKILL.md"
@@ -3944,10 +3974,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_FFB01CFC46A68308F6FBBDB02E6FADE7"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B6DAD29C56999B883F9F57CDD5F55CD8"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-D5SeAdMv.js"
-            "TargetName" = "8:codeMirrorModule-D5SeAdMv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\codeMirrorModule-61rwMiq6.js"
+            "TargetName" = "8:codeMirrorModule-61rwMiq6.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_203CE08D5A23D909B8FBD6FD62F6B1A7"
             "Condition" = "8:"
@@ -4064,10 +4094,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_F0D2625910C8DA2F071D88AEF119217A"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_BBCBAD966543A2F7D9FEC8FAB3367EC7"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-BnQkOdFO.css"
-            "TargetName" = "8:index-BnQkOdFO.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-B8KkiPKy.js"
+            "TargetName" = "8:index-B8KkiPKy.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_203CE08D5A23D909B8FBD6FD62F6B1A7"
             "Condition" = "8:"
@@ -4084,10 +4114,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_5FBA9D47564138DCAF682E10D7C45F86"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_F0D2625910C8DA2F071D88AEF119217A"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-C_gcIYdA.js"
-            "TargetName" = "8:index-C_gcIYdA.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\dashboard\\assets\\index-BnQkOdFO.css"
+            "TargetName" = "8:index-BnQkOdFO.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_203CE08D5A23D909B8FBD6FD62F6B1A7"
             "Condition" = "8:"
@@ -4224,10 +4254,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_2334DA1F0167771D9023C3B18B9F8581"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_904A5D1F456D4CB35C4971A32291B7FD"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-ClnuDfLq.js"
-            "TargetName" = "8:codeMirrorModule-ClnuDfLq.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\codeMirrorModule-BID8R1rM.js"
+            "TargetName" = "8:codeMirrorModule-BID8R1rM.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_80C9B811937EC012A0115C01881412D3"
             "Condition" = "8:"
@@ -4284,10 +4314,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_444CF078C8996E7327CC9940F49BAF39"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_E14402AE7C7FC2FABDF9678BFB21693E"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BwOPSdeb.js"
-            "TargetName" = "8:index-BwOPSdeb.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\recorder\\assets\\index-BAj9KkzD.js"
+            "TargetName" = "8:index-BAj9KkzD.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_80C9B811937EC012A0115C01881412D3"
             "Condition" = "8:"
@@ -4364,10 +4394,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_410A60B9AED4C8D9F1BF47A91C6511C9"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_D730F21D2D7DAD548E1C239E222497AD"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-DNqxPF-E.js"
-            "TargetName" = "8:codeMirrorModule-DNqxPF-E.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\codeMirrorModule-CSkp-Nts.js"
+            "TargetName" = "8:codeMirrorModule-CSkp-Nts.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
             "Condition" = "8:"
@@ -4384,10 +4414,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_BBBBC2ED5C1CDDC9EB5BA6C232F3393D"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_E40A3DCD041ADB1D0070EBA9C690AAF5"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView-BQT9Z6FV.js"
-            "TargetName" = "8:defaultSettingsView-BQT9Z6FV.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\defaultSettingsView--egDycny.js"
+            "TargetName" = "8:defaultSettingsView--egDycny.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
             "Condition" = "8:"
@@ -4404,10 +4434,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_8B00ACE5C1B7BC08707F0364933E75A1"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_047119498E28759F007446553EF8F472"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\rolldown-runtime-QTnfLwEv.js"
-            "TargetName" = "8:rolldown-runtime-QTnfLwEv.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\modulepreload-polyfill-Dezn_h7o.js"
+            "TargetName" = "8:modulepreload-polyfill-Dezn_h7o.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
             "Condition" = "8:"
@@ -4424,10 +4454,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_BCF7EA3D57C73FEA7D436A3E16CD1AC3"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_ADF21FB1994E426C5D5044E002071CCA"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-Cgl6axSs.js"
-            "TargetName" = "8:urlMatch-Cgl6axSs.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\settingsView-B25beNj5.js"
+            "TargetName" = "8:settingsView-B25beNj5.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
             "Condition" = "8:"
@@ -4444,10 +4474,50 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_E7E30AA137E1DFCCBE2E294E2671F34F"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_0941FF4F0F5578FD4B5329DF1CC960D1"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-Cv6bi7od.js"
-            "TargetName" = "8:xtermModule-Cv6bi7od.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\urlMatch-DpjG71V2.js"
+            "TargetName" = "8:urlMatch-DpjG71V2.js"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_EB02073B2B486316D667938973DFADCD"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\workbench-B9SN2Xrl.js"
+            "TargetName" = "8:workbench-B9SN2Xrl.js"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_CB5B6D42587B1C41B113D33035387EFB"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\assets\\xtermModule-De31YXYn.js"
+            "TargetName" = "8:xtermModule-De31YXYn.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_D6253B68039DA7EF5797F164CA770CD5"
             "Condition" = "8:"
@@ -4504,26 +4574,6 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_BD4E1FF6C7261A5A2172649E4D650195"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\defaultSettingsView.C8BeHuxd.css"
-            "TargetName" = "8:defaultSettingsView.C8BeHuxd.css"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_16D93C71D4E3965C3BF06278D195741C"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.B_TqY17P.css"
@@ -4544,10 +4594,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_D9A5333AE6BF62FC526ADEE13A3D283A"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_2348CD237D2BFC1AFD2A3EDF84A1B5B1"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.BY2vkw8A.js"
-            "TargetName" = "8:index.BY2vkw8A.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\index.e2SyvPxs.js"
+            "TargetName" = "8:index.e2SyvPxs.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
             "Condition" = "8:"
@@ -4624,10 +4674,30 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C18AE246A716F5A5894C619B3154D535"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_FCF7F2E5125A49A4334106F16F8ECDDE"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.-ChLTbql.js"
-            "TargetName" = "8:snapshot.-ChLTbql.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\settingsView.-tCPC-qy.css"
+            "TargetName" = "8:settingsView.-tCPC-qy.css"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_CB716305599C0243DED59813BBB8BEDF"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\snapshot.B_TRmHQN.js"
+            "TargetName" = "8:snapshot.B_TRmHQN.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
             "Condition" = "8:"
@@ -4684,10 +4754,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_6D514355605A0A5074AE16EB31DAFFA2"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_98181149EB73DC3C5E7D63A24D4FAED8"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.CyMfwkXJ.css"
-            "TargetName" = "8:uiMode.CyMfwkXJ.css"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.CYhuZWit.css"
+            "TargetName" = "8:uiMode.CYhuZWit.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
             "Condition" = "8:"
@@ -4704,10 +4774,10 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_C80DAD082EF2DA017EA43791379703EA"
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_2D0A70A9F1A4E3839B5E91F6169361B9"
             {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.DuLwZHRf.js"
-            "TargetName" = "8:uiMode.DuLwZHRf.js"
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.dvQd-psC.js"
+            "TargetName" = "8:uiMode.dvQd-psC.js"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
             "Condition" = "8:"
@@ -4728,6 +4798,66 @@
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiMode.html"
             "TargetName" = "8:uiMode.html"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_90552B46554E8568587DDE21A32B39B2"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiModeTrace.D_UqoIMH.js"
+            "TargetName" = "8:uiModeTrace.D_UqoIMH.js"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_FEA42E38ECEFF41138714268046E10D5"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\uiModeTrace.html"
+            "TargetName" = "8:uiModeTrace.html"
+            "Tag" = "8:REDINK_AUTOPAYLOAD"
+            "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
+            "Condition" = "8:"
+            "Transitive" = "11:FALSE"
+            "Vital" = "11:TRUE"
+            "ReadOnly" = "11:FALSE"
+            "Hidden" = "11:FALSE"
+            "System" = "11:FALSE"
+            "Permanent" = "11:FALSE"
+            "SharedLegacy" = "11:FALSE"
+            "PackageAs" = "3:1"
+            "Register" = "3:1"
+            "Exclude" = "11:FALSE"
+            "IsDependency" = "11:FALSE"
+            "IsolateTo" = "8:"
+            }
+            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B55062071492CEB1ADAEFC968B2920EE"
+            {
+            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\.playwright\\package\\lib\\vite\\traceViewer\\workbench.qi5fVBrO.css"
+            "TargetName" = "8:workbench.qi5fVBrO.css"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_2163B6D95D51847E5936CE678FEB7734"
             "Condition" = "8:"
@@ -10518,50 +10648,6 @@
                                 "Property" = "8:_907F6AC95320CB8EAA1EBDFCBF611F02"
                                     "Folders"
                                     {
-                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_33FA6F4EA64F97F06A0D8D25CA89EF9A"
-                                        {
-                                        "Name" = "8:darwin-arm64"
-                                        "AlwaysCreate" = "11:FALSE"
-                                        "Condition" = "8:"
-                                        "Transitive" = "11:FALSE"
-                                        "Property" = "8:_BA3F345A886EC01BDFC687A76E400F14"
-                                            "Folders"
-                                            {
-                                            }
-                                        }
-                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_77B7EDD3CD420C6AD4D8AD8E4C210328"
-                                        {
-                                        "Name" = "8:darwin-x64"
-                                        "AlwaysCreate" = "11:FALSE"
-                                        "Condition" = "8:"
-                                        "Transitive" = "11:FALSE"
-                                        "Property" = "8:_DF0B06EE9113101376035CDDDCE6100C"
-                                            "Folders"
-                                            {
-                                            }
-                                        }
-                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_2D7914A889B34D354E88590566EBB5A4"
-                                        {
-                                        "Name" = "8:linux-arm64"
-                                        "AlwaysCreate" = "11:FALSE"
-                                        "Condition" = "8:"
-                                        "Transitive" = "11:FALSE"
-                                        "Property" = "8:_11E77986D998A7534664E7268149EEAE"
-                                            "Folders"
-                                            {
-                                            }
-                                        }
-                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_3DE827AB62C3AAE629413E5FEFFADCD3"
-                                        {
-                                        "Name" = "8:linux-x64"
-                                        "AlwaysCreate" = "11:FALSE"
-                                        "Condition" = "8:"
-                                        "Transitive" = "11:FALSE"
-                                        "Property" = "8:_6DD3974847162023A5CC9E07812837AE"
-                                            "Folders"
-                                            {
-                                            }
-                                        }
                                         "{9EF0B969-E518-4E46-987F-47570745A589}:_9BAB3BD7EE04C30BD7A09C4FC83EDD33"
                                         {
                                         "Name" = "8:win32_x64"
@@ -10728,6 +10814,39 @@
                                                                         "Property" = "8:_FB619CBD205EF3734570938BAD066DB0"
                                                                             "Folders"
                                                                             {
+                                                                            }
+                                                                        }
+                                                                        "{9EF0B969-E518-4E46-987F-47570745A589}:_2D277154771418466092C66A0532B3AF"
+                                                                        {
+                                                                        "Name" = "8:templates"
+                                                                        "AlwaysCreate" = "11:FALSE"
+                                                                        "Condition" = "8:"
+                                                                        "Transitive" = "11:FALSE"
+                                                                        "Property" = "8:_27D42820A94BB7024E3FECD62E561609"
+                                                                            "Folders"
+                                                                            {
+                                                                                "{9EF0B969-E518-4E46-987F-47570745A589}:_7E7D06F1C175CACA05584146DFB20340"
+                                                                                {
+                                                                                "Name" = "8:react"
+                                                                                "AlwaysCreate" = "11:FALSE"
+                                                                                "Condition" = "8:"
+                                                                                "Transitive" = "11:FALSE"
+                                                                                "Property" = "8:_17E7292C826400412F5D9A8F5BE98715"
+                                                                                    "Folders"
+                                                                                    {
+                                                                                    }
+                                                                                }
+                                                                                "{9EF0B969-E518-4E46-987F-47570745A589}:_DF2D27FA3CEF508EEEDE336687EA1F5D"
+                                                                                {
+                                                                                "Name" = "8:vue"
+                                                                                "AlwaysCreate" = "11:FALSE"
+                                                                                "Condition" = "8:"
+                                                                                "Transitive" = "11:FALSE"
+                                                                                "Property" = "8:_DC08D2128BBF24025DDCCCB5E7E98B52"
+                                                                                    "Folders"
+                                                                                    {
+                                                                                    }
+                                                                                }
                                                                             }
                                                                         }
                                                                     }
@@ -11183,15 +11302,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Word (Preview)"
-        "ProductCode" = "8:{CAA11835-A64E-4A81-ADDA-2AAD4CF702D4}"
-        "PackageCode" = "8:{8402AC54-4A17-4160-B6DA-15D6CA7DE7AC}"
+        "ProductCode" = "8:{1BC76582-3DF4-4613-8088-5D10ED4FC7E4}"
+        "PackageCode" = "8:{44F23017-3B3D-4C5E-B582-3A089E60B256}"
         "UpgradeCode" = "8:{81F25B89-B8B0-4F54-8650-05EC11F20C89}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.9.2"
+        "ProductVersion" = "8:1.9.3"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

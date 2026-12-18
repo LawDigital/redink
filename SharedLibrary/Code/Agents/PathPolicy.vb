@@ -303,7 +303,15 @@ Namespace Agents
             Friend ReadOnly Root As System.String
             Friend ReadOnly Names As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
 
+            Friend ReadOnly PackageLimit As System.Int64
+
             Public Sub New(directory As System.String, files As System.Collections.Generic.IEnumerable(Of System.Collections.Generic.KeyValuePair(Of System.String, System.String)))
+                Me.New(directory, files, 0L)
+            End Sub
+
+            Public Sub New(directory As System.String, files As System.Collections.Generic.IEnumerable(Of System.Collections.Generic.KeyValuePair(Of System.String, System.String)),
+                maximumPackageBytes As System.Int64)
+                PackageLimit = maximumPackageBytes
                 _previous = _stagedReads.Value
                 Root = If(directory, System.String.Empty)
                 If Root <> "" AndAlso files IsNot Nothing Then
@@ -329,6 +337,24 @@ Namespace Agents
                 If System.Object.ReferenceEquals(_stagedReads.Value, Me) Then _stagedReads.Value = _previous
             End Sub
         End Class
+
+        Friend Shared Function CurrentPackageLimit(defaultLimit As System.Int64) As System.Int64
+            Dim scope = _stagedReads.Value
+            If scope Is Nothing OrElse scope.PackageLimit <= 0 Then Return defaultLimit
+            Return System.Math.Min(defaultLimit, scope.PackageLimit)
+        End Function
+
+        Friend Shared Function TryResolveSelectedAttachment(name As System.String, ByRef full As System.String) As System.Boolean
+            Dim scope = _stagedReads.Value
+            Dim physical As System.String = Nothing
+            If scope Is Nothing OrElse _hostFileOperation.Value IsNot Nothing OrElse
+               Not System.String.Equals(scope.Root, SessionStagingRoot, System.StringComparison.OrdinalIgnoreCase) OrElse
+               System.String.IsNullOrWhiteSpace(name) OrElse name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 OrElse
+               Not scope.Names.TryGetValue(name, physical) Then Return False
+            If System.String.IsNullOrEmpty(physical) Then Throw New System.IO.IOException("Ambiguous attachment name. Select a unique file.")
+            full = System.IO.Path.Combine(scope.Root, physical)
+            Return True
+        End Function
 
         Public Shared Function ResolveStagedReadName(directory As System.String, name As System.String) As System.String
             Dim scope As StagedReadScope = _stagedReads.Value

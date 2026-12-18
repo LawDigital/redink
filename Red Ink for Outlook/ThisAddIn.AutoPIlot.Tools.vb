@@ -547,6 +547,7 @@ Partial Public Class ThisAddIn
                 "Use this for existing workbooks whenever formulas, dropdowns, validations, comments, threaded comments, recalculated values, colors, font properties, common formatting, structure, protection details, conditional formatting, data bars, icon sets, or current workbook state matter. " &
                 "For form completion or updating an existing workbook, call excel_list_live_worksheets first, then this tool to understand the live sheet content and options, and only then call excel_complete_live_workbook. " &
                 "If worksheet_name is omitted, the first worksheet is used. If range_address is omitted, the worksheet's used range is read. " &
+                "Only for a known range of literal values with no formatting or live features needed, specify the exact range and set include_color=false so another permitted reader can prove coverage. Keep all required properties for other requests. " &
                 "By default include_formulas is false, include_color is true, include_font_properties is false, include_formatting is false, include_structure is false, include_protection_details is false, and include_conditional_formatting is false.",
             .ToolDefinition =
                 "{""name"":""" & AP_Tool_ExcelReadLiveRange & """," &

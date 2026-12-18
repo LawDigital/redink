@@ -13,7 +13,7 @@
 '   agent, UI, transcription, and command behavior to the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 14.12.2026
+' 17.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -75,7 +75,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.141226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.171226" & SharedMethods.VersionQualifier
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
     Public Const AN5 As String = "RI" ' for bubble comments 
@@ -900,8 +900,18 @@ Partial Public Class ThisAddIn
     Private Const startupCounterHostId As System.String = "WD"
     Private licenseCounterReporter As System.IDisposable
 
+    Private Sub QuitOfficeForUpdate()
+        Dim wordApp = DirectCast(Me.Application, Microsoft.Office.Interop.Word._Application)
+        If wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone Then
+            Throw New System.InvalidOperationException("Word has disabled save prompts.")
+        End If
+        Dim saveOption As System.Object = Microsoft.Office.Interop.Word.WdSaveOptions.wdPromptToSaveChanges
+        wordApp.Quit(SaveChanges:=saveOption)
+    End Sub
+
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
         startupStopping = True
+        UpdateHandler.RestartOfficeAfterUpdate = Nothing
         System.Threading.Volatile.Write(startupAvailable, False)
         If licenseCounterReporter IsNot Nothing Then
             licenseCounterReporter.Dispose()

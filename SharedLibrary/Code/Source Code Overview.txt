@@ -41,7 +41,7 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Inventory check on 2026-12-14 across all five projects.
+'   described separately. Inventory check on 2026-12-17 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
@@ -55,6 +55,59 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2026-12-17 — V.171226. Worker recovery and verified ZIP delivery (AP3 and AP4).
+' OfficeWorkerGuard retries a delayed private Word window without relaxing identity checks.
+' Both Python adapters use bounded host diagnostics and match one failed output by source
+' revision and locked target. ToolCallSequencing verifies replacement bytes and preserves
+' distinct named intermediate inputs for assembly. FileTools exposes inspect_inputs and
+' create_zip to Word, Outlook and AutoPilot. PathPolicy resolves authorized staging aliases
+' and carries the active size ceiling. AgentToolRouter forwards cancellation. ArtifactDelivery
+' reconciles only host-proven package members. The existing projects, dependencies and
+' installer payload layout remain unchanged. See Tasks.md for QA scope and open live checks.
+'
+' 2026-12-17 — V.171226. AutoPilot recovery and diagnostics (AP2).
+' Outlook marks Word-to-PDF successful only after validating, publishing and registering
+' the file. WordTools removes the requested comment reference while retaining shared
+' run content. The shared_document_editor agent can list and remove comments where
+' the parent registry exposes those tools. WordTools compares full paragraph changes
+' against the exact working copy. ToolCallSequencing checks the proof in both hosts.
+' The existing ordered split and adjacent merge checks remain available. Outlook
+' diagnostics retain bounded result codes. Projects and deployed dependencies are unchanged.
+'
+' 2026-12-17 — V.171226. Startup status and program update results.
+' The shared ribbon shows New Status and pulses twice for a new notice. Opening Review
+' update releases only that check. UpdateHandler reports the final installation outcome
+' on the Office thread and asks for restart permission only on success. Each host owns
+' its native quit policy.
+' The linked adapter uses Windows PowerShell only for an accepted restart, with a
+' readiness handshake and cancellation. No project or deployment membership changes.
+'
+' 2026-12-16 — V.161226. AutoPilot recovery and diagnostics (AP1).
+' SharedLibrary keeps source and output proofs separate in ToolCallSequencing.
+' TextFileSnapshot verifies the complete exported source. WorkbookReadEvidence
+' compares literal cells and rejects duplicate aliases. WordTools binds a plain
+' two-paragraph merge to the actual adjacent deletion. PythonExecuteToolCore
+' reports read proof gaps. SharedMethods.MCP tracks SSE phases and can reconnect
+' once if initialization returns 404 before tool dispatch.
+' Outlook and Word share proof and partial-result reporting, prompt guidance
+' and MCP progress through the existing tooling loops and tool response types.
+' Outlook OfficeWorkerGuard validates the Word probe. UnattendedExcel exposes
+' process and watchdog state for bounded range reads. Office tools pin eligible
+' intermediate conversions. LogDiagnostics retains bounded recovery facts.
+' All five projects keep their compile membership and deployed dependencies.
+'
+' 2026-12-16 — V.161226. Word dialogue archive R2.
+' DiscussInky.vb preserves XML-incompatible UTF-16 units across comparison,
+' sessions, archive files, index references and per-dialogue string settings.
+' The reader validates marked text before replacing live session data.
+' All five projects keep the same compile entries and deployed dependencies.
+'
+' 2026-12-16 — V.161226. Word dialogue archive.
+' DiscussInky keeps the archive list available when the live session comparison
+' fails. It checks for unsaved changes before switching and distinguishes scan,
+' display, comparison and status errors. The archive XML and index layout stay intact.
+' Word, Excel and Outlook share the new release date. No project or dependency changes.
 '
 ' 2026-12-14 — V.141226. Collection Analyzer evidence recovery.
 ' SharedLibrary: CollectionAnalysisService validates inclusive part-local ranges,
@@ -109,7 +162,7 @@
 '   AgentResources.vb                           - Discovers agent/skill resources such as `Inky.md`, `SKILL.md`, and `AGENT.md`.
 '   AgentResourcesViewerForm.vb                 - Viewer UI for discovered agent and skill resources.
 '   AgentToolRouter.vb                          - Host-neutral execution router for authorized shared memory/file/workspace/skill/agent/Word/JS/browser/Python/context tools.
-'   ArtifactDelivery.vb                         - Host-agnostic artifact registry, validation and final selection with a distinct incomplete-output outcome.
+'   ArtifactDelivery.vb                         - Host-agnostic registry, validation, verified package membership and final selection with a distinct incomplete-output outcome.
 '   AskUserTool.vb                              - Shared internal `ask_user` tool for one-step user clarification and input.
 '   BrowserToolRuntime.vb                       - Shared Playwright runtime that owns the process-global browser/context/page and enforces snapshot/ref semantics.
 '   BrowserTools.vb                             - Shared `browser_open`, `browser_snapshot`, and `browser_interact` tool surface with host-independent dispatch.
@@ -117,8 +170,8 @@
 '   ContextExpandTool.vb                        - Shared `context_expand` tool definition for retrieving stored large tool results.
 '   ExplicitOperationRegistry.vb                - Explicit operation/step lifecycle, validated tool/argument binding, original-result replay and durable terminal-state records.
 '   ExplicitSubAgentTaskRegistry.vb             - Tracks delegated task identity, retry budgets, outstanding actions and final disclosure across Word and Outlook.
-'   FileTools.vb                                - Binary-safe file and directory tools governed by `PathPolicy`.
-'   HostToolRegistration.vb                     - Canonical host-tool naming, allowlist, and classification helpers.
+'   FileTools.vb                                - PathPolicy-governed file operations, input inspection and verified ZIP creation.
+'   HostToolRegistration.vb                     - Canonical host-tool names, allowlists and delivery classification including ZIP outputs.
 '   InkyPromptBuilder.vb                        - Builds prompt addenda from `Inky.md` and active skill/agent resources.
 '   ISubAgentHost.vb                            - Host contract for isolated sub-agent execution.
 '   IWordDocumentHost.vb                        - Host bridge contract for active-document Word tooling.
@@ -130,10 +183,10 @@
 '   PathPolicy.vb                               - Path resolution, workspace/resource-root enforcement, and write gating.
 '   PdfWordLayoutAdapters.vb                    - Provider-neutral PDF-to-Word layout conversion request/result contracts and optional adapter registry.
 '   PlaywrightRuntimeResolver.vb                - Validates and resolves externally provisioned Playwright runtimes and their compatible local cache.
-'   PythonExecuteRepairAdvisor.vb               - Retry-vs-repair advisor for `python_execute` failures with model-safe guidance.
+'   PythonExecuteRepairAdvisor.vb               - Python retry and repair guidance, input diagnostics and source-bound rejection evidence.
 '   PythonExecuteTool.vb                        - Shared `python_execute` tool surface and host-facing adapter.
 '   PythonExecuteToolConfig.vb                  - Configuration models and availability helpers for secure Python execution.
-'   PythonExecuteToolCore.vb                    - Host-agnostic execution core for `python_execute`.
+'   PythonExecuteToolCore.vb                    - Host-agnostic Python execution and capture of authorized source revisions for recovery.
 '   RedinkPythonAgentClient.vb                  - Secure Python worker protocol, limits, staging, and result parsing.
 '   RedinkPythonAgentHostService.vb             - Safe host-service dispatch and capability routing for Python worker callbacks.
 '   RedInkPythonAgentWebGet.vb                  - Safe `web.get` helper for `python_execute` URL/document retrieval.
@@ -154,7 +207,7 @@
 '   TextTools.Analyze.vb                        - Host-neutral full-text file analysis with one isolated model call and answer-only return.
 '   TextTools.SemanticAndExport.vb              - Shared text export/semantic-index tools with PDF flattening, forced full-page OCR, editable Word paragraph export, opt-in Markdown output, immutable-source reuse and atomic publication.
 '   TextTools.vb                                - Shared plain-text file read/write/search tools.
-'   ToolCallSequencing.vb                       - Tool-call ordering, per-task mutation evidence, source-bound read recovery and run-local diagnostic incident identity shared by Outlook and Word. Reconciles failed delegated output contracts against each verified parent slot and its required effects. Filters internal run references in partial replies and retains bounded mail incident data.
+'   ToolCallSequencing.vb                       - Tool-call ordering, per-task mutation evidence including verified single replacements and ordered splits, source-bound read recovery and run-local diagnostic incident identity shared by Outlook and Word. Reconciles failed delegated output contracts against each verified parent slot and its required effects. Filters internal run references in partial replies and retains bounded mail incident data.
 '   WorkbookReadEvidence.vb                    - SharedLibrary; bounded verification of XLSX sheet/cell coverage against an exact source revision using the existing Open XML SDK.
 '   ToolDescribeTool.vb                         - Internal inspection-only tool for describing tool schemas without exposing them.
 '   ToolExecutorRegistry.vb                     - Registry of executable tool handlers and factories.
@@ -171,7 +224,7 @@
 '   WebGroundingTool.vb                         - Shared agent-facing web-grounding helper/tool surface.
 '   WebView2JsSandbox.vb                        - Shared WebView2 sandbox host for JavaScript execution.
 '   WordDocTools.vb                             - Active-document `worddoc_*` tools implemented against `IWordDocumentHost`.
-'   WordTools.vb                                - File-level OpenXML edits with operation/step results, including native highlighting at verified search coordinates.
+'   WordTools.vb                                - File-level OpenXML edits with operation/step results, including native highlighting at verified search coordinates, version-bound replacement proofs and targeted comment removal.
 '   WorkflowContinuity.vb                       - Cross-host workflow identity, checkpoints and outcome reports with available text, missing formats and capability explanations. Renders recipient-oriented outcomes from qualified files, requested formats and usable partial answers.
 '   WorkspaceState.vb                           - Workspace-scoped runtime state and permissions tracking.
 '   WorkspaceTools.vb                           - Shared `workspace_*` tools for workspace inventory and file operations.
@@ -198,7 +251,7 @@
 '   SharedMethods.TextFileEditor.vb             - Text-file manipulation helpers with encoding and line-transformation support.
 '   TalksToMe.Contracts.vb                      - Shared contracts and models for speech and "Talk to Me" flows.
 '   TalkToMeWidget.vb                           - Shared speech/transcription widget UI used by multiple hosts.
-'   UpdateHandler.vb                            - Checks ClickOnce and explicit local update roots. Resolves host manifest names independently of display versions and skips unconfigured automatic program checks.
+'   UpdateHandler.vb                            - Checks ClickOnce and explicit local update roots. Resolves host manifest names independently of display versions and skips unconfigured automatic program checks. Reports installation results and requests restart consent.
 '   WebAgentInterpreter.vb                      - JSON-driven web automation scripting engine.
 '
 ' [CommonFeatures\Embeddings]
@@ -347,7 +400,7 @@
 '   SharedMethods.OfficeStartup.vb              - Runs the normal license and configuration checks on a candidate context. Keeps required setup, modeless activation confirmations and diagnostic messages distinct.
 '   SharedMethods.LoadConfig.vb                 - Loads INI and user settings, validates configuration, repairs editable startup fields and reports .NET settings failures with IT diagnostics.
 '   SharedMethods.RegistryFix.vb                - Registry repair and migration helpers for configuration/licensing state.
-'   SharedMethods.Settings.vb                   - Strongly-typed settings accessors, defaults, and settings UI.
+'   SharedMethods.Settings.vb                   - Strongly-typed settings accessors, defaults, and settings UI. Supplies the manual update dialog owner.
 '   SharedMethods.UpdateIni.vb                  - INI modification/update helpers with safe rewrites and signatures.
 '
 ' [Core\Converter]
@@ -436,7 +489,7 @@
 '   SharedMethods.WindowsOcr.vb                 - Flags weak readings for optional page-level model recovery, retries weak content OCR at quarter turns, returns reading orientation and restores crop word coordinates. Reads configured PDF regions at original and enhanced contrast, selects Windows OCR routes and returns recognized scan lines with coordinates and a shared lossless copy of the OCR bitmap.
 '
 ' [HostAdapters]
-'   ThisAddIn.StartupAvailability.vb             - Office-thread handoff after background startup validation, ribbon availability, branded modeless status and notices, and revalidation after user-initiated repairs.
+'   ThisAddIn.StartupAvailability.vb             - Office-thread handoff after background startup validation, ribbon availability, branded modeless status, two notice pulses, review, revalidation after repairs and approved restart coordination.
 '   ThisAddIn.PdfSplit.vb                      - Linked by Word and Excel. Explains when to select Standard or Large file and dispatches the chosen workflow.
 '   ThisAddIn.FileConversion.vb                 - Word and Excel file and folder conversion with one minimizable batch window, early extract reuse and atomic publication. Word and Excel checkpoint reusable extracts before estimating the remaining conversion queue; the shared progress dialog uses measured conversion time for mixed batches. Flatten follows the selected reuse policy by default. For a single PDF with extracts only in the mirrored destination, the dialog preselects that destination. A single durable per-run report inventories every input, including skipped and interrupted work. Full reruns compare the rendered and original page counts, require page-level OCR coverage, and report incomplete results separately. Offers configured, Windows-only, model-only, page-count and Windows-first recovery routes per run. PDFs using Windows OCR produce TXT even when Markdown is requested.
 '
@@ -466,7 +519,7 @@
 '   ThisAddIn.OcrMarkdownCleanup.vb             - Offers optional OCR Markdown cleanup and publishes a separate file or Word document.
 '   BridgeSubs.vb                               - COM-visible automation bridge exposing selected Word add-in commands.
 '   ComparisonHtmlViewerForm.vb                 - WebView2 viewer for prepared Word comparison HTML, revision formatting and action-button callbacks.
-'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading and tool integration.
+'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading, tool integration and independent archive listing and change checks.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
 '   Form1.vb                                    - Main Word chat UI with selection-scoped numbering, bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling. The chat defaults to Inky Memory and TopMost and respects saved preferences.
@@ -530,7 +583,7 @@
 '   ThisAddIn.Transcriptor.vb                   - Real-time transcription using OpenAI, Google, Vosk, and Whisper engines.
 '   ThisAddIn.TranslateDocuments.vb             - Batch translation/correction of document files.
 '   ThisAddIn.TranslatePresentations.vb         - Batch translation/correction of PPTX slides and notes.
-'   ThisAddIn.vb                                - Word VSTO entry point, startup/shutdown sequencing, listeners, and COM exposure.
+'   ThisAddIn.vb                                - Word VSTO entry point, startup/shutdown sequencing, update quit with save prompts, listeners, and COM exposure.
 '   ThisAddIn.Watermark.vb                      - Watermark, source-profile, and document-marking helpers.
 '   ThisAddIn.WebAgent.vb                       - WebAgent discovery, execution, and authoring support for Word.
 '   ThisAddIn.WebExtension.Security.vb          - Word-side security helpers for local web-extension access.
@@ -570,7 +623,7 @@
 '   ThisAddIn.Processing.InsertIntoWorksheet.vb - Applies parsed directives back into the worksheet.
 '   ThisAddIn.Processing.vb                     - Cell/range processing pipeline, batch file processing, and worksheet extraction.
 '   ThisAddIn.Properties.vb                     - SharedContext bridge and Excel-side configuration properties.
-'   ThisAddIn.vb                                - Excel VSTO entry point, startup/shutdown, modeless window lifetime state for the shared startup adapter, and COM automation bridge.
+'   ThisAddIn.vb                                - Excel VSTO entry point, startup/shutdown, alert checks before update quit, modeless window lifetime state for the shared startup adapter, and COM automation bridge.
 '
 '   ThisAddIn.CollectionAnalyzer.vb                 - Excel Collection Analyzer UI adapter, independent of the existing extraction workflow.
 '   My Project\AssemblyInfo.vb                  - Declares Excel add-in assembly identity and metadata.
@@ -605,7 +658,7 @@
 '   ThisAddIn.AutoPilot.Config.vb               - AutoPilot configuration and Office-thread startup countdown, choices and form lifetime.
 '   ThisAddIn.AutoPilot.DocProcessor.vb         - OpenXML attachment processor for DOCX, PPTX, and XLSX files.
 '   ThisAddIn.AutoPilot.HostNotices.vb          - Immutable host-owned notices for AutoPilot replies, approval previews and deterministic HTML assembly.
-'   ThisAddIn.AutoPilot.LogDiagnostics.vb       - Idle-time AutoPilot log analysis, report-only incident grouping, attempt provenance and privacy-redacted technical reasons.
+'   ThisAddIn.AutoPilot.LogDiagnostics.vb       - Idle-time AutoPilot log analysis, report-only incident grouping, attempt provenance, bounded mutation outcomes and privacy-redacted technical reasons.
 '   ThisAddIn.AutoPilot.OutgoingDelivery.vb     - Single submission with standard account Sent Items filing, size-aware delivery planning and attachment follow-up batching.
 '   ThisAddIn.AutoPilot.PDFCommentProcessor.vb  - Adds PDF highlight/comment annotations using PdfPig/PDFsharp.
 '   ThisAddIn.AutoPilot.PdfRedactor.vb          - Headless AutoPilot PDF-redaction workflow.
@@ -617,7 +670,7 @@
 '   ThisAddIn.AutoPilot.Tools.Office.Interop.vb - Live workbook inspection, source-backed list validation and updates with borrowed COM parents, bounded pre-publication recovery and grouped failure evidence.
 '   ThisAddIn.AutoPilot.Tools.Office.OpenXmlTemplate.vb - OOXML-only structured/generic Word renderer: slots, Markdown blocks, native styles/numbering, list/table layout and output validation.
 '   ThisAddIn.AutoPilot.Tools.Office.OpenXmlVisuals.vb - Post-body OOXML visual pass for native charts, DrawingML diagrams/images and validated visual anchors without Office COM.
-'   ThisAddIn.AutoPIlot.Tools.Office.vb         - Office creation/conversion and design routing; Word structured/generic creation is OOXML-first with bounded legacy compatibility paths.
+'   ThisAddIn.AutoPIlot.Tools.Office.vb         - Office creation/conversion and design routing, verified Word-to-PDF publication and OOXML-first structured and generic Word creation with bounded legacy compatibility paths.
 '   ThisAddIn.AutoPIlot.Tools.Other.vb          - Miscellaneous file, system, and media AutoPilot tool helpers. Reports per-attachment errors and records exact attachment read requirements.
 '   ThisAddIn.AutoPIlot.Tools.PDF.vb            - PDF-specific AutoPilot tool helpers.
 '   ThisAddIn.AutoPIlot.Tools.vb                - Top-level AutoPilot tool surface and dispatch entry points. Preserves reader failure channels and dispatches complete attachment reads.
@@ -626,7 +679,7 @@
 '   ThisAddIn.Autopilot.vb                      - Inky AutoPilot mail watcher, queue notices, native sent copies, unattended interaction and incomplete-result delivery. Composes localized mail and voicemail outcomes and optional size-limited support attachments.
 '   ThisAddIn.ChatAgentScope.vb                 - Scoped token for temporary chat-agent elevation during tooling runs.
 '   ReadMailRibbon.vb                           - Read Inspector Message tab; routes actions using the clicked window and mirrors Explorer visibility.
-'   OfficeWorkerGuard.vb                        - Shared native modal detection for verified private Word and Excel worker processes. Uses existing Office PIAs and Windows APIs.
+'   OfficeWorkerGuard.vb                        - Bounded private Word window acquisition and native modal detection for verified Word and Excel workers. Uses existing Office PIAs and Windows APIs.
 '   UnattendedExcel.vb                          - Private Excel COM lifetime, native modal detection and staged workbook saves. Uses the existing Excel PIA and Windows APIs, with IDispatch for the Office-version-dependent macro policy.
 '   ThisAddIn.Commands.CheckPhishing.vb         - Passive single-mail phishing assessment with localized, validated and HTML-encoded risk/confidence reports.
 '   ThisAddIn.Commands.InboxBoard.vb            - WebView2 Inbox Board for categories and flags. Reads paged folder metadata in cancellable Outlook UI slices, ranks candidates across folders and publishes complete board snapshots. The optional uncategorized column uses a separate bounded newest-mail window. Reads summary bodies on cache misses.
@@ -658,7 +711,7 @@
 '   ThisAddIn.Tooling.UserRequestResolution.vb  - User-intent resolution and tooling-mode classification.
 '   ThisAddin.Tooling.vb                        - Outlook tooling orchestration, scoped diagnostics, completed-operation replay and preservation of delegated failure reasons. Applies bounded empty-response replay and scoped text-read evidence. Captures shareable incidents on mail runs and filters partial reply text.
 '   ThisAddIn.VarHelpers.vb                     - Outlook compose comparison, originating-window lookup and Quick Translate widget invocation.
-'   ThisAddIn.vb                                - Outlook startup/shutdown, explorer/inspector lifecycle, listeners and saved Markdown editor restoration.
+'   ThisAddIn.vb                                - Outlook startup/shutdown, inline response and inspector checks before update quit, explorer/inspector lifecycle, listeners and saved Markdown editor restoration.
 '   ThisAddIn.WebExtension.Agent.vb             - Chat Agent web UI and compatibility delivery of successful in-place edits.
 '   ThisAddIn.WebExtension.FileHelpers.vb       - Browser-upload extraction helpers for Office/text files, exact Excel sheet selection and optional evidence from returned cell values. Propagates optional reader diagnostics through staged text and Office extraction.
 '   ThisAddIn.WebExtension.InkyPlay.vb          - Security-awareness mini games served by the local web UI.

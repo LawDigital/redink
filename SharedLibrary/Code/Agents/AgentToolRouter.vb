@@ -74,7 +74,7 @@ Namespace Agents
             End If
 
             If FileTools.IsFileTool(toolName) Then
-                Return FileTools.Execute(toolName, arguments, runState)
+                Return FileTools.Execute(toolName, arguments, runState, cancellationToken)
             End If
 
             If WorkspaceTools.IsWorkspaceTool(toolName) Then

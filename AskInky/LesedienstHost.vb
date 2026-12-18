@@ -26,6 +26,9 @@ Friend NotInheritable Class LesedienstHost
     ' P35-101: decisions the helper has not confirmed yet survive a restart of Ask Inky. They are kept in the private
     ' Ask Inky folder, bound to the device connection (helper + user) and removed only when the helper's own share
     ' list confirms them (OnShares).
+    ' BUG-10348: decisions whose last save failed. They apply locally at once, are shown as still open in the
+    ' settings page and are written again by every later save (SaveDecisions writes the whole set).
+    Private Shared ReadOnly unsavedIds As New System.Collections.Generic.HashSet(Of String)()
     Private Shared decisionsLoaded As Boolean = False
     Private Shared decisionsBinding As String = ""
     Private Shared clientBinding As String = ""
@@ -73,6 +76,7 @@ Friend NotInheritable Class LesedienstHost
         If decisionsLoaded Then
             refusedIds.Clear()
             approvedIds.Clear()
+            unsavedIds.Clear()
         End If
         decisionsLoaded = True
         decisionsBinding = binding
@@ -94,14 +98,22 @@ Friend NotInheritable Class LesedienstHost
             ClientLog.Write("lesedienst.decisions.unreadable", ex)
             Return
         End Try
-        If hadPending Then SaveDecisions()
+        If hadPending AndAlso Not SaveDecisions() Then MarkAllUnsaved()
+    End Sub
+
+    ''' <summary>Caller holds Gate: every open decision of this connection counts as not saved (BUG-10348).</summary>
+    Private Shared Sub MarkAllUnsaved()
+        unsavedIds.UnionWith(refusedIds)
+        unsavedIds.UnionWith(approvedIds)
     End Sub
 
     ''' <summary>Stores the pending decisions of the current connection (caller holds Gate). The file is changed
     ''' under a cross-process lock; entries of other connections are kept, an empty entry is removed, and an
-    ''' unreadable file is not overwritten (BUG-10094).</summary>
-    Private Shared Sub SaveDecisions()
-        If decisionsBinding.Length = 0 Then Return
+    ''' unreadable file is not overwritten (BUG-10094). Returns False when the file could not be written; the
+    ''' decisions stay in memory and in unsavedIds and are retried by the next save (BUG-10348).</summary>
+    Private Shared Function SaveDecisions() As Boolean
+        ' Not bound to a connection yet: kept in memory, LoadDecisions saves them once the connection is known.
+        If decisionsBinding.Length = 0 Then Return True
         Try
             Dim path = DecisionsFile()
             Using RedInk.Lesedienst.LocalFileLock.Acquire(path)
@@ -118,11 +130,15 @@ Friend NotInheritable Class LesedienstHost
                 Dim doc As New System.Text.Json.Nodes.JsonObject From {{"version", 2}, {"connections", map}}
                 RedInk.Lesedienst.LocalFileLock.WriteAtomic(path, doc.ToJsonString())
             End Using
+            unsavedIds.Clear()
+            Return True
         Catch ex As System.Exception
             ClientLog.Write("lesedienst.decisions.save_failed", ex)
+            Return False
         End Try
-    End Sub
-    Private Shared Function SharingState() As System.Text.Json.Nodes.JsonObject
+    End Function
+
+   Private Shared Function SharingState() As System.Text.Json.Nodes.JsonObject
         SyncLock Gate
             Dim approved As New System.Text.Json.Nodes.JsonArray()
             For Each id As String In approvedIds : approved.Add(id) : Next
@@ -182,30 +198,47 @@ Friend NotInheritable Class LesedienstHost
             Dim before = refusedIds.Count + approvedIds.Count
             refusedIds.RemoveWhere(Function(id) Not shares.Any(Function(s) Str(s, "id") = id))
             approvedIds.RemoveWhere(Function(id) shares.Any(Function(s) Str(s, "id") = id AndAlso Str(s, "state") = "ACTIVE") OrElse Not shares.Any(Function(s) Str(s, "id") = id))
-            If refusedIds.Count + approvedIds.Count <> before Then SaveDecisions()
+            unsavedIds.RemoveWhere(Function(id) Not refusedIds.Contains(id) AndAlso Not approvedIds.Contains(id))
+            ' BUG-10348: a decision whose save failed earlier is written again here.
+            If refusedIds.Count + approvedIds.Count <> before OrElse unsavedIds.Count > 0 Then
+                If Not SaveDecisions() Then MarkAllUnsaved()
+            End If
         End SyncLock
         RaiseEvent StateChanged()
     End Sub
 
-    Friend Shared Sub ApproveShare(id As String)
-        If String.IsNullOrEmpty(id) Then Return
+    ''' <summary>Returns False when the decision could not be stored on this PC (BUG-10348). It stays open (shown
+    ''' as not confirmed) and is written again with the next save.</summary>
+    Friend Shared Function ApproveShare(id As String) As Boolean
+        If String.IsNullOrEmpty(id) Then Return True
+        Dim saved As Boolean
         SyncLock Gate
             refusedIds.Remove(id)
             approvedIds.Add(id)
-            SaveDecisions()
+            unsavedIds.Add(id)
+            saved = SaveDecisions()
+            If Not saved Then MarkAllUnsaved()
         End SyncLock
-        ClientLog.Write("lesedienst.share.approved")
-    End Sub
+        ClientLog.Write(If(saved, "lesedienst.share.approved", "lesedienst.share.approved.unsaved"))
+        Return saved
+    End Function
 
-    Friend Shared Sub RefuseShare(id As String)
-        If String.IsNullOrEmpty(id) Then Return
+    ''' <summary>Returns False when the refusal could not be stored on this PC (BUG-10348). The refusal applies at
+    ''' once anyway; it is written again with the next save.</summary>
+    Friend Shared Function RefuseShare(id As String) As Boolean
+        If String.IsNullOrEmpty(id) Then Return True
+        Dim saved As Boolean
         SyncLock Gate
+            ' The refusal applies at once (SharedGuard), even if it cannot be stored.
             approvedIds.Remove(id)
             refusedIds.Add(id)
-            SaveDecisions()
+            unsavedIds.Add(id)
+            saved = SaveDecisions()
+            If Not saved Then MarkAllUnsaved()
         End SyncLock
-        ClientLog.Write("lesedienst.share.refused")
-    End Sub
+        ClientLog.Write(If(saved, "lesedienst.share.refused", "lesedienst.share.refused.unsaved"))
+        Return saved
+    End Function
 
     Private Shared Function Folders() As RedInk.Lesedienst.GrantStore
         SyncLock Gate
@@ -221,6 +254,13 @@ Friend NotInheritable Class LesedienstHost
         Return Folders().Roots
     End Function
 
+    ''' <summary>True while a share decision could not be stored on this PC (BUG-10348).</summary>
+    Friend Shared Function HasUnsavedDecision(id As String) As Boolean
+        SyncLock Gate
+            Return Not String.IsNullOrEmpty(id) AndAlso decisionsBinding.Length > 0 AndAlso unsavedIds.Contains(id)
+        End SyncLock
+    End Function
+
     ''' <summary>Starts, restarts or stops the connection to match the current settings.</summary>
     Friend Shared Sub Apply(config As ClientConfig)
         Dim registered As Boolean = config IsNot Nothing AndAlso Not String.IsNullOrEmpty(config.UserId) AndAlso Not String.IsNullOrEmpty(config.DeviceTokenProtected)
@@ -229,6 +269,10 @@ Friend NotInheritable Class LesedienstHost
         SyncLock Gate
             allowOthers = config Is Nothing OrElse config.LesedienstAllowOthers
             LoadDecisions(BindingOf(config))
+            ' BUG-10348: retry a decision whose save failed before.
+            If unsavedIds.Count > 0 AndAlso decisionsBinding.Length > 0 Then
+                If Not SaveDecisions() Then MarkAllUnsaved()
+            End If
             If key = currentKey AndAlso (client IsNot Nothing) = wanted Then Return
             If client IsNot Nothing Then
                 RemoveHandler client.StateChanged, AddressOf OnClientState
@@ -318,13 +362,18 @@ Friend NotInheritable Class LesedienstHost
         ' P18 W418: who may use this PC besides the owner (from the helper), pending decisions shown as such.
         Dim refusedNow As String()
         Dim approvedNow As String()
+        Dim unsavedNow As String()
         SyncLock Gate
             refusedNow = refusedIds.ToArray()
             approvedNow = approvedIds.ToArray()
+            unsavedNow = unsavedIds.ToArray()
         End SyncLock
-        Dim shares = CurrentShares().Where(Function(s) Not refusedNow.Contains(Str(s, "id"))).Select(Function(s) New With {
+        ' BUG-10348: a decision that could not be stored stays visible as open ("unsaved"); a refusal still applies.
+        Dim shares = CurrentShares().Where(Function(s) Not refusedNow.Contains(Str(s, "id")) OrElse unsavedNow.Contains(Str(s, "id"))).Select(Function(s) New With {
             .id = Str(s, "id"), .name = Str(s, "name"), .kind = Str(s, "kind"), .mode = Str(s, "mode"),
-            .state = If(approvedNow.Contains(Str(s, "id")), "ACTIVE", Str(s, "state")), .by = Str(s, "by")}).ToArray()
+            .state = If(approvedNow.Contains(Str(s, "id")) AndAlso Not unsavedNow.Contains(Str(s, "id")), "ACTIVE",
+                        If(unsavedNow.Contains(Str(s, "id")), "PENDING", Str(s, "state"))),
+            .unsaved = unsavedNow.Contains(Str(s, "id")), .by = Str(s, "by")}).ToArray()
         Return New With {.enabled = config Is Nothing OrElse config.LesedienstEnabled, .state = state,
                          .stateText = UiStrings.GetText("lesedienst.state." & state, language), .detail = detail, .folders = items,
                          .allowOthers = config Is Nothing OrElse config.LesedienstAllowOthers, .shares = shares}

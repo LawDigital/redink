@@ -202,7 +202,7 @@
             const name = document.createElement('span'); name.className = 'lesedienst-name';
             name.textContent = (s.kind === 'group' ? ui.t('lesedienst.shareGroup') + ' ' : '') + (s.name || '?');
             const info = document.createElement('span'); info.className = 'lesedienst-path';
-            info.textContent = ui.t(s.mode === 'READ_WRITE' ? 'lesedienst.shareRW' : 'lesedienst.shareRO') + ' · ' + ui.t(s.state === 'ACTIVE' ? 'lesedienst.shareActive' : 'lesedienst.sharePending') + (s.by === 'admin' ? ' · ' + ui.t('lesedienst.shareByAdmin') : '');
+            info.textContent = ui.t(s.mode === 'READ_WRITE' ? 'lesedienst.shareRW' : 'lesedienst.shareRO') + ' · ' + ui.t(s.unsaved ? 'lesedienst.shareUnsaved' : (s.state === 'ACTIVE' ? 'lesedienst.shareActive' : 'lesedienst.sharePending')) + (s.by === 'admin' ? ' · ' + ui.t('lesedienst.shareByAdmin') : '');
             li.append(name);
             if (s.state !== 'ACTIVE') { const ok = document.createElement('button'); ok.type = 'button'; ok.className = 'action-btn-small'; ok.textContent = ui.t('lesedienst.shareApprove'); ok.addEventListener('click', () => ui.post('lesedienstShareApprove', { id: s.id })); li.append(ok); }
             const no = document.createElement('button'); no.type = 'button'; no.className = 'action-btn-link'; no.textContent = ui.t('lesedienst.shareRemove');

@@ -183,7 +183,7 @@ Namespace Agents
                 Dim wholeSheets = requested Is Nothing
                 Return New ToolCallSequencing.InputReadRequirement(System.IO.Path.GetFullPath(path), originalVersion, fileLength, RequestIdentity(path, originalVersion, sheet, liveAddress),
                     Function(actual) CoversCells(TryCast(actual("sheets"), Newtonsoft.Json.Linq.JObject), expected, exactSheets, wholeSheets),
-                    "An available reader can recover this read by returning the actual data from the same input. For a single Python input, return a JSON object with a sheets property mapping worksheet names to A1 cell addresses and string values. For formula cells return an object with formula (including the initial equals sign) and value (the saved value as a string). Include all requested cells, including empty positions for a range.")
+                    "Use a permitted read-only operation on the same input, separate from writing any output. For a single Python input, return a JSON object with a sheets property mapping worksheet names to A1 cell addresses and string values. For formula cells return an object with formula (including the initial equals sign) and value (the saved value as a string). Include all requested cells, including empty positions for a range.")
             Catch ex As System.Exception
                 ' This optional proof never changes the original error.
                 Return Nothing
@@ -206,11 +206,26 @@ Namespace Agents
                 Dim returned = TryCast(actual(sheet.Name), Newtonsoft.Json.Linq.JObject)
                 Dim wanted = DirectCast(sheet.Value, Newtonsoft.Json.Linq.JObject)
                 If returned Is Nothing Then Return False
-                For Each cell In wanted.Properties()
-                    If Not Newtonsoft.Json.Linq.JToken.DeepEquals(cell.Value, returned(cell.Name)) Then Return False
+                ' Canonicalize only A1 addresses. A second spelling of the same
+                ' address cannot provide independent evidence, even for an empty cell.
+                Dim mapped As New System.Collections.Generic.Dictionary(Of System.String, Newtonsoft.Json.Linq.JToken)(System.StringComparer.Ordinal)
+                For Each cell In returned.Properties()
+                    Dim address = cell.Name
+                    If wanted.Property(address) Is Nothing AndAlso address.Length <= 12 AndAlso
+                       System.Text.RegularExpressions.Regex.IsMatch(cell.Name, "\A\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}\z") Then
+                        address = address.Replace("$", "").ToUpperInvariant()
+                    End If
+                    If wanted.Property(address) Is Nothing Then
+                        If wholeSheets AndAlso (cell.Value.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse cell.Value.ToString().Length > 0) Then Return False
+                        Continue For
+                    End If
+                    If mapped.ContainsKey(address) Then Return False
+                    mapped.Add(address, cell.Value)
                 Next
-                If wholeSheets AndAlso returned.Properties().Any(Function(cell) wanted.Property(cell.Name) Is Nothing AndAlso
-                    (cell.Value.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse cell.Value.ToString().Length > 0)) Then Return False
+                For Each cell In wanted.Properties()
+                    Dim actualValue As Newtonsoft.Json.Linq.JToken = Nothing
+                    If Not mapped.TryGetValue(cell.Name, actualValue) OrElse Not Newtonsoft.Json.Linq.JToken.DeepEquals(cell.Value, actualValue) Then Return False
+                Next
             Next
             Return True
         End Function

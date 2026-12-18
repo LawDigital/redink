@@ -84,7 +84,7 @@ Public NotInheritable Class HelperClient
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(15))
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "llm/models")
-                Using response As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
+                Using response As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     If Not response.IsSuccessStatusCode Then Throw StatusFailure(response.StatusCode, config)
                     Dim content As String = Await HelperModern.ReadMetadataAsync(response, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
@@ -222,7 +222,7 @@ Public NotInheritable Class HelperClient
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(15))
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "health")
-                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     If Not res.IsSuccessStatusCode Then Throw StatusFailure(res.StatusCode, config)
                     Dim json As String = Await HelperModern.ReadMetadataAsync(res, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(json)
@@ -233,7 +233,7 @@ Public NotInheritable Class HelperClient
             End Using
             ' Like Office Web: /health proves connectivity, /config checks access and licensing.
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "config")
-                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     result.HttpStatus = CInt(res.StatusCode)
                     If Not res.IsSuccessStatusCode Then
                         result.LicenseKey = If(CInt(res.StatusCode) = 402, "desktop.licenseRequired", If(CInt(res.StatusCode) = 401 OrElse CInt(res.StatusCode) = 403, If(IsLoopbackHelper(config), "desktop.localServerDenied", "desktop.authRequired"), "desktop.configUnavailable"))
@@ -294,7 +294,7 @@ Public NotInheritable Class HelperClient
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "config")
-                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     If Not res.IsSuccessStatusCode Then Return False
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await HelperModern.ReadMetadataAsync(res, HelperModern.ConfigMaxBytes, timeout.Token))
                         Dim cfg As System.Text.Json.JsonElement

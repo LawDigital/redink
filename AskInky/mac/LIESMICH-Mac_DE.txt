@@ -1,4 +1,4 @@
-Ask Inky für den Mac 2.2.7 bauen (.NET 10) (ohne Developer-ID)
+Ask Inky für den Mac 2.2.8 bauen (.NET 10) (ohne Developer-ID)
 
 Ask Inky für den Mac ersetzt die Lesedienst-App «Red Ink Lesedienst» 1.0.0. Es kann alles, was die bisherige App konnte (Ordner für den Lesedienst freigeben), und zusätzlich: markierten Text in jedem Programm verbessern, korrigieren oder übersetzen lassen (Control-Klick auf die Auswahl, je nach Programm direkt oder unter «Dienste»), das Fragefenster mit Ctrl+Option+K, Text vom Bildschirm erkennen und den Zugriff anderer Personen auf die freigegebenen Ordner verwalten.
 

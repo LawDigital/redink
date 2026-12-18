@@ -12,6 +12,10 @@
 '     output while persisting only user-facing session/preferences needed for reopening.
 '   - Resolves personas/missions and optional file/directory knowledge, then composes that
 '     context with the active Word document before invoking the shared LLM bridge.
+'   - The dialogue archive binds file metadata separately from the live session check.
+'     A failed comparison preserves the catalog and prompts before the user switches.
+'   - A reversible XML boundary protects UTF-16 values in sessions, archive files,
+'     durable index references and the independent chat settings.
 '   - Each attached index keeps the last successful standalone question and search intents
 '     alongside selected IDs so short follow-ups survive transcript truncation.
 '   - Autorespond and "Sort It Out" are orchestration modes over the same conversation
@@ -1073,6 +1077,7 @@ Public Class DiscussInky
 
         Try
             Dim archiveDoc As XDocument = XDocument.Load(_activeDialogueArchiveFilePath)
+            DecodeDialogueXml(archiveDoc.Root)
             Dim root As XElement = archiveDoc.Root
 
             If root Is Nothing Then
@@ -1657,7 +1662,7 @@ Public Class DiscussInky
         ' Check if persona was previously saved - if not, use default
         Dim savedPersona = ""
         Try
-            savedPersona = My.Settings.DiscussSelectedPersona
+            savedPersona = DecodeDialogueSetting(My.Settings.DiscussSelectedPersona)
         Catch
         End Try
 
@@ -1679,7 +1684,7 @@ Public Class DiscussInky
 
         ' Restore mission if previously saved
         Try
-            Dim savedMission = My.Settings.DiscussSelectedMission
+            Dim savedMission = DecodeDialogueSetting(My.Settings.DiscussSelectedMission)
             If Not String.IsNullOrEmpty(savedMission) Then
                 Dim found = _missions.FirstOrDefault(Function(m) m.Name.Equals(savedMission, StringComparison.OrdinalIgnoreCase))
                 If Not String.IsNullOrEmpty(found.Name) Then
@@ -1702,13 +1707,13 @@ Public Class DiscussInky
 
         Try
             ' First, restore _history from plain transcript. This keeps the LLM context intact.
-            Dim savedTranscript As String = My.Settings.DiscussLastChat
+            Dim savedTranscript As String = DecodeDialogueSetting(My.Settings.DiscussLastChat)
             If Not String.IsNullOrEmpty(savedTranscript) Then
                 RestoreHistoryFromTranscript(savedTranscript)
             End If
 
             ' Then restore the visible HTML transcript.
-            Dim savedHtml As String = My.Settings.DiscussLastChatHtml
+            Dim savedHtml As String = DecodeDialogueSetting(My.Settings.DiscussLastChatHtml)
             If Not String.IsNullOrEmpty(savedHtml) Then
                 restoredHtmlHadAlternateModel = ChatHtmlIndicatesAlternateModel(savedHtml)
                 AppendHtml(savedHtml)
@@ -1876,7 +1881,7 @@ Public Class DiscussInky
         ' 3. Try to reload from saved file or directory path in settings
         Dim savedPath As String = ""
         Try
-            savedPath = My.Settings.DiscussKnowledgePath
+            savedPath = DecodeDialogueSetting(My.Settings.DiscussKnowledgePath)
         Catch
             Return
         End Try
@@ -2585,7 +2590,7 @@ Public Class DiscussInky
             UpdateSendButtonText()
 
             Try
-                My.Settings.DiscussSelectedPersona = _currentPersonaName
+                My.Settings.DiscussSelectedPersona = EncodeDialogueSetting(_currentPersonaName, "DiscussSelectedPersona")
                 My.Settings.Save()
             Catch
             End Try
@@ -2887,7 +2892,7 @@ Public Class DiscussInky
             UpdateWindowTitle()
 
             Try
-                My.Settings.DiscussSelectedMission = _currentMissionName
+                My.Settings.DiscussSelectedMission = EncodeDialogueSetting(_currentMissionName, "DiscussSelectedMission")
                 My.Settings.Save()
             Catch
             End Try
@@ -3369,7 +3374,7 @@ Public Class DiscussInky
 
                 AttachIndexFromFile(selectedPath)
                 Try
-                    My.Settings.DiscussKnowledgePath = selectedPath
+                    My.Settings.DiscussKnowledgePath = EncodeDialogueSetting(selectedPath, "DiscussKnowledgePath")
                     My.Settings.Save()
                 Catch
                 End Try
@@ -3655,7 +3660,7 @@ Public Class DiscussInky
             BringDiscussFormToFront()
 
             Try
-                My.Settings.DiscussKnowledgePath = selectedPath  ' Save both files AND directories
+                My.Settings.DiscussKnowledgePath = EncodeDialogueSetting(selectedPath, "DiscussKnowledgePath")  ' Save both files AND directories
                 My.Settings.Save()
             Catch
             End Try
@@ -4373,7 +4378,7 @@ Public Class DiscussInky
 
     Private Function GetStoredCompactPrompt() As String
         Try
-            Return If(My.Settings.DiscussLastCompactPrompt, "")
+            Return If(DecodeDialogueSetting(My.Settings.DiscussLastCompactPrompt), "")
         Catch
             Return ""
         End Try
@@ -4406,7 +4411,7 @@ Public Class DiscussInky
 
         If promptText <> _context.SP_Compact.Trim() Then
             Try
-                My.Settings.DiscussLastCompactPrompt = promptText
+                My.Settings.DiscussLastCompactPrompt = EncodeDialogueSetting(promptText, "DiscussLastCompactPrompt")
                 My.Settings.Save()
             Catch
             End Try
@@ -5187,7 +5192,7 @@ Public Class DiscussInky
             Dim promptToStore As String = If(explicitToolTriggerDetected, $"{ToolTrigger} {userText}".Trim(), userText)
 
             Try
-                My.Settings.LastPromptDiscussInky = promptToStore
+                My.Settings.LastPromptDiscussInky = EncodeDialogueSetting(promptToStore, "LastPromptDiscussInky")
                 My.Settings.Save()
             Catch
             End Try
@@ -5455,7 +5460,7 @@ Public Class DiscussInky
                 _context.INI_PromptLibPath,
                 _context.INI_PromptLibPathLocal,
                 _context,
-                My.Settings.LastPromptDiscussInky
+                DecodeDialogueSetting(My.Settings.LastPromptDiscussInky)
             )
 
         If slashAction <> SharedMethods.PromptLibrarySlashAction.NotTriggered Then
@@ -5468,7 +5473,7 @@ Public Class DiscussInky
     ''' </summary>
     Private Sub OnInputKeyDown(sender As Object, e As KeyEventArgs)
         If e.Control AndAlso e.KeyCode = Keys.P Then
-            Dim lastPrompt As String = My.Settings.LastPromptDiscussInky
+            Dim lastPrompt As String = DecodeDialogueSetting(My.Settings.LastPromptDiscussInky)
 
             If Not String.IsNullOrWhiteSpace(lastPrompt) Then
                 Dim insertionIndex As Integer = _txtInput.SelectionStart
@@ -6357,10 +6362,11 @@ Public Class DiscussInky
                    If _chat.Document Is Nothing Then Return
                    Dim root = _chat.Document.GetElementById("chat")
                    If root Is Nothing Then Return
-                   My.Settings.DiscussLastChatHtml = root.InnerHtml
+                   My.Settings.DiscussLastChatHtml = EncodeDialogueSetting(root.InnerHtml, "DiscussLastChatHtml")
                    My.Settings.DiscussLastSessionStateXml = BuildSessionStateXml()
                    My.Settings.Save()
-               Catch
+               Catch ex As System.Exception
+                   RiCrashLogger.LogException("DISCUSS_CHAT_PERSIST_FAILED", ex)
                End Try
            End Sub)
     End Sub
@@ -6468,7 +6474,7 @@ Public Class DiscussInky
         If transcript.Length > cap Then
             transcript = transcript.Substring(transcript.Length - cap)
         End If
-        My.Settings.DiscussLastChat = transcript
+        My.Settings.DiscussLastChat = EncodeDialogueSetting(transcript, "DiscussLastChat")
     End Sub
 
     ''' <summary>
@@ -6552,11 +6558,11 @@ Public Class DiscussInky
         Dim savedRounds = DefaultRespondRounds
         Dim savedBreakOff = DefaultAutoRespondBreakOff
         Try
-            savedPersona = My.Settings.AutoRespondPersona
-            savedMission = My.Settings.AutoRespondMission
+            savedPersona = DecodeDialogueSetting(My.Settings.AutoRespondPersona)
+            savedMission = DecodeDialogueSetting(My.Settings.AutoRespondMission)
             savedRounds = My.Settings.AutoRespondMaxRounds
             If savedRounds < 1 OrElse savedRounds > MaxAutoRespondRounds Then savedRounds = 5
-            savedBreakOff = My.Settings.AutoRespondBreakOff
+            savedBreakOff = DecodeDialogueSetting(My.Settings.AutoRespondBreakOff)
             If String.IsNullOrWhiteSpace(savedBreakOff) Then savedBreakOff = DefaultAutoRespondBreakOff
         Catch
         End Try
@@ -6661,10 +6667,10 @@ Public Class DiscussInky
 
         ' Persist settings
         Try
-            My.Settings.AutoRespondPersona = _autoRespondPersonaName
-            My.Settings.AutoRespondMission = _autoRespondMissionName
+            My.Settings.AutoRespondPersona = EncodeDialogueSetting(_autoRespondPersonaName, "AutoRespondPersona")
+            My.Settings.AutoRespondMission = EncodeDialogueSetting(_autoRespondMissionName, "AutoRespondMission")
             My.Settings.AutoRespondMaxRounds = _autoRespondMaxRounds
-            My.Settings.AutoRespondBreakOff = _autoRespondBreakOff
+            My.Settings.AutoRespondBreakOff = EncodeDialogueSetting(_autoRespondBreakOff, "AutoRespondBreakOff")
             My.Settings.Save()
         Catch
         End Try
@@ -7094,8 +7100,8 @@ Public Class DiscussInky
         ' Check if we have stored missions from a previous Sort Out
         Dim hasStoredMissions = False
         Try
-            Dim storedMain = My.Settings.SortOutMainMission
-            Dim storedResponder = My.Settings.SortOutResponderMission
+            Dim storedMain = DecodeDialogueSetting(My.Settings.SortOutMainMission)
+            Dim storedResponder = DecodeDialogueSetting(My.Settings.SortOutResponderMission)
             hasStoredMissions = Not String.IsNullOrWhiteSpace(storedMain) AndAlso Not String.IsNullOrWhiteSpace(storedResponder)
         Catch
         End Try
@@ -7111,8 +7117,8 @@ Public Class DiscussInky
 
             If reuseAnswer = 1 Then
                 Try
-                    mainMission = My.Settings.SortOutMainMission
-                    responderMission = My.Settings.SortOutResponderMission
+                    mainMission = DecodeDialogueSetting(My.Settings.SortOutMainMission)
+                    responderMission = DecodeDialogueSetting(My.Settings.SortOutResponderMission)
                     missionsGenerated = True
                     AppendSystemMessage("Reusing previously generated mission statements.")
                 Catch
@@ -7138,8 +7144,8 @@ Public Class DiscussInky
                 responderMission = generatedMissions.ResponderMission
 
                 Try
-                    My.Settings.SortOutMainMission = mainMission
-                    My.Settings.SortOutResponderMission = responderMission
+                    My.Settings.SortOutMainMission = EncodeDialogueSetting(mainMission, "SortOutMainMission")
+                    My.Settings.SortOutResponderMission = EncodeDialogueSetting(responderMission, "SortOutResponderMission")
                     My.Settings.Save()
                 Catch
                 End Try
@@ -7381,9 +7387,9 @@ Public Class DiscussInky
             Dim saved = ""
             Select Case settingsKey
                 Case "SortOutMainMissionManual"
-                    saved = My.Settings.SortOutMainMissionManual
+                    saved = DecodeDialogueSetting(My.Settings.SortOutMainMissionManual)
                 Case "SortOutResponderMissionManual"
-                    saved = My.Settings.SortOutResponderMissionManual
+                    saved = DecodeDialogueSetting(My.Settings.SortOutResponderMissionManual)
             End Select
             If Not String.IsNullOrEmpty(saved) Then
                 For i = 0 To _missions.Count - 1
@@ -7427,9 +7433,9 @@ Public Class DiscussInky
                 Try
                     Select Case settingsKey
                         Case "SortOutMainMissionManual"
-                            My.Settings.SortOutMainMissionManual = selected.Name
+                            My.Settings.SortOutMainMissionManual = EncodeDialogueSetting(selected.Name, "SortOutMainMissionManual")
                         Case "SortOutResponderMissionManual"
-                            My.Settings.SortOutResponderMissionManual = selected.Name
+                            My.Settings.SortOutResponderMissionManual = EncodeDialogueSetting(selected.Name, "SortOutResponderMissionManual")
                     End Select
                     My.Settings.Save()
                 Catch
@@ -7982,16 +7988,29 @@ Public Class DiscussInky
         End Function
     End Class
 
+    Private Enum DialogueArchiveChangeState
+        Unknown
+        Unchanged
+        Modified
+    End Enum
+
     Private Function BuildDialogueArchiveManagerInfoText() As String
         Dim sb As New StringBuilder()
         sb.Append("Stored dialogues and persisted knowledge are kept in: ")
         sb.Append(GetRedInkStorageDirectoryPath())
         sb.Append(".")
 
-        If Not String.IsNullOrWhiteSpace(_activeDialogueArchiveName) Then
+        If HasTrackedDialogueArchive() Then
             sb.Append(" Current linked archive: ")
             sb.Append(_activeProjectTitle)
-            sb.Append(If(IsCurrentDialogueArchiveDirty(), " (modified).", " (unchanged)."))
+            Select Case GetDialogueArchiveChangeState()
+                Case DialogueArchiveChangeState.Unchanged
+                    sb.Append(" (unchanged).")
+                Case DialogueArchiveChangeState.Modified
+                    sb.Append(" (modified).")
+                Case Else
+                    sb.Append(" (change status unknown). Save any changes before switching.")
+            End Select
         End If
 
         sb.Append(" Select one to restore or delete, store the current dialogue as a new archive, or update the linked archive.")
@@ -8192,17 +8211,6 @@ Public Class DiscussInky
         Return defaultValue
     End Function
 
-    Private Shared Function ComputeTextHash(text As String) As String
-        Try
-            Dim raw = Encoding.UTF8.GetBytes(If(text, ""))
-            Using sha = System.Security.Cryptography.SHA256.Create()
-                Return System.Convert.ToBase64String(sha.ComputeHash(raw))
-            End Using
-        Catch
-            Return ""
-        End Try
-    End Function
-
     ''' <summary>
     ''' Computes a SHA-256 hash over the exact bytes of a file, used to refuse loading the same
     ''' semantic index twice. Returns an empty string on any failure so callers can skip the guard.
@@ -8231,44 +8239,25 @@ Public Class DiscussInky
         Return Not String.IsNullOrWhiteSpace(_knowledgeContent) OrElse _attachedIndexes.Count > 0
     End Function
 
-    Private Function NormalizeSessionStateXmlForComparison(stateXml As String) As String
-        If String.IsNullOrWhiteSpace(stateXml) Then Return ""
-
+    ' Keep the original XML round trip and exclusions for persisted baselines. Avoid reading
+    ' and serializing the browser DOM just to discard it. Only a successful comparison
+    ' can establish that switching away from a linked dialogue needs no confirmation.
+    Private Function GetCurrentSessionComparisonHash() As System.String
         Try
-            Dim doc = XDocument.Parse(stateXml)
-            Dim root = doc.Root
-            If root Is Nothing Then
-                Return stateXml.Trim()
-            End If
+            Dim document = System.Xml.Linq.XDocument.Parse(BuildSessionStateXml(includeTranscriptHtml:=False))
+            For Each field As System.String In {"SavedAtUtc", "ArchiveName", "ActiveArchive", "TranscriptHtml"}
+                Dim element = document.Root.Element(field)
+                If element IsNot Nothing Then element.Remove()
+            Next
 
-            Dim savedAtElement = root.Element("SavedAtUtc")
-            If savedAtElement IsNot Nothing Then
-                savedAtElement.Remove()
-            End If
-
-            Dim archiveNameElement = root.Element("ArchiveName")
-            If archiveNameElement IsNot Nothing Then
-                archiveNameElement.Remove()
-            End If
-
-            Dim activeArchiveElement = root.Element("ActiveArchive")
-            If activeArchiveElement IsNot Nothing Then
-                activeArchiveElement.Remove()
-            End If
-
-            Dim transcriptHtmlElement = root.Element("TranscriptHtml")
-            If transcriptHtmlElement IsNot Nothing Then
-                transcriptHtmlElement.Remove()
-            End If
-
-            Return doc.ToString(SaveOptions.DisableFormatting)
-        Catch
-            Return stateXml.Trim()
+            Dim raw = System.Text.Encoding.UTF8.GetBytes(document.ToString(System.Xml.Linq.SaveOptions.DisableFormatting))
+            Using sha = System.Security.Cryptography.SHA256.Create()
+                Return System.Convert.ToBase64String(sha.ComputeHash(raw))
+            End Using
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_COMPARISON_FAILED", ex)
+            Return System.String.Empty
         End Try
-    End Function
-
-    Private Function GetCurrentSessionComparisonHash() As String
-        Return ComputeTextHash(NormalizeSessionStateXmlForComparison(BuildSessionStateXml()))
     End Function
 
     Private Sub SetCurrentActiveDialogueArchive(archiveName As String, archiveFilePath As String, baselineHash As String)
@@ -8283,6 +8272,7 @@ Public Class DiscussInky
             Dim state As System.String = My.Settings.DiscussLastSessionStateXml
             If System.String.IsNullOrWhiteSpace(state) Then Return
             Dim link = System.Xml.Linq.XDocument.Parse(state).Root.Element("ActiveArchive")
+            DecodeDialogueXml(link)
             Dim savedPath = GetXmlAttributeValue(link, "filePath", "")
             If System.String.IsNullOrWhiteSpace(savedPath) Then Return
             Dim key = GetArchiveNameFromFilePath(savedPath)
@@ -8290,6 +8280,7 @@ Public Class DiscussInky
             If Not System.String.Equals(localPath, savedPath, System.StringComparison.OrdinalIgnoreCase) OrElse Not System.IO.File.Exists(localPath) Then Return
             Dim root = System.Xml.Linq.XDocument.Load(localPath).Root
             If root Is Nothing OrElse root.Name <> "DiscussInkyState" Then Return
+            DecodeDialogueXml(root)
             SetCurrentActiveDialogueArchive(key, localPath, GetXmlAttributeValue(link, "baselineHash", ""))
             _activeProjectTitle = ProjectTitle(root, key)
         Catch ex As System.Exception
@@ -8310,7 +8301,7 @@ Public Class DiscussInky
             System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)
     End Function
 
-    Private Shared Sub WriteArchiveAtomically(path As System.String, document As System.Xml.Linq.XDocument)
+    Private Sub WriteArchiveAtomically(path As System.String, document As System.Xml.Linq.XDocument)
         ' Keep listing metadata ahead of the potentially large session payload.
         Dim root = document.Root
         If root.Element("ProjectFolder") Is Nothing Then root.Add(New System.Xml.Linq.XElement("ProjectFolder", ""))
@@ -8321,6 +8312,7 @@ Public Class DiscussInky
             element.Remove()
         Next
         root.AddFirst(metadata)
+        EncodeDialogueXml(root)
 
         Dim temp = path & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
         Try
@@ -8373,10 +8365,14 @@ Public Class DiscussInky
                Not String.IsNullOrWhiteSpace(_activeDialogueArchiveFilePath)
     End Function
 
-    Private Function IsCurrentDialogueArchiveDirty() As Boolean
-        If Not HasTrackedDialogueArchive() Then Return False
-        If String.IsNullOrWhiteSpace(_activeDialogueArchiveBaselineHash) Then Return True
-        Return Not String.Equals(_activeDialogueArchiveBaselineHash, GetCurrentSessionComparisonHash(), StringComparison.Ordinal)
+    Private Function GetDialogueArchiveChangeState() As DialogueArchiveChangeState
+        If System.String.IsNullOrWhiteSpace(_activeDialogueArchiveBaselineHash) Then Return DialogueArchiveChangeState.Unknown
+        Dim currentHash = GetCurrentSessionComparisonHash()
+        If System.String.IsNullOrWhiteSpace(currentHash) Then Return DialogueArchiveChangeState.Unknown
+        If System.String.Equals(_activeDialogueArchiveBaselineHash, currentHash, System.StringComparison.Ordinal) Then
+            Return DialogueArchiveChangeState.Unchanged
+        End If
+        Return DialogueArchiveChangeState.Modified
     End Function
 
     Private Function GetCurrentChatInnerHtml() As String
@@ -8400,7 +8396,181 @@ Public Class DiscussInky
         End Try
     End Function
 
-    Private Function BuildSessionStateXml(Optional archiveName As String = "") As String
+    ' Keep plain XML for all ordinary values. XML 1.0 cannot represent some UTF-16
+    ' code units, even as numeric references. Mark only the affected slots so literal
+    ' escape sequences in legacy files always keep their meaning.
+    Private Const DialogueEscapeMarker As System.String = "riUtf16EscapesV1"
+    Private Const DialogueSettingPrefix As System.String = "[[RedInk.Discuss.Utf16Escapes.V1]]"
+    Private ReadOnly _reportedDialogueEscapes As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+
+    Private Shared Function FirstInvalidXmlUnit(value As System.String) As System.Int32
+        If System.String.IsNullOrEmpty(value) Then Return -1
+        Dim position As System.Int32 = 0
+        While position < value.Length
+            If System.Xml.XmlConvert.IsXmlChar(value(position)) Then
+                position += 1
+            ElseIf position + 1 < value.Length AndAlso System.Char.IsSurrogatePair(value, position) Then
+                position += 2
+            Else
+                Return position
+            End If
+        End While
+        Return -1
+    End Function
+
+    Private Shared Function EscapeXmlUnits(value As System.String) As System.String
+        Dim result As New System.Text.StringBuilder(value.Length)
+        Dim start As System.Int32 = 0
+        Dim position As System.Int32 = 0
+        While position < value.Length
+            Dim unit = value(position)
+            If System.Char.IsHighSurrogate(unit) AndAlso position + 1 < value.Length AndAlso
+               System.Char.IsLowSurrogate(value(position + 1)) Then
+                position += 2
+                Continue While
+            End If
+
+            ' Protect the escape character and whitespace that XML may normalize.
+            Dim code = System.Convert.ToInt32(unit)
+            If unit = "\"c OrElse code < 32 OrElse Not System.Xml.XmlConvert.IsXmlChar(unit) Then
+                result.Append(value, start, position - start)
+                result.Append("\u").Append(code.ToString("X4", System.Globalization.CultureInfo.InvariantCulture))
+                start = position + 1
+            End If
+            position += 1
+        End While
+        Return result.Append(value, start, value.Length - start).ToString()
+    End Function
+
+    Private Shared Function UnescapeXmlUnits(value As System.String) As System.String
+        Dim result As New System.Text.StringBuilder(value.Length)
+        Dim start As System.Int32 = 0
+        Dim position As System.Int32 = value.IndexOf("\"c)
+        While position >= 0
+            Dim code As System.Int32
+            If value.Length - position < 6 OrElse value(position + 1) <> "u"c OrElse
+               Not System.Int32.TryParse(value.Substring(position + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier,
+                                         System.Globalization.CultureInfo.InvariantCulture, code) Then
+                Throw New System.IO.InvalidDataException("Invalid Unicode escape in dialogue data.")
+            End If
+            result.Append(value, start, position - start).Append(System.Convert.ToChar(code))
+            start = position + 6
+            position = value.IndexOf("\"c, start)
+        End While
+        Dim decoded = result.Append(value, start, value.Length - start).ToString()
+        If FirstInvalidXmlUnit(decoded) < 0 OrElse
+           Not System.String.Equals(EscapeXmlUnits(decoded), value, System.StringComparison.Ordinal) Then
+            Throw New System.IO.InvalidDataException("Inconsistent Unicode escapes in dialogue data.")
+        End If
+        Return decoded
+    End Function
+
+    Private Function EncodeDialogueValue(value As System.String, field As System.String) As System.String
+        Dim position = FirstInvalidXmlUnit(value)
+        If position < 0 Then Return value
+
+        If RiCrashLogger.IsEnabled Then
+            Dim detail = field & " U+" & System.Convert.ToInt32(value(position)).ToString("X4", System.Globalization.CultureInfo.InvariantCulture)
+            Dim firstOccurrence As System.Boolean
+            SyncLock _reportedDialogueEscapes
+                firstOccurrence = _reportedDialogueEscapes.Add(detail)
+            End SyncLock
+            If firstOccurrence Then RiCrashLogger.LogMarker("DISCUSS_XML_TEXT_ESCAPED", detail)
+        End If
+        Return EscapeXmlUnits(value)
+    End Function
+
+    ' Call once on a fresh tree at the serialization boundary. Keep field markers
+    ' local so the streaming catalog can decode a single metadata element.
+    Private Sub EncodeDialogueXml(root As System.Xml.Linq.XElement)
+        For Each element In root.DescendantsAndSelf().ToArray()
+            If element.Attribute(DialogueEscapeMarker) IsNot Nothing Then
+                Throw New System.IO.InvalidDataException("Unexpected dialogue encoding marker.")
+            End If
+            Dim slots As New System.Collections.Generic.List(Of System.String)()
+            For Each attribute In element.Attributes()
+                If attribute.IsNamespaceDeclaration OrElse attribute.Name.NamespaceName.Length <> 0 Then Continue For
+                Dim original = attribute.Value
+                Dim encoded = EncodeDialogueValue(original, element.Name.LocalName & "/@" & attribute.Name.LocalName)
+                If System.Object.ReferenceEquals(original, encoded) Then Continue For
+                attribute.Value = encoded
+                slots.Add("@" & attribute.Name.LocalName)
+            Next
+            If Not element.HasElements AndAlso Not element.IsEmpty Then
+                Dim original = element.Value
+                Dim encoded = EncodeDialogueValue(original, element.Name.LocalName)
+                If Not System.Object.ReferenceEquals(original, encoded) Then
+                    element.Value = encoded
+                    slots.Add("#text")
+                End If
+            End If
+            If slots.Count > 0 Then element.SetAttributeValue(DialogueEscapeMarker, System.String.Join(" ", slots))
+        Next
+    End Sub
+
+    ' Decode the temporary tree before changing any live state. Never interpret
+    ' unmarked text, and reject damaged markers before switching the dialogue.
+    Private Shared Sub DecodeDialogueXml(root As System.Xml.Linq.XElement)
+        If root Is Nothing Then Return
+        For Each element In root.DescendantsAndSelf().ToArray()
+            Dim marker = element.Attribute(DialogueEscapeMarker)
+            If marker Is Nothing Then Continue For
+            Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+            For Each slot In marker.Value.Split(" "c)
+                If Not seen.Add(slot) Then Throw New System.IO.InvalidDataException("Duplicate dialogue encoding marker.")
+                If slot = "#text" AndAlso Not element.HasElements Then
+                    element.Value = UnescapeXmlUnits(element.Value)
+                ElseIf slot.StartsWith("@", System.StringComparison.Ordinal) AndAlso slot.Length > 1 Then
+                    Dim attributeName = slot.Substring(1)
+                    Dim target = element.Attributes().FirstOrDefault(
+                        Function(candidate) candidate.Name.NamespaceName.Length = 0 AndAlso
+                            System.String.Equals(candidate.Name.LocalName, attributeName, System.StringComparison.Ordinal))
+                    If target Is Nothing OrElse target Is marker OrElse target.IsNamespaceDeclaration Then
+                        Throw New System.IO.InvalidDataException("Missing dialogue attribute for Unicode escapes.")
+                    End If
+                    target.Value = UnescapeXmlUnits(target.Value)
+                Else
+                    Throw New System.IO.InvalidDataException("Invalid dialogue encoding marker.")
+                End If
+            Next
+            marker.Remove()
+        Next
+    End Sub
+
+    ' Standalone My.Settings strings also pass through an XML writer. Quote a
+    ' literal prefix on write so user text can never opt itself into decoding.
+    Private Function EncodeDialogueSetting(value As System.String, field As System.String) As System.String
+        If System.String.IsNullOrEmpty(value) Then Return value
+        Dim encoded = EncodeDialogueValue(value, field)
+        If Not System.Object.ReferenceEquals(value, encoded) Then Return DialogueSettingPrefix & "E" & encoded
+        If value.StartsWith(DialogueSettingPrefix, System.StringComparison.Ordinal) Then Return DialogueSettingPrefix & "L" & value
+        Return value
+    End Function
+
+    Private Shared Function DecodeDialogueSetting(value As System.String) As System.String
+        If System.String.IsNullOrEmpty(value) OrElse Not value.StartsWith(DialogueSettingPrefix, System.StringComparison.Ordinal) Then Return value
+        If value.StartsWith(DialogueSettingPrefix & "L" & DialogueSettingPrefix, System.StringComparison.Ordinal) Then
+            Return value.Substring(DialogueSettingPrefix.Length + 1)
+        End If
+        If value.StartsWith(DialogueSettingPrefix & "E", System.StringComparison.Ordinal) Then
+            Try
+                Return UnescapeXmlUnits(value.Substring(DialogueSettingPrefix.Length + 1))
+            Catch ex As System.IO.InvalidDataException
+                RiCrashLogger.LogException("DISCUSS_SETTING_LITERAL_FALLBACK", ex)
+            End Try
+        End If
+        Return value
+    End Function
+
+    Private Function BuildSessionStateXml(Optional archiveName As System.String = "",
+                                          Optional includeTranscriptHtml As System.Boolean = True) As System.String
+        Dim document = BuildSessionStateDocument(archiveName, includeTranscriptHtml)
+        EncodeDialogueXml(document.Root)
+        Return document.ToString(System.Xml.Linq.SaveOptions.DisableFormatting)
+    End Function
+
+    Private Function BuildSessionStateDocument(archiveName As System.String,
+                                               includeTranscriptHtml As System.Boolean) As System.Xml.Linq.XDocument
         Dim historyElement As New XElement("History")
 
         For Each entry In _history
@@ -8463,11 +8633,11 @@ Public Class DiscussInky
                        New XElement(
                 "Ui",
                 New XAttribute("splitterDistance", _splitChat.SplitterDistance)),
-            New XElement("TranscriptHtml", GetCurrentChatInnerHtml()),
+            New System.Xml.Linq.XElement("TranscriptHtml", If(includeTranscriptHtml, GetCurrentChatInnerHtml(), System.String.Empty)),
             BuildIndexesElement(archiveName),
             historyElement)
 
-        Return New XDocument(root).ToString(SaveOptions.DisableFormatting)
+        Return New System.Xml.Linq.XDocument(root)
     End Function
 
     ''' <summary>
@@ -8560,6 +8730,7 @@ Public Class DiscussInky
             ' archiveName empty => records current absolute ActivePath values (archived=false).
             Dim indexesElement As XElement = BuildIndexesElement("")
             Dim stateDoc As New XDocument(indexesElement)
+            EncodeDialogueXml(indexesElement)
             stateDoc.Save(statePath)
         Catch ex As Exception
             System.Diagnostics.Debug.WriteLine(ex.Message)
@@ -8579,6 +8750,7 @@ Public Class DiscussInky
 
         Try
             Dim doc As XDocument = XDocument.Load(statePath)
+            DecodeDialogueXml(doc.Root)
             RestoreAttachedIndexesFromXml(doc.Root)
         Catch ex As Exception
             System.Diagnostics.Debug.WriteLine(ex.Message)
@@ -8589,18 +8761,19 @@ Public Class DiscussInky
         Try
             PersistTranscriptLimited()
             SaveSessionIndexStateDurably()
-            My.Settings.DiscussLastChatHtml = GetCurrentChatInnerHtml()
+            My.Settings.DiscussLastChatHtml = EncodeDialogueSetting(GetCurrentChatInnerHtml(), "DiscussLastChatHtml")
             My.Settings.DiscussLastSessionStateXml = BuildSessionStateXml()
             My.Settings.DiscussIncludeActiveDoc = _chkIncludeActiveDoc.Checked
             My.Settings.DiscussPersistKnowledge = _chkPersistKnowledge.Checked
-            My.Settings.DiscussSelectedPersona = _currentPersonaName
-            My.Settings.DiscussSelectedMission = _currentMissionName
-            My.Settings.DiscussKnowledgePath = NormalizeKnowledgePathForSettings(_knowledgeFilePath)
+            My.Settings.DiscussSelectedPersona = EncodeDialogueSetting(_currentPersonaName, "DiscussSelectedPersona")
+            My.Settings.DiscussSelectedMission = EncodeDialogueSetting(_currentMissionName, "DiscussSelectedMission")
+            My.Settings.DiscussKnowledgePath = EncodeDialogueSetting(NormalizeKnowledgePathForSettings(_knowledgeFilePath), "DiscussKnowledgePath")
             My.Settings.DiscussEnableTooling = _chkEnableTooling.Checked
             If saveImmediately Then
                 My.Settings.Save()
             End If
-        Catch
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_SESSION_PERSIST_FAILED", ex)
         End Try
     End Sub
 
@@ -8737,6 +8910,7 @@ Public Class DiscussInky
                 Return False
             End If
 
+            DecodeDialogueXml(root)
             Dim activeArchiveElement = root.Element("ActiveArchive")
             Dim personaElement = root.Element("Persona")
             Dim missionElement = root.Element("Mission")
@@ -8878,7 +9052,8 @@ Public Class DiscussInky
 
             Return True
 
-        Catch ex As Exception
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_RESTORE_FAILED", ex)
             AppendSystemMessage($"Failed to restore dialogue archive: {ex.Message}")
             Return False
         End Try
@@ -8990,7 +9165,9 @@ Public Class DiscussInky
                                reader.NamespaceURI.Length = 0 AndAlso metadata.TryGetValue(reader.LocalName, value) AndAlso
                                value Is Nothing Then
                                 Dim field = reader.LocalName
-                                metadata(field) = DirectCast(System.Xml.Linq.XNode.ReadFrom(reader), System.Xml.Linq.XElement).Value
+                                Dim metadataElement = DirectCast(System.Xml.Linq.XNode.ReadFrom(reader), System.Xml.Linq.XElement)
+                                DecodeDialogueXml(metadataElement)
+                                metadata(field) = metadataElement.Value
                                 remaining -= 1
                                 If remaining = 0 Then Exit While
                             Else
@@ -9060,6 +9237,7 @@ Public Class DiscussInky
                 If fileAlreadyExists Then
                     oldRoot = System.Xml.Linq.XDocument.Load(filePath).Root
                     If oldRoot Is Nothing OrElse oldRoot.Name <> "DiscussInkyState" Then Throw New System.IO.InvalidDataException("Invalid dialogue archive.")
+                    DecodeDialogueXml(oldRoot)
                 End If
                 Dim title = If(oldRoot Is Nothing, trimmedArchiveName, ProjectTitle(oldRoot, key))
                 Dim archiveDir = GetDialogueArchiveDirectoryPath()
@@ -9069,7 +9247,7 @@ Public Class DiscussInky
 
                 SetCurrentActiveDialogueArchive(key, filePath, "")
                 _activeProjectTitle = title
-                Dim document = System.Xml.Linq.XDocument.Parse(BuildSessionStateXml(key), System.Xml.Linq.LoadOptions.PreserveWhitespace)
+                Dim document = BuildSessionStateDocument(key, includeTranscriptHtml:=True)
                 document.Root.SetElementValue("ProjectName", title)
                 If oldRoot IsNot Nothing Then document.Root.SetElementValue("ProjectFolder", CStr(oldRoot.Element("ProjectFolder")))
                 WriteArchiveAtomically(filePath, document)
@@ -9098,7 +9276,8 @@ Public Class DiscussInky
 
             Return True
 
-        Catch ex As Exception
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_SAVE_FAILED", ex)
             SetCurrentActiveDialogueArchive(previousArchiveName, previousArchiveFilePath, previousBaselineHash)
             _activeProjectTitle = previousTitle
             AppendSystemMessage($"Failed to archive dialogue: {ex.Message}")
@@ -9130,7 +9309,7 @@ Public Class DiscussInky
     Private Function PromptToPersistDirtyArchiveBackedDialogue() As Boolean
         If HasTrackedDialogueArchive() Then
             Dim answer = ShowCustomYesNoBox(
-                $"The current dialogue is linked to archive '{_activeProjectTitle}' and has changed. Do you want to update that archive or store the dialogue as a new archive?",
+                $"The current dialogue is linked to archive '{_activeProjectTitle}'. Do you want to update that archive or store the dialogue as a new archive?",
                 "Update existing archive",
                 "Store as new archive",
                 $"{AN} - Save Dialogue Changes",
@@ -9158,12 +9337,14 @@ Public Class DiscussInky
             Return True
         End If
 
-        If Not IsCurrentDialogueArchiveDirty() Then
-            Return True
-        End If
+        Dim changeState = GetDialogueArchiveChangeState()
+        If changeState = DialogueArchiveChangeState.Unchanged Then Return True
 
-        Dim answer = ShowCustomYesNoBox(
+        Dim prompt = If(changeState = DialogueArchiveChangeState.Modified,
             "The current dialogue has changed since it was restored or stored. Do you want to save those changes before switching?",
+            "Red Ink could not check for changes. Switching may discard unsaved changes. Do you want to save the current dialogue first?")
+        Dim answer = ShowCustomYesNoBox(
+            prompt,
             "Yes, save changes",
             "No, switch without saving",
             $"{AN} - Switch Dialogue",
@@ -9397,7 +9578,18 @@ Public Class DiscussInky
                         refreshing = False
                     End Try
                     renderArchives.Invoke()
-                    lblInfo.Text = BuildDialogueArchiveManagerInfoText()
+                End Sub
+
+            ' The information line describes the current session. Keep it outside the scan,
+            ' list binding and file operations so it cannot invalidate a successful action.
+            Dim refreshArchiveInfo As System.Action =
+                Sub()
+                    Try
+                        lblInfo.Text = BuildDialogueArchiveManagerInfoText()
+                    Catch ex As System.Exception
+                        RiCrashLogger.LogException("DISCUSS_ARCHIVE_INFO_FAILED", ex)
+                        lblInfo.Text = "Red Ink could not show the current dialogue status. Save any changes before switching."
+                    End Try
                 End Sub
 
             Dim updateCatalogEntry As System.Action(Of System.String) =
@@ -9411,6 +9603,7 @@ Public Class DiscussInky
                         archiveCatalog(index) = updated
                     End If
                     applyCatalogChanges.Invoke()
+                    refreshArchiveInfo.Invoke()
                 End Sub
 
             Dim updateInfoWidth As System.Action =
@@ -9447,24 +9640,43 @@ Public Class DiscussInky
             Dim cancellationToken = loadCancellation.Token
             AddHandler frm.Shown,
                 Async Sub()
+                    Dim scanned As System.Collections.Generic.List(Of DialogueArchiveInfo) = Nothing
                     Try
-                        archiveCatalog = Await System.Threading.Tasks.Task.Run(
-                            Function() GetDialogueArchives(cancellationToken), cancellationToken)
-                        If cancellationToken.IsCancellationRequested OrElse frm.IsDisposed Then Return
-
-                        catalogLoaded = True
-                        applyCatalogChanges.Invoke()
-                        folderFilter.Enabled = True
-                        sortOptions.Enabled = True
+                        scanned = Await System.Threading.Tasks.Task.Run(
+                            Function() GetDialogueArchives(cancellationToken), cancellationToken).ConfigureAwait(False)
                     Catch ex As System.OperationCanceledException When cancellationToken.IsCancellationRequested
-                        ' The user closed the archive window during the scan.
+                        Return
                     Catch ex As System.Exception
                         RiCrashLogger.LogException("DISCUSS_ARCHIVE_LOAD_FAILED", ex)
-                        If cancellationToken.IsCancellationRequested OrElse frm.IsDisposed Then Return
-                        catalogLoaded = False
-                        updateSelectionButtons.Invoke()
-                        lblInfo.Text = "Could not load dialogue archives. Close this window and reopen Archive to try again."
                     End Try
+
+                    If cancellationToken.IsCancellationRequested Then Return
+                    Ui(Sub()
+                           If cancellationToken.IsCancellationRequested OrElse frm.IsDisposed OrElse frm.Disposing Then Return
+                           If scanned Is Nothing Then
+                               lblInfo.Text = "Could not load dialogue archives. Close this window and reopen Archive to try again."
+                               Return
+                           End If
+
+                           archiveCatalog = scanned
+                           Try
+                               applyCatalogChanges.Invoke()
+                               catalogLoaded = True
+                               updateSelectionButtons.Invoke()
+                               folderFilter.Enabled = True
+                               sortOptions.Enabled = True
+                           Catch ex As System.Exception
+                               RiCrashLogger.LogException("DISCUSS_ARCHIVE_DISPLAY_FAILED", ex)
+                               catalogLoaded = False
+                               folderFilter.Enabled = False
+                               sortOptions.Enabled = False
+                               updateSelectionButtons.Invoke()
+                               lblInfo.Text = "Red Ink could not display the archive list. Close this window and reopen Archive to try again."
+                               Return
+                           End Try
+
+                           refreshArchiveInfo.Invoke()
+                       End Sub)
                 End Sub
 
             Dim editProject As System.Action(Of System.Boolean) =
@@ -9490,6 +9702,7 @@ Public Class DiscussInky
                             End If
                             Dim document = System.Xml.Linq.XDocument.Load(selected.FilePath, System.Xml.Linq.LoadOptions.PreserveWhitespace)
                             If document.Root Is Nothing OrElse document.Root.Name <> "DiscussInkyState" Then Throw New System.IO.InvalidDataException("Invalid dialogue archive.")
+                            DecodeDialogueXml(document.Root)
                             document.Root.SetElementValue(If(editFolder, "ProjectFolder", "ProjectName"), value)
                             WriteArchiveAtomically(selected.FilePath, document)
                         End Using
@@ -9563,6 +9776,7 @@ Public Class DiscussInky
                         AppendSystemMessage($"Archived dialogue deleted: {selected.Name}")
                         archiveCatalog.Remove(selected)
                         applyCatalogChanges.Invoke()
+                        refreshArchiveInfo.Invoke()
                     Catch ex As System.Exception
                         AppendSystemMessage($"Failed to delete archived dialogue: {ex.Message}")
                     End Try
