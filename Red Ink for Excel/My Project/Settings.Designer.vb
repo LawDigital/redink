@@ -485,6 +485,18 @@ Namespace My
                 Me("DIR_ChunkSize") = value
             End Set
         End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("0")>  _
+        Public Property DIR_ContextTokens() As Integer
+            Get
+                Return CType(Me("DIR_ContextTokens"),Integer)
+            End Get
+            Set
+                Me("DIR_ContextTokens") = value
+            End Set
+        End Property
         
         <Global.System.Configuration.UserScopedSettingAttribute(),  _
          Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _

@@ -607,6 +607,10 @@ Public Class Ribbon1
         Globals.ThisAddIn.ExportFileContentToText()
     End Sub
 
+    Private Sub RI_TXTAssistant_Click(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_TXTAssistant.Click
+        Globals.ThisAddIn.CreateDirectoryProfile()
+    End Sub
+
     Private Sub RI_TXTAnalyze_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_TXTAnalyze.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "TXTAnalyze_Excel invoked")
         Globals.ThisAddIn.AnalyzeDirectoryWithLLM()

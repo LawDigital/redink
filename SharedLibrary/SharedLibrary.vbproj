@@ -531,6 +531,7 @@
     <Compile Include="Code\CommonFeatures\SemanticArchive\SemanticArchiveWorkQueue.vb" />
     <Compile Include="Code\CommonFeatures\SemanticArchive\SharedMethods.SemanticArchive.Navigation.vb" />
     <Compile Include="Code\Core\IO\GeneratedOutputRegistry.vb" />
+    <Compile Include="Code\Core\IO\ConversionFiles.vb" />
     <Compile Include="Code\CommonFeatures\SemanticArchive\SemanticArchive.ArtifactPermissions.vb" />
     <Compile Include="Code\CommonFeatures\SemanticArchive\SemanticArchive.ArtifactPlacement.vb" />
     <Compile Include="Code\CommonFeatures\SemanticArchive\SemanticArchive.ArtifactSecurity.vb" />

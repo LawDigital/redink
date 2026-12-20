@@ -237,3 +237,7 @@ body.welcome #registration-state, body.welcome #btn-unregister-device { display:
 .lesedienst-folders li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-bottom:1px solid var(--border-color,#d0d0d0)}
 .lesedienst-folders .lesedienst-name{font-weight:600;flex:1 1 160px;min-width:0}
 .lesedienst-folders .lesedienst-path{flex:1 1 100%;font-size:.85em;opacity:.75;overflow-wrap:anywhere}
+/* 2.1.13 (BUG-11906): Red Ink confirmation window */
+.confirm-question { font-size: 1.12em; line-height: 1.55; margin: 10px 0 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.confirm-main .settings-scroll { display: flex; align-items: center; }
+.confirm-main .welcome-intro { width: 100%; }

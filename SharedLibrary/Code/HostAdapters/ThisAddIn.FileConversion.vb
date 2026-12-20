@@ -12,6 +12,9 @@
 '   Windows OCR and mixed-engine PDFs use plain-text output. One minimizable progress window
 '   covers a batch. Full reruns require a verified OCR result for every physical source page.
 '   A single run report records the inventory, progress, outcomes and technical details.
+'   Original source identity is separate from a short reader path and a stable extract name.
+'   Skip mode preserves existing text. Combine and index require usable text.
+'   Mirrored outputs retain the source folders. Exact legacy root outputs are relocated before reuse.
 ' =============================================================================
 
 ' Shared host adapter source: both VSTO projects compile this linked partial class.
@@ -21,6 +24,8 @@ Option Strict On
 Option Infer On
 
 Imports System.IO
+Imports ConversionIO = SharedLibrary.SharedLibrary.ConversionFiles
+Imports PathBudget = SharedLibrary.Agents.FilePathBudget
 Imports System.Linq
 Imports SharedLibrary.SharedLibrary
 Imports SharedLibrary.SharedLibrary.SharedMethods
@@ -63,8 +68,14 @@ Partial Public Class ThisAddIn
         End If
 
         ' Determine if it's a file or directory
-        Dim isDirectory As Boolean = IO.Directory.Exists(selectedPath)
-        Dim isFile As Boolean = IO.File.Exists(selectedPath)
+        Dim isDirectory, isFile As System.Boolean
+        Try
+            isDirectory = ConversionIO.Exists(selectedPath, True)
+            isFile = Not isDirectory AndAlso ConversionIO.Exists(selectedPath)
+        Catch ex As System.Exception
+            ShowCustomMessageBox("Cannot access the selected path. " & ex.Message)
+            Return
+        End Try
 
         If Not isFile AndAlso Not isDirectory Then
             ShowCustomMessageBox("The selected path does not exist.")
@@ -97,7 +108,8 @@ Partial Public Class ThisAddIn
         Dim unsupportedFiles As New System.Collections.Generic.List(Of String)()
         Dim legacyDocFilesSkipped As New System.Collections.Generic.List(Of String)()
 
-        Dim sourceRoot = If(isDirectory, selectedPath, System.IO.Path.GetDirectoryName(selectedPath))
+        Dim skippedLinks As New System.Collections.Generic.List(Of System.String)()
+        Dim sourceRoot = If(isDirectory, selectedPath, ConversionIO.Parent(selectedPath))
         If isFile Then
             Dim ext As String = IO.Path.GetExtension(selectedPath).ToLowerInvariant()
             If supportedExtensions.Contains(ext) Then
@@ -123,7 +135,7 @@ Partial Public Class ThisAddIn
             ' Collect all files
             Dim allFiles As System.String()
             Try
-                allFiles = System.IO.Directory.GetFiles(selectedPath, "*.*", searchOption)
+                allFiles = ConversionIO.Inventory(selectedPath, searchOption, skippedLinks)
             Catch ex As System.Exception
                 Dim reason = "Cannot establish the file inventory. Conversion did not start. " & ex.Message
                 Try
@@ -135,8 +147,32 @@ Partial Public Class ThisAddIn
                 Return
             End Try
 
+            If skippedLinks.Count > 0 Then
+                ShowCustomMessageBox($"Long-path inventory skipped {skippedLinks.Count} linked folders to avoid recursion. Select a linked folder directly to process it.")
+            End If
+            ' Match only names derived from an inventoried source, including beside-source
+            ' outputs and previous root fallbacks. A similar-looking user file stays eligible.
+            Dim compact As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Dim inventoryMirror = System.IO.Path.Combine(sourceRoot, ConversionOutputFolder)
+            For Each candidate In allFiles
+                If candidate.Length + 24 <= PathBudget.MaximumComponentLength Then Continue For
+                If Not supportedExtensions.Contains(System.IO.Path.GetExtension(candidate), System.StringComparer.OrdinalIgnoreCase) Then Continue For
+                If NeedsFittedStem(candidate) Then compact.Add(FittedStem(candidate, System.String.Empty))
+                Dim mirroredPath = MirroredExtractStem(candidate, sourceRoot, inventoryMirror)
+                If NeedsFittedStem(mirroredPath) Then
+                    compact.Add(FittedStem(mirroredPath, inventoryMirror))
+                    Dim previous = FormerRootStem(mirroredPath, inventoryMirror)
+                    If previous IsNot Nothing Then compact.Add(previous)
+                End If
+                Dim sourceLeaf = System.IO.Path.GetFileName(candidate)
+                If sourceLeaf.Length + 24 > PathBudget.MaximumComponentLength Then
+                    Dim auxiliary = AuxiliaryStem(sourceLeaf)
+                    compact.Add(System.IO.Path.Combine(ConversionIO.Parent(candidate), auxiliary))
+                    compact.Add(System.IO.Path.Combine(ConversionIO.Parent(mirroredPath), auxiliary))
+                End If
+            Next
             For Each f In allFiles
-                If IsGeneratedConversionFile(f, selectedPath, supportedExtensions) Then Continue For
+                If IsGeneratedConversionFile(f, selectedPath, supportedExtensions, compact) Then Continue For
                 Dim ext As String = IO.Path.GetExtension(f).ToLowerInvariant()
                 If supportedExtensions.Contains(ext) Then
                     filesToProcess.Add(f)
@@ -172,9 +208,10 @@ Partial Public Class ThisAddIn
         If filesToProcess.Count = 1 Then
             Dim source = filesToProcess(0)
             If System.String.Equals(System.IO.Path.GetExtension(source), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
-                Dim mirrorStem = MirroredExtractStem(source, sourceRoot, mirrorDirectory)
-                If (System.IO.File.Exists(mirrorStem & ".txt") OrElse System.IO.File.Exists(mirrorStem & ".md")) AndAlso
-                        Not (System.IO.File.Exists(source & ".txt") OrElse System.IO.File.Exists(source & ".md")) Then
+                Dim mirrorStems = ExtractStems(source, sourceRoot, mirrorDirectory, hintOnly:=True)
+                Dim besideStems = ExtractStems(source, sourceRoot, System.String.Empty, hintOnly:=True)
+                If mirrorStems.Any(Function(stem) ConversionIO.CanFind(stem & ".txt") OrElse ConversionIO.CanFind(stem & ".md")) AndAlso
+                        Not besideStems.Any(Function(stem) ConversionIO.CanFind(stem & ".txt") OrElse ConversionIO.CanFind(stem & ".md")) Then
                     defaultDestination = mirrored
                 End If
             End If
@@ -183,7 +220,7 @@ Partial Public Class ThisAddIn
         Dim reuse As New Slib.InputParameter("Skip sources with an existing extract", True)
         Dim details As New Slib.InputParameter("Open separate OCR detail windows", False)
         Dim options As Slib.InputParameter() = {destination, reuse, details}
-        Dim instructions = "Reuse checks the selected destination for a non-empty .txt or .md extract at least as recent as its source. Either format counts. Clear the checkbox to extract again. Flatten follows your reuse choice. To OCR every PDF again, select a full rerun in the next PDF OCR dialog." &
+        Dim instructions = "Skip avoids reconverting existing extracts, including incomplete, older and empty files. Mirrored output moves matching old long-path extracts from extracted_text into their source subfolders without replacing existing files. For PDF and DOCX, either .txt or .md counts. Only current, nonblank existing extracts without an incomplete marker are reused for combined text or indexing. Clear Skip to convert again, or explicitly select a full PDF rerun." &
             System.Environment.NewLine & System.Environment.NewLine & "For background OCR, leave separate detail windows off. Minimize Convert to Text and restore it from the Windows taskbar whenever you want to see progress or cancel."
         If Not Slib.ShowCustomVariableInputForm(instructions, AN & " Convert to Text", options) Then Return
         Dim useSubdirectory = CStr(destination.Value) = mirrored
@@ -277,9 +314,9 @@ Partial Public Class ThisAddIn
             If hasWindows AndAlso hasModel Then fields.Add(threshold)
             fields.Add(flatten)
             Const fresh As System.String = "Flatten and OCR every PDF again"
-            Const resumeChoice As System.String = "Reuse current extracts and OCR the remaining PDFs"
+            Const resumeChoice As System.String = "OCR only PDFs without an existing extract"
             Dim scope As New Slib.InputParameter("When Flatten is on", resumeChoice, {resumeChoice, fresh}) With {
-                .ToolTipText = "A full run verifies every physical page in this run. Reuse skips current extracts and lists them separately."}
+                .ToolTipText = "Only a full rerun overrides Skip and processes PDFs with existing extracts."}
             If reuseExtracts Then fields.Add(scope)
             Dim menu = WindowsOcrLanguageMenu(languages)
             Dim labels As New System.Collections.Generic.List(Of System.String)(menu.Keys)
@@ -288,7 +325,7 @@ Partial Public Class ThisAddIn
             If hasWindows Then fields.Add(language)
             Dim settings = fields.ToArray()
             Dim prompt = "Choose once for this conversion. Windows first reads locally, including rotation retries, and sends only failed or weak pages to the LLM. The size rule uses the total pages in each PDF." &
-                System.Environment.NewLine & System.Environment.NewLine & "Flatten requires an OCR result for each physical page. A full run rereads existing PDFs. Reuse mode reports skipped PDFs separately. Turning Flatten off keeps usable native text." &
+                System.Environment.NewLine & System.Environment.NewLine & "Flatten requires an OCR result for each physical page. A full run rereads existing PDFs. Skip mode only processes missing extracts. Turning Flatten off keeps usable native text." &
                 System.Environment.NewLine & System.Environment.NewLine & "Windows OCR produces plain text. Even if you select Markdown, PDFs using Windows OCR are saved as .txt, including those with LLM recovery."
             If Not hasWindows Then prompt &= System.Environment.NewLine & "Windows OCR is unavailable in this host."
             If Not hasModel Then prompt &= System.Environment.NewLine & "No PDF-capable OCR model is configured."
@@ -352,9 +389,7 @@ Partial Public Class ThisAddIn
             outputBaseDir = mirrorDirectory
 
             Try
-                If Not IO.Directory.Exists(outputBaseDir) Then
-                    IO.Directory.CreateDirectory(outputBaseDir)
-                End If
+                ConversionIO.EnsureDirectory(outputBaseDir)
             Catch ex As System.Exception
                 ShowCustomMessageBox($"Failed to create output directory: {ex.Message}")
                 Return
@@ -365,14 +400,20 @@ Partial Public Class ThisAddIn
         Dim successCount As Integer = 0
         Dim reusedCount As System.Int32 = 0
         Dim report As ConversionReport
+        Dim scopeNote = If(Not reuseExtracts, "Skip is off.",
+            If(freshPdfOcr, "Full PDF rerun overrides Skip for PDFs.", "Skip is on. Existing extracts are preserved."))
         Try
             report = New ConversionReport(If(useSubdirectory, outputBaseDir, sourceRoot), filesToProcess, unsupportedFiles, legacyDocFilesSkipped,
-                If(flattenBeforeOcr, If(freshPdfOcr, "Full rerun: flatten and OCR every PDF.", "Flatten and OCR with reuse of current extracts."), If(doOcr, "Selective OCR using the source PDF.", "PDF OCR off.")), flattenBeforeOcr)
+                If(flattenBeforeOcr, If(freshPdfOcr, "Full rerun: flatten and OCR every PDF.", "Flatten and OCR only PDFs without an existing extract."), If(doOcr, "Selective OCR using the source PDF.", "PDF OCR off.")) & " " & scopeNote, flattenBeforeOcr)
         Catch ex As System.Exception
             ShowCustomMessageBox("Cannot start the conversion report. " & ex.Message)
             Return
         End Try
+        For Each link In skippedLinks
+            report.RunIssues.Add("Linked folder skipped during long-path inventory: " & link)
+        Next
         Dim flattenedPdfCount As Integer = 0
+        Dim pdfiumRenderCount As System.Int32 = 0
         Dim markdownOutputCount As Integer = 0
         Dim windowsTxtCount As System.Int32 = 0
         Dim markdownPdfCount As Integer = 0
@@ -395,7 +436,7 @@ Partial Public Class ThisAddIn
             Dim remainingIndices As New System.Collections.Generic.List(Of System.Int32)(filesToProcess.Count)
             If reuseExtracts AndAlso filesToProcess.Count > 1 Then
                 ' Resolve reuse before timing conversion. Keep original indices for output order.
-                progress.SetPhase("Checking for current extracts")
+                progress.SetPhase("Checking for existing extracts")
                 Await System.Threading.Tasks.Task.Run(
                     Sub()
                         For index As System.Int32 = 0 To filesToProcess.Count - 1
@@ -403,11 +444,11 @@ Partial Public Class ThisAddIn
                             Dim source = filesToProcess(index)
                             Dim suffix = System.IO.Path.GetExtension(source).ToLowerInvariant()
                             progress.UpdateStatus($"Checking extract {index + 1} of {filesToProcess.Count}: {System.IO.Path.GetFileName(source)}")
-                            Dim prior As System.String = Nothing
+                            Dim prior As ExistingConversionExtract = Nothing
                             If Not (freshPdfOcr AndAlso suffix = ".pdf") Then
                                 Try
-                                    Dim stem = If(useSubdirectory, MirroredExtractStem(source, sourceRoot, outputBaseDir), source)
-                                    prior = FindReusableExtract(source, stem, suffix = ".pdf" OrElse suffix = ".docx", run.Token)
+                                    Dim stems = PrepareExtractStems(source, sourceRoot, outputBaseDir, report.Items(source), run.Token)
+                                    prior = FindExistingExtract(source, stems, suffix = ".pdf" OrElse suffix = ".docx", run.Token)
                                 Catch ex As System.OperationCanceledException When run.IsCancellationRequested
                                     Exit For
                                 Catch ex As System.Exception
@@ -418,21 +459,22 @@ Partial Public Class ThisAddIn
                                 remainingIndices.Add(index)
                             Else
                                 Dim reusedEntry = report.Items(source)
-                                reusedEntry.SetOutcome(ConversionReport.Reused, prior & " (no fresh page verification)")
+                                outputBySource(index) = prior.Record(reusedEntry)
+                                If prior.Usable Then reusedCount += 1
                                 report.Checkpoint(reusedEntry)
-                                outputBySource(index) = prior
-                                reusedCount += 1
                             End If
                         Next
                     End Sub)
             Else
                 remainingIndices.AddRange(System.Linq.Enumerable.Range(0, filesToProcess.Count))
             End If
-            If reusedCount > 0 Then
+            If remainingIndices.Count < filesToProcess.Count Then
                 progress.StartMixedConversionWork(remainingIndices.Count)
             Else
                 progress.SetProgress(0, remainingIndices.Count)
             End If
+            ' A successful timeout fallback changes the preferred renderer only for this sequential queue.
+            Dim renderRun As New PdfFlattenRun()
             For position As System.Int32 = 0 To remainingIndices.Count - 1
                 Dim i = remainingIndices(position)
                 If run.IsCancellationRequested OrElse report.WriteIssue.Length > 0 Then Exit For
@@ -449,43 +491,57 @@ Partial Public Class ThisAddIn
                     Dim isPdf As Boolean = fileExtension = ".pdf"
                     Dim isDocx As Boolean = fileExtension = ".docx"
                     Dim useOcrForThisFile As Boolean = isPdf AndAlso doOcr
-                    Dim outputStem As System.String = filePath
-                    If useSubdirectory Then
-                        outputStem = MirroredExtractStem(filePath, sourceRoot, outputBaseDir)
+                    Dim outputStems = Await System.Threading.Tasks.Task.Run(
+                        Function() PrepareExtractStems(filePath, sourceRoot, outputBaseDir, entry, run.Token), run.Token)
+                    Dim outputStem = outputStems(0)
+                    If Not System.String.Equals(System.IO.Path.GetFileName(outputStem), fileName, System.StringComparison.Ordinal) Then
+                        entry.Details.AppendLine("Long path. Extract stem: " & outputStem)
                     End If
-                    If isPdf Then
+                    Dim reuseThisSource = reuseExtracts AndAlso Not (isPdf AndAlso freshPdfOcr)
+                    If reuseThisSource Then
+                        Dim prior = Await System.Threading.Tasks.Task.Run(Function() FindExistingExtract(filePath, outputStems, isPdf OrElse isDocx, run.Token), run.Token)
+                        If prior IsNot Nothing Then
+                            outputBySource(i) = prior.Record(entry)
+                            If prior.Usable Then reusedCount += 1
+                            reusedThisFile = True
+                            Continue For
+                        End If
+                        entry.Details.AppendLine("No existing extract found in the selected destination.")
+                    ElseIf isPdf Then
+                        entry.Details.AppendLine(If(freshPdfOcr, "Full PDF rerun selected.", "Skip existing extracts is off."))
                         For Each suffix In New System.String() {".txt", ".md"}
                             If HasIncompleteExtractMarker(outputStem & suffix) Then
                                 entry.Details.AppendLine("Previous run marked this extract incomplete: " & outputStem & suffix)
                             End If
                         Next
                     End If
-                    Dim reuseThisSource = reuseExtracts AndAlso Not (isPdf AndAlso freshPdfOcr)
-                    If reuseThisSource Then
-                        Dim prior = Await System.Threading.Tasks.Task.Run(Function() FindReusableExtract(filePath, outputStem, isPdf OrElse isDocx, run.Token), run.Token)
-                        If prior IsNot Nothing Then
-                            entry.SetOutcome(ConversionReport.Reused, prior & " (no fresh page verification)")
-                            outputBySource(i) = prior
-                            reusedCount += 1
-                            reusedThisFile = True
-                            Continue For
-                        End If
-                    End If
-                    Dim sourceBeforeRead As New System.IO.FileInfo(filePath)
+                    Dim sourceBeforeRead = ConversionIO.Stamp(filePath)
                     Dim originalLength = sourceBeforeRead.Length
                     Dim originalWriteTime = sourceBeforeRead.LastWriteTimeUtc
                     progress.SetPhase("Reading source")
                     ' If flattening is requested for PDFs, flatten to temp file first
                     Dim effectiveFilePath As String = filePath
                     Dim tempFlattenedPath As String = Nothing
+                    Dim tempInput As System.String = Nothing
 
                     Dim sourcePages As System.Int32
                     Try
+                        If isPdf AndAlso filePath.Length > PathBudget.MaximumGeneratedPathLength - PathBudget.ToolWorkingReserve Then
+                            progress.SetPhase("Preparing short reader path")
+                            tempInput = Await System.Threading.Tasks.Task.Run(Function() ConversionIO.StageInput(filePath, run.Token), run.Token)
+                            effectiveFilePath = tempInput
+                            entry.Details.AppendLine($"Used a private reader copy for the {filePath.Length}-character path.")
+                        End If
                         If isPdf AndAlso flattenBeforeOcr AndAlso useOcrForThisFile Then
                             progress.SetPhase("Flattening PDF before OCR")
-                            tempFlattenedPath = IO.Path.Combine(IO.Path.GetTempPath(), $"{AN2}_flatten_{Guid.NewGuid():N}.pdf")
+                            Dim scratchRoot = PathBudget.TemporaryWorkingRoot(AN2 & "_flatten_")
+                            ConversionIO.EnsureDirectory(scratchRoot)
+                            tempFlattenedPath = IO.Path.Combine(scratchRoot, $"{AN2}_flatten_{Guid.NewGuid():N}.pdf")
                             entry.Note = "Flattening did not finish. No new extract."
-                            sourcePages = Await System.Threading.Tasks.Task.Run(Function() FlattenPdfToImageOnly(filePath, tempFlattenedPath, 200, run.Token, Sub(message) entry.Details.AppendLine(message)), run.Token)
+                            sourcePages = Await System.Threading.Tasks.Task.Run(
+                                Function() FlattenPdfForRun(effectiveFilePath, tempFlattenedPath, 200, run.Token,
+                                    Sub(message) entry.Details.AppendLine(message), renderRun), run.Token)
+                            If renderRun.UsedPdfium Then pdfiumRenderCount += 1
                             If sourcePages <= 0 Then Throw New System.IO.InvalidDataException("The source renderer reported no pages.")
                             effectiveFilePath = tempFlattenedPath
                             flattenedPdfCount += 1
@@ -508,7 +564,7 @@ Partial Public Class ThisAddIn
                                     If physicalPages <= 0 Then Throw New System.IO.InvalidDataException("Cannot determine the PDF size for OCR engine selection.")
                                     selectedRoute = If(physicalPages < windowsFromPageCount, Slib.OcrRoute.Model, Slib.OcrRoute.Windows)
                                 Else
-                                    selectedRoute = If(conversionRoute, Slib.ChoosePdfOcrRoute(filePath, _context, True, candidateCount))
+                                    selectedRoute = If(conversionRoute, Slib.ChoosePdfOcrRoute(fileName, _context, True, candidateCount))
                                 End If
                                 If chooseLanguagePerPdf AndAlso (selectedRoute.Value = Slib.OcrRoute.Windows OrElse selectedRoute.Value = Slib.OcrRoute.WindowsThenModel) Then
                                     Dim menu = WindowsOcrLanguageMenu(SharedMethods.InstalledWindowsOcrLanguages())
@@ -616,20 +672,19 @@ Partial Public Class ThisAddIn
 
                         run.Token.ThrowIfCancellationRequested()
                         Dim outputPath = outputStem & outputExtension
-                        sourceBeforeRead.Refresh()
-                        If Not sourceBeforeRead.Exists OrElse sourceBeforeRead.Length <> originalLength OrElse sourceBeforeRead.LastWriteTimeUtc <> originalWriteTime Then
+                        Dim currentSource = ConversionIO.Stamp(filePath)
+                        If currentSource.Length <> originalLength OrElse currentSource.LastWriteTimeUtc <> originalWriteTime Then
                             Throw New System.IO.IOException("The source changed during conversion. Run the conversion again.")
                         End If
                         Dim existing = PublishConversionExtract(outputPath, content, isPdf AndAlso fileRead.PdfMayBeIncomplete,
-                            filePath, outputStem, reuseThisSource, isPdf OrElse isDocx, run.Token, protectComplete:=sourcePages > 0 AndAlso fileRead.PdfMayBeIncomplete)
+                            filePath, outputStems, reuseThisSource, isPdf OrElse isDocx, run.Token, protectComplete:=sourcePages > 0 AndAlso fileRead.PdfMayBeIncomplete)
                         If existing IsNot Nothing Then
                             If sourcePages > 0 AndAlso fileRead.PdfMayBeIncomplete Then
-                                entry.SetOutcome(ConversionReport.PartialText, entry.Note & " Kept previous extract: " & existing & ". Retry this PDF.")
+                                entry.SetOutcome(ConversionReport.PartialText, entry.Note & " Kept previous extract: " & existing.Path & ". Retry this PDF explicitly.")
                                 Continue For
                             End If
-                            entry.SetOutcome(ConversionReport.Reused, existing & " (no fresh page verification)")
-                            outputBySource(i) = existing
-                            reusedCount += 1
+                            outputBySource(i) = existing.Record(entry)
+                            If existing.Usable Then reusedCount += 1
                             ' This file already incurred conversion work before publication.
                             Continue For
                         End If
@@ -637,7 +692,7 @@ Partial Public Class ThisAddIn
                             (entry.Note & " Extract: " & outputPath).Trim())
                         entry.VerifiedPdf = sourcePages > 0 AndAlso Not fileRead.PdfMayBeIncomplete
                         If sourcePages > 0 AndAlso fileRead.PdfMayBeIncomplete Then
-                            entry.Note &= " Saved available text only. Retry this PDF."
+                            entry.Note &= " Saved available text only. Clear Skip or select a full PDF rerun to retry."
                             Continue For
                         End If
                         successCount += 1
@@ -657,24 +712,34 @@ Partial Public Class ThisAddIn
                             ' Keep optional raw-copy errors separate from the published extract.
                             If useMarkdownForThisFile AndAlso markdownPreparation IsNot Nothing AndAlso markdownPreparation.SaveRawCopy AndAlso
                                Not System.String.Equals(fileRead.OcrCleanupRawContent, content, System.StringComparison.Ordinal) Then
-                                Dim rawPath As System.String = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(outputPath),
-                                    System.IO.Path.GetFileNameWithoutExtension(outputPath) & ".unbereinigt.md")
+                                Dim rawPath As System.String = System.IO.Path.Combine(ConversionIO.Parent(outputPath),
+                                    AuxiliaryStem(System.IO.Path.GetFileNameWithoutExtension(outputPath)) & ".unbereinigt.md")
                                 Dim rawBase As System.String = System.IO.Path.GetFileNameWithoutExtension(rawPath)
                                 Dim suffix As System.Int32 = 2
-                                While System.IO.File.Exists(rawPath)
-                                    rawPath = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(outputPath), rawBase & " (" & suffix.ToString(System.Globalization.CultureInfo.InvariantCulture) & ").md")
+                                While ConversionIO.Exists(rawPath)
+                                    rawPath = System.IO.Path.Combine(ConversionIO.Parent(outputPath), rawBase & " (" & suffix.ToString(System.Globalization.CultureInfo.InvariantCulture) & ").md")
                                     suffix += 1
                                 End While
-                                System.IO.File.WriteAllText(rawPath, fileRead.OcrCleanupRawContent, New System.Text.UTF8Encoding(False))
+                                Using rawWriter = ConversionIO.Writer(rawPath, System.IO.FileMode.CreateNew, False)
+                                    rawWriter.Write(fileRead.OcrCleanupRawContent)
+                                End Using
                                 conversionDiagnostics.AppendLine("Uncleaned Markdown copy saved: " & rawPath)
                             End If
                         End If
 
                     Finally
                         ' Clean up on success, failure and Continue For paths.
+                        If tempInput IsNot Nothing Then
+                            Try
+                                ConversionIO.Delete(tempInput)
+                            Catch cleanupFailure As System.Exception
+                                entry.AddNotice("Could not remove the private reader copy. " & cleanupFailure.Message)
+                                entry.Details.AppendLine(tempInput)
+                            End Try
+                        End If
                         If tempFlattenedPath IsNot Nothing Then
                             Try
-                                If System.IO.File.Exists(tempFlattenedPath) Then System.IO.File.Delete(tempFlattenedPath)
+                                If ConversionIO.Exists(tempFlattenedPath) Then ConversionIO.Delete(tempFlattenedPath)
                             Catch cleanupFailure As System.Exception
                                 conversionDiagnostics.AppendLine("=== " & fileName & " / temporary PDF cleanup ===")
                                 conversionDiagnostics.AppendLine(cleanupFailure.ToString())
@@ -732,7 +797,7 @@ Partial Public Class ThisAddIn
                     Dim combineBaseDir As String =
                         If(useSubdirectory,
                            outputBaseDir,
-                           If(isDirectory, selectedPath, IO.Path.GetDirectoryName(selectedPath)))
+                           If(isDirectory, selectedPath, ConversionIO.Parent(selectedPath)))
 
                     Dim combineBaseName As String =
                         If(isDirectory, IO.Path.GetFileName(selectedPath.TrimEnd(IO.Path.DirectorySeparatorChar)), IO.Path.GetFileNameWithoutExtension(selectedPath))
@@ -740,10 +805,11 @@ Partial Public Class ThisAddIn
                         combineBaseName = "combined"
                     End If
 
+                    combineBaseName = AuxiliaryStem(combineBaseName)
                     combinedOutputPath = IO.Path.Combine(combineBaseDir, combineBaseName & ".combined.txt")
                     Dim temporary = System.IO.Path.Combine(combineBaseDir, "RedInk-Conversion-" & System.Guid.NewGuid().ToString("N") & ".tmp")
                     Try
-                        Using writer As New System.IO.StreamWriter(temporary, False, System.Text.Encoding.UTF8)
+                        Using writer = ConversionIO.Writer(temporary, System.IO.FileMode.CreateNew)
                             For docIndex As System.Int32 = 0 To extractedDocuments.Count - 1
                                 Dim document = extractedDocuments(docIndex)
                                 Dim docNumber = docIndex + 1
@@ -753,14 +819,16 @@ Partial Public Class ThisAddIn
                                 End If
                                 Dim safeName = document.Name.Replace("""", "'")
                                 writer.WriteLine($"<document{docNumber} name=""{safeName}"">")
-                                writer.WriteLine(System.IO.File.ReadAllText(document.OutputPath))
+                                Using extractReader = ConversionIO.Reader(document.OutputPath)
+                                    writer.WriteLine(extractReader.ReadToEnd())
+                                End Using
                                 writer.Write($"</document{docNumber}>")
                             Next
                         End Using
-                        CommitConversionFile(temporary, combinedOutputPath)
+                        ConversionIO.Commit(temporary, combinedOutputPath)
                         combinedSaved = True
                     Finally
-                        System.IO.File.Delete(temporary)
+                        ConversionIO.Delete(temporary)
                     End Try
 
                     ' Offer to also create a semantic-search index from the combined file.
@@ -803,8 +871,8 @@ Partial Public Class ThisAddIn
                     indexOutputPath = Await CreateSemanticSearchIndexWithUserOptionsAsync(
                         singleExtractedOutputPath,
                         IO.Path.Combine(
-                            IO.Path.GetDirectoryName(singleExtractedOutputPath),
-                            IO.Path.GetFileNameWithoutExtension(singleExtractedOutputPath) & ".indexed.txt"),
+                            ConversionIO.Parent(singleExtractedOutputPath),
+                            AuxiliaryStem(IO.Path.GetFileNameWithoutExtension(singleExtractedOutputPath)) & ".indexed.txt"),
                         "Preparing extracted content ...",
                         indexMetadataWarnings).ConfigureAwait(True)
                 Catch ex As System.Exception
@@ -824,6 +892,7 @@ Partial Public Class ThisAddIn
             Next
         End If
         If doOcr Then runNotes.AppendLine($"OCR enabled. PDFs rendered to images: {flattenedPdfCount}. Windows OCR TXT extracts: {windowsTxtCount}.")
+        If pdfiumRenderCount > 0 Then runNotes.AppendLine($"PDFs rendered with PDFium: {pdfiumRenderCount}. Layered transparency can differ. See the renderer details for each file.")
         If useMarkdownOutputWhenSupported Then runNotes.AppendLine($"Markdown outputs: {markdownOutputCount} (PDF: {markdownPdfCount}, DOCX: {markdownDocxCount}). Preparation skipped: {markdownPreparationSkippedCount}.")
         ShowConversionReport(report, runNotes.ToString())
     End Sub
@@ -834,6 +903,7 @@ Partial Public Class ThisAddIn
         Public Note As System.String = System.String.Empty
         Public Notice As System.String = System.String.Empty
         Public VerifiedPdf As System.Boolean
+        Public RestoredExtracts As System.Int32
         Public ReadOnly Details As New System.Text.StringBuilder()
 
         Public Sub New(path As System.String)
@@ -864,7 +934,8 @@ Partial Public Class ThisAddIn
         Public Const Disabled As System.String = "LEGACY DOC DISABLED"
         Public Const Converted As System.String = "SUCCESSFULLY CONVERTED"
         Public Const Reused As System.String = "REUSED EXTRACTS"
-        Private Shared ReadOnly Groups As System.String() = {Failed, EmptyText, PartialText, Cancelled, Pending, Unsupported, Disabled, Converted, Reused}
+        Public Const SkippedExisting As System.String = "SKIPPED EXISTING EXTRACTS - EXCLUDED FROM COMBINE AND INDEX"
+        Private Shared ReadOnly Groups As System.String() = {Failed, EmptyText, PartialText, Cancelled, Pending, Unsupported, Disabled, Converted, Reused, SkippedExisting}
         Public ReadOnly Items As New System.Collections.Generic.Dictionary(Of System.String, ConversionEntry)(System.StringComparer.OrdinalIgnoreCase)
         Public ReadOnly ReportPath As System.String
         Public ReadyToOpen As System.Boolean
@@ -890,8 +961,7 @@ Partial Public Class ThisAddIn
             For Each path In disabledSources
                 Items.Add(path, New ConversionEntry(path) With {.Outcome = Disabled})
             Next
-            Using stream As New System.IO.FileStream(ReportPath, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.Read),
-                  writer As New System.IO.StreamWriter(stream, System.Text.Encoding.UTF8)
+            Using writer = ConversionIO.Writer(ReportPath, System.IO.FileMode.CreateNew)
                 writer.WriteLine("IN PROGRESS / INTERRUPTED IF THE RUN HAS STOPPED")
                 writer.WriteLine(mode)
                 writer.WriteLine("Inventory at start. Only a subsequent RESULT line confirms processing of a planned source.")
@@ -903,7 +973,7 @@ Partial Public Class ThisAddIn
 
         Public Sub Checkpoint(item As ConversionEntry)
             Try
-                Using writer As New System.IO.StreamWriter(ReportPath, True, System.Text.Encoding.UTF8)
+                Using writer = ConversionIO.Writer(ReportPath, System.IO.FileMode.Append)
                     writer.WriteLine("RESULT | " & item.Outcome & " | " & item.ResultLine())
                     If item.Notice.Length > 0 Then writer.WriteLine("NOTICE | " & item.Notice)
                     If item.Details.Length > 0 Then writer.Write(item.Details.ToString())
@@ -927,12 +997,17 @@ Partial Public Class ThisAddIn
             For Each group In Groups
                 summary.AppendLine(group & ": " & counts(group).Count.ToString())
             Next
+            Dim restoredCount = Items.Values.Sum(Function(item) item.RestoredExtracts)
+            If restoredCount > 0 Then summary.AppendLine($"Existing extracts moved into their subfolders: {restoredCount}.")
+            If counts(SkippedExisting).Count > 0 Then
+                summary.AppendLine("To retry a skipped extract, select its source separately and clear Skip. See the report for reasons.")
+            End If
             Dim notices = Items.Values.Where(Function(item) item.Notice.Length > 0).ToList()
             summary.AppendLine("Files with additional issues: " & notices.Count.ToString())
             For Each issue In RunIssues
                 summary.AppendLine(issue)
             Next
-            Dim temporary = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(ReportPath), "RedInk-Conversion-" & System.Guid.NewGuid().ToString("N") & ".tmp")
+            Dim temporary = System.IO.Path.Combine(ConversionIO.Parent(ReportPath), "RedInk-Conversion-" & System.Guid.NewGuid().ToString("N") & ".tmp")
             Dim writeReport As System.Action(Of System.IO.TextWriter) =
                 Sub(writer)
                     writer.WriteLine("Red Ink conversion report | " & started.ToString("yyyy-MM-dd HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture))
@@ -961,10 +1036,10 @@ Partial Public Class ThisAddIn
                     Next
                 End Sub
             Try
-                Using writer As New System.IO.StreamWriter(temporary, False, System.Text.Encoding.UTF8)
+                Using writer = ConversionIO.Writer(temporary, System.IO.FileMode.CreateNew)
                     writeReport(writer)
                 End Using
-                CommitConversionFile(temporary, ReportPath)
+                ConversionIO.Commit(temporary, ReportPath)
                 If WriteIssue.Length > 0 Then summary.AppendLine(WriteIssue)
                 If Not System.String.IsNullOrWhiteSpace(notes) AndAlso Items.Count = 0 Then summary.AppendLine(notes)
                 ReadyToOpen = True
@@ -972,7 +1047,7 @@ Partial Public Class ThisAddIn
             Catch ex As System.Exception
                 ' Some destinations support ordinary writes but reject atomic replacement.
                 Try
-                    Using journal As New System.IO.StreamWriter(ReportPath, True, System.Text.Encoding.UTF8)
+                    Using journal = ConversionIO.Writer(ReportPath, System.IO.FileMode.Append)
                         journal.WriteLine()
                         journal.WriteLine("=== FINAL REPORT ===")
                         writeReport(journal)
@@ -995,7 +1070,7 @@ Partial Public Class ThisAddIn
                 End Try
             Finally
                 Try
-                    System.IO.File.Delete(temporary)
+                    ConversionIO.Delete(temporary)
                 Catch cleanupFailure As System.Exception
                     System.Diagnostics.Debug.WriteLine(cleanupFailure.Message)
                 End Try
@@ -1110,7 +1185,7 @@ Partial Public Class ThisAddIn
             Throw New System.ArgumentException("Target bytes must be less than or equal to maximum bytes.")
         End If
 
-        If IO.File.Exists(outputPath) Then
+        If ConversionIO.Exists(outputPath) Then
             Dim overwriteAnswer As Integer = ShowCustomYesNoBox(
                 "The target output file already exists:" & vbCrLf & vbCrLf &
                 outputPath & vbCrLf & vbCrLf &
@@ -1177,58 +1252,243 @@ Partial Public Class ThisAddIn
     End Function
 
 
-    Private Shared Function IsGeneratedConversionFile(path As System.String, root As System.String, supported As System.String()) As System.Boolean
+    Private Shared Function IsGeneratedConversionFile(path As System.String, root As System.String, supported As System.String(),
+            compact As System.Collections.Generic.HashSet(Of System.String)) As System.Boolean
         Dim name = System.IO.Path.GetFileName(path)
         If IsConversionControlFile(name) Then Return True
         Dim extension = System.IO.Path.GetExtension(path)
         If Not (System.String.Equals(extension, ".txt", System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(extension, ".md", System.StringComparison.OrdinalIgnoreCase)) Then Return False
-        Dim parent = System.IO.Path.GetDirectoryName(path)
+        Dim parent = ConversionIO.Parent(path)
         Dim leaf = System.IO.Path.GetFileNameWithoutExtension(path)
         Dim mirror = System.IO.Path.Combine(root, ConversionOutputFolder)
         Dim prefix = mirror & System.IO.Path.DirectorySeparatorChar
         Dim sourceDir = If(path.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase),
-            System.IO.Path.GetDirectoryName(System.IO.Path.Combine(root, path.Substring(prefix.Length))), parent)
+            ConversionIO.Parent(System.IO.Path.Combine(root, path.Substring(prefix.Length))), parent)
         Dim stem = System.IO.Path.Combine(sourceDir, leaf)
-        If supported.Contains(System.IO.Path.GetExtension(stem), System.StringComparer.OrdinalIgnoreCase) AndAlso System.IO.File.Exists(stem) Then Return True
+        If supported.Contains(System.IO.Path.GetExtension(stem), System.StringComparer.OrdinalIgnoreCase) AndAlso ConversionIO.CanFind(stem) Then Return True
         ' Additional products of this converter have the name of their source or selected folder.
         Dim original = System.Text.RegularExpressions.Regex.Replace(leaf, "\.(?:indexed|unbereinigt(?: \(\d+\))?)$", "",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
-        If original <> leaf AndAlso supported.Contains(System.IO.Path.GetExtension(original), System.StringComparer.OrdinalIgnoreCase) AndAlso System.IO.File.Exists(System.IO.Path.Combine(sourceDir, original)) Then Return True
-        Dim folderName = New System.IO.DirectoryInfo(root).Name
+        If compact.Count > 0 AndAlso (compact.Contains(System.IO.Path.Combine(parent, leaf)) OrElse
+                compact.Contains(System.IO.Path.Combine(parent, original))) Then Return True
+        If original <> leaf AndAlso supported.Contains(System.IO.Path.GetExtension(original), System.StringComparer.OrdinalIgnoreCase) AndAlso ConversionIO.CanFind(System.IO.Path.Combine(sourceDir, original)) Then Return True
+        Dim folderName = AuxiliaryStem(System.IO.Path.GetFileName(root.TrimEnd(System.IO.Path.DirectorySeparatorChar)))
         Return (System.String.Equals(parent, root.TrimEnd(System.IO.Path.DirectorySeparatorChar), System.StringComparison.OrdinalIgnoreCase) OrElse
                 System.String.Equals(parent, mirror, System.StringComparison.OrdinalIgnoreCase)) AndAlso
             (System.String.Equals(leaf, folderName & ".combined", System.StringComparison.OrdinalIgnoreCase) OrElse
              System.String.Equals(leaf, folderName & ".indexed", System.StringComparison.OrdinalIgnoreCase))
     End Function
 
+    ' The first stem remains the write destination. Check both exact identities for
+    ' long paths so an old partial extract cannot mask a complete alternative.
+    Private Shared Function ExtractStems(source As System.String, sourceRoot As System.String, mirror As System.String,
+            Optional hintOnly As System.Boolean = False) As System.String()
+        Dim logical = If(mirror.Length = 0, source, MirroredExtractStem(source, sourceRoot, mirror))
+        If Not NeedsFittedStem(logical) Then Return New System.String() {logical}
+        Dim fitted = FittedStem(logical, mirror)
+        If hintOnly Then
+            ' Destination discovery is read-only, including the single-PDF default.
+            Dim previous = FormerRootStem(logical, mirror)
+            If previous IsNot Nothing Then Return New System.String() {logical, fitted, previous}
+        End If
+        If System.String.Equals(logical, fitted, System.StringComparison.OrdinalIgnoreCase) Then Return New System.String() {logical}
+        If System.IO.Path.GetFileName(logical).Length + 4 <= PathBudget.MaximumComponentLength Then
+            For Each extension In New System.String() {".txt", ".md"}
+                Dim found = If(hintOnly, ConversionIO.CanFind(logical & extension), ConversionIO.Exists(logical & extension))
+                If found Then Return New System.String() {logical, fitted}
+            Next
+        End If
+        Return New System.String() {fitted, logical}
+    End Function
+
+    Private Shared Function NeedsFittedStem(logical As System.String) As System.Boolean
+        Return logical.Length + 4 >= 260 OrElse System.IO.Path.GetFileName(logical).Length + 4 > PathBudget.MaximumComponentLength
+    End Function
+
+    Private Shared Function ConversionKey(logical As System.String) As System.String
+        Using digest = System.Security.Cryptography.SHA256.Create()
+            Dim bytes = System.Text.Encoding.UTF8.GetBytes(logical.ToUpperInvariant())
+            Return "~ri-" & System.BitConverter.ToString(digest.ComputeHash(bytes), 0, 16).Replace("-", "")
+        End Using
+    End Function
+
+    Private Shared Function AuxiliaryStem(leaf As System.String) As System.String
+        If leaf.Length + 24 <= PathBudget.MaximumComponentLength Then Return leaf
+        ' Add a disposable extension so that even an unusually long dotted stem fits.
+        Return System.IO.Path.GetFileNameWithoutExtension(PathBudget.FitFileName(leaf & ".tmp",
+            PathBudget.MaximumComponentLength - 24 + 4, ConversionKey(leaf)))
+    End Function
+
+    Private Shared Function FittedStem(logical As System.String, mirror As System.String) As System.String
+        Dim directory = ConversionIO.Parent(logical)
+        Dim leaf = System.IO.Path.GetFileName(logical)
+        Dim extension = System.IO.Path.GetExtension(leaf)
+        Dim suffix = ConversionKey(logical)
+        ' Keep room for the optional raw Markdown and index suffixes.
+        Dim limit = PathBudget.MaximumGeneratedPathLength - directory.Length - 1 - 24
+        Dim minimum = suffix.Length + extension.Length + 2
+        If limit < minimum AndAlso mirror.Length > 0 AndAlso
+                Not System.String.Equals(directory, mirror, System.StringComparison.OrdinalIgnoreCase) Then
+            ' Keep the directory even when the optional sidecar reserve cannot fit.
+            ' Budget for the final TXT. Longer sidecars already use extended I/O.
+            limit = 259 - directory.Length - 1 - 4
+            If limit < suffix.Length + extension.Length + 12 Then
+                ' Retain a readable prefix and 20 hexadecimal digits of the path key.
+                suffix = suffix.Substring(0, 24)
+                minimum = suffix.Length + extension.Length + 8
+            End If
+            If limit < minimum Then
+                ' Even a compact name would be unreadable or too long for the shell.
+                ' Extended I/O supports this directory. Keep as much of the name as possible.
+                If leaf.Length + 4 <= PathBudget.MaximumComponentLength Then Return logical
+                suffix = ConversionKey(logical)
+                limit = PathBudget.MaximumComponentLength - 4
+            End If
+        End If
+        Dim fitted = PathBudget.FitFileName(leaf, System.Math.Max(minimum, limit), suffix)
+        Return System.IO.Path.Combine(directory, fitted)
+    End Function
+
+    ' Reproduce the exact old root name solely for discovery and recovery. Never
+    ' choose it as a destination. The key includes the full original relative hierarchy.
+    Private Shared Function FormerRootStem(logical As System.String, mirror As System.String) As System.String
+        If mirror.Length = 0 OrElse Not NeedsFittedStem(logical) Then Return Nothing
+        Dim directory = ConversionIO.Parent(logical)
+        If System.String.Equals(directory, mirror, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
+        Dim leaf = System.IO.Path.GetFileName(logical)
+        Dim suffix = ConversionKey(logical)
+        Dim minimum = suffix.Length + System.IO.Path.GetExtension(leaf).Length + 2
+        If PathBudget.MaximumGeneratedPathLength - directory.Length - 1 - 24 >= minimum Then Return Nothing
+        Dim limit = PathBudget.MaximumGeneratedPathLength - mirror.Length - 1 - 24
+        Return System.IO.Path.Combine(mirror, PathBudget.FitFileName(leaf, System.Math.Max(minimum, limit), suffix))
+    End Function
+
+    Private Shared Function PrepareExtractStems(source As System.String, sourceRoot As System.String, mirror As System.String,
+            entry As ConversionEntry, token As System.Threading.CancellationToken) As System.String()
+        token.ThrowIfCancellationRequested()
+        Dim stems = ExtractStems(source, sourceRoot, mirror)
+        If mirror.Length = 0 Then Return stems
+        Dim previous = FormerRootStem(MirroredExtractStem(source, sourceRoot, mirror), mirror)
+        If previous Is Nothing Then Return stems
+        For Each extension In New System.String() {".txt", ".md"}
+            token.ThrowIfCancellationRequested()
+            Dim oldPath = previous & extension
+            If Not ConversionIO.Exists(oldPath) Then Continue For
+            Dim destination = stems(0) & extension
+            ConversionIO.EnsureDirectory(ConversionIO.Parent(destination))
+            Using oldGuard = ConversionIO.Guard(ExtractStatePath(previous) & ".lock"),
+                  newGuard = ConversionIO.Guard(ExtractStatePath(stems(0)) & ".lock")
+                token.ThrowIfCancellationRequested()
+                If Not ConversionIO.Exists(oldPath) Then Continue For
+                If stems.Any(Function(candidate) ConversionIO.Exists(candidate & extension)) Then
+                    entry.AddNotice("Already present in the subfolder. Kept both files. Root copy: " & oldPath)
+                    Continue For
+                End If
+                RestoreMirroredExtract(oldPath, destination, entry)
+            End Using
+        Next
+        Return stems
+    End Function
+
+    Private Shared Sub RestoreMirroredExtract(oldPath As System.String, destination As System.String, entry As ConversionEntry)
+        ' Mark the new location before the atomic move. Never expose an incomplete
+        ' extract as complete, even when interrupted. Retain the old marker until success.
+        Dim marked = HasIncompleteExtractMarker(oldPath)
+        Dim destinationMarked = HasIncompleteExtractMarker(destination)
+        If destinationMarked AndAlso Not marked Then
+            Throw New System.IO.IOException("Conflicting completion marker. Kept the root extract: " & oldPath)
+        End If
+        If marked AndAlso Not destinationMarked Then
+            Dim marker = ExtractMarkerPath(destination)
+            ConversionIO.EnsureDirectory(ConversionIO.Parent(marker))
+            Using writer = ConversionIO.Writer(marker, System.IO.FileMode.CreateNew, False)
+                writer.Write("Incomplete PDF extract: " & System.IO.Path.GetFileName(destination))
+            End Using
+        End If
+        ConversionIO.Commit(oldPath, destination, replaceExisting:=False)
+        entry.RestoredExtracts += 1
+        entry.Details.AppendLine("Restored mirrored extract: " & oldPath & " -> " & destination)
+        If marked Then
+            Try
+                If ConversionIO.Exists(ExtractMarkerPath(oldPath)) Then ConversionIO.Delete(ExtractMarkerPath(oldPath))
+                Dim legacy = ExtractStatePath(oldPath) & ".incomplete"
+                If ConversionIO.Exists(legacy) Then ConversionIO.Delete(legacy)
+            Catch cleanupFailure As System.Exception
+                entry.AddNotice("Old completion marker cleanup failed. " & cleanupFailure.Message)
+            End Try
+        End If
+    End Sub
+
     Private Shared Function MirroredExtractStem(source As System.String, sourceRoot As System.String, mirrorDirectory As System.String) As System.String
         Dim relative = source.Substring(sourceRoot.TrimEnd(System.IO.Path.DirectorySeparatorChar).Length).TrimStart(System.IO.Path.DirectorySeparatorChar)
         Return System.IO.Path.Combine(mirrorDirectory, relative)
     End Function
 
-    Private Shared Function FindReusableExtract(source As System.String, stem As System.String, allowMarkdown As System.Boolean,
-            token As System.Threading.CancellationToken) As System.String
-        Dim sourceInfo As New System.IO.FileInfo(source)
-        If Not sourceInfo.Exists Then Throw New System.IO.FileNotFoundException("Conversion source is no longer available.", source)
-        Dim sourceTime = sourceInfo.LastWriteTimeUtc
-        Dim paths = If(allowMarkdown, New System.String() {stem & ".txt", stem & ".md"}, New System.String() {stem & ".txt"})
-        For Each path In paths.Where(Function(candidate) System.IO.File.Exists(candidate)).OrderByDescending(Function(candidate) System.IO.File.GetLastWriteTimeUtc(candidate))
-            token.ThrowIfCancellationRequested()
-            Using reader As New System.IO.StreamReader(path, System.Text.Encoding.UTF8, True)
-                If HasIncompleteExtractMarker(path) OrElse System.IO.File.GetLastWriteTimeUtc(path) < sourceTime Then Continue For
-                Dim buffer(4095) As System.Char
-                Do
-                    token.ThrowIfCancellationRequested()
-                    Dim count = reader.Read(buffer, 0, buffer.Length)
-                    If count = 0 Then Exit Do
-                    For index As System.Int32 = 0 To count - 1
-                        If Not System.Char.IsWhiteSpace(buffer(index)) Then Return path
-                    Next
-                Loop
-            End Using
+    ' Existence decides whether to run the converter. Eligibility for downstream
+    ' processing is stricter and must never clear or bypass a completion marker.
+    Private NotInheritable Class ExistingConversionExtract
+        Public ReadOnly Path As System.String
+        Private ReadOnly exclusion As System.String
+
+        Public Sub New(filePath As System.String, reason As System.String)
+            Path = filePath
+            exclusion = reason
+        End Sub
+
+        Public ReadOnly Property Usable As System.Boolean
+            Get
+                Return exclusion.Length = 0
+            End Get
+        End Property
+
+        Public Function Record(entry As ConversionEntry) As System.String
+            If Usable Then
+                entry.SetOutcome(ConversionReport.Reused, Path & " (no fresh page verification)")
+                Return Path
+            End If
+            entry.SetOutcome(ConversionReport.SkippedExisting, exclusion & " | " & Path)
+            Return Nothing
+        End Function
+    End Class
+
+    Private Shared Function FindExistingExtract(source As System.String, stems As System.String(), allowMarkdown As System.Boolean,
+            token As System.Threading.CancellationToken) As ExistingConversionExtract
+        token.ThrowIfCancellationRequested()
+        Dim paths As New System.Collections.Generic.List(Of System.String)()
+        For Each stem In stems
+            If ConversionIO.Exists(stem & ".txt") Then paths.Add(stem & ".txt")
+            If allowMarkdown AndAlso ConversionIO.Exists(stem & ".md") Then paths.Add(stem & ".md")
         Next
-        Return Nothing
+        If paths.Count = 0 Then Return Nothing
+        Dim sourceTime = ConversionIO.Stamp(source).LastWriteTimeUtc
+        Dim skipped As ExistingConversionExtract = Nothing
+        For Each path In paths.OrderByDescending(Function(candidate) ConversionIO.Stamp(candidate).LastWriteTimeUtc)
+            token.ThrowIfCancellationRequested()
+            Dim reason As System.String
+            If HasIncompleteExtractMarker(path) Then
+                reason = "Marked incomplete by a previous run"
+            ElseIf ConversionIO.Stamp(path).LastWriteTimeUtc < sourceTime Then
+                reason = "Extract older than the source"
+            Else
+                Using reader = ConversionIO.Reader(path)
+                    Dim buffer(4095) As System.Char
+                    Do
+                        token.ThrowIfCancellationRequested()
+                        Dim count = reader.Read(buffer, 0, buffer.Length)
+                        If count = 0 Then Exit Do
+                        For index As System.Int32 = 0 To count - 1
+                            If Not System.Char.IsWhiteSpace(buffer(index)) Then
+                                Return New ExistingConversionExtract(path, System.String.Empty)
+                            End If
+                        Next
+                    Loop
+                End Using
+                reason = "Empty or whitespace only"
+            End If
+            If skipped Is Nothing Then skipped = New ExistingConversionExtract(path, reason)
+        Next
+        Return skipped
     End Function
 
     Private Shared Function IsConversionControlFile(name As System.String) As System.Boolean
@@ -1238,58 +1498,53 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Shared Function ExtractMarkerPath(path As System.String) As System.String
-        Return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path), ".redink-state", System.IO.Path.GetFileName(ExtractStatePath(path)) & ".incomplete")
+        Return System.IO.Path.Combine(ConversionIO.Parent(path), ".redink-state", System.IO.Path.GetFileName(ExtractStatePath(path)) & ".incomplete")
     End Function
 
     Private Shared Function HasIncompleteExtractMarker(path As System.String) As System.Boolean
-        Return System.IO.File.Exists(ExtractMarkerPath(path)) OrElse System.IO.File.Exists(ExtractStatePath(path) & ".incomplete")
+        Return ConversionIO.Exists(ExtractMarkerPath(path)) OrElse ConversionIO.Exists(ExtractStatePath(path) & ".incomplete")
     End Function
 
     Private Shared Function ExtractStatePath(path As System.String) As System.String
         Using digest = System.Security.Cryptography.SHA256.Create()
             Dim bytes = System.Text.Encoding.UTF8.GetBytes(System.IO.Path.GetFileName(path).ToUpperInvariant())
             Dim key = System.BitConverter.ToString(digest.ComputeHash(bytes)).Replace("-", "")
-            Return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path), ".redink-extract-" & key)
+            Return System.IO.Path.Combine(ConversionIO.Parent(path), ".redink-extract-" & key)
         End Using
     End Function
 
-    Private Shared Sub CommitConversionFile(temporary As System.String, path As System.String)
-        If System.IO.File.Exists(path) Then
-            System.IO.File.Replace(temporary, path, Nothing)
-        Else
-            System.IO.File.Move(temporary, path)
-        End If
-    End Sub
-
     Private Shared Function PublishConversionExtract(path As System.String, content As System.String, incomplete As System.Boolean,
-            source As System.String, stem As System.String, reuse As System.Boolean, allowMarkdown As System.Boolean,
-            token As System.Threading.CancellationToken, Optional protectComplete As System.Boolean = False) As System.String
-        Dim directory = System.IO.Path.GetDirectoryName(path)
-        System.IO.Directory.CreateDirectory(directory)
+            source As System.String, stems As System.String(), reuse As System.Boolean, allowMarkdown As System.Boolean,
+            token As System.Threading.CancellationToken, Optional protectComplete As System.Boolean = False) As ExistingConversionExtract
+        Dim directory = ConversionIO.Parent(path)
+        ConversionIO.EnsureDirectory(directory)
         Dim temporary = System.IO.Path.Combine(directory, "RedInk-Conversion-" & System.Guid.NewGuid().ToString("N") & ".tmp")
         Dim marker = ExtractMarkerPath(path)
         Dim legacyMarker = ExtractStatePath(path) & ".incomplete"
         Try
-            System.IO.File.WriteAllText(temporary, content, System.Text.Encoding.UTF8)
-            Using guard As New System.IO.FileStream(ExtractStatePath(stem) & ".lock", System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.Write,
-                    System.IO.FileShare.None, 1, System.IO.FileOptions.DeleteOnClose)
+            Using writer = ConversionIO.Writer(temporary, System.IO.FileMode.CreateNew)
+                writer.Write(content)
+            End Using
+            Using guard = ConversionIO.Guard(ExtractStatePath(stems(0)) & ".lock")
                 token.ThrowIfCancellationRequested()
                 If reuse OrElse protectComplete Then
-                    Dim existing = FindReusableExtract(source, stem, allowMarkdown, token)
-                    If existing IsNot Nothing Then Return existing
-                    If protectComplete AndAlso System.IO.File.Exists(path) AndAlso Not HasIncompleteExtractMarker(path) AndAlso
-                            New System.IO.FileInfo(path).Length > 0 Then Return path
+                    Dim existing = FindExistingExtract(source, stems, allowMarkdown, token)
+                    If existing IsNot Nothing AndAlso (reuse OrElse existing.Usable) Then Return existing
+                    If protectComplete AndAlso ConversionIO.Exists(path) AndAlso Not HasIncompleteExtractMarker(path) AndAlso
+                            ConversionIO.Stamp(path).Length > 0 Then Return New ExistingConversionExtract(path, "Kept previous extract")
                 End If
                 If incomplete Then
-                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(marker))
-                    System.IO.File.WriteAllText(marker, "Incomplete PDF extract: " & System.IO.Path.GetFileName(path))
+                    ConversionIO.EnsureDirectory(ConversionIO.Parent(marker))
+                    Using markerWriter = ConversionIO.Writer(marker, System.IO.FileMode.Create, False)
+                        markerWriter.Write("Incomplete PDF extract: " & System.IO.Path.GetFileName(path))
+                    End Using
                 End If
-                CommitConversionFile(temporary, path)
-                If Not incomplete AndAlso System.IO.File.Exists(marker) Then System.IO.File.Delete(marker)
-                If System.IO.File.Exists(legacyMarker) Then System.IO.File.Delete(legacyMarker)
+                ConversionIO.Commit(temporary, path)
+                If Not incomplete AndAlso ConversionIO.Exists(marker) Then ConversionIO.Delete(marker)
+                If ConversionIO.Exists(legacyMarker) Then ConversionIO.Delete(legacyMarker)
             End Using
         Finally
-            System.IO.File.Delete(temporary)
+            ConversionIO.Delete(temporary)
         End Try
         Return Nothing
     End Function

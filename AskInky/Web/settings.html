@@ -44,9 +44,11 @@
     </section>
     <section class="settings-group">
         <label class="ms-font-s section-label" data-text="settings.helperService"></label>
-        <div class="helper-status-row connection-top"><span class="connection-value"><span id="connection-dot" class="connection-dot" aria-hidden="true"></span><span id="connection-state" data-text="desktop.notTested"></span></span><button id="btn-test-connection" class="action-btn-small" type="button" data-text="settings.test"></button></div>
+        <div class="helper-status-row connection-top"><span class="connection-value"><span id="connection-dot" class="connection-dot" aria-hidden="true"></span><span id="connection-state" data-text="desktop.notTested"></span></span><button id="btn-test-connection" class="action-btn-small" type="button" data-text="settings.test"></button><button id="btn-signin-now" class="action-btn-primary" type="button" data-text="settings.signInNow" hidden></button></div>
         <div class="settings-control"><label for="settings-helper-url" class="ms-font-s section-label" data-text="settings.helperUrl"></label><input type="text" id="settings-helper-url" class="text-input" placeholder="http://localhost" spellcheck="false" autocomplete="off"><p class="ms-font-xs status-text" data-text="settings.helperUrlHint"></p></div>
-        <div class="settings-control"><label for="settings-helper-apikey" class="ms-font-s section-label" data-text="settings.helperApiKey"></label><input type="password" id="settings-helper-apikey" class="text-input" maxlength="16384" autocomplete="off" spellcheck="false"><p class="ms-font-xs status-text" data-text="settings.helperApiKeyHint"></p></div>
+        <details class="settings-disclosure experts-disclosure" id="settings-experts"><summary data-text="settings.experts"></summary><div class="disclosure-body">
+            <div class="settings-control"><label for="settings-helper-apikey" class="ms-font-s section-label" data-text="settings.helperApiKey"></label><input type="password" id="settings-helper-apikey" class="text-input" maxlength="16384" autocomplete="off" spellcheck="false"><p class="ms-font-xs status-text" data-text="settings.helperApiKeyHint"></p></div>
+        </div></details>
     </section>
     <section class="settings-group">
             <div class="settings-control"><label for="settings-model" class="ms-font-s section-label" data-text="desktop.model"></label><select id="settings-model" class="dropdown" aria-describedby="model-status"><option value="" data-text="desktop.defaultModel"></option></select><input id="settings-model-custom" class="text-input" type="text" maxlength="256" autocomplete="off" spellcheck="false" data-placeholder="desktop.customModelHint" hidden><p id="model-status" class="ms-font-xs status-text" aria-live="polite"></p><p class="ms-font-xs status-text" data-text="desktop.modelDescription"></p></div>
@@ -58,6 +60,13 @@
             <div class="registration-actions signin-actions"><button id="btn-signin-discover" class="action-btn-primary" type="button" data-text="settings.signInContinue" hidden></button>
                 <button id="btn-signin-microsoft" class="action-btn-primary" type="button" data-text="settings.signInMicrosoft" hidden></button>
                 <button id="btn-signin-mail" class="action-btn-link" type="button" data-text="settings.signInWithoutLink"></button></div></div>
+        <p id="signin-reason" class="ms-font-xs status-text signin-reason" role="note" hidden></p>
+        <p class="signin-link-row"><button id="btn-signin-own" class="action-btn-link" type="button" data-text="settings.signInOwn" hidden></button></p>
+        <div id="signin-server" hidden><label for="signin-server-url" class="ms-font-s section-label" data-text="settings.signInServer"></label>
+            <input type="url" id="signin-server-url" class="text-input" maxlength="2048" spellcheck="false" autocomplete="url" data-placeholder="settings.signInServerPlaceholder">
+            <div class="registration-actions signin-actions"><button id="btn-signin-server" class="action-btn-primary" type="button" data-text="settings.signInServerConnect"></button></div>
+            <p class="ms-font-xs status-text" data-text="settings.signInServerHint"></p></div>
+        <p class="signin-link-row"><button id="btn-signin-server-show" class="action-btn-link" type="button" data-text="settings.signInServerShow"></button></p>
         <div id="signin-code" class="signin-wait" role="alert" hidden></div>
         <div id="signin-success" class="signin-success" role="status" hidden></div>
         <p class="signin-link-row"><button id="btn-signin-link" class="action-btn-link" type="button" data-text="welcome.haveLink"></button></p>

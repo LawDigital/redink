@@ -9,6 +9,9 @@
     const $ = id => document.getElementById(id);
     let ready = false, busy = false, recording = false, recordingOcr = false, apiChanged = false, registered = false;
     let registeredUser = '', savedOrigin = '', language = 'de', bundles = {}, probe = null, registryManaged = false;
+    // 2.1.13 (BUG-11908): 'Testen' without a sign-in says so and offers the sign-in (never asks for an API key).
+    let apiKeyStored = false, wantSignIn = false;
+    function notSignedIn() { return !registered && !apiKeyStored && !$('settings-helper-apikey').value.trim() && !isLocal($('settings-helper-url').value); }
     const editable = Array.from(document.querySelectorAll('input, textarea, select, button'));
     let savedModel = '';
     const keyOptions = [];
@@ -107,6 +110,7 @@
         signInState();
     }
     function licenseText() {
+        if (probe && !probe.authorized && notSignedIn()) return ui.t('settings.notSignedIn');
         return probe && probe.licenseKey ? ui.t(probe.licenseKey).replace('{product}', probe.licenseProduct || '') : ui.t('desktop.licenseUnknown');
     }
     function connectionStatus() {
@@ -115,6 +119,7 @@
         if (probe) {
             $('connection-state').textContent = ui.t('desktop.connected') + (probe.version ? ' · ' + probe.version : '');
             $('connection-dot').classList.add(probe.authorized ? 'connected' : 'failed');
+            if (!probe.authorized && notSignedIn()) $('connection-state').textContent = ui.t('desktop.connected') + ' · ' + ui.t('settings.notSignedInShort');
             $('license-status').textContent = licenseText();
         } else {
             $('connection-state').textContent = ui.t('desktop.notTested');
@@ -225,6 +230,9 @@
                 $('settings-helper-url').value = v.helperUrl;
                 $('settings-helper-apikey').value = v.apiKey;
                 $('settings-helper-apikey').placeholder = v.apiKeyReadable ? '' : ui.t('desktop.keyUnreadable');
+        apiKeyStored = !!v.apiKey || !v.apiKeyReadable;
+        // 2.1.13 (BUG-11909): the API key sits under 'Experten'; it opens by itself only when a key is set.
+        $('settings-experts').open = apiKeyStored;
                 $('settings-license-user').value = v.licenseUser;
                 $('font-size').value = v.fontSize;
                 $('temperature').value = Math.round(v.temperature * 100);
@@ -274,10 +282,24 @@
                 ui.status(ui.t('welcome.successTitle')); $('status').classList.add('important');
                 break;
             }
-            case 'probe': probe = message; connectionStatus(); ui.status(message.authorized ? ui.t('desktop.connected') : licenseText(), !message.authorized); break;
+            case 'probe': {
+                probe = message; connectionStatus();
+                const needSignIn = !message.authorized && notSignedIn();
+                $('btn-signin-now').hidden = !needSignIn;
+                ui.status(message.authorized ? ui.t('desktop.connected') : licenseText(), !message.authorized && !needSignIn);
+                if (needSignIn) $('btn-signin-now').focus();
+                break;
+            }
             case 'models': rebuildModels(message.models, !!message.error); break;
             case 'clearInvite': $('settings-registration-link').value = ''; state(); break;
-            case 'signInOffer': offer = message; signInState(); break;
+            case 'signInOffer': {
+                offer = message;
+                if (offer.reachable !== false || offer.discover) serverAsk = false;
+                if (checkingServer && offer.reachable !== false) { checkingServer = false; ui.status(offer.mailPairing || offer.microsoft ? '' : ui.t('settings.signInServerNoOptions')); }
+                else if (checkingServer) checkingServer = false;
+                signInState(); break;
+            }
+            case 'askServer': showServer(); break;
             case 'helperDiscovered': $('settings-helper-url').value = message.helperUrl || ''; savedOrigin = origin(message.helperUrl || ''); probe = null; connectionStatus(); ui.status(ui.t('desktop.helperFound').replace('{url}', message.helperUrl || '')); break;
             case 'pairingCode': {
                 // P18 W367 2.0.3 (DARO UID 572): unmistakable - a mail is coming, may take a moment, must be clicked.
@@ -343,11 +365,28 @@
     // P18 W367: sign-in without a link (mail confirmation) and Microsoft sign-in, when the Helper offers them.
     let offer = { mailPairing: false, microsoft: false }, signing = false, offerTimer = 0, welcome = false, linkFallback = false, succeeded = false;
     function requestSignInOffer() { clearTimeout(offerTimer); offerTimer = setTimeout(() => { if (ready) ui.post('signInOffer', { helperUrl: $('settings-helper-url').value }); }, 400); }
+    // 2.1.13 (BUG-11900/11901): never a grey button without a reason; the server address can be typed here.
+    let serverAsk = false, checkingServer = false;
+    function unreachable() { return offer.reachable === false && !offer.discover && !!(offer.helperUrl || '').trim(); }
+    function signInReason(locked, mailOk) {
+        if (signing || succeeded || !ready || busy) return '';
+        if (locked) return ui.t('settings.signInLockedReason');
+        if (unreachable()) return ui.t('settings.signInServerUnreachable').replace('{url}', offer.helperUrl);
+        if (!mailOk && (offer.discover || offer.mailPairing)) return ui.t(offer.microsoft && !offer.discover ? 'settings.signInEmailForMail' : 'settings.signInEmailFirst');
+        return '';
+    }
     function signInState() {
         const locked = registryManaged && !$('settings-ignore-registry-link').checked;
         const any = offer.mailPairing || offer.microsoft || offer.discover;
         const mailOk = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test($('signin-email').value.trim());
-        $('signin-section').hidden = !(any || signing || welcome || succeeded);
+        if (unreachable() && !locked) { serverAsk = true; if (!$('signin-server-url').value.trim()) $('signin-server-url').value = offer.helperUrl; }
+        const reason = signInReason(locked, mailOk);
+        $('signin-reason').textContent = reason; $('signin-reason').hidden = !reason;
+        $('btn-signin-own').hidden = !locked || signing || succeeded;
+        $('signin-server').hidden = !serverAsk || locked || signing || succeeded;
+        $('btn-signin-server-show').hidden = serverAsk || locked || signing || succeeded || !ready;
+        $('btn-signin-server').disabled = !ready || busy || !$('signin-server-url').value.trim();
+        $('signin-section').hidden = !(any || signing || welcome || succeeded || serverAsk || locked || wantSignIn);
         // 2.0.4 (DARO UID 577): no e-mail sign-in on this server (or none found) -> the sign-in/config link is accepted instead.
         const showLink = linkFallback || (!any && !signing && ready);
         $('registration-section').classList.toggle('welcome-visible', showLink);
@@ -371,6 +410,46 @@
     $('btn-signin-mail').addEventListener('click', () => { if (!ready || busy) return; signing = true; signInState(); ui.status(ui.t('settings.signInMailSent')); ui.post('pairStart', { values: values(), email: $('signin-email').value.trim() }); });
     $('btn-signin-microsoft').addEventListener('click', () => { if (!ready || busy) return; signing = true; signInState(); ui.post('microsoft', { values: values() }); });
     $('btn-signin-cancel').addEventListener('click', () => ui.post('pairCancel'));
+    $('btn-signin-now').addEventListener('click', () => {
+        wantSignIn = true; $('btn-signin-now').hidden = true; ui.status(ui.t('settings.signInTitle')); signInState(); requestSignInOffer();
+        $('signin-section').scrollIntoView({ block: 'center' });
+        const target = !$('signin-email').hidden ? $('signin-email') : $('btn-signin-microsoft');
+        if (target && !target.hidden) target.focus();
+    });
+    function showServer() {
+        serverAsk = true;
+        if (!$('signin-server-url').value.trim()) { const current = $('settings-helper-url').value.trim(); $('signin-server-url').value = current && current !== 'http://localhost' ? current : 'https://'; }
+        signInState(); $('signin-server').scrollIntoView({ block: 'center' }); $('signin-server-url').focus();
+    }
+    function connectServer() {
+        if (!ready || busy) return;
+        let url = $('signin-server-url').value.trim();
+        if (url && !/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = 'https://' + url;
+        let parsed = null;
+        try { parsed = new URL(url); } catch (e) { parsed = null; }
+        if (!parsed || !parsed.hostname || !(parsed.protocol === 'https:' || (parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(parsed.hostname)))) {
+            ui.status(ui.t('settings.signInServerInvalid'), true); return;
+        }
+        const root = parsed.origin;
+        $('signin-server-url').value = root;
+        $('settings-helper-url').value = root;
+        probe = null; connectionStatus(); registrationStatus();
+        offer = { mailPairing: false, microsoft: false };
+        serverAsk = false; linkFallback = false;
+        checkingServer = true;
+        ui.status(ui.t('settings.signInServerChecking').replace('{url}', root));
+        signInState();
+        clearTimeout(offerTimer); ui.post('signInOffer', { helperUrl: root });
+    }
+    $('btn-signin-server-show').addEventListener('click', showServer);
+    $('btn-signin-server').addEventListener('click', connectServer);
+    $('signin-server-url').addEventListener('input', signInState);
+    $('signin-server-url').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); connectServer(); } });
+    $('btn-signin-own').addEventListener('click', () => {
+        // A managed link with access data stays possible; the person deliberately signs in with an own account.
+        $('settings-ignore-registry-link').checked = true; state(); requestSignInOffer();
+        ui.status(ui.t('settings.signInOwnDone'));
+    });
     $('btn-signin-link').addEventListener('click', () => { linkFallback = true; signInState(); $('registration-section').scrollIntoView({ block: 'center' }); $('settings-registration-link').focus(); });
     $('btn-signin-discover').addEventListener('click', () => { if (!ready || busy) return; ui.status(ui.t('desktop.helperSearching')); ui.post('discover', { values: values(), email: $('signin-email').value.trim() }); });
     $('save-settings').addEventListener('click', () => commit('save'));

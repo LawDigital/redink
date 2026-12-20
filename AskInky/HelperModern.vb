@@ -53,6 +53,8 @@ End Class
 Public NotInheritable Class SignInOffer
     Public Property MailPairing As Boolean
     Public Property Microsoft As Boolean
+    ' 2.1.13 (BUG-11901): False when the server did not answer at all (wrong address or not reachable).
+    Public Property Reachable As Boolean
 End Class
 
 Public NotInheritable Class ClientUpdateInfo
@@ -390,6 +392,7 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
                 Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    offer.Reachable = True
                     If res.IsSuccessStatusCode Then
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim signIn, pairing As System.Text.Json.JsonElement
@@ -406,6 +409,7 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
                 Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    offer.Reachable = True
                     If res.IsSuccessStatusCode Then
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim desktop As System.Text.Json.JsonElement
@@ -418,6 +422,32 @@ Public NotInheritable Class HelperModern
             ClientLog.Write("signin.offer.unavailable", ex)
         End Try
         Return offer
+    End Function
+
+    ' 2.1.13 (BUG-11903): a licence refusal of a sign-in says WHY (seats full, licence not set up, licence server
+    ' not reachable ...). The Helper sends the reason as licenseReason (Microsoft) or reason (confirmation mail).
+    Friend Shared Function LicenseFailure(body As String) As HelperFailure
+        Dim reason As String = ""
+        Try
+            Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(If(body, ""))
+                If doc.RootElement.ValueKind = System.Text.Json.JsonValueKind.Object Then
+                    reason = HelperClient.TextValue(doc.RootElement, "licenseReason")
+                    If reason.Length = 0 Then reason = HelperClient.TextValue(doc.RootElement, "reason")
+                End If
+            End Using
+        Catch ex As System.Exception
+            reason = ""
+        End Try
+        Dim key As String
+        Select Case reason.Trim().ToUpperInvariant()
+            Case "SEATS_FULL" : key = "desktop.license.seatsFull"
+            Case "NOT_CONFIGURED" : key = "desktop.license.notConfigured"
+            Case "IDENTITY" : key = "desktop.license.identity"
+            Case "SERVER_UNREACHABLE", "ACTIVATION_UNCERTAIN" : key = "desktop.license.serverUnreachable"
+            Case "CHANGED" : key = "desktop.license.changed"
+            Case Else : key = "desktop.license.refused"
+        End Select
+        Return New HelperFailure(key, 402)
     End Function
 
     Private Shared Async Function PostJsonAsync(url As String, payload As Object, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Tuple(Of Integer, String))
@@ -454,7 +484,7 @@ Public NotInheritable Class HelperModern
             Await System.Threading.Tasks.Task.Delay(pairing.PollAfterSeconds * 1000, cancellation)
             Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/office-pairing/poll", New With {.handle = pairing.Handle}, cancellation)
             If answer.Item1 = 202 Then Continue Do
-            If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+            If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
             If answer.Item1 = 410 Then
                 Throw New HelperFailure(If(answer.Item2.Contains("DECLINED"), "desktop.pairingDeclined", "desktop.pairingExpired"), 410)
             End If
@@ -557,7 +587,7 @@ Public NotInheritable Class HelperModern
     Public Shared Async Function RedeemSetupAsync(helperUrl As String, token As String, deviceName As String, current As ClientConfig, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ClientConfig)
         Dim root As String = HelperClient.NormalizeHelperUrl(helperUrl)
         Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/askinky/setup-redeem", New With {.setupToken = token, .deviceName = deviceName}, cancellation)
-        If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+        If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
         If answer.Item1 = 409 Then Throw New HelperFailure("desktop.setup.used", 409)
         If answer.Item1 = 410 Then Throw New HelperFailure(If(answer.Item2.Contains("REVOKED"), "desktop.setup.revoked", "desktop.setup.expired"), 410)
         If answer.Item1 = 403 Then Throw New HelperFailure("desktop.setup.forbidden", 403)
@@ -608,7 +638,7 @@ Public NotInheritable Class HelperModern
                         End If
                         Await WriteHtmlAsync(stream, 200, RedInkPage.SignInResult(current.UiLanguage, True))
                         Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/entra/desktop-exchange", New With {.code = query("code"), .code_verifier = verifier}, cancellation)
-                        If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+                        If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
                         If answer.Item1 = 403 Then Throw New HelperFailure("desktop.microsoftNotLinked", 403)
                         If answer.Item1 <> 200 Then Throw New HelperFailure("desktop.microsoftFailed", answer.Item1)
                         Return ApplyIssuedDevice(answer.Item2, root, current)

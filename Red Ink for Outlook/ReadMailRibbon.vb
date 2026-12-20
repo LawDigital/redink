@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: ReadMailRibbon.vb
-' Purpose: Offer whole-message actions on the Message tab of a read Inspector.
+' Purpose: Offer message and clipboard actions on the Message tab of a read Inspector.
 ' Architecture: Mirror the Explorer command labels and visibility. Pass the originating
 ' Inspector to the shared dispatcher before any language prompt or asynchronous work.
 ' =============================================================================
@@ -40,6 +40,7 @@ Public Class ReadMailRibbon
         AddAction("PrimLang", "English", "TranslateMenu")
         AddAction("Translate", "Translate", "TranslateMenu")
         AddAction("QuickTranslate", "Quick Translate", "TranslateMenu")
+        AddAction("Clipboard", "Clipboard to Text", "ConvertInkMenu")
         AddAction("MailMover", "Mail Mover", "SearchUpscopeToThisMailbox")
         AddAction("CheckPhishing", "Check Phishing", "ProtectDocument")
         AddAction("CalendarFromMail", "Create calendar item…", "")
@@ -85,7 +86,7 @@ Public Class ReadMailRibbon
         Dim explorerMenu = Globals.Ribbons.Ribbon2
         Dim sourceButtons As Microsoft.Office.Tools.Ribbon.RibbonButton() = {explorerMenu.RI_CalendarFromMail, explorerMenu.RI_Sumup, explorerMenu.RI_Primlang,
                                                explorerMenu.RI_Translate, explorerMenu.RI_QuickTranslate,
-                                               explorerMenu.RI_MailMover, explorerMenu.RI_CheckPhishing}
+                                               explorerMenu.RI_Clipboard, explorerMenu.RI_MailMover, explorerMenu.RI_CheckPhishing}
         For Each source In sourceButtons
             Dim command = source.Name.Substring(3)
             Dim button = buttons(command)

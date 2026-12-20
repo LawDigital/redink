@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 2.1.13 (W834, checker 17.12.): unit checks of the Windows client (sign-in reason, unreachable server,
+       licence reason, set-up link, confirm window). Console test runner, not shipped; run: dotnet run -c Release -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>AskInky.SelfTest</AssemblyName>
+    <RootNamespace>AskInkySelfTest</RootNamespace>
+    <OptionStrict>On</OptionStrict>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AskInky.vbproj" />
+  </ItemGroup>
+</Project>
