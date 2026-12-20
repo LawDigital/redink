@@ -4342,9 +4342,15 @@ Partial Public Class ThisAddIn
                             ' === Final-turn gate (P3a + P3b) — applies to 'blocked' branch.
                             ' 'blocked' must not pair with prose announcing a fallback (rule 8), and must
                             ' only be declared after authorized fallback tools have been attempted (rule 9).
+                            Dim sameToolOnlyOutput As System.Boolean =
+                                Not hasDeclaredTerminalOutcomeFailure AndAlso context.SequencingState IsNot Nothing AndAlso
+                                context.SequencingState.RequiresSameToolForOnlyOutput()
+                            If sameToolOnlyOutput Then
+                                context.Log("Blocked turn: same-tool recovery required for the sole output. Skipping generic alternative review.", "diag")
+                            End If
                             Dim _ftGateUntried_B As IReadOnlyList(Of String) =
                                     If(
-                                        hasDeclaredTerminalOutcomeFailure,
+                                        hasDeclaredTerminalOutcomeFailure OrElse sameToolOnlyOutput,
                                         CType(System.Array.Empty(Of System.String)(), IReadOnlyList(Of String)),
                                         CollectUntriedDeliverableFallbackToolNames(context))
                             Dim _ftGateNeedsDeliverable_B As Boolean =

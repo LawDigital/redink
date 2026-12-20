@@ -281,6 +281,7 @@
     <Reference Include="System.Web" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Data.DataSetExtensions" />
@@ -402,6 +403,12 @@
     </Compile>
     <Compile Include="ThisAddIn.CSVAnalyzer.vb" />
     <Compile Include="ThisAddIn.DirectoryAnalyzer.vb" />
+    <Compile Include="ThisAddIn.DirectoryLinks.vb" />
+    <Compile Include="DirectoryAnalysisProfile.vb" />
+    <Compile Include="ThisAddIn.DirectoryAssistant.vb" />
+    <Compile Include="DirectoryJournal.vb" />
+    <Compile Include="DirectoryBatchBudget.vb" />
+    <Compile Include="ThisAddIn.DirectoryReport.vb" />
     <Compile Include="ThisAddIn.ExcelHelpers.vb" />
     <Compile Include="ThisAddIn.FactExtractor.vb" />
     <Compile Include="ThisAddIn.CollectionAnalyzer.vb" />

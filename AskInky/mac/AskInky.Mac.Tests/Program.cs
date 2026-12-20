@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.8"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.9"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -119,6 +119,35 @@ await CheckAsync("ask: 402 -> licence text", async () =>
     using var doc = JsonDocument.Parse(capsJson);
     try { await Fast(fake).AskAsync(Signed(), HelperApi.ParseCapabilities(doc.RootElement), "Q", "", new AskOptions(), null, default); return false; }
     catch (HelperFailure f) { return f.Key == "licenseRequired" && CoreCommands.Failure(f, "de")["message"]!.GetValue<string>().Contains("Lizenz"); }
+});
+
+// 2.2.9 (BUG-11903): licence refusals of a sign-in name the reason.
+Check("sign-in licence refusal: seats full", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"licenseReason\":\"SEATS_FULL\"}").Key == "license.seatsFull"
+    && CoreCommands.Failure(HelperApi.LicenseFailure("{\"licenseReason\":\"SEATS_FULL\"}"), "de")["message"]!.GetValue<string>().Contains("keine Office-Web-Lizenz mehr frei"));
+Check("sign-in licence refusal: mail reason field", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"reason\":\"SERVER_UNREACHABLE\"}").Key == "license.serverUnreachable");
+Check("sign-in licence refusal: unknown -> refused", HelperApi.LicenseFailure("not json").Key == "license.refused" && HelperApi.LicenseFailure("{\"licenseReason\":\"X\"}").Key == "license.refused");
+
+await CheckAsync("sign-in offer: no answer -> not reachable", async () =>
+{
+    var fake = new FakeHelper();
+    var offer = await Fast(fake).GetSignInOfferAsync("https://helper.example.test", default);
+    return !offer.Reachable && !offer.Microsoft && !offer.MailPairing;
+});
+
+await CheckAsync("sign-in offer: answer -> reachable", async () =>
+{
+    var fake = new FakeHelper();
+    fake.On("GET", "/auth/entra/status", _ => FakeHelper.Json("{\"enabled\":true,\"desktopSso\":1}"));
+    var offer = await Fast(fake).GetSignInOfferAsync("https://helper.example.test", default);
+    return offer.Reachable && offer.Microsoft;
+});
+
+await CheckAsync("confirmation-mail sign-in 402 -> licence reason", async () =>
+{
+    var fake = new FakeHelper();
+    fake.On("POST", "/auth/office-pairing/poll", _ => new HttpResponseMessage(HttpStatusCode.PaymentRequired) { Content = new StringContent("{\"code\":\"LICENSE_REQUIRED\",\"reason\":\"SEATS_FULL\"}") });
+    try { await Fast(fake).CompletePairingAsync("https://helper.example.test", new PairingStart { Handle = "h", Code = "c", PollAfterSeconds = 2, ExpiresIn = 60 }, Signed(), default, TimeSpan.Zero); return false; }
+    catch (HelperFailure f) { return f.Key == "license.seatsFull"; }
 });
 
 Check("credentials never go to another server", Throws("credentialsDifferentServer", () =>
@@ -854,15 +883,15 @@ bool PasteCheck()
 {
     var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
     return s.Contains("normalisedForCompare(after).contains(expected)") && !s.Contains("text.prefix(200)")
-        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.8");
+        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.9");
 }
-Check("w757: version 2.2.8 in plist, project and client", MacVersion());
+Check("w757/w834: version 2.2.9 in plist, project and client", MacVersion());
 bool MacVersion()
 {
     var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
     var plist = File.ReadAllText(Path.Combine(root, "AskInkyMac", "Info.plist"));
     var proj = File.ReadAllText(Path.Combine(root, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
-    return plist.Contains("<string>2.2.8</string>") && !plist.Contains("<string>2.2.7</string>") && proj.Contains("<Version>2.2.8</Version>") && HelperApi.ClientVersion == "2.2.8";
+    return plist.Contains("<string>2.2.9</string>") && !plist.Contains("<string>2.2.8</string>") && proj.Contains("<Version>2.2.9</Version>") && HelperApi.ClientVersion == "2.2.9";
 }
 // P18 W757 (BUG-10350): every metadata call that uses the bounded reader sends with ResponseHeadersRead, so the
 // whole body is never buffered before the size limit is checked; the body read keeps a 120-second bound.

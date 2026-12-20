@@ -28,6 +28,9 @@ Friend Module Program
         ' running instance asks the person before it uses it.
         Dim connect As String = ConnectTarget(args)
         Dim setup As String = SetupTarget(args)
+        ' 2.1.13 (BUG-11905): a set-up link without (or with an unusable) token still names the server: it is
+        ' handled like the connect link (one question, then the sign-in window), never silently ignored.
+        If setup.Length > 0 Then connect = ""
         Dim created As Boolean
         Using instance As New System.Threading.Mutex(True, "Local\RedInk.AskInky.Instance", created)
             If setup.Length > 0 Then
@@ -74,7 +77,8 @@ Friend Module Program
         Dim raw As String = If(args(0), "").Trim()
         If raw.Length > 2048 OrElse Not System.Uri.TryCreate(raw, System.UriKind.Absolute, uri) OrElse
            Not String.Equals(uri.Scheme, "redink-askinky", System.StringComparison.OrdinalIgnoreCase) OrElse
-           Not String.Equals(uri.Host, "connect", System.StringComparison.OrdinalIgnoreCase) Then Return ""
+           Not (String.Equals(uri.Host, "connect", System.StringComparison.OrdinalIgnoreCase) OrElse
+                String.Equals(uri.Host, "setup", System.StringComparison.OrdinalIgnoreCase)) Then Return ""
         For Each pair As String In uri.Query.TrimStart("?"c).Split("&"c)
             Dim kv As String() = pair.Split("="c, 2)
             If kv.Length = 2 AndAlso kv(0) = "helper" Then

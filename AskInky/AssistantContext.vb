@@ -125,7 +125,9 @@ Public NotInheritable Class AssistantContext
                             If exiting Then Return
                             Try
                                 CommitCredentials(registered)
-                                initialConfigurationNeeded = False
+                                ' 2.1.13 (BUG-11900): an address-only value is no sign-in; the personal set-up link of
+                                ' the downloaded installer (W625) may still complete the sign-in.
+                                If isInvite OrElse Not RegistryRegistration.IsAddressOnly(link) Then initialConfigurationNeeded = False
                                 ClientLog.Write(If(isInvite, "registry.registration.completed", "registry.configuration.applied"))
                             Catch saveError As System.Exception
                                 ' Retain protected connection data for a subsequent manual save.
@@ -387,7 +389,9 @@ Public NotInheritable Class AssistantContext
             Return
         End If
         If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then
-            settingsForm.Activate()
+            ' 2.1.13 (BUG-11907): an already open sign-in window comes to the front, not only activated.
+            If settingsForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then settingsForm.WindowState = System.Windows.Forms.FormWindowState.Normal
+            BringForward(settingsForm)
             Return
         End If
         settingsForm = New SettingsForm(Me, If(pendingAutoRegistered, config),
@@ -411,17 +415,45 @@ Public NotInheritable Class AssistantContext
             settingsForm.Show()
         End If
 
-        ' Windows/VDI may deny foreground activation on the first request.
-        ' A transient topmost transition helps bring the settings forward;
-        ' the dialog must never stay permanently topmost.
-        settingsForm.BringToFront()
-        settingsForm.Activate()
-        If Not settingsForm.ContainsFocus Then
-            settingsForm.TopMost = True
-            settingsForm.BringToFront()
-            settingsForm.Activate()
-            settingsForm.TopMost = False
-        End If
+        BringForward(settingsForm)
+    End Sub
+
+    ' Windows/VDI may deny foreground activation on the first request.
+    ' A transient topmost transition helps bring the window forward;
+    ' the window must never stay permanently topmost.
+    Private Shared Sub BringForward(target As System.Windows.Forms.Form)
+        If target Is Nothing OrElse target.IsDisposed Then Return
+        Try
+            target.BringToFront()
+            target.Activate()
+            If Not target.ContainsFocus Then
+                target.TopMost = True
+                target.BringToFront()
+                target.Activate()
+                target.TopMost = False
+            End If
+        Catch ex As System.Exception
+            ClientLog.Write("window.foreground.failed", ex)
+        End Try
+    End Sub
+
+    ' 2.1.13 (BUG-11906/11907): after a set-up or connect step that did not sign Ask Inky in, the sign-in window opens
+    ' in front by itself; nobody has to find the tray icon.
+    Private Sub OpenSignInIfNeeded()
+        If exiting Then Return
+        If NeedsSignIn() Then ShowSettings(True)
+    End Sub
+
+    ' 2.1.13 (BUG-11906): signed in by a set-up link while running: the open sign-in window closes and the question
+    ' window opens with the ready hint.
+    Private Sub FinishSetupSignIn()
+        If exiting Then Return
+        Try
+            If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then settingsForm.Close()
+        Catch ex As System.Exception
+            ClientLog.Write("setup.settings.close.failed", ex)
+        End Try
+        ShowAfterSignIn()
     End Sub
 
 ' P18 W367 2.0.4 (DARO UID 577): not signed in = no device token and no API key (a loopback Helper without
@@ -475,6 +507,8 @@ Public NotInheritable Class AssistantContext
             Return
         End If
         If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then Return ' first-run sign-in already open
+        ' 2.1.13 (BUG-11906): started by a set-up or connect link: that link asks first and then opens the right window.
+        If System.IO.File.Exists(Program.PendingSetupPath) OrElse System.IO.File.Exists(Program.PendingConnectPath) Then Return
         If startedByAutostart AndAlso Not NeedsSignIn() Then Return
         OpenForPerson()
     End Sub
@@ -721,7 +755,10 @@ Public NotInheritable Class AssistantContext
             End Try
         End Try
         Dim parts As String() = If(pending, "").Split(vbLf.ToCharArray(), 2)
-        If parts.Length <> 2 Then Return
+        If parts.Length <> 2 Then
+            OpenSignInIfNeeded()
+            Return
+        End If
         Await RunSetupAsync(parts(0), parts(1), False)
     End Sub
 
@@ -741,6 +778,7 @@ Public NotInheritable Class AssistantContext
                 ' A re-installed Ask Inky meets its already used link: an ordinary first start, no message.
                 If fromDownload AndAlso preview.Problem = "used" Then Return False
                 tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup." & preview.Problem, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+                If Not fromDownload Then OpenSignInIfNeeded()
                 Return False
             End If
             If String.Equals(origin, config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso
@@ -748,19 +786,16 @@ Public NotInheritable Class AssistantContext
                Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
                 ClientLog.Write("setup.already-connected")
                 tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+                If Not fromDownload Then FinishSetupSignIn()
                 Return True
             End If
             Dim host As String = New System.Uri(root).Host
             Dim account As String = If(String.IsNullOrWhiteSpace(preview.DisplayName), preview.Account, preview.DisplayName & " (" & preview.Account & ")")
             Dim question As String = UiStrings.GetText("desktop.setup.confirm", config.UiLanguage).Replace("{host}", host).Replace("{account}", account)
-            Dim answer As System.Windows.Forms.DialogResult
-            Using owner As New System.Windows.Forms.Form With {.TopMost = True, .ShowInTaskbar = False, .FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
-                                                             .StartPosition = System.Windows.Forms.FormStartPosition.Manual, .Location = New System.Drawing.Point(-32000, -32000), .Size = New System.Drawing.Size(1, 1)}
-                owner.Show()
-                answer = System.Windows.Forms.MessageBox.Show(owner, question, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question)
-            End Using
-            If answer <> System.Windows.Forms.DialogResult.Yes Then
+            ' 2.1.13 (BUG-11906): Red Ink window in front instead of a Windows message box behind other windows.
+            If Not ConfirmForm.Ask(config.UiLanguage, config.DarkMode, question) Then
                 ClientLog.Write("setup.declined")
+                If Not fromDownload Then OpenSignInIfNeeded()
                 Return False
             End If
             If preview.SignIn = "microsoft" Then
@@ -777,14 +812,18 @@ Public NotInheritable Class AssistantContext
             CommitCredentials(connected)
             ClientLog.Write("setup.completed")
             tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+            ' 2.1.13 (BUG-11906): straight to the question window (at start-up, the start-up flow opens it).
+            If Not fromDownload Then FinishSetupSignIn()
             Return True
         Catch failure As HelperFailure
             ClientLog.Write("setup.failed." & failure.ResourceKey)
             tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText(failure.ResourceKey, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            If Not fromDownload Then OpenSignInIfNeeded()
             Return False
         Catch ex As System.Exception
             ClientLog.Write("setup.failed", ex)
             tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.failed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            If Not fromDownload Then OpenSignInIfNeeded()
             Return False
         Finally
             connectPromptOpen = False
@@ -801,9 +840,13 @@ Public NotInheritable Class AssistantContext
             target = HelperClient.NormalizeHelperUrl(target)
         Catch ex As System.Exception
             ClientLog.Write("connect.pending.invalid", ex)
+            OpenSignInIfNeeded()
             Return
         End Try
-        If Not target.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Return
+        If Not target.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then
+            OpenSignInIfNeeded()
+            Return
+        End If
         If String.Equals(HelperClient.GetOrigin(target), config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
             ShowSettings() ' already connected to this server
             Return
@@ -811,7 +854,12 @@ Public NotInheritable Class AssistantContext
         connectPromptOpen = True
         Try
             Dim question As String = UiStrings.GetText("desktop.connectConfirm", config.UiLanguage).Replace("{url}", target)
-            If System.Windows.Forms.MessageBox.Show(question, "Ask Inky", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question) <> System.Windows.Forms.DialogResult.Yes Then Return
+            ' 2.1.13 (BUG-11906): Red Ink window in front; "No" still opens the sign-in when Ask Inky is not signed in.
+            If Not ConfirmForm.Ask(config.UiLanguage, config.DarkMode, question, "confirm.yesSignIn") Then
+                ClientLog.Write("connect.declined")
+                OpenSignInIfNeeded()
+                Return
+            End If
             ' A configuration link without credentials: old credentials of another server are not forwarded.
             Dim connected As ClientConfig = HelperClient.ApplyConnectionLink(target, ConfigStore.Clone(config))
             CommitCredentials(connected)

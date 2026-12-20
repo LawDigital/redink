@@ -2446,7 +2446,7 @@ Namespace SharedLibrary
 
                 ElseIf param.Options IsNot Nothing AndAlso param.Options.Count > 0 AndAlso TypeOf rawValue Is String Then
                     Dim cb As New System.Windows.Forms.ComboBox() With {
-                        .DropDownStyle = ComboBoxStyle.DropDownList,
+                        .DropDownStyle = If(param.AllowCustomValue, System.Windows.Forms.ComboBoxStyle.DropDown, System.Windows.Forms.ComboBoxStyle.DropDownList),
                         .MaxDropDownItems = 5,
                         .IntegralHeight = False,
                         .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
@@ -2454,7 +2454,12 @@ Namespace SharedLibrary
                         .MinimumSize = New Size(400, 0)
                     }
                     cb.Items.AddRange(param.Options.ToArray())
-                    If param.Options.Contains(CStr(rawValue)) Then cb.SelectedItem = rawValue
+                    If param.AllowCustomValue Then
+                        cb.DropDownHeight = System.Math.Min(14, cb.Items.Count) * cb.ItemHeight + 4
+                        cb.Text = CStr(rawValue)
+                    ElseIf param.Options.Contains(CStr(rawValue)) Then
+                        cb.SelectedItem = rawValue
+                    End If
 
                     ' Adjust dropdown width.
                     Dim maxItemWidth As Integer = 0
@@ -2476,7 +2481,7 @@ Namespace SharedLibrary
                             If tw > usable Then
                                 toolTip.SetToolTip(combo, t)
                             Else
-                                toolTip.SetToolTip(combo, Nothing)
+                                toolTip.SetToolTip(combo, If(param.AllowCustomValue, param.ToolTipText, Nothing))
                             End If
                         End Sub
                     AddHandler cb.SelectedIndexChanged, updateToolTip
@@ -2629,7 +2634,8 @@ Namespace SharedLibrary
                     Try
                         If TypeOf param.InputControl Is System.Windows.Forms.ComboBox Then
                             Dim cb = DirectCast(param.InputControl, System.Windows.Forms.ComboBox)
-                            param.Value = If(cb.SelectedItem IsNot Nothing, cb.SelectedItem.ToString(), cb.Text)
+                            ' Typed edits take precedence over any previous selection.
+                            param.Value = If(param.AllowCustomValue, cb.Text, If(cb.SelectedItem IsNot Nothing, cb.SelectedItem.ToString(), cb.Text))
                         ElseIf TypeOf param.Value Is Boolean Then
                             param.Value = CType(param.InputControl, System.Windows.Forms.CheckBox).Checked
                         ElseIf TypeOf param.Value Is Integer Then
@@ -3150,6 +3156,9 @@ Namespace SharedLibrary
             ''' Optional list of allowed values (used for a ComboBox when <see cref="Value"/> is a string).
             ''' </summary>
             Public Property Options As System.Collections.Generic.List(Of System.String)
+
+            ''' <summary>Allow typing a value outside Options. The caller validates the submitted text.</summary>
+            Public Property AllowCustomValue As System.Boolean = False
 
             ''' <summary>
             ''' The WinForms control created for this parameter during dialog generation.

@@ -310,11 +310,28 @@ public sealed class CoreCommands
             email = Dialog.Ask(title, Texts.Get("emailAsk", Language), "").Trim();
             if (email.Length == 0) return Cancelled();
             url = await api.DiscoverHelperAsync(email, ct);
-            if (url.Length == 0) { Dialog.Alert(title, Texts.Get("serverNotFound", Language)); return Cancelled(); }
-            Dialog.Notify(title, Texts.Get("serverFound", Language, url));
+            if (url.Length == 0)
+            {
+                // 2.2.9 (BUG-11901): internal servers are often not found from the e-mail domain -> type the address.
+                Dialog.Alert(title, Texts.Get("serverNotFound", Language));
+                url = Dialog.Ask(title, Texts.Get("serverAsk", Language), "https://").Trim();
+                if (url.Length == 0 || url == "https://") return Cancelled();
+            }
+            else Dialog.Notify(title, Texts.Get("serverFound", Language, url));
         }
+        if (!url.Contains("://", StringComparison.Ordinal)) url = "https://" + url;
         url = HelperApi.NormalizeHelperUrl(url);
         var offer = await api.GetSignInOfferAsync(url, ct);
+        for (var attempt = 0; !offer.Reachable && attempt < 2; attempt++)
+        {
+            // 2.2.9 (BUG-11901): a server that does not answer is named, and the address can be corrected.
+            Dialog.Alert(title, Texts.Get("serverUnreachable", Language, url));
+            var again = Dialog.Ask(title, Texts.Get("serverAsk", Language), url).Trim();
+            if (again.Length == 0 || again == "https://") return Cancelled();
+            if (!again.Contains("://", StringComparison.Ordinal)) again = "https://" + again;
+            url = HelperApi.NormalizeHelperUrl(again);
+            offer = await api.GetSignInOfferAsync(url, ct);
+        }
         var choices = new List<string>();
         if (offer.Microsoft) choices.Add(Texts.Get("signInMicrosoft", Language));
         choices.Add(Texts.Get("signInLink", Language));

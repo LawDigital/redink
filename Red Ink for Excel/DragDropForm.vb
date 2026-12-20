@@ -37,6 +37,44 @@ End Enum
 Public Class DragDropForm
 
     Private _selectedFilePath As String = String.Empty
+    Private fileSystemOnly As System.Boolean
+    Private selectionFilter As System.String
+
+    ' Restrict the source to the file system. Both input methods use the same validation.
+    Friend Sub UseFileSystemSelection(message As System.String, fileFilter As System.String)
+        fileSystemOnly = True
+        selectionFilter = fileFilter
+        Me.Text = "Red Ink"
+        Me.Label1.Text = "Drag and drop here or click Browse ..."
+        Me.Label2.Text = message
+        Me.btnBrowse.Visible = True
+        AdjustFormLayout()
+    End Sub
+
+    Private Sub AcceptFileSystemItem(itemPath As System.String)
+        If System.String.IsNullOrWhiteSpace(itemPath) OrElse itemPath.EndsWith(".url", System.StringComparison.OrdinalIgnoreCase) Then
+            SharedMethods.ShowCustomMessageBox("Choose a file or folder from Windows Explorer. Internet shortcuts cannot supply this input.")
+            Return
+        End If
+        Try
+            Dim wantFolder As System.Boolean = _selectionMode = DragDropMode.DirectoryOnly
+            Dim valid As System.Boolean = Global.SharedLibrary.SharedLibrary.ConversionFiles.Exists(itemPath, wantFolder)
+            If Not valid AndAlso _selectionMode = DragDropMode.FileOrDirectory Then
+                valid = Global.SharedLibrary.SharedLibrary.ConversionFiles.Exists(itemPath, True)
+            End If
+            If Not valid Then
+                SharedMethods.ShowCustomMessageBox("Choose an existing " & If(wantFolder, "folder", If(_selectionMode = DragDropMode.FileOnly, "file", "file or folder")) & " that you can access.")
+                Return
+            End If
+        Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is System.ArgumentException
+            SharedMethods.ShowCustomMessageBox("Red Ink could not access this path. " & ex.Message)
+            Return
+        End Try
+        _selectedFilePath = itemPath
+        Me.DialogResult = System.Windows.Forms.DialogResult.OK
+        Me.Close()
+    End Sub
+
     Private _selectionMode As DragDropMode = DragDropMode.FileOnly
     Private _dialogOwnerScope As System.IDisposable = Nothing
 
@@ -144,7 +182,7 @@ Public Class DragDropForm
         Me.btnBrowse.Top = Me.Label2.Bottom + LabelToButtonSpacing
 
         ' Resize the form to fit the button plus bottom margin
-        Me.ClientSize = New Size(Me.ClientSize.Width, Me.btnBrowse.Bottom + ButtonToFormBottomSpacing)
+        Me.ClientSize = New System.Drawing.Size(Me.ClientSize.Width, Me.btnBrowse.Bottom + ButtonToFormBottomSpacing)
     End Sub
 
     ''' <summary>
@@ -223,7 +261,7 @@ Public Class DragDropForm
             Return
         End If
 
-        If _selectionMode <> DragDropMode.DirectoryOnly Then
+        If Not fileSystemOnly AndAlso _selectionMode <> DragDropMode.DirectoryOnly Then
             Dim droppedUrl As String = ""
             If SharedLibrary.SharedLibrary.SharedMethods.TryGetDroppedInternetLink(e.Data, droppedUrl) Then
                 e.Effect = DragDropEffects.Copy
@@ -248,6 +286,14 @@ Public Class DragDropForm
                 Dim paths As String() = TryCast(e.Data.GetData(DataFormats.FileDrop), String())
                 If paths IsNot Nothing AndAlso paths.Length > 0 Then
                     Dim droppedPath As String = paths(0)
+                    If fileSystemOnly Then
+                        If paths.Length <> 1 Then
+                            SharedMethods.ShowCustomMessageBox("Choose one file or folder at a time.")
+                            Return
+                        End If
+                        AcceptFileSystemItem(droppedPath)
+                        Return
+                    End If
                     Dim droppedUrl As String = ""
 
                     If _selectionMode <> DragDropMode.DirectoryOnly AndAlso
@@ -290,7 +336,7 @@ Public Class DragDropForm
                 End If
             End If
 
-            If _selectionMode <> DragDropMode.DirectoryOnly Then
+            If Not fileSystemOnly AndAlso _selectionMode <> DragDropMode.DirectoryOnly Then
                 Dim droppedUrl As String = ""
                 If SharedLibrary.SharedLibrary.SharedMethods.TryGetDroppedInternetLink(e.Data, droppedUrl) Then
                     Await TryHandleDroppedInternetLinkAsync(droppedUrl)
@@ -394,9 +440,13 @@ Public Class DragDropForm
     ''' Opens OpenFileDialog to select a file.
     ''' </summary>
     Private Sub BrowseForFile()
-        Using ofd As New OpenFileDialog()
+        Using ofd As New System.Windows.Forms.OpenFileDialog()
 
-            If Globals.ThisAddIn.DragDropFormFilter = "" Then
+            If fileSystemOnly Then
+                ofd.Filter = selectionFilter
+                ofd.CheckFileExists = True
+                ofd.RestoreDirectory = True
+            ElseIf Globals.ThisAddIn.DragDropFormFilter = "" Then
 
                 ' Default filter — legacy formats (.doc) only shown when INI_AllowLegacyDocFiles = True
                 If ThisAddIn.INI_AllowLegacyDocFiles Then
@@ -432,11 +482,15 @@ Public Class DragDropForm
             ofd.Title = "Select a File"
             ofd.Multiselect = False
 
-            If ofd.ShowDialog() = DialogResult.OK Then
-                _selectedFilePath = ofd.FileName
-                Me.DialogResult = DialogResult.OK
-                Me.Close()
+            Dim owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
+            If If(owner Is Nothing, ofd.ShowDialog(), ofd.ShowDialog(owner)) <> System.Windows.Forms.DialogResult.OK Then Return
+            If fileSystemOnly Then
+                AcceptFileSystemItem(ofd.FileName)
+                Return
             End If
+            _selectedFilePath = ofd.FileName
+            Me.DialogResult = System.Windows.Forms.DialogResult.OK
+            Me.Close()
         End Using
     End Sub
 
@@ -444,15 +498,19 @@ Public Class DragDropForm
     ''' Opens FolderBrowserDialog to select a directory.
     ''' </summary>
     Private Sub BrowseForFolder()
-        Using fbd As New FolderBrowserDialog()
+        Using fbd As New System.Windows.Forms.FolderBrowserDialog()
             fbd.Description = "Select a Folder"
             fbd.ShowNewFolderButton = True
 
-            If fbd.ShowDialog() = DialogResult.OK Then
-                _selectedFilePath = fbd.SelectedPath
-                Me.DialogResult = DialogResult.OK
-                Me.Close()
+            Dim owner As System.Windows.Forms.IWin32Window = SharedMethods.ResolveSameThreadDialogOwner()
+            If If(owner Is Nothing, fbd.ShowDialog(), fbd.ShowDialog(owner)) <> System.Windows.Forms.DialogResult.OK Then Return
+            If fileSystemOnly Then
+                AcceptFileSystemItem(fbd.SelectedPath)
+                Return
             End If
+            _selectedFilePath = fbd.SelectedPath
+            Me.DialogResult = System.Windows.Forms.DialogResult.OK
+            Me.Close()
         End Using
     End Sub
 

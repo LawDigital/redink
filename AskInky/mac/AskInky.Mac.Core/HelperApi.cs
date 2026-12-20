@@ -79,11 +79,13 @@ public sealed class SignInOffer
 {
     public bool MailPairing { get; set; }
     public bool Microsoft { get; set; }
+    /// <summary>2.2.9 (BUG-11901): false when the server did not answer (wrong address or not reachable).</summary>
+    public bool Reachable { get; set; }
 }
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.8";
+    public const string ClientVersion = "2.2.9";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -497,7 +499,35 @@ public sealed class HelperApi
         var status = await GetJsonAsync(root + "/auth/entra/status", ct).ConfigureAwait(false);
         if (status.HasValue)
             offer.Microsoft = True(status.Value, "enabled") && status.Value.TryGetProperty("desktopSso", out var d) && d.ValueKind == JsonValueKind.Number;
+        offer.Reachable = doc.HasValue || status.HasValue;
         return offer;
+    }
+
+    /// <summary>2.2.9 (BUG-11903): a licence refusal of a sign-in says WHY. The Helper sends licenseReason
+    /// (Microsoft) or reason (confirmation mail).</summary>
+    public static HelperFailure LicenseFailure(string? body)
+    {
+        var reason = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(body ?? "");
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (doc.RootElement.TryGetProperty("licenseReason", out var a) && a.ValueKind == JsonValueKind.String) reason = a.GetString() ?? "";
+                if (reason.Length == 0 && doc.RootElement.TryGetProperty("reason", out var b) && b.ValueKind == JsonValueKind.String) reason = b.GetString() ?? "";
+            }
+        }
+        catch (JsonException) { reason = ""; }
+        var key = reason.Trim().ToUpperInvariant() switch
+        {
+            "SEATS_FULL" => "license.seatsFull",
+            "NOT_CONFIGURED" => "license.notConfigured",
+            "IDENTITY" => "license.identity",
+            "SERVER_UNREACHABLE" or "ACTIVATION_UNCERTAIN" => "license.serverUnreachable",
+            "CHANGED" => "license.changed",
+            _ => "license.refused",
+        };
+        return new HelperFailure(key, 402);
     }
 
     async Task<(int Status, string Body)> PostJsonAsync(string url, object payload, CancellationToken ct)
@@ -534,7 +564,7 @@ public sealed class HelperApi
             await Task.Delay(pollOverride ?? TimeSpan.FromSeconds(pairing.PollAfterSeconds), ct).ConfigureAwait(false);
             var (status, body) = await PostJsonAsync(root + "/auth/office-pairing/poll", new { handle = pairing.Handle }, ct).ConfigureAwait(false);
             if (status is 202 or 429) continue;
-            if (status == 402) throw new HelperFailure("licenseRequired", 402);
+            if (status == 402) throw LicenseFailure(body);
             if (status == 410) throw new HelperFailure(body.Contains("DECLINED") ? "pairingDeclined" : "pairingExpired", 410);
             if (status != 200) throw new HelperFailure("pairingFailed", status);
             return ApplyIssuedDevice(body, root, current);
@@ -706,7 +736,7 @@ public sealed class HelperApi
     {
         var root = NormalizeHelperUrl(helperUrl);
         var (status, body) = await PostJsonAsync(root + "/auth/askinky/setup-redeem", new { setupToken = token, deviceName }, ct).ConfigureAwait(false);
-        if (status == 402) throw new HelperFailure("licenseRequired", 402);
+        if (status == 402) throw LicenseFailure(body);
         if (status == 409) throw new HelperFailure(body.Contains("MICROSOFT", StringComparison.Ordinal) ? "setup.microsoft" : "setup.used", 409);
         if (status == 410) throw new HelperFailure(body.Contains("REVOKED", StringComparison.Ordinal) ? "setup.revoked" : "setup.expired", 410);
         if (status == 403) throw new HelperFailure("setup.forbidden", 403);
@@ -759,7 +789,7 @@ public sealed class HelperApi
                 }
                 await WriteHtmlAsync(stream, 200, RedInkPage.SignInResult(lang, true)).ConfigureAwait(false);
                 var (status, body) = await PostJsonAsync(root + "/auth/entra/desktop-exchange", new { code = query["code"], code_verifier = verifier }, ct).ConfigureAwait(false);
-                if (status == 402) throw new HelperFailure("licenseRequired", 402);
+                if (status == 402) throw LicenseFailure(body);
                 if (status == 403) throw new HelperFailure("microsoftNotLinked", 403);
                 if (status != 200) throw new HelperFailure("microsoftFailed", status);
                 return ApplyIssuedDevice(body, root, current);

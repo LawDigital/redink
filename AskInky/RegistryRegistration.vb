@@ -93,6 +93,44 @@ Friend NotInheritable Class RegistryRegistration
         Return link.Length > 0 AndAlso System.String.Equals(RegistryRegistration.Fingerprint(link), fingerprint, System.StringComparison.Ordinal)
     End Function
 
+    ' 2.1.13 (BUG-11900): a value that only names the server (MSI property HELPERURL, Intune/GPO HelperUrl) carries no
+    ' access data. It pre-fills the server address but never locks the sign-in: the person still signs in with
+    ' Microsoft or the confirmation mail. Only a link with access data (api_key, auth, uid, or a register/invite path)
+    ' is administration-managed.
+    Friend Shared Function IsAddressOnly(link As String) As Boolean
+        Dim uri As System.Uri = Nothing
+        If String.IsNullOrWhiteSpace(link) OrElse Not System.Uri.TryCreate(link.Trim(), System.UriKind.Absolute, uri) Then Return False
+        If uri.AbsolutePath.IndexOf("register", System.StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+           uri.AbsolutePath.IndexOf("invite", System.StringComparison.OrdinalIgnoreCase) >= 0 Then Return False
+        For Each item As String In uri.Query.TrimStart("?"c).Split("&"c, System.StringSplitOptions.RemoveEmptyEntries)
+            Dim name As String = item.Split("="c, 2)(0)
+            Try
+                name = System.Net.WebUtility.UrlDecode(name)
+            Catch ex As System.Exception
+                Return False
+            End Try
+            Select Case name.Trim().ToLowerInvariant()
+                Case "lang", "language"
+                Case Else
+                    Return False
+            End Select
+        Next
+        Return True
+    End Function
+
+    ' Fingerprint of the present registry value when it only names the server, else "".
+    Friend Shared Function AddressOnlyFingerprint() As String
+        Dim link As String = FindLink()
+        If link.Length = 0 OrElse Not IsAddressOnly(link) Then Return ""
+        Return Fingerprint(link)
+    End Function
+
+    ' Registry value applied AND carrying access data: only then the connection fields are administration-managed.
+    Friend Shared Function IsManagedLinkPresent(fingerprint As String) As Boolean
+        If Not IsAppliedLinkPresent(fingerprint) Then Return False
+        Return Not IsAddressOnly(FindLink())
+    End Function
+
     ' Mark BEFORE sending the GET. A lost HTTP response must not cause a second
     ' automatic request for the same one-time registration link on next startup.
     Friend Shared Function TryMarkAttempt(link As String) As Boolean
