@@ -244,7 +244,7 @@ Partial Public Class ThisAddIn
 
                         ' Filename row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Filename:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = System.IO.Path.GetFileName(filePath)
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), System.IO.Path.GetFileName(filePath))
                         outRow += 1
 
                         ' Date row
@@ -254,7 +254,7 @@ Partial Public Class ThisAddIn
 
                         ' Instruction row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Prompt:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = OtherPrompt
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), OtherPrompt)
 
                         ' Ensure the column where the prompt is inserted has width 100 Characters and wraps
                         Dim promptColumn As Excel.Range = CType(ws.Columns(outCol + 1), Excel.Range)
@@ -266,7 +266,7 @@ Partial Public Class ThisAddIn
 
                         ' Model row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Model:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = If(UseSecondAPI, INI_Model_2, INI_Model)
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), If(UseSecondAPI, INI_Model_2, INI_Model))
                         outRow += 1
 
                         ' Chunksize row
@@ -576,8 +576,8 @@ Partial Public Class ThisAddIn
                     For Each t In parsed
                         Dim lineKey As String = t.Item1.Trim()
                         Dim result As String = t.Item2
-                        CType(ws.Cells(row, outCol), Excel.Range).Value = lineKey
-                        CType(ws.Cells(row, outCol + 1), Excel.Range).Value = result
+                        WriteLiteralCell(CType(ws.Cells(row, outCol), Excel.Range), lineKey)
+                        WriteLiteralCell(CType(ws.Cells(row, outCol + 1), Excel.Range), result)
                         row += 1
                     Next
 
@@ -644,8 +644,8 @@ Partial Public Class ThisAddIn
         ensureHeader?.Invoke()
         Dim startErrRow As Integer = If(getOutRow Is Nothing, 1, getOutRow())
         Dim rangeKey As String = If(chunkFirstLine = chunkLastLine, chunkFirstLine.ToString(), $"{chunkFirstLine}-{chunkLastLine}")
-        CType(ws.Cells(startErrRow, outCol), Excel.Range).Value = rangeKey
-        CType(ws.Cells(startErrRow, outCol + 1), Excel.Range).Value = If(String.IsNullOrWhiteSpace(lastError), "Empty or unparsable response.", lastError)
+        WriteLiteralCell(CType(ws.Cells(startErrRow, outCol), Excel.Range), rangeKey)
+        WriteLiteralCell(CType(ws.Cells(startErrRow, outCol + 1), Excel.Range), If(String.IsNullOrWhiteSpace(lastError), "Empty or unparsable response.", lastError))
         If advanceOutRow IsNot Nothing Then
             advanceOutRow(1)
         End If

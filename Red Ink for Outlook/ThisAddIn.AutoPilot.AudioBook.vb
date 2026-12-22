@@ -600,7 +600,7 @@ Partial Public Class ThisAddIn
 
             Dim safeVoice As String = voiceName.Split(" "c)(0).Trim().ToLowerInvariant()
 
-            Using client As New System.Net.Http.HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = TimeSpan.FromSeconds(120)
                 client.DefaultRequestHeaders.Authorization =
                 New Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey)
@@ -636,7 +636,7 @@ Partial Public Class ThisAddIn
                 Return Nothing
             End If
 
-            Using client As New System.Net.Http.HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = TimeSpan.FromSeconds(120)
                 client.DefaultRequestHeaders.Authorization =
                 New Net.Http.Headers.AuthenticationHeaderValue("Bearer", token)

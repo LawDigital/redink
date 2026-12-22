@@ -90,7 +90,7 @@ Namespace Agents
             Dim contentType As System.String = System.String.Empty
             Dim contentLength As System.Nullable(Of System.Int64) = Nothing
             Try
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = System.TimeSpan.FromSeconds(30)
                     Using request As New HttpRequestMessage(HttpMethod.Head, uri)
                         Using response As HttpResponseMessage = Await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(False)
@@ -159,7 +159,7 @@ Namespace Agents
             Dim finalUrl As System.String = uri.AbsoluteUri
             Dim contentType As System.String = System.String.Empty
             Try
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = System.TimeSpan.FromSeconds(60)
                     Using response As HttpResponseMessage = Await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(False)
                         If Not response.IsSuccessStatusCode Then

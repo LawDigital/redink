@@ -37,9 +37,6 @@
 
 ' The compiled version of Red Ink also ...
 '
-' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
-' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
-' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -517,6 +514,69 @@ Namespace SharedLibrary
                 End Function, "Red Ink RTF")
         End Function
 
+        ' Only call this with a new, private Word instance. Never change a user's running session.
+        Public Shared Sub SecurePrivateWord(app As Microsoft.Office.Interop.Word.Application)
+            If app Is Nothing Then Throw New System.InvalidOperationException("Word could not start a private worker.")
+            Dim policy = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            app.AutomationSecurity = policy
+            app.Options.UpdateLinksAtOpen = False
+            app.Options.UpdateLinksAtPrint = False
+            app.Options.ConfirmConversions = False
+            If app.AutomationSecurity <> policy OrElse app.Options.UpdateLinksAtOpen OrElse app.Options.UpdateLinksAtPrint Then
+                Throw New System.InvalidOperationException("Word could not disable macros and automatic link updates. Check the Office policies.")
+            End If
+            app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
+            app.Visible = False
+            app.ScreenUpdating = False
+        End Sub
+
+        Public Shared Sub CheckWordInput(path As System.String, allowLegacy As System.Boolean, ParamArray formats As System.String())
+            Dim extension As System.String = System.IO.Path.GetExtension(path).ToLowerInvariant()
+            If extension = ".doc" AndAlso Not allowLegacy Then Throw New System.NotSupportedException("AllowLegacyDocFiles blocks .doc. Convert the file to .docx first.")
+            If Not formats.Contains(extension) Then Throw New System.NotSupportedException("Select a supported Word input format.")
+            Using stream As New System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite)
+                Select Case extension
+                    Case ".docx", ".docm", ".dotx", ".dotm"
+                        Using package As New System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Read, True)
+                            If package.GetEntry("word/document.xml") Is Nothing OrElse package.GetEntry("[Content_Types].xml") Is Nothing Then
+                                Throw New System.IO.InvalidDataException("Word cannot verify the Office document format.")
+                            End If
+                            If (extension = ".docx" OrElse extension = ".dotx") AndAlso
+                                package.Entries.Any(Function(entry) entry.FullName.EndsWith("/vbaProject.bin", System.StringComparison.OrdinalIgnoreCase)) Then
+                                Throw New System.IO.InvalidDataException("The file contains VBA in a macro-free Office format.")
+                            End If
+                        End Using
+                    Case ".doc", ".rtf", ".pdf"
+                        Dim signature As System.Byte() = If(extension = ".doc", New System.Byte() {&HD0, &HCF, &H11, &HE0, &HA1, &HB1, &H1A, &HE1},
+                            System.Text.Encoding.ASCII.GetBytes(If(extension = ".rtf", "{\rtf", "%PDF-")))
+                        For Each expected As System.Byte In signature
+                            If stream.ReadByte() <> CInt(expected) Then Throw New System.IO.InvalidDataException("The file content does not match its format.")
+                        Next
+                    Case Else
+                        Throw New System.NotSupportedException("Word cannot open this type automatically.")
+                End Select
+            End Using
+        End Sub
+
+        Public Shared Sub PreparePrivateWordInput(app As Microsoft.Office.Interop.Word.Application, path As System.String,
+                                                  allowLegacy As System.Boolean, ParamArray formats As System.String())
+            CheckWordInput(path, allowLegacy, formats)
+            SecurePrivateWord(app)
+        End Sub
+
+        Public Shared Sub ClosePrivateWord(ByRef app As Microsoft.Office.Interop.Word.Application)
+            Dim owned = app
+            app = Nothing
+            If owned Is Nothing Then Return
+            Try
+                owned.Quit(SaveChanges:=Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Word worker cleanup failed with HRESULT {0}.", ex.HResult)
+            Finally
+                If System.Runtime.InteropServices.Marshal.IsComObject(owned) Then System.Runtime.InteropServices.Marshal.ReleaseComObject(owned)
+            End Try
+        End Sub
+
         Public Delegate Function WordRangeTextReader(source As Microsoft.Office.Interop.Word.Range) As System.String
 
         ''' <summary>
@@ -536,21 +596,10 @@ Namespace SharedLibrary
             readError = System.String.Empty
             Dim app As Microsoft.Office.Interop.Word.Application = Nothing
             Dim doc As Document = Nothing
-            Dim createdNewInstance As Boolean = False
-
             Try
-                Try
-                    ' Try to attach to an existing Word instance.
-                    app = CType(Marshal.GetActiveObject("Word.Application"), Microsoft.Office.Interop.Word.Application)
-                Catch ex As System.Exception
-                    ' If Word is not running, create a new Word application.
-                    app = New Microsoft.Office.Interop.Word.Application With {.Visible = False}
-                    createdNewInstance = True
-                End Try
-
-                ' Open the Word document in read-only mode                
-                Dim fileName As Object = docPath
-                doc = app.Documents.Open(fileName, [ReadOnly]:=True, Visible:=False)
+                app = New Microsoft.Office.Interop.Word.Application()
+                PreparePrivateWordInput(app, docPath, INI_AllowLegacyDocFiles_Cached, ".doc", ".docx", ".docm", ".rtf")
+                doc = app.Documents.Open(CObj(docPath), [ReadOnly]:=True, Visible:=False, AddToRecentFiles:=False, ConfirmConversions:=False)
 
                 ' Extract the content text
                 Dim text As System.String = If(ReadRangeText Is Nothing, doc.Content.Text, ReadRangeText.Invoke(doc.Content))
@@ -571,10 +620,7 @@ Namespace SharedLibrary
                 Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError))
 
             Finally
-                ' Only quit the application if it was newly created by this method
-                If app IsNot Nothing AndAlso createdNewInstance Then
-                    app.Quit()
-                End If
+                ClosePrivateWord(app)
             End Try
         End Function
 

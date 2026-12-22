@@ -53,8 +53,30 @@ Module Program
         Check("licence: licenseReason SEATS_FULL", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""licenseReason"":""SEATS_FULL""}").ResourceKey = "desktop.license.seatsFull")
         Check("licence: reason NOT_CONFIGURED", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""reason"":""NOT_CONFIGURED""}").ResourceKey = "desktop.license.notConfigured")
         Check("licence: SERVER_UNREACHABLE", HelperModern.LicenseFailure("{""reason"":""SERVER_UNREACHABLE""}").ResourceKey = "desktop.license.serverUnreachable")
+        Check("licence: ACTIVATION_UNCERTAIN has its own text (O004)", HelperModern.LicenseFailure("{""reason"":""ACTIVATION_UNCERTAIN""}").ResourceKey = "desktop.license.uncertain")
+        ' ---- BUG-13348 (O006): the own time limit of the search is "not found", a real cancel stays a cancel
+        Dim silent As New System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+        silent.Start()
+        Dim silentUrl As String = "http://127.0.0.1:" & DirectCast(silent.LocalEndpoint, System.Net.IPEndPoint).Port & "/x"
+        HelperModern.LookUpSeconds = 0.5
+        Dim looked = System.Threading.Tasks.Task.Run(Function() HelperModern.LookUpAsync(silentUrl, System.Threading.CancellationToken.None, System.Threading.CancellationToken.None)).GetAwaiter().GetResult()
+        Check("discovery: time limit = not found (O006)", Not looked.HasValue)
+        Dim stopped As Boolean = False
+        Using person As New System.Threading.CancellationTokenSource(100)
+            Try
+                Dim ignored = System.Threading.Tasks.Task.Run(Function() HelperModern.LookUpAsync(silentUrl, person.Token, person.Token)).GetAwaiter().GetResult()
+            Catch ex As System.OperationCanceledException
+                stopped = True
+            End Try
+        End Using
+        Check("discovery: cancel by the person stays a cancel (O006)", stopped)
+        HelperModern.LookUpSeconds = 8 : silent.Stop()
+        For Each lang In {"de", "en", "fr", "it"}
+            Dim done As String = RedInkPage.SignInResult(lang, True)
+            Check("browser page promises no finished sign-in (O003) " & lang, done.Contains("Microsoft") AndAlso Not done.Contains("Anmeldung abgeschlossen") AndAlso Not done.Contains("Sign-in complete"))
+        Next
         Check("licence: unknown -> refused", HelperModern.LicenseFailure("{""reason"":""X""}").ResourceKey = "desktop.license.refused" AndAlso HelperModern.LicenseFailure("not json").ResourceKey = "desktop.license.refused")
-        For Each key In {"desktop.license.seatsFull", "desktop.license.notConfigured", "desktop.license.serverUnreachable", "desktop.license.refused", "settings.notSignedIn", "settings.notSignedInShort", "settings.signInLockedReason", "settings.signInServerUnreachable"}
+        For Each key In {"desktop.license.seatsFull", "desktop.license.notConfigured", "desktop.license.serverUnreachable", "desktop.license.uncertain", "desktop.license.refused", "settings.notSignedIn", "settings.notSignedInShort", "settings.signInLockedReason", "settings.signInServerUnreachable"}
             For Each lang In {"de", "en", "fr", "it"}
                 Dim text As String = Nothing : UiStrings.GetBundle(lang).TryGetValue(key, text)
                 Check("text " & lang & " " & key, Not String.IsNullOrWhiteSpace(text) AndAlso text <> key)

@@ -484,7 +484,7 @@ Partial Public Class ThisAddIn
 
                         ' Instruction row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Prompt:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = OtherPrompt
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), OtherPrompt)
                         Dim promptColumn As Excel.Range = CType(ws.Columns(outCol + 1), Excel.Range)
                         promptColumn.ColumnWidth = 100
                         Dim promptCell As Excel.Range = CType(ws.Cells(outRow, outCol + 1), Excel.Range)
@@ -493,7 +493,7 @@ Partial Public Class ThisAddIn
 
                         ' Model row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Model:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = If(UseSecondAPI, INI_Model_2, INI_Model)
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), If(UseSecondAPI, INI_Model_2, INI_Model))
                         outRow += 1
 
                         ' Chunksize row
@@ -598,7 +598,7 @@ Partial Public Class ThisAddIn
                                         Dim target = CType(ws.Cells(outRow, outCol + 1), Microsoft.Office.Interop.Excel.Range)
                                         CType(ws.Cells(outRow, outCol), Excel.Range).Value2 = chunkFirstLine.ToString()
                                         target.NumberFormat = "@"
-                                        target.Value2 = result.Substring(offset, length)
+                                        WriteLiteralCell(target, result.Substring(offset, length))
                                         target.WrapText = True
                                         offset += length
                                         outRow += 1
@@ -659,7 +659,7 @@ Partial Public Class ThisAddIn
                                                             Next
                                                             If names.Count > 0 Then
                                                                 cell.NumberFormat = "@"
-                                                                cell.Value2 = System.String.Join(", ", names)
+                                                                WriteLiteralCell(cell, System.String.Join(", ", names))
                                                             End If
                                                         End If
                                                     End If

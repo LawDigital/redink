@@ -350,6 +350,7 @@ Partial Public Class ThisAddIn
             Dim tempDocxPath As String = Nothing
 
             Try
+                Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
                 If Path.GetExtension(inputPath).ToLowerInvariant() = ".doc" Then
                     tempDocxPath = Path.Combine(Path.GetTempPath(), $"RI_tblconv_{Guid.NewGuid():N}.docx")
                     Dim converted As Boolean = Await ConvertLegacyDocToDocxAsync(inputPath, tempDocxPath)
@@ -419,6 +420,7 @@ Partial Public Class ThisAddIn
                         wordGuard = OfficeWorkerGuard.StartWord(wordApp)
 
                         wordApp.ScreenUpdating = False
+                        Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc")
                         doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                         doc.SaveAs2(outputPath, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument)
                         Return True

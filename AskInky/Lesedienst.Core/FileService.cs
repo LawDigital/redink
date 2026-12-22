@@ -24,6 +24,11 @@ public sealed class FileService
     // this device supports it (older devices keep the direct write).
     public static readonly string[] Operations = { "roots", "list", "stat", "read", "write", "mkdir", "move", "copy", "delete", "hash", "commit", "discard" };
 
+    // P18 W856 (BUG-13351): announced abilities that are no operation of their own. "expectSha256": "commit" and "write"
+    // with mode overwrite replace the target only while it still has the SHA-256 the helper names; the check and the
+    // replacement happen on the held file, so a change by a person in between is never overwritten (TARGET_CHANGED).
+    public static readonly string[] Features = { "expectSha256" };
+
     static readonly System.Text.RegularExpressions.Regex TempName =
         new(@"^\.~redink-[0-9a-f]{16,32}\.part$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
@@ -205,6 +210,7 @@ public sealed class FileService
         if (data.Length > MaxWriteBytes) throw new JailException("DATA_TOO_LARGE", "Too much data in one write; use append in parts.");
         var mode = S(op, "mode"); if (mode.Length == 0) mode = "create";
         if (mode is not ("create" or "overwrite" or "append")) throw new JailException("MODE_INVALID", "mode must be create, overwrite or append.");
+        if (mode == "overwrite" && Expected(op) is { Length: > 0 } expect) return WriteExpected(jail, S(op, "path"), data, expect);
         if (B(op, "createDirs")) EnsureDirs(jail, S(op, "path"), parentOnly: true);
         using (var fs = jail.OpenWrite(S(op, "path"), createNew: mode == "create", overwrite: mode == "overwrite", append: mode == "append"))
         {
@@ -233,21 +239,13 @@ public sealed class FileService
         var wantSize = L(op, "size", -1);
         var wantHash = S(op, "sha256").ToLowerInvariant();
         if (wantSize < 0 || wantHash.Length != 64) throw new JailException("COMMIT_INVALID", "Size and SHA-256 are required.");
+        var expect = mode == "overwrite" ? Expected(op) : "";
         using var hold = jail.HoldParents(target); // P18 W443 (BUG-5060): the folder cannot change meanwhile
         // The temporary file stays open from the check to the rename: nobody else can write, replace or delete it
         // meanwhile (Windows: no write or delete sharing), and the rename goes through this handle, so exactly the
         // checked bytes get the final name.
         using var temph = jail.OpenForCommit(tempRel);
-        long size = 0;
-        string hash;
-        using (var sha = SHA256.Create())
-        {
-            var buf = new byte[4 * 1024 * 1024];
-            int n;
-            while ((n = RandomAccess.Read(temph, buf, size)) > 0) { sha.TransformBlock(buf, 0, n, null, 0); size += n; }
-            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-            hash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
-        }
+        var hash = HashOf(temph, out var size);
         if (size != wantSize || !string.Equals(hash, wantHash, StringComparison.Ordinal))
         {
             temph.Dispose();
@@ -255,6 +253,12 @@ public sealed class FileService
             return Fail("TRANSFER_INCOMPLETE", "The file did not arrive completely; nothing was saved under the final name.");
         }
         if (Directory.Exists(target)) { temph.Dispose(); TryDelete(temp); throw new JailException("IS_DIRECTORY", "The target is a folder."); }
+        if (expect.Length > 0)
+        {
+            try { ReplaceExpected(jail, temph, temp, S(op, "to"), target, expect); }
+            catch { temph.Dispose(); TryDelete(temp); throw; }
+            var done = Ok(); done["written"] = size; return done;
+        }
         if (File.Exists(target))
         {
             if (mode == "create") { temph.Dispose(); TryDelete(temp); throw new JailException("TARGET_EXISTS", "The target already exists."); }
@@ -262,6 +266,138 @@ public sealed class FileService
         }
         jail.RenameTo(temph, temp, target, replace: mode == "overwrite");
         var o = Ok(); o["written"] = size; return o;
+    }
+
+    /// <summary>Test hook: runs at the named step of a checked replacement ("access", "held", "aside", "back").</summary>
+    internal static Action<string, string>? ReplaceStep;
+
+    static string Expected(JsonObject op)
+    {
+        var want = S(op, "expectSha256").ToLowerInvariant();
+        if (want.Length > 0 && (want.Length != 64 || !want.All(Uri.IsHexDigit)))
+            throw new JailException("EXPECT_INVALID", "expectSha256 must be a SHA-256 in hex.");
+        return want;
+    }
+
+    static string HashOf(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out long size)
+    {
+        size = 0;
+        using var sha = SHA256.Create();
+        var buf = new byte[4 * 1024 * 1024];
+        int n;
+        while ((n = RandomAccess.Read(handle, buf, size)) > 0) { sha.TransformBlock(buf, 0, n, null, 0); size += n; }
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        return Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+    }
+
+    static JailException Changed() =>
+        new("TARGET_CHANGED", "The target was changed, moved or deleted meanwhile; it was not replaced.");
+
+    // P18 W856 (BUG-13351): replaces the target only while it still is the version the helper saw.
+    // 1. The target is opened without write and delete sharing (a program that has it open for writing: FILE_IN_USE) and
+    //    its SHA-256 is compared. 2. The very file that was checked is renamed aside by its handle. 3. The new file gets
+    //    the free name, never with "replace": a file a person saved under this name in between stays (TARGET_CHANGED).
+    // 4. Only then the old version is removed. When step 3 fails, the old version gets its name back.
+    // macOS has no mandatory sharing modes: there the moved file is compared once more after step 2.
+    static void ReplaceExpected(PathJail jail, Microsoft.Win32.SafeHandles.SafeFileHandle temph, string temp, string targetRel, string target, string expect)
+    {
+        Microsoft.Win32.SafeHandles.SafeFileHandle old;
+        try { old = jail.OpenForCommit(targetRel); }
+        catch (JailException e) when (e.Code == "NOT_FOUND") { throw Changed(); }
+        var aside = Path.Combine(Path.GetDirectoryName(target)!,
+            ".~redink-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant() + ".part");
+        using (old)
+        {
+            if (HashOf(old, out _) != expect) throw Changed();
+            if (File.GetAttributes(target).HasFlag(FileAttributes.ReadOnly))
+                throw new JailException("ACCESS_DENIED", "The target is write-protected.");
+            KeepAccess(old, target, temph, temp);
+            ReplaceStep?.Invoke("held", target);
+            try { jail.RenameTo(old, target, aside, replace: false); }
+            catch (JailException e) when (e.Code is "COMMIT_CHANGED" or "NOT_FOUND")
+            {
+                // macOS only: the name already belonged to another file when it was moved aside; that file gets it back
+                if (File.Exists(aside)) GiveBack(name => File.Move(aside, name, overwrite: false), target);
+                throw Changed();
+            }
+            try
+            {
+                ReplaceStep?.Invoke("aside", target);
+                if (!OperatingSystem.IsWindows() && HashOf(old, out _) != expect) throw Changed();
+                jail.RenameTo(temph, temp, target, replace: false);
+            }
+            catch (Exception e)
+            {
+                ReplaceStep?.Invoke("back", target);
+                var same = HashOf(old, out _) == expect;
+                if (e is JailException { Code: "TARGET_EXISTS" } && same) { jail.DeleteHeld(old); throw Changed(); } // a person's newer file has the name
+                GiveBack(name => jail.RenameTo(old, aside, name, replace: false), target);
+                if (e is JailException { Code: "TARGET_EXISTS" }) throw Changed();
+                throw;
+            }
+            jail.DeleteHeld(old);
+        }
+        TryDelete(aside);
+    }
+
+    // The new file takes over who may open the old one (Windows: its own permissions, not the inherited ones; macOS: file
+    // mode) and the hidden mark. When own permissions cannot be carried over, nothing is replaced: the result must not
+    // become readable for more people than the file it replaces.
+    static void KeepAccess(Microsoft.Win32.SafeHandles.SafeFileHandle old, string target, Microsoft.Win32.SafeHandles.SafeFileHandle temph, string temp)
+    {
+        if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(temph, File.GetUnixFileMode(old)); return; }
+        try
+        {
+            System.Security.AccessControl.FileSecurity was;
+            try { ReplaceStep?.Invoke("access", target); was = new FileInfo(target).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access); }
+            catch (Exception e) when (e is NotSupportedException or PlatformNotSupportedException) { was = new(); } // no permissions on this volume
+            var own = was.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier));
+            if (own.Count > 0 || was.AreAccessRulesProtected)
+            {
+                var now = new System.Security.AccessControl.FileSecurity();
+                now.SetSecurityDescriptorSddlForm(was.GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.Access),
+                    System.Security.AccessControl.AccessControlSections.Access);
+                new FileInfo(temp).SetAccessControl(now);
+            }
+            var marks = File.GetAttributes(target) & (FileAttributes.Hidden | FileAttributes.System);
+            if (marks != 0) File.SetAttributes(temp, File.GetAttributes(temp) | marks);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or InvalidOperationException or System.Security.SecurityException)
+        {
+            throw new JailException("ACCESS_DENIED", "The permissions of the existing file cannot be kept; it was not replaced.");
+        }
+    }
+
+    // Gives a file that was moved aside its name back; when the name is taken meanwhile, a visible free name next to it.
+    static void GiveBack(Action<string> moveTo, string target)
+    {
+        var stem = Path.Combine(Path.GetDirectoryName(target)!, Path.GetFileNameWithoutExtension(target));
+        for (int i = 0; i <= 50; i++)
+        {
+            var name = i == 0 ? target : stem + " (" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")" + Path.GetExtension(target);
+            try { moveTo(name); return; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JailException)
+            {
+                if (!File.Exists(name)) return; // not a taken name: trying other names does not help
+            }
+        }
+    }
+
+    // The same check for a direct write: the file is opened exclusively, compared, and only then emptied on this handle.
+    static JsonObject WriteExpected(PathJail jail, string rel, byte[] data, string expect)
+    {
+        FileStream fs;
+        try { fs = jail.OpenWriteHeld(rel); }
+        catch (JailException e) when (e.Code is "NOT_FOUND" or "PARENT_MISSING") { throw Changed(); }
+        using (fs)
+        {
+            if (HashOf(fs.SafeFileHandle, out _) != expect) throw Changed();
+            fs.SetLength(0);
+            fs.Seek(0, SeekOrigin.Begin);
+            fs.Write(data, 0, data.Length);
+            fs.Flush(true);
+        }
+        var o = Ok(); o["written"] = data.Length; return o;
     }
 
     // P18 W600 (BUG-8083): removes one temporary write file (after a broken transfer). Never touches other files.

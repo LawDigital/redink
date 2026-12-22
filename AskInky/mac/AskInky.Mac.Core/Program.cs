@@ -375,7 +375,14 @@ public sealed class CoreCommands
         var preview = await api.GetSetupPreviewAsync(helper, token, ct);
         if (preview.Problem.Length > 0)
             return Problem(preview.Problem == "mismatch" ? "setup.invalid" : "setup." + preview.Problem);
-        if (preview.SignIn == "microsoft") return Problem("setup.microsoft");
+        if (preview.SignIn == "microsoft")
+        {
+            // 2.2.10 (BUG-13322, P41-O005): the link passes on the server address, so "Sign in" already shows it. An
+            // existing sign-in or address is never changed.
+            var known = store.Load();
+            if (!known.SignedIn && known.HelperUrl.Length == 0) { known.HelperUrl = HelperApi.NormalizeHelperUrl(helper); store.Save(known); }
+            return Problem("setup.microsoft");
+        }
         var host = new Uri(helper).Host;
         var account = preview.DisplayName.Length > 0 ? $"{preview.DisplayName} ({preview.Account})" : preview.Account;
         var question = Texts.Get("setup.confirm", Language, host, account);

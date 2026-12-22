@@ -509,7 +509,7 @@ Partial Public Class ThisAddIn
                     Try
                         System.Diagnostics.Debug.WriteLine("[WebView2] Empty rendered content; trying HTTP fallback.")
 
-                        Using client As New System.Net.Http.HttpClient()
+                        Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             client.Timeout = System.TimeSpan.FromSeconds(WebToolTimeoutSeconds)
                             client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RedInk/1.0")
 
@@ -1682,7 +1682,7 @@ Partial Public Class ThisAddIn
                     End Try
                 Next
             Else
-                Using httpClient As New System.Net.Http.HttpClient()
+                Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                     httpClient.Timeout = TimeSpan.FromSeconds(30)
 
@@ -2203,7 +2203,7 @@ Partial Public Class ThisAddIn
                     Using linkedCts As System.Threading.CancellationTokenSource =
                         System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token)
 
-                        Using client As New System.Net.Http.HttpClient()
+                        Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             client.Timeout = TimeSpan.FromSeconds(WebToolTimeoutSeconds)
                             client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RedInk/1.0")
 

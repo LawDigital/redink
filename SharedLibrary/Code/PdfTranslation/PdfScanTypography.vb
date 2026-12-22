@@ -31,11 +31,11 @@ Namespace Agents
         ' baseline reference so a slight page skew does not displace the tail.
         Private Shared Async Function ConfirmScanTailAsync(row As Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout,
                 fragment As Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout, bitmap As System.Drawing.Bitmap,
-                token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
+                token As System.Threading.CancellationToken, allowShort As System.Boolean) As System.Threading.Tasks.Task(Of System.Boolean)
             Dim words = row.WordBoxes
             Dim terms = System.Text.RegularExpressions.Regex.Matches(row.Text, "\S+")
             Dim tails = System.Text.RegularExpressions.Regex.Matches(fragment.Text, "\S+")
-            If words.Count < 4 OrElse words.Count <> terms.Count OrElse tails.Count <> fragment.WordBoxes.Count OrElse
+            If words.Count < If(allowShort, 2, 4) OrElse words.Count <> terms.Count OrElse tails.Count <> fragment.WordBoxes.Count OrElse
                 Not System.Text.RegularExpressions.Regex.IsMatch(fragment.Text, "\p{L}") Then Return False
             Dim anchor = words.Last()
             Dim first = fragment.WordBoxes(0)
@@ -46,9 +46,14 @@ Namespace Agents
             If spaces.Any(Function(space) space < 0) OrElse gap < 0 OrElse gap > h OrElse
                 gap > Middle(spaces) * 1.5 + 2 OrElse
                 System.Math.Abs(anchor.Bottom - first.Bottom) > 0.4 * h Then Return False
-            Dim expected = (New System.Drawing.Rectangle() {anchor}).Concat(fragment.WordBoxes).ToArray()
+            Dim anchorCount = If(allowShort AndAlso words.Count < 4, 2, 1)
+            Dim expected = words.Skip(words.Count - anchorCount).Concat(fragment.WordBoxes).ToArray()
             Dim area = expected.Aggregate(Function(a, b) System.Drawing.Rectangle.Union(a, b))
-            area.Inflate(System.Math.Max(2, h \ 8), System.Math.Max(2, h \ 8))
+            If anchorCount = 2 Then
+                area = System.Drawing.Rectangle.FromLTRB(area.Left - h \ 6, area.Top - h \ 5, area.Right + h \ 5, area.Bottom + h \ 5)
+            Else
+                area.Inflate(System.Math.Max(2, h \ 8), System.Math.Max(2, h \ 8))
+            End If
             area.Intersect(New System.Drawing.Rectangle(0, 0, bitmap.Width, bitmap.Height))
             If area.IsEmpty Then Return False
             Using crop = bitmap.Clone(area, System.Drawing.Imaging.PixelFormat.Format24bppRgb)
@@ -59,7 +64,7 @@ Namespace Agents
                 If reading.PixelWidth <> crop.Width OrElse reading.PixelHeight <> crop.Height OrElse
                     values.Count <> expected.Length OrElse reading.WordBoxes.Count <> expected.Length Then Return False
                 For i As System.Int32 = 0 To expected.Length - 1
-                    Dim value = If(i = 0, terms(terms.Count - 1).Value, tails(i - 1).Value)
+                    Dim value = If(i < anchorCount, terms(terms.Count - anchorCount + i).Value, tails(i - anchorCount).Value)
                     Dim box = reading.WordBoxes(i)
                     box.Offset(area.Location)
                     Dim overlap = System.Drawing.Rectangle.Intersect(box, expected(i))
@@ -125,10 +130,68 @@ Namespace Agents
         End Function
 
         ' Join inline fragments before translation assigns an independent text slot.
+        ' Windows can segment a widely justified line into separate cells.
+        ' Require a repeated column, consistent word gaps and independent
+        ' text crossing each proposed seam. Keep columns and list labels apart.
+        Private Shared Sub JoinJustifiedScanLines(lines As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout),
+               bitmap As System.Drawing.Bitmap, cancel As System.Action, trace As System.Action(Of System.String))
+            Dim heights = lines.Where(Function(item) item.Height > 0).Select(Function(item) item.Height).ToArray()
+            Dim h = Middle(heights)
+            If h <= 0 Then Return
+            For Each seed In lines.Where(Function(l) l.WordBoxes.Count > 0 AndAlso l.WordBoxes.Count < 5).ToArray()
+                cancel()
+                If Not lines.Contains(seed) Then Continue For
+                Dim centre = seed.Top + seed.Height / 2
+                Dim pieces = lines.Where(Function(l) l.WordBoxes.Count > 0 AndAlso
+                    System.Math.Abs(l.Top + l.Height / 2 - centre) < 0.38 * h).OrderBy(Function(l) l.Left).ToArray()
+                If pieces.Length < 2 OrElse pieces(0) IsNot seed OrElse
+                   pieces.Any(Function(l) ScanPrefix(l.Text.Trim()).Success OrElse
+                              l.WordBoxes.Count <> System.Text.RegularExpressions.Regex.Matches(l.Text, "\S+").Count) Then Continue For
+                Dim words = pieces.SelectMany(Function(l) l.WordBoxes).ToList()
+                If words.Count < 5 OrElse words.Last().Right - words(0).Left < 15 * h Then Continue For
+                Dim peers = lines.Where(Function(l) l.WordBoxes.Count >= 5 AndAlso System.Math.Abs(l.Top - seed.Top) >= 0.65 * h AndAlso
+                    System.Math.Abs(l.Top - seed.Top) < 5 * h AndAlso System.Math.Abs(l.Left - words(0).Left) < 0.5 * h AndAlso
+                    System.Math.Abs(l.WordBoxes.Last().Right - words.Last().Right) < 0.6 * h).ToArray()
+                If peers.Length < 2 Then Continue For
+                Dim gaps = System.Linq.Enumerable.Range(1, words.Count - 1).Select(Function(i) CDbl(words(i).Left - words(i - 1).Right)).ToArray()
+                Dim standard = Middle(gaps)
+                If standard <= 0 OrElse standard > 3.0 * h OrElse gaps.Any(Function(g) g < 0 OrElse g > 3.1 * h) Then Continue For
+                Dim valid = True
+                For j As System.Int32 = 1 To pieces.Length - 1
+                    Dim left = pieces(j - 1).WordBoxes.Last().Right
+                    Dim right = pieces(j).WordBoxes.First().Left
+                    Dim mid = (left + right) \ 2
+                    If right - left > System.Math.Max(h, standard * 1.45) OrElse
+                       Not peers.Any(Function(p) p.WordBoxes.Any(Function(b) b.Left < mid AndAlso b.Right > mid)) Then
+                        valid = False
+                        Exit For
+                    End If
+                    Dim gap = System.Drawing.Rectangle.FromLTRB(left, words.Min(Function(b) b.Top), right, words.Max(Function(b) b.Bottom))
+                    Dim ink, middleInk As System.Int32
+                    ink = 0
+                    middleInk = 0
+                    If Not ScanFragmentSeam(bitmap, gap, ink, middleInk) Then
+                        valid = False
+                        Exit For
+                    End If
+                Next
+                If Not valid Then Continue For
+                seed.Text = System.String.Join(" ", pieces.Select(Function(l) l.Text.Trim()))
+                seed.WordBoxes = words
+                seed.SecondWordLeft = words(1).Left
+                seed.Top = words.Min(Function(b) b.Top)
+                seed.Height = words.Max(Function(b) b.Bottom) - seed.Top
+                For Each part In pieces.Skip(1)
+                    lines.Remove(part)
+                Next
+                trace($"scan justified line fragments={pieces.Length} words={words.Count} topPx={CInt(seed.Top)}")
+            Next
+        End Sub
+
         Private Shared Async Function JoinScanFragmentsAsync(lines As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout),
                 bitmap As System.Drawing.Bitmap, token As System.Threading.CancellationToken, cancel As System.Action, trace As System.Action(Of System.String)) As System.Threading.Tasks.Task
             Dim candidates = lines.Where(Function(r) r.WordBoxes.Count >= 1 AndAlso r.WordBoxes.Count <= 2 AndAlso Not System.String.IsNullOrWhiteSpace(r.Text) AndAlso
-                    Not ListPrefix.IsMatch(r.Text.Trim())).ToArray()
+                    Not ScanPrefix(r.Text.Trim()).Success).ToArray()
             Dim candidateBounds = candidates.Select(Function(r) r.WordBoxes.Aggregate(Function(a, b) System.Drawing.Rectangle.Union(a, b))).ToArray()
             For Each fragment In candidates
                 cancel()
@@ -193,7 +256,11 @@ Namespace Agents
                             trace($"scan tail x={small.Left} y={small.Top} reason=field-alignment")
                             Continue For
                         End If
-                        Dim verified = Await ConfirmScanTailAsync(row, fragment, bitmap, token)
+                        Dim shortEnd = supports > 0 AndAlso small.Left >= last.Right AndAlso compact AndAlso
+                            right - left <= 0.5 * h AndAlso lines.Where(Function(r) r.WordBoxes.Count >= 4 AndAlso
+                                System.Math.Abs(r.Left - row.Left) < 0.45 * h AndAlso System.Math.Abs(r.Top - row.Top) < 8 * h AndAlso
+                                r.WordBoxes.Last().Right > small.Right).Take(2).Count() = 2
+                        Dim verified = Await ConfirmScanTailAsync(row, fragment, bitmap, token, shortEnd)
                         trace($"scan tail x={small.Left} y={small.Top} gapPx={right - left} words={fragment.WordBoxes.Count} confirmed={verified}")
                         If Not verified Then
                             Dim justified = fragment.WordBoxes.Count = 1 AndAlso ContinuesJustifiedLine(row, small, lines)
@@ -248,15 +315,33 @@ Namespace Agents
             Return datePart.Success AndAlso ScanMonthNames.Value.Contains(datePart.Groups(1).Value)
         End Function
 
-        Private Shared Function ScanStroke(bitmap As System.Drawing.Bitmap, boxes As System.Collections.Generic.IEnumerable(Of System.Drawing.Rectangle)) As System.Double
+        Private Shared Function ScanStroke(bitmap As System.Drawing.Bitmap, boxes As System.Collections.Generic.IEnumerable(Of System.Drawing.Rectangle),
+                Optional measured As System.Collections.Generic.Dictionary(Of System.Drawing.Rectangle, System.Double) = Nothing) As System.Double
             Dim widths As New System.Collections.Generic.List(Of System.Double)()
             For Each box In boxes.Where(Function(b) b.Width >= b.Height AndAlso b.Height >= 6)
                 Dim runs As New System.Collections.Generic.List(Of System.Double)()
+                ' Compare stem width at the midpoint of local ink and paper.
+                ' A fixed grey threshold makes pale bold print look regular.
+                Dim histogram(255) As System.Int32
+                Dim samples As System.Int32 = 0
+                For y As System.Int32 = box.Top To box.Bottom - 1 Step System.Math.Max(1, box.Height \ 18)
+                    For x As System.Int32 = box.Left To box.Right - 1 Step System.Math.Max(1, box.Width \ 60)
+                        histogram(CInt(bitmap.GetPixel(x, y).GetBrightness() * 255)) += 1
+                        samples += 1
+                    Next
+                Next
+                Dim ink As System.Int32 = 0
+                Dim dark As System.Int32 = histogram(0)
+                While ink < 120 AndAlso dark < samples * 0.07
+                    ink += 1
+                    dark += histogram(ink)
+                End While
+                Dim threshold = CSng((255 + ink) / 510.0)
                 Dim stepY = System.Math.Max(1, box.Height \ 12)
                 For y As System.Int32 = box.Top + stepY To box.Bottom - 1 Step stepY
                     Dim run As System.Int32 = 0
                     For x As System.Int32 = box.Left To box.Right - 1
-                        If bitmap.GetPixel(x, y).GetBrightness() < 0.52F Then
+                        If bitmap.GetPixel(x, y).GetBrightness() < threshold Then
                             run += 1
                         ElseIf run > 0 Then
                             runs.Add(run)
@@ -265,7 +350,11 @@ Namespace Agents
                     Next
                     If run > 0 Then runs.Add(run)
                 Next
-                If runs.Count >= 12 Then widths.Add(Middle(runs))
+                If runs.Count >= 12 Then
+                    Dim width = Middle(runs)
+                    widths.Add(width)
+                    If measured IsNot Nothing Then measured(box) = width
+                End If
             Next
             Return Middle(widths)
         End Function
@@ -275,10 +364,11 @@ Namespace Agents
         Private Shared Sub MeasureSparseTypography(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
                 scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
             Dim widths As New System.Collections.Generic.Dictionary(Of ScanRow, System.Double)()
+            Dim measured As New System.Collections.Generic.Dictionary(Of System.Drawing.Rectangle, System.Double)()
             For Each row In rows
                 cancel()
                 If row.Source.Length < 3 OrElse row.Geometry.Height <= 0 Then Continue For
-                Dim stroke = ScanStroke(bitmap, row.Geometry.WordBoxes)
+                Dim stroke = ScanStroke(bitmap, row.Geometry.WordBoxes, measured)
                 If stroke > 0 Then widths.Add(row, stroke)
             Next
             For Each entry In widths
@@ -286,9 +376,23 @@ Namespace Agents
                 Dim h = row.Geometry.Height
                 Dim peers = widths.Where(Function(pair) pair.Key.Geometry.Height >= h * 0.75 AndAlso pair.Key.Geometry.Height <= h * 1.32).
                     OrderBy(Function(pair) pair.Value).ToArray()
-                If peers.Length < 4 Then Continue For
+                If peers.Length < 4 Then
+                    Dim body = peers.Where(Function(pair) pair.Key.Geometry.WordBoxes.Count >= 4).Select(Function(pair) pair.Value).ToArray()
+                    If body.Length >= 2 Then
+                        Dim normal = Middle(body)
+                        row.Anchor.Strong = entry.Value >= System.Math.Max(1.4 * normal, normal + 1)
+                        MeasureBoldRuns(row, measured, normal)
+                    End If
+                    If row.Anchor.Centre >= 0 AndAlso entry.Value >= 0.16 * h AndAlso
+                       row.Source.Any(Function(ch) System.Char.IsUpper(ch)) AndAlso Not row.Source.Any(Function(ch) System.Char.IsLower(ch)) Then
+                        row.Anchor.Strong = True
+                        row.Anchor.ScanPointSize = System.Math.Round(2 * h * 1.27 * scaleY) / 2
+                    End If
+                    Continue For
+                End If
                 Dim regular = peers(peers.Length \ 4).Value
                 row.Anchor.Strong = entry.Value >= 1.4 * regular AndAlso entry.Value >= regular + 1
+                MeasureBoldRuns(row, measured, regular)
                 If row.Anchor.Strong OrElse row.Anchor.Centre >= 0 OrElse row.Anchor.RightEdge >= 0 Then
                     Dim reference = Middle(peers.Select(Function(pair) pair.Key.Geometry.Height))
                     row.Anchor.ScanPointSize = System.Math.Round(2 * System.Math.Min(h * 1.32, reference * 1.15) * scaleY) / 2
@@ -616,6 +720,51 @@ Namespace Agents
             Next
         End Sub
 
+        ' Keep mixed weights within a line. Require regular neighbours and
+        ' consistent stems across a run, or one long, unambiguous bold word.
+        Private Shared Sub MeasureBoldRuns(row As ScanRow, samples As System.Collections.Generic.Dictionary(Of System.Drawing.Rectangle, System.Double),
+                                           normal As System.Double)
+            Dim skip = If(row.Marker.Length > 0 AndAlso row.Geometry.FirstWord = row.Marker, 1, 0)
+            Dim words = row.Geometry.WordBoxes.Skip(skip).ToArray()
+            If words.Length < 3 OrElse row.Anchor.Leader IsNot Nothing Then Return
+            Dim widths = words.Select(Function(w) If(samples.ContainsKey(w), samples(w), 0.0)).ToArray()
+            If widths.Where(Function(w) w > 0 AndAlso w <= 1.15 * normal).Count() < 2 Then Return
+            Dim threshold = System.Math.Max(normal * If(normal >= 5, 1.3, 1.38), normal + 1.0)
+            Dim first As System.Int32 = -1
+            For i As System.Int32 = 0 To words.Length
+                If i < words.Length AndAlso widths(i) >= threshold AndAlso widths(i) <= normal * 2.3 Then
+                    If first < 0 Then first = i
+                ElseIf first >= 0 Then
+                    If i - first >= 2 OrElse (words(first).Width >= 2.6 * row.Geometry.Height AndAlso widths(first) >= 1.48 * normal) Then
+                        row.BoldWords.Add(New System.Drawing.Point(first, i - 1))
+                    End If
+                    first = -1
+                End If
+            Next
+            If row.BoldWords.Count > 0 Then row.Anchor.Strong = False
+        End Sub
+
+        Private Shared Sub MarkScanBold(rows As System.Collections.Generic.List(Of ScanRow), page As System.Int32, trace As System.Action(Of System.String))
+            If rows.Any(Function(r) r.Source.Contains(BoldOpen) OrElse r.Source.Contains(BoldClose)) Then
+                For Each row In rows
+                    row.BoldWords.Clear()
+                Next
+                Return
+            End If
+            For Each row In rows
+                If row.BoldWords.Count = 0 OrElse row.Anchor.Leader IsNot Nothing Then Continue For
+                Dim terms = System.Text.RegularExpressions.Regex.Matches(row.Source, "\S+")
+                Dim skip = If(row.Marker.Length > 0 AndAlso row.Geometry.FirstWord = row.Marker, 1, 0)
+                If terms.Count <> row.Geometry.WordBoxes.Count - skip Then Continue For
+                For Each span In row.BoldWords.OrderByDescending(Function(item) item.X)
+                    Dim first = terms(span.X)
+                    Dim last = terms(span.Y)
+                    row.Source = row.Source.Insert(last.Index + last.Length, BoldClose).Insert(first.Index, BoldOpen)
+                    trace($"scan bold page={page} row={row.Number} words={span.X + 1}-{span.Y + 1}")
+                Next
+            Next
+        End Sub
+
         Private Shared Sub MeasureScanBodyType(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
                 scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
             Dim evidence = rows.Where(Function(r) r.Geometry.WordBoxes.Count >= 4 AndAlso r.Anchor.Centre < 0).
@@ -638,21 +787,220 @@ Namespace Agents
                 Return
             End If
             Dim strokes As New System.Collections.Generic.Dictionary(Of ScanRow, System.Double)()
+            Dim measured As New System.Collections.Generic.Dictionary(Of System.Drawing.Rectangle, System.Double)()
             For Each row In rows
                 cancel()
-                strokes(row) = ScanStroke(bitmap, row.Geometry.WordBoxes)
+                strokes(row) = ScanStroke(bitmap, row.Geometry.WordBoxes, measured)
             Next
             Dim stroke = Middle(evidence.Where(Function(r) strokes(r) > 0 AndAlso System.Math.Abs(r.Geometry.Height - height) < height * 0.25).
                 Select(Function(r) strokes(r)))
             Dim pointSize = System.Math.Round(2 * System.Math.Min(0.76 * pitch, 1.18 * height) * scaleY, System.MidpointRounding.AwayFromZero) / 2
+            Dim cap = ScanCapHeight(bitmap, evidence, pitch, cancel)
+            If cap > 0 Then
+                ' Arial caps fill approximately 72 percent of the em square.
+                pointSize = System.Math.Round(2 * System.Math.Min(0.88 * pitch, cap / 0.72) * scaleY,
+                                              System.MidpointRounding.AwayFromZero) / 2
+            End If
             If stroke <= 0 OrElse pointSize <= 0 Then Return
             For Each row In rows
                 If row.Anchor.Centre >= 0 OrElse row.Geometry.Height < height * 0.62 OrElse row.Geometry.Height > height * 1.23 Then Continue For
                 row.Anchor.ScanPointSize = pointSize
-                row.Anchor.Strong = strokes(row) >= stroke * 1.4 AndAlso strokes(row) >= stroke + 1
+                If cap > 0 Then row.Anchor.BodyPitch = pitch
+                Dim strongLimit = If(row.Geometry.WordBoxes.Count >= 2 AndAlso stroke >= 5, 1.3, 1.4)
+                row.Anchor.Strong = strokes(row) >= stroke * strongLimit AndAlso strokes(row) >= stroke + 1
+                MeasureBoldRuns(row, measured, stroke)
             Next
-            trace(System.FormattableString.Invariant($"scan typography pitchPx={pitch:F2} bodyPt={pointSize:F2} strokePx={stroke:F2} assigned={rows.Where(Function(r) r.Anchor.ScanPointSize > 0).Count()} bold={rows.Where(Function(r) r.Anchor.Strong).Count()}"))
+            trace(System.FormattableString.Invariant($"scan typography capPx={cap:F2} pitchPx={pitch:F2} bodyPt={pointSize:F2} strokePx={stroke:F2} assigned={rows.Where(Function(r) r.Anchor.ScanPointSize > 0).Count()} bold={rows.Where(Function(r) r.Anchor.Strong).Count()}"))
         End Sub
+
+        ' OCR can turn straight stems into decimal digits and flatten raised
+        ' numerals. Accept a correction only when separate ink components
+        ' prove the distinction. Never infer a reference from the language.
+        Private Shared Sub ReadScanGlyphs(bitmap As System.Drawing.Bitmap,
+                lines As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout),
+                identifiers As System.Collections.Generic.HashSet(Of System.String), cancel As System.Action,
+                trace As System.Action(Of System.String))
+            For Each line In lines
+                cancel()
+                Dim terms = System.Text.RegularExpressions.Regex.Matches(line.Text, "\S+")
+                If line.WordBoxes.Count <> terms.Count Then Continue For
+                For i As System.Int32 = terms.Count - 1 To 0 Step -1
+                    Dim word = terms(i)
+                    Dim box = line.WordBoxes(i)
+                    If box.Height < 21 OrElse box.Width < 5 Then Continue For
+                    Dim reference = i > 0 AndAlso System.Text.RegularExpressions.Regex.IsMatch(word.Value, "^1{2,4}\.?$") AndAlso
+                        System.Text.RegularExpressions.Regex.IsMatch(terms(i - 1).Value, "^\p{L}{2,}\.?$")
+                    Dim power = System.Text.RegularExpressions.Regex.IsMatch(word.Value, "^\p{L}{1,6}[23]$")
+                    If Not reference AndAlso Not power Then Continue For
+                    Dim parts = ScanInkColumns(bitmap, box)
+                    Dim value As System.String = Nothing
+                    If reference Then
+                        Dim digits = word.Value.TrimEnd("."c).Length
+                        If parts.Count <> word.Length OrElse parts.Take(digits).Any(Function(p) p.Height < 0.88 * box.Height OrElse
+                            p.Width < 0.07 * p.Height OrElse p.Width > 0.23 * p.Height) Then Continue For
+                        If parts.Count > digits AndAlso (parts.Last().Height > 0.25 * box.Height OrElse
+                           parts.Last().Bottom < box.Bottom - 0.12 * box.Height) Then Continue For
+                        Dim straight = True
+                        For k As System.Int32 = 0 To digits - 1
+                            Dim p = parts(k)
+                            Dim filled As System.Int32 = 0
+                            For y As System.Int32 = p.Top To p.Bottom - 1
+                                For x As System.Int32 = p.Left To p.Right - 1
+                                    If bitmap.GetPixel(x, y).GetBrightness() < 0.55F Then filled += 1
+                                Next
+                            Next
+                            If filled < 0.76 * p.Height * p.Width OrElse (k > 0 AndAlso p.Left - parts(k - 1).Right > 0.43 * p.Height) Then straight = False
+                        Next
+                        If Not straight Then Continue For
+                        value = New System.String("I"c, digits)
+                        identifiers.Add(value)
+                        value &= word.Value.Substring(digits)
+                    Else
+                        If parts.Count < 2 Then Continue For
+                        Dim top = parts.Last()
+                        Dim body = parts(parts.Count - 2)
+                        If top.Top > box.Top + 0.15 * box.Height OrElse top.Bottom > body.Bottom - 0.22 * box.Height OrElse
+                           body.Bottom < box.Bottom - 0.12 * box.Height OrElse body.Height < 0.48 * box.Height OrElse
+                           top.Height < 0.31 * box.Height OrElse top.Height > 0.71 * box.Height OrElse
+                           top.Width > 0.55 * box.Height OrElse top.Left - body.Right > 0.3 * box.Height Then Continue For
+                        value = word.Value.Substring(0, word.Length - 1) & If(word.Value.EndsWith("2", System.StringComparison.Ordinal), "²", "³")
+                    End If
+                    line.Text = line.Text.Remove(word.Index, word.Length).Insert(word.Index, value)
+                    If i = 0 Then line.FirstWord = value
+                    trace($"scan glyph x={box.Left} y={box.Top} verified={If(reference, "roman", "superscript")}")
+                Next
+            Next
+        End Sub
+
+        ' In a dense text column the median cap height is independent of
+        ' descenders, line skew, whitespace and OCR's variable line boxes.
+        Private Shared Function ScanCapHeight(bitmap As System.Drawing.Bitmap, rows As ScanRow(), pitch As System.Double,
+                cancel As System.Action) As System.Double
+            Dim heights As New System.Collections.Generic.List(Of System.Double)()
+            Dim rowCount As System.Int32 = 0
+            For Each row In rows
+                cancel()
+                Dim terms = System.Text.RegularExpressions.Regex.Matches(row.Geometry.Text, "\S+")
+                If terms.Count <> row.Geometry.WordBoxes.Count Then Continue For
+                Dim start = heights.Count
+                For i As System.Int32 = 0 To terms.Count - 1
+                    Dim w = row.Geometry.WordBoxes(i)
+                    If w.Height < 0.38 * pitch OrElse w.Height > 0.85 * pitch OrElse w.Width < w.Height OrElse
+                        Not System.Text.RegularExpressions.Regex.IsMatch(terms(i).Value, "^[A-Z][a-fh-ik-or-xz]{2,}\.?$|^[A-Z]{2,}\.?$") Then Continue For
+                    Dim first = w.Bottom
+                    Dim last = w.Top
+                    For y As System.Int32 = w.Top To w.Bottom - 1
+                        Dim hits As System.Int32 = 0
+                        For x As System.Int32 = w.Left To w.Right - 1
+                            If bitmap.GetPixel(x, y).GetBrightness() >= 0.55F Then Continue For
+                            hits += 1
+                            If hits < 2 Then Continue For
+                            first = System.Math.Min(first, y)
+                            last = y + 1
+                            Exit For
+                        Next
+                    Next
+                    If last > first Then heights.Add(last - first)
+                Next
+                If heights.Count <> start Then rowCount += 1
+            Next
+            If heights.Count < 10 OrElse rowCount < 6 Then Return 0
+            Dim cap = Middle(heights)
+            If cap < 0.5 * pitch OrElse cap > 0.7 * pitch OrElse
+               heights.Where(Function(h) System.Math.Abs(h - cap) < 0.1 * cap).Count() < 0.75 * heights.Count Then Return 0
+            Return cap
+        End Function
+
+        ' A line can end prematurely when OCR skips the final word. Look only
+        ' within an established text column and require a fresh reading of the
+        ' two preceding anchors as well as the unowned ink on the same baseline.
+        Private Shared Async Function RecoverScanTailsAsync(bitmap As System.Drawing.Bitmap,
+                lines As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout),
+                token As System.Threading.CancellationToken, trace As System.Action(Of System.String)) As System.Threading.Tasks.Task
+            Dim occupied = lines.SelectMany(Function(r) r.WordBoxes).ToList()
+            For Each row In lines
+                token.ThrowIfCancellationRequested()
+                Dim words = row.WordBoxes
+                Dim terms = System.Text.RegularExpressions.Regex.Matches(row.Text, "\S+")
+                If words.Count < 2 OrElse words.Count <> terms.Count OrElse
+                   Not System.Text.RegularExpressions.Regex.IsMatch(terms(terms.Count - 1).Value, "\p{L}$") Then Continue For
+                Dim last = words.Last()
+                Dim prior = words(words.Count - 2)
+                Dim h = System.Math.Max(last.Height, prior.Height)
+                If h < 14 OrElse last.Width < 0.8 * h OrElse last.Left < prior.Right OrElse last.Left - prior.Right > h OrElse
+                   System.Math.Abs(last.Bottom - prior.Bottom) > h * 0.42 OrElse last.Right + h >= bitmap.Width Then Continue For
+                Dim peers = lines.Where(Function(r) r.WordBoxes.Count >= 4 AndAlso
+                    System.Math.Abs(r.WordBoxes(0).Left - words(0).Left) < 0.5 * h AndAlso
+                    System.Math.Abs(r.Top - row.Top) < 8 * h AndAlso System.Math.Abs(r.Top - row.Top) > 0.65 * h AndAlso
+                    r.WordBoxes.Last().Right > last.Right + h AndAlso r.WordBoxes.Last().Right - r.WordBoxes(0).Left >= 12 * h).ToArray()
+                If peers.Length < 2 Then Continue For
+                Dim right = System.Math.Min(last.Right + 14 * h, peers.Max(Function(r) r.WordBoxes.Last().Right) + h \ 4)
+                Dim top = System.Math.Max(0, System.Math.Min(last.Top, prior.Top) - h \ 5)
+                Dim bottom = System.Math.Min(bitmap.Height, System.Math.Max(last.Bottom, prior.Bottom) + h \ 5)
+                right = System.Math.Min(right, bitmap.Width)
+                For Each other In occupied
+                    If other.Left >= last.Right AndAlso other.Top < last.Bottom AndAlso other.Bottom > last.Top Then right = System.Math.Min(right, other.Left)
+                Next
+                If right - last.Right < 0.7 * h Then Continue For
+                Dim firstX As System.Int32 = -1
+                Dim endX As System.Int32 = -1
+                Dim hits As System.Int32 = 0
+                For x As System.Int32 = last.Right + System.Math.Max(2, h \ 12) To right - 1
+                    If x - If(endX < 0, last.Right, endX) > h * 0.82 Then Exit For
+                    For y As System.Int32 = top To bottom - 1
+                        Dim pixel = bitmap.GetPixel(x, y)
+                        If System.Math.Max(pixel.R, System.Math.Max(pixel.G, pixel.B)) > 150 Then Continue For
+                        If firstX < 0 Then firstX = x
+                        endX = x
+                        hits += 1
+                    Next
+                Next
+                If firstX < 0 OrElse endX - firstX < 0.45 * h OrElse hits < 0.065 * h * h OrElse
+                   firstX - last.Right > System.Math.Max(0.48 * h, 1.45 * (last.Left - prior.Right)) Then Continue For
+                Dim cropBox = System.Drawing.Rectangle.FromLTRB(System.Math.Max(0, prior.Left - h \ 6), top,
+                    System.Math.Min(right, endX + h \ 4), bottom)
+                Using crop = bitmap.Clone(cropBox, System.Drawing.Imaging.PixelFormat.Format24bppRgb)
+                    Dim candidates As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout)
+                    Try
+                        candidates = Await Global.SharedLibrary.SharedLibrary.SharedMethods.ReadTranslationCropAsync(crop, token)
+                    Catch ex As System.IO.InvalidDataException
+                        trace($"scan tail x={firstX} y={last.Top} proof=unavailable")
+                        Continue For
+                    End Try
+                    If candidates.Count <> 1 Then Continue For
+                    Dim c = candidates(0)
+                    Dim t = System.Text.RegularExpressions.Regex.Matches(c.Text, "\S+")
+                    If c.PixelWidth <> crop.Width OrElse c.PixelHeight <> crop.Height OrElse t.Count < 3 OrElse t.Count <> c.WordBoxes.Count OrElse
+                       t(0).Value <> terms(terms.Count - 2).Value OrElse t(1).Value <> terms(terms.Count - 1).Value Then Continue For
+                    Dim added As New System.Collections.Generic.List(Of System.Drawing.Rectangle)()
+                    Dim valid = True
+                    For j As System.Int32 = 0 To c.WordBoxes.Count - 1
+                        Dim b = c.WordBoxes(j)
+                        b.Offset(cropBox.Location)
+                        If j < 2 Then
+                            Dim anchor = If(j = 0, prior, last)
+                            Dim hit = System.Drawing.Rectangle.Intersect(anchor, b)
+                            If hit.Width * hit.Height < 0.64 * System.Math.Max(anchor.Width * anchor.Height, b.Width * b.Height) Then valid = False
+                        Else
+                            If Not cropBox.Contains(b) OrElse occupied.Any(Function(r) r.IntersectsWith(b)) OrElse
+                               b.Left < If(j = 2, last.Right, added.Last().Right) OrElse b.Height < 0.55 * h OrElse
+                               b.Height > 1.4 * h OrElse System.Math.Abs(b.Bottom - last.Bottom) > 0.38 * h OrElse
+                               Not System.Text.RegularExpressions.Regex.IsMatch(t(j).Value, "^\p{L}[\p{L}\p{M}’'-]+[.,!?;:]?$") Then valid = False
+                            added.Add(b)
+                        End If
+                    Next
+                    If Not valid OrElse System.Math.Abs(added(0).Left - firstX) > h * 0.15 OrElse
+                       System.Math.Abs(added.Last().Right - endX) > h * 0.15 Then Continue For
+                    Dim lower = System.Math.Max(row.Top + row.Height, added.Max(Function(b) b.Bottom))
+                    row.Top = System.Math.Min(row.Top, added.Min(Function(b) b.Top))
+                    row.Height = lower - row.Top
+                    row.Text = row.Text.TrimEnd() & " " & c.Text.Substring(t(2).Index)
+                    words.AddRange(added)
+                    occupied.AddRange(added)
+                    trace($"scan tail x={firstX} y={last.Top} proof=two_anchors newWords={added.Count}")
+                End Using
+            Next
+        End Function
 
         ' Recover words missed between two OCR anchors. Validate text and coordinates
         ' from the second reading together before changing either representation.

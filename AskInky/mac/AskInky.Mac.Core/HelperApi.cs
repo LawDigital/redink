@@ -85,7 +85,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.9";
+    public const string ClientVersion = "2.2.10";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -450,7 +450,7 @@ public sealed class HelperApi
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(25));
         var candidates = new List<string>();
-        var pointer = await GetJsonAsync("https://" + domain + "/.well-known/redink-helper", timeout.Token).ConfigureAwait(false);
+        var pointer = await LookUpAsync("https://" + domain + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
         if (pointer.HasValue)
         {
             var h = Str(pointer.Value, "helper");
@@ -464,7 +464,7 @@ public sealed class HelperApi
             string root;
             try { root = NormalizeHelperUrl(candidate); } catch (HelperFailure) { continue; }
             if (!root.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
-            var doc = await GetJsonAsync(root + "/.well-known/redink-helper", timeout.Token).ConfigureAwait(false);
+            var doc = await LookUpAsync(root + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
             if (!doc.HasValue || Str(doc.Value, "product") != "redink-helper") continue;
             if (doc.Value.TryGetProperty("domains", out var domains) && domains.ValueKind == JsonValueKind.Array &&
                 domains.EnumerateArray().Any(d => d.ValueKind == JsonValueKind.String && string.Equals(d.GetString(), domain, StringComparison.OrdinalIgnoreCase)))
@@ -474,6 +474,20 @@ public sealed class HelperApi
             }
         }
         return "";
+    }
+
+    /// <summary>2.2.10 (BUG-13348, P41-O006): the search has its own time limits (8 s per address, 25 s in total). When one
+    /// of them ends, the address counts as not found, so the person can type it; only a real cancel stops the sign-in.</summary>
+    internal static double LookUpSeconds = 8;
+
+    internal async Task<JsonElement?> LookUpAsync(string url, CancellationToken overall, CancellationToken caller)
+    {
+        caller.ThrowIfCancellationRequested();
+        if (overall.IsCancellationRequested) return null;
+        using var one = CancellationTokenSource.CreateLinkedTokenSource(overall);
+        one.CancelAfter(TimeSpan.FromSeconds(LookUpSeconds));
+        try { return await GetJsonAsync(url, one.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!caller.IsCancellationRequested) { return null; }
     }
 
     async Task<JsonElement?> GetJsonAsync(string url, CancellationToken ct)
@@ -523,7 +537,8 @@ public sealed class HelperApi
             "SEATS_FULL" => "license.seatsFull",
             "NOT_CONFIGURED" => "license.notConfigured",
             "IDENTITY" => "license.identity",
-            "SERVER_UNREACHABLE" or "ACTIVATION_UNCERTAIN" => "license.serverUnreachable",
+            "SERVER_UNREACHABLE" => "license.serverUnreachable",
+            "ACTIVATION_UNCERTAIN" => "license.uncertain",
             "CHANGED" => "license.changed",
             _ => "license.refused",
         };

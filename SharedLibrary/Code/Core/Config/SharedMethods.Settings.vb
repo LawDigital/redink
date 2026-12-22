@@ -1370,7 +1370,7 @@ Namespace SharedLibrary
                 If ShowCustomYesNoBox($"Do you really want to download the helper file from {AppsUrl} and have it installed to '{FilePath}'? Next time you start the application, it will be automatically loaded.", "Yes", "No") = 1 Then
                     Dim DownloadUrl As String = If(IsExcel, ExcelHelperUrl, WordHelperUrl)
                     Try
-                        Using client As New HttpClient()
+                        Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             client.Timeout = TimeSpan.FromMinutes(10)
                             client.DefaultRequestHeaders.AcceptEncoding.Clear()
                             Using response As HttpResponseMessage = Await client.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead)
@@ -1550,7 +1550,7 @@ Namespace SharedLibrary
             Try
                 If Not System.IO.Directory.Exists(targetDir) Then System.IO.Directory.CreateDirectory(targetDir)
 
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromMinutes(10)
                     client.DefaultRequestHeaders.AcceptEncoding.Clear()
                     Using response As HttpResponseMessage = Await client.GetAsync(PythonAgentUrl, HttpCompletionOption.ResponseHeadersRead)
@@ -1693,7 +1693,7 @@ Namespace SharedLibrary
             Dim tempFile As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"{AN2}-pythonagent-releasenotes-{System.Guid.NewGuid().ToString("N")}.txt")
             Dim downloadOk As Boolean = False
             Try
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromMinutes(5)
                     Dim content As String = Await client.GetStringAsync(PythonAgentReleaseNotesUrl)
                     System.IO.File.WriteAllText(tempFile, content, New System.Text.UTF8Encoding(True))

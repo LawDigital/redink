@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.9"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.10"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -125,6 +125,11 @@ await CheckAsync("ask: 402 -> licence text", async () =>
 Check("sign-in licence refusal: seats full", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"licenseReason\":\"SEATS_FULL\"}").Key == "license.seatsFull"
     && CoreCommands.Failure(HelperApi.LicenseFailure("{\"licenseReason\":\"SEATS_FULL\"}"), "de")["message"]!.GetValue<string>().Contains("keine Office-Web-Lizenz mehr frei"));
 Check("sign-in licence refusal: mail reason field", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"reason\":\"SERVER_UNREACHABLE\"}").Key == "license.serverUnreachable");
+Check("sign-in licence refusal: uncertain booking names the administration (O004)", HelperApi.LicenseFailure("{\"reason\":\"ACTIVATION_UNCERTAIN\"}").Key == "license.uncertain"
+    && new[] { "de", "en", "fr", "it" }.All(l => Texts.Get("license.uncertain", l) != Texts.Get("license.serverUnreachable", l) && Texts.Get("license.uncertain", l) != "license.uncertain"));
+foreach (var l in new[] { "de", "en", "fr", "it" })
+    Check("browser page after Microsoft promises no finished sign-in (O003) " + l, RedInkPage.SignInResult(l, true) is var page && page.Contains("Microsoft") && page.Contains("Ask Inky")
+        && !page.Contains("Anmeldung abgeschlossen") && !page.Contains("Sign-in complete") && !page.Contains("Connexion termin") && !page.Contains("Accesso completato"));
 Check("sign-in licence refusal: unknown -> refused", HelperApi.LicenseFailure("not json").Key == "license.refused" && HelperApi.LicenseFailure("{\"licenseReason\":\"X\"}").Key == "license.refused");
 
 await CheckAsync("sign-in offer: no answer -> not reachable", async () =>
@@ -275,6 +280,20 @@ await CheckAsync("discovery: domain must be listed by the helper itself", async 
     return found == "https://inky.example.test" && none == "";
 });
 
+await CheckAsync("discovery: own time limit = not found, real cancel stays a cancel (O006)", async () =>
+{
+    HelperApi.LookUpSeconds = 0.3;
+    try
+    {
+        var none = await new HelperApi(new Hanging()).DiscoverHelperAsync("anna@example.test", default);
+        using var user = new CancellationTokenSource(100);
+        var stopped = false;
+        try { await new HelperApi(new Hanging()).DiscoverHelperAsync("anna@example.test", user.Token); } catch (OperationCanceledException) { stopped = true; }
+        return none == "" && stopped;
+    }
+    finally { HelperApi.LookUpSeconds = 8; }
+});
+
 await CheckAsync("sign-in offer: mail pairing + Microsoft", async () =>
 {
     var fake = new FakeHelper();
@@ -296,7 +315,7 @@ await CheckAsync("Microsoft sign-in: loopback + PKCE + exchange", async () =>
     using (var http = new HttpClient())
     {
         var page = await http.GetStringAsync(q["desktop_redirect"] + "?code=C1&state=" + q["desktop_state"]);
-        if (!page.Contains("Anmeldung abgeschlossen") || page.Contains("<script")) return false;
+        if (!page.Contains("Microsoft-Anmeldung erfolgt") || page.Contains("<script")) return false;
     }
     var cfg = await task;
     return q["purpose"] == "desktop" && q["desktop_challenge"]!.Length > 20 && exchange!["code"]!.GetValue<string>() == "C1"
@@ -468,6 +487,21 @@ async Task<SetupPreview> PreviewWith(Func<HttpResponseMessage> answer)
 }
 await CheckAsync("w626c: preview ok names account", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://inky.example.test\",\"account\":\"anna@example.test\",\"displayName\":\"Anna\",\"signIn\":\"link\"}"))) is { Problem: "", Account: "anna@example.test", DisplayName: "Anna" });
 await CheckAsync("w626c: preview from a server naming another address refused", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://evil.example.test\",\"account\":\"a@b.c\"}"))).Problem == "mismatch");
+await CheckAsync("Microsoft-only set-up link fills in the server address, an existing sign-in stays (O005)", async () =>
+{
+    async Task<ConfigStore> Open(AskInkyConfig before)
+    {
+        var store = new ConfigStore(Temp()); store.Save(before);
+        var fk = new FakeHelper();
+        fk.On("GET", "/askinky/setup/preview", _ => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://inky.example.test\",\"account\":\"anna@example.test\",\"signIn\":\"microsoft\"}"));
+        var a = await new CoreCommands(store, Fast(fk), _ => { }).ExecuteAsync("setup-link", new JsonObject { ["url"] = "redink-askinky://setup?helper=https%3A%2F%2Finky.example.test&setup_token=T-1" }, default);
+        return a["code"]!.GetValue<string>() == "setup.microsoft" ? store : throw new Exception("code");
+    }
+    var fresh = (await Open(new AskInkyConfig())).Load();
+    var other = Signed(); other.HelperUrl = "https://other.example.test";
+    var kept = (await Open(other)).Load();
+    return fresh.HelperUrl.TrimEnd('/') == "https://inky.example.test" && !fresh.SignedIn && kept.HelperUrl.Contains("other.example.test") && kept.SignedIn;
+});
 await CheckAsync("w626c: preview used", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_USED\"}", HttpStatusCode.Conflict))).Problem == "used");
 await CheckAsync("w626c: preview revoked", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_REVOKED\"}", HttpStatusCode.Gone))).Problem == "revoked");
 await CheckAsync("w626c: preview unknown token", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_INVALID\"}", HttpStatusCode.NotFound))).Problem == "invalid");
@@ -883,15 +917,15 @@ bool PasteCheck()
 {
     var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
     return s.Contains("normalisedForCompare(after).contains(expected)") && !s.Contains("text.prefix(200)")
-        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.9");
+        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.10");
 }
-Check("w757/w834: version 2.2.9 in plist, project and client", MacVersion());
+Check("w757/w834: version 2.2.10 in plist, project and client", MacVersion());
 bool MacVersion()
 {
     var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
     var plist = File.ReadAllText(Path.Combine(root, "AskInkyMac", "Info.plist"));
     var proj = File.ReadAllText(Path.Combine(root, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
-    return plist.Contains("<string>2.2.9</string>") && !plist.Contains("<string>2.2.8</string>") && proj.Contains("<Version>2.2.9</Version>") && HelperApi.ClientVersion == "2.2.9";
+    return plist.Contains("<string>2.2.10</string>") && !plist.Contains("<string>2.2.8</string>") && proj.Contains("<Version>2.2.10</Version>") && HelperApi.ClientVersion == "2.2.10";
 }
 // P18 W757 (BUG-10350): every metadata call that uses the bounded reader sends with ResponseHeadersRead, so the
 // whole body is never buffered before the size limit is checked; the body read keeps a 120-second bound.
@@ -932,6 +966,11 @@ static bool Throws(string key, Action a)
 static HelperApi Fast(FakeHelper fake) => new(fake) { PollFirst = TimeSpan.FromMilliseconds(5), PollMax = TimeSpan.FromMilliseconds(10) };
 
 sealed record Seen(string Method, string Host, string Path, string Body, Dictionary<string, string> Headers);
+
+sealed class Hanging : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) { await Task.Delay(Timeout.Infinite, ct); return new(HttpStatusCode.OK); }
+}
 
 sealed class FakeHelper : HttpMessageHandler
 {

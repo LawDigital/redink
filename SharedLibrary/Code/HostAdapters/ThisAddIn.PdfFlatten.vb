@@ -2,7 +2,7 @@
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: ThisAddIn.PdfFlatten.vb
-' Purpose: Render each physical PDF page into a page-sized image for conversion and OCR.
+' Purpose: Render PDFs for conversion, OCR, redaction, stamping and overlays.
 ' Architecture: All Office hosts compile this adapter. SharedLibrary owns asynchronous WinRT rendering.
 ' =============================================================================
 Option Explicit On
@@ -16,97 +16,44 @@ Partial Public Class ThisAddIn
         End If
     End Sub
 
-    Private NotInheritable Class PdfFlattenRun
-        Public PreferPdfium As System.Boolean
-        Public UsedPdfium As System.Boolean
-    End Class
-
-    ''' <summary>
-    ''' Converts a PDF to an image-only PDF by rasterizing each page via the Windows 10+
-    ''' built-in PDF renderer (Windows.Data.Pdf). This API is maintained by Microsoft via
-    ''' Windows Update, handles all modern PDF features (transparency groups, layered image
-    ''' XObjects, form XObjects, compositing modes), and requires no third-party native DLLs.
-    ''' Falls back to PdfiumViewer on failure. Standalone and agent calls have no batch state.
-    ''' </summary>
-    ''' <param name="inputPath">Input PDF file path</param>
-    ''' <param name="outputPath">Output PDF file path</param>
-    ''' <param name="dpi">Rasterization DPI (default 200 for balance of size/quality)</param>
-    Private Shared Function FlattenPdfToImageOnly(inputPath As String, outputPath As String, Optional dpi As Integer = 200, Optional token As System.Threading.CancellationToken = Nothing,
-                                                   Optional renderDetails As System.Action(Of System.String) = Nothing) As System.Int32
-
-        Return FlattenPdfForRun(inputPath, outputPath, dpi, token, renderDetails, New PdfFlattenRun())
-    End Function
-
-    Private Shared Function FlattenPdfForRun(inputPath As System.String, outputPath As System.String, dpi As System.Int32,
-            token As System.Threading.CancellationToken, renderDetails As System.Action(Of System.String),
-            run As PdfFlattenRun) As System.Int32
+    ' This signature is also used by the shared agent page renderer.
+    Private Shared Function FlattenPdfToImageOnly(inputPath As System.String, outputPath As System.String,
+            Optional dpi As System.Int32 = 200, Optional token As System.Threading.CancellationToken = Nothing,
+            Optional renderDetails As System.Action(Of System.String) = Nothing) As System.Int32
         If dpi < 72 OrElse dpi > 600 Then Throw New System.ArgumentOutOfRangeException(NameOf(dpi))
-        token.ThrowIfCancellationRequested()
-        run.UsedPdfium = False
-        Dim details As System.Action(Of System.String) =
-            Sub(message)
-                System.Diagnostics.Debug.WriteLine("[FlattenPDF] " & message)
-                renderDetails?.Invoke(message)
-            End Sub
-        details($"Flattening PDF at {dpi} DPI.")
-        Dim timedOut As System.Boolean = False
-#If HAS_WINRT Then
-        If System.Environment.OSVersion.Version.Major >= 10 Then
-            Dim pdfiumFailure As System.Exception = Nothing
-            If run.PreferPdfium Then
-                details("Trying PDFium first after a Windows.Data.Pdf timeout in this run.")
-                Try
-                    Return RenderConversionPdfium(inputPath, outputPath, dpi, token, details, run)
-                Catch ex As System.OperationCanceledException
-                    Throw
-                Catch ex As System.Exception
-                    pdfiumFailure = ex
-                    details("PDFium failed: " & ex.Message & " Trying Windows.Data.Pdf.")
-                End Try
-            End If
+        Dim count As System.Int32
+        Try
             token.ThrowIfCancellationRequested()
-            Try
-                Dim pages = FlattenPdfViaWindowsApi(inputPath, outputPath, dpi, token)
-                run.PreferPdfium = False
-                details($"Renderer: Windows.Data.Pdf. Pages: {pages}.")
-                Return pages
-            Catch ex As System.OperationCanceledException When token.IsCancellationRequested
-                Throw
-            Catch ex As System.Exception
-                token.ThrowIfCancellationRequested()
-                timedOut = TypeOf ex Is System.TimeoutException
-                details("Windows.Data.Pdf failed: " & ex.Message)
-                If pdfiumFailure IsNot Nothing Then
-                    Throw New System.AggregateException("Both PDF renderers failed.", pdfiumFailure, ex)
-                End If
-            End Try
-        End If
-#End If
-        Dim renderedPages = RenderConversionPdfium(inputPath, outputPath, dpi, token, details, run)
-        If timedOut Then run.PreferPdfium = True
-        Return renderedPages
+            renderDetails?.Invoke($"Flattening PDF at {dpi} DPI with Windows.Data.Pdf.")
+            Using pdf = RenderWindowsPdfDocument(inputPath, dpi, token, count)
+                CopyFlattenSourceMetadata(inputPath, pdf)
+                SaveRenderedPdf(pdf, outputPath, token)
+            End Using
+        Catch ex As System.OperationCanceledException
+            Throw
+        Catch ex As System.Exception
+            Dim message As System.String = "Windows PDF conversion failed. " & ex.Message
+            System.Diagnostics.Debug.WriteLine(message)
+            renderDetails?.Invoke(message)
+            Throw
+        End Try
+        renderDetails?.Invoke($"Renderer: Windows.Data.Pdf. Pages: {count}.")
+        Return count
     End Function
 
-    Private Shared Function RenderConversionPdfium(inputPath As System.String, outputPath As System.String, dpi As System.Int32,
-            token As System.Threading.CancellationToken, details As System.Action(Of System.String), run As PdfFlattenRun) As System.Int32
+    ' The worker only builds an in-memory document. Its caller owns the result and all output paths.
+    ' For stamping, return the real page count even when only the first page is rasterized.
+    Private Shared Function RenderWindowsPdfDocument(inputPath As System.String, dpi As System.Int32,
+            token As System.Threading.CancellationToken, ByRef sourcePageCount As System.Int32,
+            Optional firstPageOnly As System.Boolean = False) As PdfSharp.Pdf.PdfDocument
+        If dpi < 1 Then Throw New System.ArgumentOutOfRangeException(NameOf(dpi))
         token.ThrowIfCancellationRequested()
-        details("Attempting PDFium. Layered transparency can render differently.")
-        Dim pages = FlattenPdfToImageOnlyViaPdfium(inputPath, outputPath, dpi, token:=token)
-        token.ThrowIfCancellationRequested()
-        run.UsedPdfium = True
-        details($"Renderer: PDFium. Pages: {pages}.")
-        Return pages
-    End Function
-
-#If HAS_WINRT Then
-    ' Only the waiting caller can write the output. A delayed WinRT completion cannot
-    ' recreate a cancelled file or race the fallback renderer for the same path.
-    Private Shared Function FlattenPdfViaWindowsApi(inputPath As System.String, outputPath As System.String,
-            dpi As System.Int32, token As System.Threading.CancellationToken) As System.Int32
+        sourcePageCount = 0
         Const idleSeconds As System.Int32 = 60
         Dim deadline = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(token)
         ' The VSTO assembly captures only managed framework types. Keep WinRT awaiters in SharedLibrary.
-        Dim document As System.IDisposable = New PdfSharp.Pdf.PdfDocument()
+        Dim document As New PdfSharp.Pdf.PdfDocument()
+        Dim transferred As System.Boolean = False
         Dim expectedPages As System.Int32 = 0
         Dim phase As System.String = "starting the Windows renderer"
         Dim mark As System.Action(Of System.String) =
@@ -122,26 +69,32 @@ Partial Public Class ThisAddIn
             Dim opened As System.Action(Of System.Int32) =
                 Sub(pages)
                     expectedPages = pages
-                    CopyFlattenSourceMetadata(inputPath, DirectCast(document, PdfSharp.Pdf.PdfDocument))
                 End Sub
             Dim appendPage As System.Action(Of System.IO.Stream, System.Double, System.Double) =
-                Sub(png, width, height) AppendFlattenPage(DirectCast(document, PdfSharp.Pdf.PdfDocument), png, width, height)
+                Sub(png, width, height) AppendFlattenPage(document, png, width, height)
             Dim render As System.Func(Of System.Threading.Tasks.Task) =
                 Function() Global.SharedLibrary.SharedLibrary.SharedMethods.RenderWindowsPdfPagesAsync(
-                    inputPath, dpi, mark, opened, AddressOf CheckFlattenPageSize, appendPage, deadline.Token)
+                    inputPath, dpi, mark, opened, AddressOf CheckFlattenPageSize, appendPage, deadline.Token, firstPageOnly)
             work = System.Threading.Tasks.Task.Run(render, deadline.Token)
             System.Threading.Tasks.Task.WaitAny(New System.Threading.Tasks.Task() {work}, System.Threading.Timeout.Infinite, deadline.Token)
             deadline.CancelAfter(System.Threading.Timeout.Infinite)
             deadline.Token.ThrowIfCancellationRequested()
             work.GetAwaiter().GetResult()
             token.ThrowIfCancellationRequested()
-            Dim outDoc = DirectCast(document, PdfSharp.Pdf.PdfDocument)
-            Dim count = outDoc.PageCount
-            If expectedPages < 1 OrElse count <> expectedPages Then Throw New System.IO.InvalidDataException("Windows PDF page count mismatch.")
-            outDoc.Save(outputPath)
-            Return count
+            If expectedPages < 1 OrElse document.PageCount <> If(firstPageOnly, 1, expectedPages) Then
+                Throw New System.IO.InvalidDataException("Windows PDF page count mismatch.")
+            End If
+            sourcePageCount = expectedPages
+            transferred = True
+            Return document
         Catch ex As System.OperationCanceledException When deadline.IsCancellationRequested AndAlso Not token.IsCancellationRequested
             Throw New System.TimeoutException($"No Windows.Data.Pdf progress for {idleSeconds} seconds while {System.Threading.Volatile.Read(phase)}.", ex)
+        Catch ex As System.OperationCanceledException When token.IsCancellationRequested
+            Throw
+        Catch ex As System.Exception
+            token.ThrowIfCancellationRequested()
+            Throw New System.InvalidOperationException("Windows could not render the PDF while " &
+                System.Threading.Volatile.Read(phase) & ". " & ex.Message, ex)
         Finally
             ' Some native operations finish after cancellation. Release their state only then.
             Dim release As System.Action(Of System.Threading.Tasks.Task) =
@@ -150,7 +103,7 @@ Partial Public Class ThisAddIn
                         Dim observed = finished.Exception
                         System.Diagnostics.Debug.WriteLine(observed)
                     End If
-                    document.Dispose()
+                    If Not transferred Then document.Dispose()
                     deadline.Dispose()
                 End Sub
             If work Is Nothing OrElse work.IsCompleted Then
@@ -206,79 +159,39 @@ Partial Public Class ThisAddIn
             End Using
         End Using
     End Sub
-#End If
 
-    ''' <summary>
-    ''' Rasterizes a PDF to an image-only PDF via PdfiumViewer.
-    ''' Used as fallback if Windows.Data.Pdf is unavailable (pre-Windows 10).
-    ''' </summary>
-    Private Shared Function FlattenPdfToImageOnlyViaPdfium(inputPath As String, outputPath As String,
-                                                      Optional dpi As Integer = 200,
-                                                      Optional metadataSourcePath As String = Nothing,
-                                                      Optional token As System.Threading.CancellationToken = Nothing) As System.Int32
-
-        EnsureConversionPdfiumLoaded()
-
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath),
-              outDoc As New PdfSharp.Pdf.PdfDocument()
-
-            If pdf.PageCount < 1 Then Throw New System.IO.InvalidDataException("The PDF contains no pages.")
-            Dim metaPath As String = If(String.IsNullOrEmpty(metadataSourcePath), inputPath, metadataSourcePath)
-            Try
-                Using srcDoc As PdfSharp.Pdf.PdfDocument = PdfSharp.Pdf.IO.PdfReader.Open(metaPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.InformationOnly)
-                    CopyPdfMetadata(srcDoc, outDoc)
-                End Using
-            Catch
-            End Try
-
-            For pageIndex As Integer = 0 To pdf.PageCount - 1
-                token.ThrowIfCancellationRequested()
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                CheckFlattenPageSize(sizePt.Width / 72.0 * dpi, sizePt.Height / 72.0 * dpi)
-                Dim widthPx As Integer = CInt(System.Math.Round(sizePt.Width / 72.0 * dpi))
-                Dim heightPx As Integer = CInt(System.Math.Round(sizePt.Height / 72.0 * dpi))
-
-                Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                    PdfiumViewer.PdfRenderFlags.Annotations Or
-                    PdfiumViewer.PdfRenderFlags.LcdText Or
-                    PdfiumViewer.PdfRenderFlags.ForPrinting
-
-                Using rendered As System.Drawing.Image = pdf.Render(pageIndex, widthPx, heightPx, dpi, dpi, renderFlags)
-                    token.ThrowIfCancellationRequested()
-                    Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                    outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                    outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                    Using ms As New System.IO.MemoryStream()
-                        Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = GetJpegEncoder()
-                        If jpegEncoder IsNot Nothing Then
-                            Using encoderParams As New System.Drawing.Imaging.EncoderParameters(1)
-                                encoderParams.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                rendered.Save(ms, jpegEncoder, encoderParams)
-                            End Using
-                        Else
-                            rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        End If
-
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            Next
-
+    ' Stage the full file next to its destination. A timeout, cancelled write or failed save
+    ' must leave the previous destination intact.
+    Private Shared Sub SaveRenderedPdf(document As PdfSharp.Pdf.PdfDocument, outputPath As System.String,
+                                       Optional token As System.Threading.CancellationToken = Nothing)
+        token.ThrowIfCancellationRequested()
+        If document.PageCount < 1 Then Throw New System.IO.InvalidDataException("No rendered pages to save.")
+        Dim destination = System.IO.Path.GetFullPath(outputPath)
+        Dim stage = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(destination), System.IO.Path.GetRandomFileName())
+        Dim pending As System.Boolean = False
+        Try
+            Using output As New System.IO.FileStream(stage, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                pending = True
+                document.Save(output, False)
+                If output.Length = 0 Then Throw New System.IO.InvalidDataException("The rendered PDF is empty.")
+            End Using
             token.ThrowIfCancellationRequested()
-            If outDoc.PageCount <> pdf.PageCount Then Throw New System.IO.InvalidDataException("PDFium page count mismatch.")
-            outDoc.Save(outputPath)
-            Return pdf.PageCount
-        End Using
-    End Function
-
-
+            If System.IO.File.Exists(destination) Then
+                System.IO.File.Replace(stage, destination, Nothing)
+            Else
+                System.IO.File.Move(stage, destination)
+            End If
+            pending = False
+        Finally
+            If pending Then
+                Try
+                    System.IO.File.Delete(stage)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Debug.WriteLine("Cannot remove staged PDF. " & cleanup.Message)
+                End Try
+            End If
+        End Try
+    End Sub
 
     ''' <summary>
     ''' Gets the JPEG image encoder for file size optimization.
@@ -293,9 +206,6 @@ Partial Public Class ThisAddIn
         Return Nothing
     End Function
 
-    ''' <summary>
-    ''' Copies PDF metadata from source to destination document.
-    ''' </summary>
     ''' <summary>
     ''' Copies PDF metadata from source to destination document.
     ''' Handles DateTimeKind conversion to avoid DateTimeInvalidLocalFormat exceptions.

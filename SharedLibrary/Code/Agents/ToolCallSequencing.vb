@@ -308,6 +308,9 @@ Namespace Agents
             Public ReadOnly Covers As System.Func(Of Newtonsoft.Json.Linq.JObject, System.Boolean)
             Public ReadOnly RecoveryHint As System.String
             Public ReadOnly AllowVerifiedExport As System.Boolean
+            ' Host-only evidence. Never reconstructed from model output or a checkpoint.
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property CorrectedSelectionIdentity As System.String
 
             Public Sub New(sourcePath As System.String, sourceSha256 As System.String, sourceLength As System.Int64, selectionIdentity As System.String,
                            covers As System.Func(Of Newtonsoft.Json.Linq.JObject, System.Boolean), recoveryHint As System.String,
@@ -346,6 +349,8 @@ Namespace Agents
             <Newtonsoft.Json.JsonIgnoreAttribute()>
             Public Property InputRead As InputReadRequirement
             Public Property InputReadIdentity As System.String
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property IncidentCode As System.String
             <Newtonsoft.Json.JsonIgnoreAttribute()>
             Public Property VerifiedInputRead As System.Boolean
             Public Property LastAttemptSequence As Long
@@ -2917,6 +2922,7 @@ Namespace Agents
                 record.RecoveryScopeKey = normalizedRecoveryScopeKey
                 record.LogicalOperationKey = logicalOperationKey
                 record.StepKey = stepKey
+                record.IncidentCode = Nothing
                 record.InputRead = inputRead
                 record.InputReadIdentity = inputRead?.SelectionIdentity
                 record.VerifiedInputRead = False
@@ -2976,8 +2982,55 @@ Namespace Agents
                 RecoveryToolName = ""
             End Sub
 
+            ' Reporting must outlive a handled blocked turn. Keep no payload, path,
+            ' exception message or retry authority, and never restore it on resume.
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property ReportedBlocker As ToolFailureRecord
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property FinalOutcomeCode As System.String
+            <Newtonsoft.Json.JsonIgnoreAttribute()>
+            Public Property FinalHttpStatus As System.Int32
+
+            Public Sub CaptureFinalOutcome(reason As System.String, emptyResponse As System.Boolean,
+                                           blockedByModel As System.Boolean, aborted As System.Boolean)
+                Select Case reason
+                    Case "llm_transport_retry_exhausted", "llm_transport_timeout", "subagent_replay_unavailable",
+                         "capability_routing_unresolved", MissingRequiredMemoryAccessCode, "repeated_identical_tool_execution",
+                         RequestedDeliverableSlotsIncompleteCode, RequestedDeliverableNotCreatedCode,
+                         "hard_finalization_postcondition_failed", "skill_authoring_postcondition_failed",
+                         "blocked_final_postcondition_failed", "forced_final_tool_envelope", "invalid_forced_final",
+                         "max_iterations_no_user_facing_final", "unresolved_tool_failure", "non_user_facing_final_text",
+                         "cancelled", "complete_with_unresolved_tool_failure", "whole_source_coverage_required",
+                         "complete_unreconciled_legacy_outputs", "delegated_work_disclosure_required",
+                         "invalid_nonessential_failure_acknowledgement", SubAgentRuntimeHardening.ModelEmptyResponseCode,
+                         ContextProgressPolicy.StalledCode
+                        FinalOutcomeCode = reason
+                    Case "tooling_exception"
+                        FinalOutcomeCode = If(FinalHttpStatus >= 300 AndAlso FinalHttpStatus <= 599, "model_http_failure", "tooling_exception")
+                    Case Else
+                        If emptyResponse Then
+                            FinalOutcomeCode = "empty_model_response"
+                        ElseIf aborted Then
+                            FinalOutcomeCode = "tool_execution_aborted"
+                        ElseIf Not System.String.IsNullOrWhiteSpace(reason) Then
+                            FinalOutcomeCode = "final_validation_failed"
+                        ElseIf blockedByModel Then
+                            FinalOutcomeCode = If(ReportedBlocker Is Nothing, "model_reported_blocked", "model_blocked_after_tool_failure")
+                        Else
+                            FinalOutcomeCode = "host_blocked"
+                        End If
+                End Select
+            End Sub
+
             Public Sub NoteBlockedFinalHandled()
                 If Not HasUnresolvedToolFailure Then Return
+                Dim lastBlocker = OutcomeBlockingFailure(Me)
+                If lastBlocker IsNot Nothing Then
+                    ReportedBlocker = New ToolFailureRecord() With {
+                        .ToolName = lastBlocker.ToolName, .Category = lastBlocker.Category,
+                        .ErrorCode = lastBlocker.ErrorCode, .IncidentCode = lastBlocker.IncidentCode,
+                        .AttemptCount = lastBlocker.AttemptCount}
+                End If
 
                 If UnresolvedToolFailures IsNot Nothing Then
                     UnresolvedToolFailures.Clear()
@@ -3161,6 +3214,7 @@ Namespace Agents
                 End Using
                 Dim code = If(System.String.IsNullOrEmpty(diagnosticCode), If(failure.ErrorCode, ""), diagnosticCode)
                 If Not System.Text.RegularExpressions.Regex.IsMatch(code, "\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z") Then code = "unspecified"
+                failure.IncidentCode = code
                 Dim tool = If(failure.ToolName, "")
                 If Not System.Text.RegularExpressions.Regex.IsMatch(tool, "\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z") Then tool = "unspecified"
                 Return "Host tool failure; incident=" & id & "; operation=" & tool & "; errorCode=" & code &
@@ -3240,6 +3294,17 @@ Namespace Agents
                         failure.RecoveryEvidenceToolName = toolName
                         If reportLinkedRepair IsNot Nothing Then reportLinkedRepair("phase=read_recovery; reason=verified_input_read; failureSequence=" &
                             failure.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    Next
+                End If
+                If reportLinkedRepair IsNot Nothing AndAlso UnresolvedToolFailures IsNot Nothing Then
+                    For Each outstanding In UnresolvedToolFailures
+                        If outstanding Is Nothing OrElse outstanding.InputRead Is Nothing OrElse
+                           Not System.String.Equals(outstanding.ToolName, toolName, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                        Dim exactRead = Not System.String.IsNullOrEmpty(completedReadIdentity) AndAlso
+                            System.String.Equals(outstanding.InputReadIdentity, completedReadIdentity, System.StringComparison.Ordinal)
+                        Dim covered = verifiedReads IsNot Nothing AndAlso verifiedReads.Contains(outstanding.InputRead)
+                        Dim scopeMatches = System.String.Equals(If(outstanding.RecoveryScopeKey, ""), If(recoveryScopeKey, ""), System.StringComparison.Ordinal)
+                        reportLinkedRepair($"phase=read_recovery; failureSequence={outstanding.Sequence}; exactSelection={exactRead}; verifiedSelection={covered}; scopeMatches={scopeMatches}; terminal={outstanding.Terminal}")
                     Next
                 End If
                 RecordSuccessfulProgress(toolName, recoveryScopeKey, successfulArguments, sequence, decision, completedReadIdentity, verifiedReads, currentPublishedDeltas)
@@ -4432,6 +4497,7 @@ Namespace Agents
                 runState.RetryInvariantPendingFailureTools IsNot Nothing AndAlso
                 runState.RetryInvariantPendingFailureTools.Contains(retryInvariantKey)
 
+            Dim releasedUnrequestedDesign As System.Boolean = False
             If (isRetryOfFailedTool OrElse hasPendingRetryFidelity) AndAlso captured IsNot Nothing AndAlso captured.Count > 0 Then
                 Dim restored As New System.Collections.Generic.List(Of String)()
                 For Each pair As System.Collections.Generic.KeyValuePair(Of String, String) In captured
@@ -4439,6 +4505,15 @@ Namespace Agents
 
                     Dim currentValue As String = GetRetryInvariantArgumentValue(arguments, pair.Key)
                     If System.String.IsNullOrWhiteSpace(currentValue) Then
+                        ' Source authority rejects an invented repository design. Do not put it
+                        ' back on an explicit return to source formatting. All user constraints stay.
+                        Dim useDefault As System.Boolean
+                        If runState.UserSuppliedSourceFormatAuthority AndAlso System.String.IsNullOrWhiteSpace(runState.RequestedDesign) AndAlso
+                           System.String.Equals(pair.Key, "design_name", System.StringComparison.OrdinalIgnoreCase) AndAlso
+                           System.Boolean.TryParse(GetRetryInvariantArgumentValue(arguments, "use_repository_default_design"), useDefault) AndAlso Not useDefault Then
+                            releasedUnrequestedDesign = True
+                            Continue For
+                        End If
                         arguments(pair.Key) = pair.Value
                         restored.Add(pair.Key & "=" & pair.Value)
                         Continue For
@@ -4466,7 +4541,7 @@ Namespace Agents
 
             If currentCapture.Count > 0 Then
                 runState.RetryInvariantArgumentsByTool(retryInvariantKey) = currentCapture
-            ElseIf Not isRetryOfFailedTool AndAlso Not hasPendingRetryFidelity Then
+            ElseIf releasedUnrequestedDesign OrElse (Not isRetryOfFailedTool AndAlso Not hasPendingRetryFidelity) Then
                 runState.RetryInvariantArgumentsByTool.Remove(retryInvariantKey)
             End If
 
@@ -6016,7 +6091,16 @@ Namespace Agents
             Dim normalizedInvalidReason As String = If(invalidReason, "").Trim().ToLowerInvariant()
             Dim prompt As String
             If normalizedInvalidReason = "invalid_nonessential_failure_acknowledgement" Then
-                Return "The failure acknowledgement was invalid or attempted to waive a required/unsafe step. " & BuildUnresolvedToolFailureRepairPrompt(runState, GetDiagnosticFailure(runState, validation))
+                Dim pending = GetDiagnosticFailure(runState, validation)
+                If pending IsNot Nothing AndAlso pending.InputRead IsNot Nothing AndAlso Not pending.Terminal AndAlso
+                   (pending.RecoveryPolicy = ToolFailureRecoveryPolicy.CompatibleAlternativeSuccessAllowed OrElse
+                    pending.RecoveryPolicy = ToolFailureRecoveryPolicy.SameToolSuccessOnly) Then
+                    Return "The read is still unverified. Do not repeat the drafted answer or the rejected waiver. " &
+                        "Use the failed request and its inventory to read the outstanding sources in the same step and format. " &
+                        "If you cannot do that, report which input is missing and return blocked. " &
+                        BuildUnresolvedToolFailureRepairPrompt(runState, pending)
+                End If
+                Return "The failure acknowledgement was invalid or attempted to waive a required/unsafe step. " & BuildUnresolvedToolFailureRepairPrompt(runState, pending)
             End If
 
             If normalizedInvalidReason.StartsWith("complete_missing_required_successful_tools:", System.StringComparison.Ordinal) Then
@@ -6981,6 +7065,20 @@ Namespace Agents
             Next
             If Not removed Then Return body
             Return System.String.Join(System.Environment.NewLine, kept).Trim()
+        End Function
+
+        ' Only an empty initial planning turn may be replayed here. Later turns
+        ' already have recovery rules for completed actions and retained files.
+        Public Shared Function RetryInitialEmptyTurn(iteration As System.Int32, limit As System.Int32,
+                delegated As System.Boolean, resumed As System.Boolean, responseCount As System.Int32,
+                cancelled As System.Boolean) As System.Boolean
+            Return iteration = 1 AndAlso iteration < limit AndAlso Not delegated AndAlso Not resumed AndAlso
+                responseCount = 0 AndAlso Not cancelled
+        End Function
+
+        Public Shared Function ReportedOutcomeFailure(runState As ToolingRunState) As ToolFailureRecord
+            If runState Is Nothing Then Return Nothing
+            Return If(OutcomeBlockingFailure(runState), runState.ReportedBlocker)
         End Function
 
         Public Shared Function OutcomeBlockingFailure(runState As ToolingRunState) As ToolFailureRecord

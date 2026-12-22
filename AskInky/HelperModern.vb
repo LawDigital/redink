@@ -279,7 +279,7 @@ Public NotInheritable Class HelperModern
         Dim candidates As New System.Collections.Generic.List(Of String)()
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(25))
-            Dim pointer As System.Text.Json.JsonElement? = Await GetJsonAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token)
+            Dim pointer As System.Text.Json.JsonElement? = Await LookUpAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token, cancellation)
             If pointer.HasValue Then
                 Dim helper As String = HelperClient.TextValue(pointer.Value, "helper")
                 If helper.Length = 0 Then helper = HelperClient.TextValue(pointer.Value, "origin")
@@ -295,7 +295,7 @@ Public NotInheritable Class HelperModern
                     Continue For
                 End Try
                 If Not root.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Continue For
-                Dim doc As System.Text.Json.JsonElement? = Await GetJsonAsync(root & "/.well-known/redink-helper", timeout.Token)
+                Dim doc As System.Text.Json.JsonElement? = Await LookUpAsync(root & "/.well-known/redink-helper", timeout.Token, cancellation)
                 If Not doc.HasValue OrElse HelperClient.TextValue(doc.Value, "product") <> "redink-helper" Then Continue For
                 Dim domains As System.Text.Json.JsonElement
                 If doc.Value.TryGetProperty("domains", domains) AndAlso domains.ValueKind = System.Text.Json.JsonValueKind.Array AndAlso
@@ -308,6 +308,24 @@ Public NotInheritable Class HelperModern
         End Using
         ClientLog.Write("helper.discovery.none")
         Return ""
+    End Function
+
+    ' 2.1.14 (BUG-13348, P41-O006): the search has its own time limits (8 s per address, 25 s in total). When one of
+    ' them ends, the address counts as not found, so the person can type it; only a real cancel stops the sign-in.
+    Friend Shared Property LookUpSeconds As Double = 8
+
+    Friend Shared Async Function LookUpAsync(url As String, overall As System.Threading.CancellationToken, caller As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Text.Json.JsonElement?)
+        caller.ThrowIfCancellationRequested()
+        If overall.IsCancellationRequested Then Return Nothing
+        Using one As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(overall)
+            one.CancelAfter(System.TimeSpan.FromSeconds(LookUpSeconds))
+            Try
+                Return Await GetJsonAsync(url, one.Token)
+            Catch ex As System.OperationCanceledException When Not caller.IsCancellationRequested
+                ClientLog.Write("helper.discovery.timeout")
+                Return Nothing
+            End Try
+        End Using
     End Function
 
     Private Shared Async Function GetJsonAsync(url As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Text.Json.JsonElement?)
@@ -443,7 +461,8 @@ Public NotInheritable Class HelperModern
             Case "SEATS_FULL" : key = "desktop.license.seatsFull"
             Case "NOT_CONFIGURED" : key = "desktop.license.notConfigured"
             Case "IDENTITY" : key = "desktop.license.identity"
-            Case "SERVER_UNREACHABLE", "ACTIVATION_UNCERTAIN" : key = "desktop.license.serverUnreachable"
+            Case "SERVER_UNREACHABLE" : key = "desktop.license.serverUnreachable"
+            Case "ACTIVATION_UNCERTAIN" : key = "desktop.license.uncertain"
             Case "CHANGED" : key = "desktop.license.changed"
             Case Else : key = "desktop.license.refused"
         End Select

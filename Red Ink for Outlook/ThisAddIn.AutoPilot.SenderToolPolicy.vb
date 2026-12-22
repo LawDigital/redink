@@ -13,8 +13,8 @@
 '  - The policy is applied as a final, additive filter on top of the existing
 '    session tool list. It NEVER touches mail intake filters or the auto-approval
 '    whitelist - those layers remain unchanged.
-'  - When no policy file is configured (or it is empty/missing), the session tool
-'    list is returned unchanged, so current behaviour is fully preserved.
+'  - An empty setting disables the policy. A missing or broken file triggers retries
+'    and uses the last valid rules for that path or blocks protected work.
 '
 ' Policy file format (one rule per line):
 '     # or ;                  -> comment line (ignored)
@@ -85,6 +85,7 @@ Partial Public Class ThisAddIn
 
     ''' <summary>A single parsed sender policy rule.</summary>
     Private NotInheritable Class AutoPilotSenderPolicyRule
+        Public Property PolicyError As System.String
         Public Property Pattern As String
         Public Property IsDefault As Boolean
         Public Property Kind As AutoPilotSenderPolicyRuleKind
@@ -107,114 +108,264 @@ Partial Public Class ThisAddIn
         Public Property AllowDesignSets As System.Boolean = True
     End Class
 
-    ''' <summary>Parsed sender policy rules for the active session (Nothing = no policy in effect).</summary>
-    Private _apSenderPolicyRules As List(Of AutoPilotSenderPolicyRule) = Nothing
+    ' Keep a complete snapshot per operation. Concurrent mail, scans and schedules cannot
+        ' widen a running operation by reloading or disabling the shared configuration.
+        Private ReadOnly senderRuleLock As New System.Object()
+        Private ReadOnly senderRuleScope As New System.Threading.AsyncLocal(Of System.Collections.Generic.List(Of AutoPilotSenderPolicyRule))()
+        Private ReadOnly senderRuleFailure As New System.Threading.AsyncLocal(Of System.String)()
+        Private lastSenderRuleWarning As System.String
+        Private senderRulePath As System.String
+        Private lastValidRules As System.Collections.Generic.List(Of AutoPilotSenderPolicyRule)
+        Private Shared ReadOnly blockedSenderRules As New System.Collections.Generic.List(Of AutoPilotSenderPolicyRule) From {
+            New AutoPilotSenderPolicyRule With {.IsDefault = True, .Kind = AutoPilotSenderPolicyRuleKind.BlockAll, .AllowDesigns = False, .AllowDesignSets = False}}
 
-    ''' <summary>
-    ''' Loads and parses the sender tool policy from the configured file path.
-    ''' Call once at AutoPilot session start. Fully silent and fail-safe.
-    ''' </summary>
-    ''' <param name="policyPath">Full path to the policy text file (may be empty).</param>
-    Friend Sub LoadSenderToolPolicy(policyPath As String)
-        Try
-            If String.IsNullOrWhiteSpace(policyPath) Then
-                _apSenderPolicyRules = Nothing
-                Return
-            End If
-            If Not File.Exists(policyPath) Then
-                ' Keep the last successfully loaded rules on a transient path/read failure.
-                ' A configured security policy must not silently become unrestricted merely
-                ' because the backing file is temporarily unavailable.
-                Debug.WriteLine($"[AutoPilot] Sender tool policy file not found; keeping last known policy: {policyPath}")
-                Return
-            End If
-
-            Dim rules As New List(Of AutoPilotSenderPolicyRule)()
-            For Each rawLine In File.ReadAllLines(policyPath)
-                Dim line = If(rawLine, "").Trim()
-                If line.Length = 0 OrElse line.StartsWith("#") OrElse line.StartsWith(";") Then Continue For
-
-                Dim sepIndex = line.IndexOf("="c)
-                If sepIndex <= 0 Then Continue For
-
-                Dim patternPart = line.Substring(0, sepIndex).Trim()
-                Dim rulePart = line.Substring(sepIndex + 1).Trim()
-                If patternPart.Length = 0 OrElse rulePart.Length = 0 Then Continue For
-
-                ' Optional per-sender system-prompt instruction after a "||" separator:
-                '     <pattern> = <rule> || <system prompt instruction>
-                Dim promptPart As String = ""
-                Dim promptSepIndex As System.Int32 = IndexOfUnquotedSenderRuleToken(rulePart, "||")
-                If promptSepIndex >= 0 Then
-                    promptPart = rulePart.Substring(promptSepIndex + 2).Trim()
-                    rulePart = rulePart.Substring(0, promptSepIndex).Trim()
-                    If rulePart.Length = 0 Then Continue For
+        Friend Sub LoadSenderToolPolicy(policyPath As System.String)
+            Dim warning As System.String = Nothing
+            SyncLock senderRuleLock
+                senderRuleFailure.Value = Nothing
+                If System.String.IsNullOrWhiteSpace(policyPath) Then
+                    lastSenderRuleWarning = Nothing
+                    senderRulePath = Nothing
+                    lastValidRules = Nothing
+                    senderRuleScope.Value = Nothing
+                    Return
                 End If
-
-                Dim rule As New AutoPilotSenderPolicyRule()
-                rule.IsDefault = patternPart.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase)
-                rule.Pattern = patternPart
-                rule.SystemPromptAddition = promptPart
-
-                ' Preserve historical comma-separated tool selectors while allowing resource/output
-                ' directives after either commas or semicolons. Only known key=value directives are
-                ' removed from the tool rule; everything else remains a selector.
-                Dim ruleTokens As System.String() = SplitSenderRuleComponents(rulePart)
-                Dim toolRuleTokens As New System.Collections.Generic.List(Of System.String)()
-                For Each ruleToken As System.String In ruleTokens
-                    If IsKnownSenderResourceDirective(ruleToken) Then
-                        ApplySenderResourceDirective(rule, ruleToken)
-                    ElseIf Not System.String.IsNullOrWhiteSpace(ruleToken) Then
-                        toolRuleTokens.Add(ruleToken.Trim())
-                    End If
-                Next
-                rulePart = System.String.Join(", ", toolRuleTokens).Trim()
-                If rulePart.Length = 0 Then Continue For
-
-                If rulePart.Equals("ALL", StringComparison.OrdinalIgnoreCase) Then
-                    rule.Kind = AutoPilotSenderPolicyRuleKind.AllowAll
-                ElseIf rulePart.Equals("NONE", StringComparison.OrdinalIgnoreCase) Then
-                    rule.Kind = AutoPilotSenderPolicyRuleKind.BlockAll
-                ElseIf rulePart.StartsWith("ONLY ", StringComparison.OrdinalIgnoreCase) Then
-                    rule.Kind = AutoPilotSenderPolicyRuleKind.OnlySkill
-                    rule.SkillToolName = rulePart.Substring(5).Trim()
-                Else
-                    rule.Kind = AutoPilotSenderPolicyRuleKind.ToolList
-
-                    For Each namePart In rulePart.Split(","c)
-                        Dim selector As String = namePart.Trim()
-                        If selector.Length = 0 Then Continue For
-
-                        Dim isDenied As Boolean =
-            selector.StartsWith("!", StringComparison.Ordinal) OrElse
-            selector.StartsWith("-", StringComparison.Ordinal)
-
-                        If isDenied Then
-                            selector = selector.Substring(1).Trim()
-                        End If
-
-                        If selector.Length = 0 Then Continue For
-
-                        If isDenied Then
-                            rule.DeniedToolSelectors.Add(selector)
-                        Else
-                            rule.AllowedToolSelectors.Add(selector)
-                        End If
+                Dim pathKey As System.String = Nothing
+                Try
+                    pathKey = System.IO.Path.GetFullPath(policyPath.Trim())
+                Catch ex As System.Exception
+                    pathKey = Nothing
+                End Try
+                If pathKey Is Nothing OrElse Not System.String.Equals(pathKey, senderRulePath, System.StringComparison.OrdinalIgnoreCase) Then
+                    lastValidRules = Nothing
+                    senderRulePath = pathKey
+                    lastSenderRuleWarning = Nothing
+                End If
+                senderRuleScope.Value = blockedSenderRules
+                Dim reason As System.String = "Invalid sender policy path."
+                If pathKey IsNot Nothing Then
+                    For attempt As System.Int32 = 1 To 3
+                        Try
+                            Dim issues As New System.Collections.Generic.List(Of System.String)()
+                            Dim snapshot = ParseSenderPolicy(System.IO.File.ReadAllLines(pathKey, New System.Text.UTF8Encoding(False, True)), issues, attempt = 3)
+                            If issues.Count > 0 Then
+                                ' Keep the original order, including denied entries. Never cache a partial file as known good.
+                                senderRuleScope.Value = snapshot
+                                If Not snapshot.Exists(Function(entry) entry.PolicyError IsNot Nothing) Then lastValidRules = snapshot
+                                warning = "AutoPilot sender rules: " & System.String.Join(" ", issues)
+                                Exit For
+                            End If
+                            lastSenderRuleWarning = Nothing
+                            lastValidRules = snapshot
+                            senderRuleScope.Value = snapshot
+                            If attempt > 1 Then System.Diagnostics.Trace.TraceInformation("AutoPilot loaded sender rules on retry.")
+                            Return
+                        Catch ex As System.Exception
+                            reason = SenderPolicyFailureReason(ex)
+                            System.Diagnostics.Trace.TraceWarning("AutoPilot sender rules attempt {0} failed ({1}).", attempt, ex.GetType().Name)
+                        End Try
+                        If attempt < 3 Then System.Threading.Thread.Sleep(100 * attempt)
                     Next
                 End If
+                If warning IsNot Nothing Then
+                    ' The file was readable and each issue was safely scoped to a rule.
+                ElseIf lastValidRules IsNot Nothing Then
+                    senderRuleScope.Value = lastValidRules
+                    warning = "AutoPilot sender rules: " & reason & " Using the last valid rules for this file. Will retry on the next request."
+                Else
+                    warning = "AutoPilot sender rules: " & reason & " Protected work blocked. Will retry on the next request."
+                    senderRuleFailure.Value = warning
+                End If
+                ' Deduplicate only the dashboard notice. Never skip a reload or suppress a blocked job.
+                If System.String.Equals(lastSenderRuleWarning, warning, System.StringComparison.Ordinal) Then Return
+                lastSenderRuleWarning = warning
+            End SyncLock
+            System.Diagnostics.Trace.TraceWarning(warning)
+            Try
+                ApDashboardLog(warning, "warn")
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("AutoPilot could not display the policy warning.")
+            End Try
+        End Sub
 
-                rules.Add(rule)
+        Private Sub RequireUsableSenderPolicy(senderEmail As System.String)
+            If senderRuleScope.Value Is blockedSenderRules Then Throw New System.InvalidOperationException(
+                If(senderRuleFailure.Value, "AutoPilot cannot apply the sender rules. Protected work blocked."))
+            MatchSenderPolicyRule(senderEmail)
+        End Sub
+
+        ' Only fixed parser messages may reach the dashboard. Never expose paths, rules or sender data.
+        Private NotInheritable Class SenderPolicySyntaxException
+            Inherits System.FormatException
+            Public Sub New(lineNumber As System.Int32, reason As System.String)
+                MyBase.New(If(lineNumber > 0, "Line " & lineNumber.ToString(System.Globalization.CultureInfo.InvariantCulture) & ": ", "") & reason)
+            End Sub
+        End Class
+
+        Private Shared Function SenderPolicyFailureReason(ex As System.Exception) As System.String
+            If TypeOf ex Is SenderPolicySyntaxException Then Return ex.Message
+            If TypeOf ex Is System.Text.DecoderFallbackException Then Return "Invalid text encoding. Save the file as UTF-8."
+            If TypeOf ex Is System.IO.FileNotFoundException Then Return "File not found. Check the configured path."
+            If TypeOf ex Is System.IO.DirectoryNotFoundException Then Return "Folder not found. Check the configured path."
+            If TypeOf ex Is System.UnauthorizedAccessException OrElse TypeOf ex Is System.Security.SecurityException Then Return "Access denied. Check file and folder permissions."
+            If TypeOf ex Is System.IO.IOException Then Return "File read failed. Check availability and file locks."
+            Return "Unable to load the configured policy."
+        End Function
+
+        Private Shared Sub AddSenderPolicyLine(rules As System.Collections.Generic.List(Of AutoPilotSenderPolicyRule), rawLine As System.String)
+            Dim line = If(rawLine, "").Trim()
+            If line.Length = 0 OrElse line.StartsWith("#") OrElse line.StartsWith(";") Then Return
+
+            Dim sepIndex = line.IndexOf("="c)
+            If sepIndex <= 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
+
+            Dim patternPart = line.Substring(0, sepIndex).Trim()
+            Dim rulePart = line.Substring(sepIndex + 1).Trim()
+            If patternPart.Length = 0 OrElse rulePart.Length = 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
+
+            ' Optional per-sender system-prompt instruction after a "||" separator:
+            '     <pattern> = <rule> || <system prompt instruction>
+            Dim promptPart As String = ""
+            Dim promptSepIndex As System.Int32 = IndexOfUnquotedSenderRuleToken(rulePart, "||")
+            If promptSepIndex >= 0 Then
+                promptPart = rulePart.Substring(promptSepIndex + 2).Trim()
+                rulePart = rulePart.Substring(0, promptSepIndex).Trim()
+                If rulePart.Length = 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
+            End If
+
+            If System.Text.RegularExpressions.Regex.IsMatch(patternPart, "[\s,;]") Then Throw New SenderPolicySyntaxException(0, "Invalid sender pattern.")
+            Dim rule As New AutoPilotSenderPolicyRule()
+            rule.IsDefault = patternPart.Equals("DEFAULT", StringComparison.OrdinalIgnoreCase)
+            rule.Pattern = patternPart
+            rule.SystemPromptAddition = promptPart
+
+            ' Preserve historical comma-separated tool selectors while allowing resource/output
+            ' directives after either commas or semicolons. Only known key=value directives are
+            ' removed from the tool rule; everything else remains a selector.
+            Dim ruleTokens As System.String() = SplitSenderRuleComponents(rulePart)
+            Dim toolRuleTokens As New System.Collections.Generic.List(Of System.String)()
+            For Each ruleToken As System.String In ruleTokens
+                If System.String.IsNullOrWhiteSpace(ruleToken) Then Throw New SenderPolicySyntaxException(0, "Incomplete sender rule.")
+                If IsKnownSenderResourceDirective(ruleToken) Then
+                    ApplySenderResourceDirective(rule, ruleToken)
+                Else
+                    If ruleToken.Contains("=") Then Throw New SenderPolicySyntaxException(0, "Unknown sender directive.")
+                    toolRuleTokens.Add(ruleToken.Trim())
+                End If
             Next
+            rulePart = System.String.Join(", ", toolRuleTokens).Trim()
+            If rulePart.Length = 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
 
-            ' Publish the newly parsed set atomically only after the file was read successfully.
-            ' A valid empty/comment-only file intentionally disables per-sender rules.
-            _apSenderPolicyRules = If(rules.Count > 0, rules, Nothing)
-            Debug.WriteLine($"[AutoPilot] Sender tool policy loaded: {rules.Count} rule(s).")
-        Catch ex As System.Exception
-            ' Preserve the last known good policy on transient read/parse failures.
-            Debug.WriteLine($"[AutoPilot] Failed to reload sender tool policy; keeping last known policy: {ex.Message}")
-        End Try
-    End Sub
+            If rulePart.Equals("ALL", StringComparison.OrdinalIgnoreCase) Then
+                rule.Kind = AutoPilotSenderPolicyRuleKind.AllowAll
+            ElseIf rulePart.Equals("NONE", StringComparison.OrdinalIgnoreCase) Then
+                rule.Kind = AutoPilotSenderPolicyRuleKind.BlockAll
+            ElseIf rulePart.StartsWith("ONLY ", StringComparison.OrdinalIgnoreCase) Then
+                rule.Kind = AutoPilotSenderPolicyRuleKind.OnlySkill
+                rule.SkillToolName = rulePart.Substring(5).Trim()
+                If rule.SkillToolName.Length = 0 OrElse rule.SkillToolName.Contains(",") Then Throw New SenderPolicySyntaxException(0, "Invalid exclusive rule.")
+            Else
+                rule.Kind = AutoPilotSenderPolicyRuleKind.ToolList
+
+                For Each namePart In rulePart.Split(","c)
+                    Dim selector As String = namePart.Trim()
+                    If selector.Length = 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
+
+                    Dim isDenied As Boolean =
+        selector.StartsWith("!", StringComparison.Ordinal) OrElse
+        selector.StartsWith("-", StringComparison.Ordinal)
+
+                    If isDenied Then
+                        selector = selector.Substring(1).Trim()
+                    End If
+
+                    If selector.Length = 0 Then Throw New SenderPolicySyntaxException(0, "Invalid sender rule.")
+
+                    If selector.Equals("ONLY", System.StringComparison.OrdinalIgnoreCase) OrElse selector.Contains(" ") Then Throw New SenderPolicySyntaxException(0, "Invalid selector.")
+                    If isDenied Then
+                        rule.DeniedToolSelectors.Add(selector)
+                    Else
+                        rule.AllowedToolSelectors.Add(selector)
+                    End If
+                Next
+            End If
+
+            rules.Add(rule)
+        End Sub
+
+        Private Shared Function SenderRuleQuoteIssue(raw As System.String, ByRef duplicate As System.Boolean) As System.String
+            ' Track the unmatched opening quote on the untrimmed physical line. Never repair a prompt.
+            Dim opening As System.Int32 = -1
+            Dim previousOpening As System.Int32 = -1
+            Dim lastClosing As System.Int32 = -1
+            Dim escaped As System.Boolean = False
+            For i As System.Int32 = raw.IndexOf("="c) + 1 To raw.Length - 1
+                If escaped Then
+                    escaped = False
+                ElseIf opening >= 0 AndAlso raw(i) = "\"c Then
+                    escaped = True
+                ElseIf raw(i) = """"c Then
+                    If opening < 0 Then
+                        opening = i
+                    Else
+                        previousOpening = opening
+                        lastClosing = i
+                        opening = -1
+                    End If
+                ElseIf opening < 0 AndAlso raw(i) = "|"c AndAlso i + 1 < raw.Length AndAlso raw(i + 1) = "|"c Then
+                    Exit For
+                End If
+            Next
+            duplicate = opening > 0 AndAlso opening = raw.TrimEnd().Length - 1 AndAlso lastClosing = opening - 1 AndAlso
+                previousOpening >= 0 AndAlso System.Text.RegularExpressions.Regex.IsMatch(raw.Substring(0, previousOpening),
+                "[,;]\s*disclaimer\s*=\s*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            If duplicate Then Return "Extra final quote in disclaimer ignored."
+            If opening >= 0 Then Return "Unmatched quote at column " & (opening + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & "."
+            Return "Unbalanced quotes."
+        End Function
+
+        Private Shared Function ParseSenderPolicy(source As System.String(), issues As System.Collections.Generic.List(Of System.String), isolate As System.Boolean) As System.Collections.Generic.List(Of AutoPilotSenderPolicyRule)
+            Dim rules As New System.Collections.Generic.List(Of AutoPilotSenderPolicyRule)()
+            For i As System.Int32 = 0 To source.Length - 1
+                Try
+                    AddSenderPolicyLine(rules, source(i))
+                Catch ex As SenderPolicySyntaxException
+                    Dim raw As System.String = source(i)
+                    Dim detail As System.String = ex.Message
+                    Dim duplicate As System.Boolean = False
+                    Dim lineLabel As System.String = "Line " & (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    If detail.StartsWith("Unbalanced double quotes", System.StringComparison.Ordinal) Then
+                        detail = SenderRuleQuoteIssue(raw, duplicate)
+                        If duplicate Then
+                            Try
+                                Dim trimmed As System.String = raw.TrimEnd()
+                                AddSenderPolicyLine(rules, trimmed.Substring(0, trimmed.Length - 1))
+                                issues.Add(lineLabel & ", column " & trimmed.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) & ": " & detail)
+                                Continue For
+                            Catch retryError As SenderPolicySyntaxException
+                                detail = retryError.Message
+                            End Try
+                        End If
+                    End If
+                    Dim separator As System.Int32 = raw.IndexOf("="c)
+                    Dim pattern As System.String = If(separator > 0, raw.Substring(0, separator).Trim(), "")
+                    Dim fallback As System.Boolean = pattern.Equals("DEFAULT", System.StringComparison.OrdinalIgnoreCase)
+                    ' Only isolate a well-defined SMTP pattern, universal wildcard or DEFAULT.
+                    If Not isolate OrElse Not (fallback OrElse pattern = "*" OrElse
+                        System.Text.RegularExpressions.Regex.IsMatch(pattern, "^[^\s,;=""@|]+@[^\s,;=""@|]+$")) Then
+                        Throw New SenderPolicySyntaxException(i + 1, detail)
+                    End If
+                    Dim message As System.String = lineLabel & ": " & detail & " Requests governed by this rule are blocked."
+                    rules.Add(New AutoPilotSenderPolicyRule With {.Pattern = pattern, .IsDefault = fallback,
+                        .Kind = AutoPilotSenderPolicyRuleKind.BlockAll, .AllowDesigns = False, .AllowDesignSets = False, .PolicyError = message})
+                    issues.Add(message)
+                Catch ex As System.FormatException
+                    Throw New SenderPolicySyntaxException(i + 1, "Malformed sender rule.")
+                End Try
+            Next
+            If rules.Count = 0 Then Throw New SenderPolicySyntaxException(0, "The sender file has no rules.")
+            Return rules
+        End Function
 
     Private Shared Function IndexOfUnquotedSenderRuleToken(ByVal value As System.String, ByVal token As System.String) As System.Int32
         If System.String.IsNullOrEmpty(value) OrElse System.String.IsNullOrEmpty(token) Then Return -1
@@ -272,6 +423,7 @@ Partial Public Class ThisAddIn
             End If
         Next
 
+        If inQuotes OrElse escaped Then Throw New SenderPolicySyntaxException(0, "Unbalanced double quotes. Check for a missing or extra quote.")
         result.Add(current.ToString().Trim())
         Return result.ToArray()
     End Function
@@ -355,14 +507,8 @@ Partial Public Class ThisAddIn
             parsedValue = ParseSenderCapabilityValue(value)
         End If
 
-        Dim effectiveValue As System.Boolean
-        If parsedValue.HasValue Then
-            effectiveValue = parsedValue.Value
-        Else
-            effectiveValue = False
-            System.Diagnostics.Debug.WriteLine(
-                $"[AutoPilot] Invalid sender resource directive '{directive}' was applied fail-closed (blocked).")
-        End If
+        If Not parsedValue.HasValue Then Throw New SenderPolicySyntaxException(0, "Invalid sender capability.")
+        Dim effectiveValue As System.Boolean = parsedValue.Value
 
         If isDesignsDirective Then
             rule.AllowDesigns = effectiveValue
@@ -387,12 +533,13 @@ Partial Public Class ThisAddIn
     ''' DEFAULT is used only when no specific pattern matched). Nothing = no policy.
     ''' </summary>
     Private Function MatchSenderPolicyRule(senderEmail As String) As AutoPilotSenderPolicyRule
-        If _apSenderPolicyRules Is Nothing OrElse _apSenderPolicyRules.Count = 0 Then Return Nothing
+        Dim snapshot = senderRuleScope.Value
+        If snapshot Is Nothing OrElse snapshot.Count = 0 Then Return Nothing
 
         Dim matched As AutoPilotSenderPolicyRule = Nothing
         Dim defaultRule As AutoPilotSenderPolicyRule = Nothing
 
-        For Each rule In _apSenderPolicyRules
+        For Each rule In snapshot
             If rule.IsDefault Then
                 If defaultRule Is Nothing Then defaultRule = rule
                 Continue For
@@ -404,6 +551,9 @@ Partial Public Class ThisAddIn
         Next
 
         If matched Is Nothing Then matched = defaultRule
+        If matched IsNot Nothing AndAlso matched.PolicyError IsNot Nothing Then
+            Throw New System.InvalidOperationException("AutoPilot sender rules: " & matched.PolicyError)
+        End If
         Return matched
     End Function
 
@@ -465,8 +615,10 @@ Partial Public Class ThisAddIn
     Friend Function ResolveToolsForSender(senderEmail As String, sessionTools As List(Of ModelConfig)) As List(Of ModelConfig)
         ' Self-service preference control grants no access to another sender or substantive tool.
         sessionTools = EnsureAutoPilotPromptCoachingSelfServiceTool(senderEmail, sessionTools)
-        ' No policy in effect -> unchanged behaviour for substantive tools.
-        If _apSenderPolicyRules Is Nothing OrElse _apSenderPolicyRules.Count = 0 Then Return sessionTools
+        If senderRuleScope.Value Is blockedSenderRules Then
+            Return If(sessionTools, New System.Collections.Generic.List(Of ModelConfig)()).Where(
+                Function(t) t IsNot Nothing AndAlso System.String.Equals(t.ToolName, AP_Tool_ReportInability, System.StringComparison.OrdinalIgnoreCase)).ToList()
+        End If
         If sessionTools Is Nothing OrElse sessionTools.Count = 0 Then Return sessionTools
 
         Dim matched As AutoPilotSenderPolicyRule = MatchSenderPolicyRule(senderEmail)

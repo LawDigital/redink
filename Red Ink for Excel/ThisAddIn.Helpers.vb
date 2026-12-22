@@ -140,7 +140,7 @@ Partial Public Class ThisAddIn
             Debug.WriteLine($"Starting undo of {undoStates.Count} states")
 
             ' Process each saved state to restore the previous value or formula
-            For i As Integer = 0 To undoStates.Count - 1
+            For i As System.Int32 = undoStates.Count - 1 To 0 Step -1
                 Dim state = undoStates(i)
                 Try
                     Dim ws As Excel.Worksheet = Nothing
@@ -179,8 +179,8 @@ Partial Public Class ThisAddIn
                         End Try
 
                         ' Now restore the value using different strategies
+                        If state.OldNumberFormat IsNot Nothing Then rng.NumberFormat = state.OldNumberFormat
                         If state.HadFormula Then
-                            Debug.WriteLine($"  Restoring formula: {state.OldFormula}")
 
                             ' Try multiple approaches for formula restoration
                             Dim success As Boolean = False
@@ -221,7 +221,12 @@ Partial Public Class ThisAddIn
                             ' Last resort: Set as value
                             If Not success Then
                                 Try
-                                    rng.Value = state.OldValue
+                                    If TypeOf state.OldValue Is System.String Then
+                                        WriteLiteralCell(rng, CStr(state.OldValue))
+                                        If state.OldNumberFormat IsNot Nothing Then rng.NumberFormat = state.OldNumberFormat
+                                    Else
+                                        rng.Value2 = state.OldValue
+                                    End If
                                     success = True
                                     Debug.WriteLine("  Set using Value (fallback)")
                                 Catch ex As Exception
@@ -231,10 +236,14 @@ Partial Public Class ThisAddIn
 
                             If success Then restoredCount += 1
                         Else
-                            Debug.WriteLine($"  Restoring value: {state.OldValue}")
                             Try
                                 ' For non-formula cells, just set the value
-                                rng.Value = state.OldValue
+                                If TypeOf state.OldValue Is System.String Then
+                                    WriteLiteralCell(rng, CStr(state.OldValue))
+                                    If state.OldNumberFormat IsNot Nothing Then rng.NumberFormat = state.OldNumberFormat
+                                Else
+                                    rng.Value2 = state.OldValue
+                                End If
                                 restoredCount += 1
                             Catch ex As Exception
                                 Debug.WriteLine($"  Value restore error: {ex.Message}")

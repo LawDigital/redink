@@ -702,14 +702,12 @@ Partial Public Class ThisAddIn
         Dim result As New System.Collections.Generic.List(Of MarkupConstraint)()
 
         Dim constraintDoc As Microsoft.Office.Interop.Word.Document = Nothing
-        Dim prevAlerts As Microsoft.Office.Interop.Word.WdAlertLevel = app.DisplayAlerts
-        Dim prevScreenUpdating As System.Boolean = app.ScreenUpdating
+        Dim worker As Microsoft.Office.Interop.Word.Application = Nothing
 
         Try
-            app.ScreenUpdating = False
-            app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-
-            constraintDoc = app.Documents.Open(FileName:=docxPath, ReadOnly:=True, Visible:=False)
+            worker = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(worker, docxPath, False, ".docx")
+            constraintDoc = worker.Documents.Open(FileName:=docxPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
 
             If constraintDoc.Comments Is Nothing OrElse constraintDoc.Comments.Count = 0 Then
                 Return result
@@ -768,8 +766,7 @@ Partial Public Class ThisAddIn
             If constraintDoc IsNot Nothing Then
                 Try : constraintDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
-            app.DisplayAlerts = prevAlerts
-            app.ScreenUpdating = prevScreenUpdating
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(worker)
         End Try
 
         Return result

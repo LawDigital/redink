@@ -21,20 +21,24 @@ To install Whisper.net with all the available runtimes, run the following comman
 Or add a package reference in your `.csproj` file:
 
 ```
-    <PackageReference Include="Whisper.net.AllRuntimes" Version="1.9.0" />
+    <PackageReference Include="Whisper.net.AllRuntimes" Version="1.9.6" />
 ```
 
-`Whisper.net` is the main package that contains the core functionality but does not include any runtimes. `Whisper.net.AllRuntimes` includes all available runtimes for Whisper.net, including both CUDA 13 (`Whisper.net.Runtime.Cuda`) and CUDA 12 (`Whisper.net.Runtime.Cuda12`) GPU builds.
+`Whisper.net` is the main package that contains the core functionality but does not include any runtimes. `Whisper.net.AllRuntimes` includes all available Whisper and Parakeet runtimes, including CUDA 13 and CUDA 12 GPU builds.
+
+### Supported .NET versions
+
+Whisper.net targets .NET 10, .NET 11, and .NET Standard 2.0. The NuGet package also includes Android, iOS, Mac Catalyst, and tvOS builds for .NET 10 and .NET 11.
 
 ### Installing Specific Runtimes
 
 To install a specific runtime, you can install them individually and combine them as needed. For example, to install the CPU runtime, add the following package references:
 
 ```
-    <PackageReference Include="Whisper.net" Version="1.9.0" />
+    <PackageReference Include="Whisper.net" Version="1.9.6" />
 ```
 ```
-    <PackageReference Include="Whisper.net.Runtime" Version="1.9.0" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.6" />
 ```
 
 ## GPT for Whisper
@@ -176,11 +180,43 @@ Contains the native whisper.cpp library with Vulkan support enabled.
 #### Pre-requisites
 
 - Everything from Whisper.net.Runtime pre-requisites
-- [Vulkan Toolkit (>= 1.4.321.1)](https://vulkan.lunarg.com/sdk/home)]
+- A Vulkan-capable GPU and driver. On Linux, install the Vulkan loader (`libvulkan1` on Ubuntu).
+- The Linux ARM64 build requires glibc 2.38 or newer and a version of libstdc++ that provides `GLIBCXX_3.4.32` (available on Ubuntu 24.04).
 
 #### Supported Platforms
 
 - Windows x64
+- Linux x64, ARM64
+
+### Parakeet runtimes
+
+Parakeet uses a separate native engine and standalone package family. Install `Whisper.net.Runtime.Parakeet` for CPU inference, or the matching accelerated package:
+
+| Backend | Package |
+|---|---|
+| CPU | `Whisper.net.Runtime.Parakeet` |
+| CPU without AVX | `Whisper.net.Runtime.Parakeet.NoAvx` |
+| CUDA 13 | `Whisper.net.Runtime.Parakeet.Cuda` |
+| CUDA 12 | `Whisper.net.Runtime.Parakeet.Cuda12` |
+| Vulkan | `Whisper.net.Runtime.Parakeet.Vulkan` |
+
+Parakeet supports the same Windows, Linux, macOS, Android, Apple mobile, and WebAssembly platforms as the corresponding Whisper backend. CoreML and OpenVINO are Whisper-only.
+
+Use the normal factory, builder, and processor workflow, but select the model family explicitly:
+
+```csharp
+using var factory = WhisperFactory.FromPath(modelPath, new()
+{
+    ModelFamily = WhisperModelFamily.Parakeet,
+});
+using var processor = factory.CreateBuilder().Build();
+```
+
+Whisper remains the default because Whisper and Parakeet model files cannot be reliably distinguished from their file header. Translation, language selection/detection, prompts, beam search, temperature fallback, token timestamps, native print options, Flash Attention, DTW, CoreML, and OpenVINO are not supported by the Parakeet engine; explicitly configuring them throws `NotSupportedException`. Voice activity detection (`WhisperVadFactory`) is a Whisper-only feature that always loads the Whisper native engine regardless of `WhisperFactoryOptions.ModelFamily`, so it cannot be paired with the Parakeet engine.
+
+Parakeet results use the shared `SegmentData` and `WhisperToken` types. `SegmentData.Language` is empty and `NoSpeechProbability` is `float.NaN`; Whisper-only token fields are zero.
+
+See the [Parakeet example](https://github.com/sandrohanea/whisper.net/tree/main/examples/Parakeet) for a complete transcription flow.
 
 ## Multiple Runtimes Support
 
@@ -190,7 +226,7 @@ The following order of priority will be used by default:
 
 1. `Whisper.net.Runtime.Cuda` (NVidia devices with CUDA 13 drivers installed)
 2. `Whisper.net.Runtime.Cuda12` (NVidia devices with CUDA 12 drivers installed)
-3. `Whisper.net.Runtime.Vulkan` (Windows x64 with Vulkan installed)
+3. `Whisper.net.Runtime.Vulkan` (Windows x64, Linux x64 and ARM64 with Vulkan installed)
 4. `Whisper.net.Runtime.CoreML` (Apple devices)
 5. `Whisper.net.Runtime.OpenVino` (Intel devices)
 6. `Whisper.net.Runtime` (CPU inference)
@@ -198,7 +234,7 @@ The following order of priority will be used by default:
 
 The loader automatically probes the CUDA runtimes in this order and validates the installed driver via `cudaRuntimeGetVersion`, so machines with only CUDA 12 drivers will transparently fall back to `Whisper.net.Runtime.Cuda12`.
 
-To change the order or force a specific runtime, set the `RuntimeLibraryOrder` on the `RuntimeOptions`:
+Set `RuntimeOptions.RuntimeLibraryOrder` before the first call to `WhisperFactory`. Whisper.net caches the loaded runtime. Resetting `RuntimeOptions.LoadedLibrary` does not clear that cache. To switch backends on Windows, use a separate process because [unloading and reloading GGML can crash the process](https://github.com/sandrohanea/whisper.net/issues/575).
 
 ```csharp
 RuntimeOptions.RuntimeLibraryOrder =
@@ -211,6 +247,35 @@ RuntimeOptions.RuntimeLibraryOrder =
 ];
 ```
 
+Setting `RuntimeLibraryOrder` changes the preferred order, but compatibility checks are still performed before a runtime is loaded. If your application performs its own hardware and software detection, you can force a runtime and bypass those checks:
+
+```csharp
+RuntimeOptions.ForcedRuntimeLibrary = RuntimeLibrary.Cpu;
+```
+
+Parakeet runtime selection is independent, so both engines can use different backends in the same process:
+
+```csharp
+RuntimeOptions.ParakeetRuntimeLibraryOrder =
+[
+    RuntimeLibrary.Vulkan,
+    RuntimeLibrary.Cpu
+];
+RuntimeOptions.ForcedParakeetRuntimeLibrary = RuntimeLibrary.Cpu;
+```
+
+Set `ForcedRuntimeLibrary` before creating any `WhisperFactory`. Only the specified runtime will be considered; native library path resolution and loading will still occur normally, but automatic checks such as CPU instruction-set and CUDA availability detection will be skipped. The application is responsible for ensuring the selected runtime is compatible. Forcing an incompatible runtime can cause native library loading failures or process crashes due to unsupported CPU instructions.
+
+### Native AOT and single-file publishing
+
+Keep the published `runtimes` directory beside the executable. Whisper and Parakeet look for their native libraries relative to `AppContext.BaseDirectory`, even when the managed assemblies are bundled.
+
+If a host loads Whisper.net from a separate plugin directory, set `RuntimeOptions.LibraryPath` or `RuntimeOptions.ParakeetLibraryPath` before the first call to `WhisperFactory`. The loader also searches for a `runtimes` directory beside the specified file.
+
+On Windows and Linux x64, Native AOT can report AVX intrinsics as unavailable because of the managed application's instruction-set baseline. In that case the loader checks the CPU and operating system directly. You can keep the default baseline and automatic runtime selection.
+
+If support cannot be verified (for example, when a Linux container restricts access to `/proc/cpuinfo`), install `Whisper.net.Runtime.NoAvx` or `Whisper.net.Runtime.Parakeet.NoAvx` alongside the corresponding CPU package for automatic fallback.
+
 ### Pluggable native runtimes
 - Whisper.net can run with any compatible compilation of the native whisper.cpp libraries; the package Whisper.net.Runtime is just one of the possible builds we publish.
 - You may build your own native binaries (CPU, CUDA, CoreML, OpenVINO, Vulkan, NoAvx) and use them with Whisper.net as long as their files are arranged under ./runtimes in the same layout as our NuGet packages. The NativeLibraryLoader will probe them at runtime.
@@ -220,9 +285,7 @@ RuntimeOptions.RuntimeLibraryOrder =
 
 Whisper.net follows semantic versioning.
 
-Starting from version `1.8.0`, Whisper.net does not follow the same versioning scheme as `whisper.cpp`, which creates releases based on specific commits in their `master` branch (e.g., b2254, b2255).
-
-To track the `whisper.cpp` version used in a specific Whisper.net release, you can check the `whisper.cpp` submodule. The commit hash for the tag associated with the release will indicate the corresponding `whisper.cpp` version.
+Whisper.net `1.9.6` ships native runtimes built from [whisper.cpp v1.9.6](https://github.com/ggml-org/whisper.cpp/tree/96ec4d9823e9d0211944172da35f9f29134af990). Version numbers can differ between the projects. To find the exact native revision for any Whisper.net release, check the `whisper.cpp` submodule at that release's tag.
 
 ## Ggml Models
 
@@ -254,6 +317,28 @@ if (!File.Exists(vadModelName))
 using var vadFactory = WhisperVadFactory.FromPath(vadModelName);
 ```
 
+Parakeet TDT 0.6B v3 models are mirrored in [`sandrohanea/whisper.net` at `v5`](https://huggingface.co/sandrohanea/whisper.net/tree/v5/parakeet) in F32, F16, Q8_0, Q4_0, and Q4_K variants. All Whisper, Parakeet, encoder, and VAD downloads use this shared fixed version rather than an upstream `main` branch. Existing Whisper, encoder, and VAD model bytes are unchanged from `v4`, which remains available for older Whisper.net releases.
+
+The mirrors preserve the converted files from [`ggml-org/parakeet-GGUF` at `35156454d1a39de06863303dd209fd2bed6ee079`](https://huggingface.co/ggml-org/parakeet-GGUF/tree/35156454d1a39de06863303dd209fd2bed6ee079). NVIDIA's original [Parakeet TDT 0.6B v3 weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) are licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/); the conversion repository declares MIT, which does not replace the original weights' attribution obligations. The mirror's [provenance and checksum manifest](https://huggingface.co/sandrohanea/whisper.net/blob/v5/parakeet/README.md) records both sources. For example, the Q4_0 model is approximately 356 MB:
+
+```csharp
+using var modelStream = await WhisperGgmlDownloader.Default.GetGgmlParakeetModelAsync(
+    ParakeetModelType.Tdt0_6B_V3,
+    ParakeetQuantizationType.Q4_0);
+using var fileWriter = File.Create("ggml-parakeet-tdt-0.6b-v3-q4_0.bin");
+await modelStream.CopyToAsync(fileWriter);
+```
+
+Models can also be supplied from managed sources without writing native code. Use `FromStream`, `FromBuffer`, or implement `IWhisperModelLoader` when the model comes from a custom source:
+
+```csharp
+using var whisperModelStream = await GetWhisperModelStreamAsync();
+using var whisperFactory = WhisperFactory.FromStream(whisperModelStream);
+
+using var vadModelStream = await GetVadModelStreamAsync();
+using var vadFactory = WhisperVadFactory.FromStream(vadModelStream);
+```
+
 The Silero VAD model can also be built from the `whisper.cpp` submodule:
 
 ```console
@@ -263,7 +348,7 @@ pip install silero-vad
 python .\whisper.cpp\models\convert-silero-vad-to-ggml.py --output .\whisper.cpp\models\silero.bin
 ```
 
-The conversion script names the output with the Silero package version, for example `silero-v6.2.0-ggml.bin`; add it to the Whisper.net Hugging Face repository as `vad/ggml-silero-v6.2.0.bin`, then create the `v4` tag from that commit so the downloader can resolve it.
+The conversion script names the output with the Silero package version, for example `silero-v6.2.0-ggml.bin`. The current `v5` snapshot includes this model as `vad/ggml-silero-v6.2.0.bin`. Future model updates require a new Hugging Face version tag and an update to the downloader's shared model version; do not move existing tags.
 
 ### Environment variables for model downloads
 
@@ -289,6 +374,23 @@ await foreach (var result in processor.ProcessAsync(fileStream))
     Console.WriteLine($"{result.Start}->{result.End}: {result.Text}");
 }
 ```
+
+### Grammar constraints
+
+Use `WithGrammar` to guide Whisper decoding with GBNF rules, for example when recognizing a fixed set of voice commands:
+
+```csharp
+using var processor = whisperFactory.CreateBuilder()
+    .WithLanguage("ro")
+    .WithGrammar("""
+        root ::= " "* ("pornește" | "oprește" | "continuă") [ .!?]*
+        """)
+    .Build();
+```
+
+`WithGrammar(gbnf, startRule: "root", penalty: 100f)` accepts literals, Unicode character classes and ranges (including negated classes), rule references, groups, alternatives, and `*`, `+`, `?` repetition. Rules are separated by newlines; `#` starts a comment. Invalid syntax, undefined rules, and left recursion are rejected before processing. The processor owns and releases native grammar memory.
+
+Whisper subtracts the penalty from logits of incompatible tokens; this does not guarantee that every result is complete or valid. Restricting characters also does not guarantee a language when languages share an alphabet. Use a multilingual model and `WithLanguage` for foreign-language transcription; `WithTranslate()` requests English translation. Grammar constraints are unavailable for Parakeet.
 
 ## Documentation
 

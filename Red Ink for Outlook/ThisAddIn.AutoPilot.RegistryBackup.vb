@@ -73,6 +73,10 @@ Partial Public Class ThisAddIn
                 {"AP_DashboardWindowW", My.Settings.AP_DashboardWindowW},
                 {"AP_DashboardWindowH", My.Settings.AP_DashboardWindowH},
                 {"AP_SenderToolPolicyPath", If(My.Settings.AP_SenderToolPolicyPath, "")},
+                {"AP_RequireAuthenticatedMail", My.Settings.AP_RequireAuthenticatedMail},
+                {"AP_LogMailAuthentication", My.Settings.AP_LogMailAuthentication},
+                {"AP_MailAuthVerifier", My.Settings.AP_MailAuthVerifier},
+                {"AP_MailAuthMailbox", My.Settings.AP_MailAuthMailbox},
                 {"AP_ThreadRetentionDays", My.Settings.AP_ThreadRetentionDays},
                 {"AP_LogDiagnosticsMaxInputChars", My.Settings.AP_LogDiagnosticsMaxInputChars},
                 {"AP_LogDiagnosticsReportIntervalDays", My.Settings.AP_LogDiagnosticsReportIntervalDays},
@@ -178,6 +182,10 @@ Partial Public Class ThisAddIn
             My.Settings.AP_DashboardWindowW = GetJsonInteger(json, "AP_DashboardWindowW", My.Settings.AP_DashboardWindowW)
             My.Settings.AP_DashboardWindowH = GetJsonInteger(json, "AP_DashboardWindowH", My.Settings.AP_DashboardWindowH)
             My.Settings.AP_SenderToolPolicyPath = GetJsonString(json, "AP_SenderToolPolicyPath")
+            My.Settings.AP_RequireAuthenticatedMail = GetJsonBoolean(json, "AP_RequireAuthenticatedMail", My.Settings.AP_RequireAuthenticatedMail)
+            My.Settings.AP_LogMailAuthentication = GetJsonBoolean(json, "AP_LogMailAuthentication", My.Settings.AP_LogMailAuthentication)
+            My.Settings.AP_MailAuthVerifier = GetJsonString(json, "AP_MailAuthVerifier", My.Settings.AP_MailAuthVerifier)
+            My.Settings.AP_MailAuthMailbox = GetJsonString(json, "AP_MailAuthMailbox", My.Settings.AP_MailAuthMailbox)
             My.Settings.AP_ThreadRetentionDays = GetJsonInteger(json, "AP_ThreadRetentionDays", My.Settings.AP_ThreadRetentionDays)
             My.Settings.AP_LogDiagnosticsReportEmail = GetJsonString(json, "AP_LogDiagnosticsReportEmail")
             My.Settings.AP_PromptCoachingEnabled = GetJsonBoolean(json, "AP_PromptCoachingEnabled", My.Settings.AP_PromptCoachingEnabled)

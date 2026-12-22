@@ -532,13 +532,13 @@ Partial Public Class ThisAddIn
         Try
             If Path.GetExtension(inputPath).ToLowerInvariant() = ".doc" Then
                 tempDocxPath = Path.Combine(Path.GetTempPath(), $"{AN2}_tblconv_{Guid.NewGuid():N}.docx")
-                wordApp = Globals.ThisAddIn.Application
-                wordApp.ScreenUpdating = False
+                wordApp = New Microsoft.Office.Interop.Word.Application()
+                Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
                 doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                 doc.SaveAs2(tempDocxPath, WdSaveFormat.wdFormatXMLDocument)
                 doc.Close(WdSaveOptions.wdDoNotSaveChanges)
                 doc = Nothing
-                wordApp.ScreenUpdating = True
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             Else
                 tempDocxPath = inputPath
             End If
@@ -564,6 +564,7 @@ Partial Public Class ThisAddIn
             If doc IsNot Nothing Then
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             If tempDocxPath IsNot Nothing AndAlso tempDocxPath <> inputPath AndAlso File.Exists(tempDocxPath) Then
                 Try : File.Delete(tempDocxPath) : Catch : End Try
             End If
@@ -698,19 +699,18 @@ Partial Public Class ThisAddIn
         Dim originalDoc As Word.Document = Nothing
         Dim completedDoc As Word.Document = Nothing
         Dim compareDoc As Word.Document = Nothing
-        Dim wasScreenUpdating As Boolean = True
 
         Try
             If String.IsNullOrWhiteSpace(originalPath) OrElse String.IsNullOrWhiteSpace(completedPath) Then Return False
             If Not File.Exists(originalPath) OrElse Not File.Exists(completedPath) Then Return False
 
-            wordApp = Globals.ThisAddIn.Application
-            wasScreenUpdating = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
 
             Dim comparePath As String = GetTableCompletionCompareFilePath(completedPath)
 
             originalDoc = wordApp.Documents.Open(originalPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, completedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             completedDoc = wordApp.Documents.Open(completedPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
 
             compareDoc = wordApp.CompareDocuments(
@@ -742,7 +742,6 @@ Partial Public Class ThisAddIn
             originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
             originalDoc = Nothing
 
-            wordApp.ScreenUpdating = wasScreenUpdating
             Return True
 
         Catch
@@ -757,9 +756,7 @@ Partial Public Class ThisAddIn
             If originalDoc IsNot Nothing Then
                 Try : originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = wasScreenUpdating : Catch : End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Function
 
@@ -3642,12 +3639,10 @@ Partial Public Class ThisAddIn
 
         Dim wordApp As Word.Application = Nothing
         Dim doc As Word.Document = Nothing
-        Dim oldScreenUpdating As Boolean = True
 
         Try
-            wordApp = Globals.ThisAddIn.Application
-            oldScreenUpdating = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, docxPath, ThisAddIn.INI_AllowLegacyDocFiles, ".docx")
 
             doc = wordApp.Documents.Open(
                 docxPath,
@@ -3708,9 +3703,7 @@ Partial Public Class ThisAddIn
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
 
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = oldScreenUpdating : Catch : End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Sub
 

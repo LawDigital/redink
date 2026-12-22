@@ -53,7 +53,7 @@ Namespace SharedLibrary
             Public Property Headers As Dictionary(Of String, String)
             Public Property StackPreference As HttpStackPreference = HttpStackPreference.PreferConfiguredDefault
             Public Property UseAutomaticClientCertificate As System.Boolean = False
-            Public Property AllowAutoRedirect As System.Boolean = True
+            Public Property AllowAutoRedirect As System.Boolean = False
         End Class
 
         Public Class SharedHttpResponse
@@ -89,6 +89,7 @@ Namespace SharedLibrary
                 Throw New ArgumentException("Request URL must not be empty.", NameOf(request))
             End If
 
+            If request.AllowAutoRedirect Then Throw New System.InvalidOperationException("Automatic redirects are disabled. Supply the final URL.")
             EnsureModernTlsForSharedHttp()
 
             Dim stackOrder = GetSharedHttpStackOrder(request.StackPreference)
@@ -187,7 +188,7 @@ Namespace SharedLibrary
 
         Private Shared Async Function SendHttpRequestWithHttpClientAsync(request As SharedHttpRequest) As Task(Of SharedHttpResponse)
             Dim handler As New HttpClientHandler() With {
-                .AllowAutoRedirect = request.AllowAutoRedirect,
+                .AllowAutoRedirect = False,
                 .AutomaticDecompression = DecompressionMethods.GZip Or DecompressionMethods.Deflate
             }
 
@@ -314,17 +315,17 @@ Namespace SharedLibrary
                 Catch
                 End Try
 
-                If Not request.AllowAutoRedirect Then
-                    Try
-                        ' WinHttpRequestOption_EnableRedirects = 6
-                        requestType.InvokeMember(
-                            "Option",
-                            System.Reflection.BindingFlags.SetProperty,
-                            Nothing,
-                            comRequest,
-                            New Object() {6, False})
-                    Catch
-                    End Try
+                ' WinHttpRequestOption_EnableRedirects. Abort before Send if COM rejects this option.
+                requestType.InvokeMember(
+                    "Option",
+                    System.Reflection.BindingFlags.PutDispProperty,
+                    Nothing,
+                    comRequest,
+                    New Object() {6, False})
+                Dim redirects = requestType.InvokeMember("Option", System.Reflection.BindingFlags.GetProperty,
+                    Nothing, comRequest, New System.Object() {6})
+                If Not TypeOf redirects Is System.Boolean OrElse DirectCast(redirects, System.Boolean) Then
+                    Throw New System.InvalidOperationException("WinHTTP could not disable redirects. Check the Windows HTTP configuration.")
                 End If
 
                 Dim sendBody As Object = Nothing
