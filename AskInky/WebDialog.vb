@@ -33,6 +33,83 @@ Friend MustInherit Class WebDialog
         Controls.Add(View)
     End Sub
 
+    ' 2.1.16 (DARO UID 2237, BUG-13926): a short dialog (question, notice) sizes itself to its content. The page measures
+    ' what it needs (CSS px + devicePixelRatio, which already contains the monitor scaling) and sends "fit"; the window
+    ' then gets FitWidth CSS px wide (at most 90 % of the work area) and exactly as high as the content (at most 85 %).
+    ' It stays invisible until the first fit (at most 1.5 s), so the person never sees a cut or scrolling window.
+    Protected Overridable ReadOnly Property FitToContent As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
+    Protected Overridable ReadOnly Property FitWidth As Integer
+        Get
+            Return 500
+        End Get
+    End Property
+
+    Private fitted As Boolean
+    Private fitFallback As System.Windows.Forms.Timer
+
+    Protected Overrides Sub OnLoad(e As System.EventArgs)
+        ' 2.1.18 W925 (DARO UID 2258, BUG-14480): sizes are logical (96 DPI); scale them to the monitor once, before
+        ' the base OnLoad centres the window.
+        WindowPlacement.ScaleForDpi(Me, AutoScaleFactor.Width)
+        If FitToContent Then
+            Opacity = 0
+            fitFallback = New System.Windows.Forms.Timer With {.Interval = 1500}
+            AddHandler fitFallback.Tick, Sub(s As Object, a As System.EventArgs)
+                                             fitFallback.Stop()
+                                             If Not IsDisposed Then Opacity = 1
+                                         End Sub
+            fitFallback.Start()
+        End If
+        MyBase.OnLoad(e)
+    End Sub
+
+    ' Pure size rule (SelfTest): client size in device px for the measured content.
+    Friend Shared Function FitClientSize(cssWidth As Integer, cssHeight As Double, dpr As Double, workArea As System.Drawing.Rectangle,
+                                         nonClient As System.Drawing.Size) As System.Drawing.Size
+        Dim scale As Double = System.Math.Min(4.0, System.Math.Max(0.5, If(Double.IsNaN(dpr), 1.0, dpr)))
+        Dim maxW As Integer = CInt(System.Math.Floor(workArea.Width * 0.9)) - nonClient.Width
+        Dim maxH As Integer = CInt(System.Math.Floor(workArea.Height * 0.85)) - nonClient.Height
+        Dim w As Integer = System.Math.Min(maxW, CInt(System.Math.Round(cssWidth * scale)))
+        Dim h As Integer = System.Math.Min(maxH, CInt(System.Math.Ceiling(System.Math.Max(0.0, cssHeight) * scale)) + 2)
+        Return New System.Drawing.Size(System.Math.Max(200, w), System.Math.Max(120, h))
+    End Function
+
+    Private Sub ApplyFit(message As System.Text.Json.JsonElement)
+        Dim contentHeight As Double, dpr As Double = 1.0
+        Dim value As System.Text.Json.JsonElement
+        If Not message.TryGetProperty("height", value) OrElse value.ValueKind <> System.Text.Json.JsonValueKind.Number OrElse Not value.TryGetDouble(contentHeight) Then Return
+        If message.TryGetProperty("dpr", value) AndAlso value.ValueKind = System.Text.Json.JsonValueKind.Number Then value.TryGetDouble(dpr)
+        If contentHeight <= 0 OrElse contentHeight > 20000 Then Return
+        Dim area As System.Drawing.Rectangle = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
+        Dim nonClient As New System.Drawing.Size(Width - ClientSize.Width, Height - ClientSize.Height)
+        Dim target As System.Drawing.Size = FitClientSize(FitWidth, contentHeight, dpr, area, nonClient)
+        ' The width is set once; the page then measures again for the new width and only the height follows.
+        If fitted Then target = New System.Drawing.Size(ClientSize.Width, target.Height)
+        Dim widthChanged As Boolean = System.Math.Abs(target.Width - ClientSize.Width) > 2
+        ClientLog.Write("dialog.fit.css" & CInt(contentHeight).ToString(System.Globalization.CultureInfo.InvariantCulture) & ".px" &
+                        target.Width.ToString(System.Globalization.CultureInfo.InvariantCulture) & "x" & target.Height.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        ' Small height changes after the first fit are ignored (no creeping by rounding).
+        If widthChanged OrElse System.Math.Abs(target.Height - ClientSize.Height) > If(fitted, 6, 2) Then
+            MinimumSize = New System.Drawing.Size(System.Math.Min(MinimumSize.Width, target.Width + nonClient.Width), System.Math.Min(MinimumSize.Height, target.Height + nonClient.Height))
+            ClientSize = target
+            Location = New System.Drawing.Point(area.Left + System.Math.Max(0, (area.Width - Width) \ 2), area.Top + System.Math.Max(0, (area.Height - Height) \ 2))
+        End If
+        fitted = True
+        If widthChanged Then
+            ' The text wraps differently at the new width: the page measures once more (only the height follows then);
+            ' the window stays invisible until that second answer (or the 1.5 s fallback).
+            SendView(New With {.[type] = "measure"})
+        ElseIf Opacity < 1 Then
+            If fitFallback IsNot Nothing Then fitFallback.Stop()
+            Opacity = 1
+        End If
+    End Sub
+
     Protected MustOverride ReadOnly Property Language As String
     Protected MustOverride Sub PageReady()
     Protected MustOverride Function HandleMessageAsync(message As System.Text.Json.JsonElement) As System.Threading.Tasks.Task
@@ -156,6 +233,8 @@ Friend MustInherit Class WebDialog
                 If HelperClient.TextValue(message, "action") = "ready" Then
                     ViewReady = True
                     PageReady()
+                ElseIf ViewReady AndAlso FitToContent AndAlso HelperClient.TextValue(message, "action") = "fit" Then
+                    ApplyFit(message)
                 ElseIf ViewReady AndAlso HelperClient.TextValue(message, "action") = "openLink" Then
                     OpenLink(HelperClient.TextValue(message, "url"))
                 ElseIf ViewReady Then
@@ -223,6 +302,7 @@ Friend MustInherit Class WebDialog
     Protected Overrides Sub Dispose(disposing As Boolean)
         If disposing AndAlso Not disposedResources Then
             disposedResources = True
+            If fitFallback IsNot Nothing Then fitFallback.Dispose()
             Lifetime.Cancel()
             ViewReady = False
             View.Dispose()

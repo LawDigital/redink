@@ -36,6 +36,11 @@ Public NotInheritable Class ClientConfig
     Public Property LesedienstEnabled As Boolean = True
     ' P18 W418: other people the helper shared this PC with may use the released folders (owner switch).
     Public Property LesedienstAllowOthers As Boolean = True
+    ' 2.1.15 W911 (DARO UID 2225): receive dictation from the person's own Inky Prompter phone and type it where the
+    ' cursor is. Off by default; switched in the tray menu; a visible "Diktat aktiv" window shows while it is on.
+    Public Property DictationReceiver As Boolean = False
+    ' W911 round 2 (S2-1): a dictated line break presses Enter only when the person allows it; off = a space.
+    Public Property DictationEnter As Boolean = False
     Public Property LastUpdateCheckUtc As System.DateTime = System.DateTime.MinValue
     ' Obsolete since 2.1.3 (P18 W430: updates are automatic, nothing can be skipped); kept so older JSON loads.
     Public Property SkippedUpdateVersion As String = ""

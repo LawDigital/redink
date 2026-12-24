@@ -14,6 +14,8 @@
 '     context with the active Word document before invoking the shared LLM bridge.
 '   - The dialogue archive binds file metadata separately from the live session check.
 '     A failed comparison preserves the catalog and prompts before the user switches.
+'   - Content updates retain ten prior XML files under the same archive's .ix folder.
+'     Versions share immutable indexes and always restore through the live project key.
 '   - A reversible XML boundary protects UTF-16 values in sessions, archive files,
 '     durable index references and the independent chat settings.
 '   - Each attached index keeps the last successful standalone question and search intents
@@ -61,6 +63,11 @@ Public Class DiscussInky
     Private Const AutoPersistKnowledgeThresholdChars As Integer = 25000
     Private Const DialogueArchiveFolderName As String = "redink-discuss-dialogues"
     Private Const DialogueArchiveFileExtension As String = ".dialogue.xml"
+    Private Const DialogueVersionLimit As System.Int32 = 10
+    Private Shared ReadOnly DialogueUpdateNotice As System.String =
+        System.Environment.NewLine & System.Environment.NewLine &
+        $"You can still open the previous version via Archive > Previous Versions. Red Ink keeps up to {DialogueVersionLimit} earlier saves."
+    Private Const DialogueVersionPattern As System.String = "\A[0-9]{19}\.xml\z"
     ' Semantic-search index storage (durable, under %AppData%\redink; short names for Windows path limits).
     Private Const SessionIndexFolderName As String = "discuss-this"       ' per-session persisted index copies: di\<sid>\
     Private Const ArchiveIndexFolderSuffix As String = ".ix"    ' per-archive index copies: <archiveName>.ix\
@@ -216,6 +223,7 @@ Public Class DiscussInky
     Private _activeDialogueArchiveName As String = ""
     Private _activeDialogueArchiveFilePath As String = ""
     Private _activeDialogueArchiveBaselineHash As String = ""
+    Private _activeDialogueVersion As System.String = ""
     Private _persistedKnowledgeCloseWarningAcknowledged As Boolean = False
 
     ' Serializes all operations that touch the LLM or the knowledge/index collections (sending a
@@ -705,6 +713,7 @@ Public Class DiscussInky
 
         If Not String.IsNullOrWhiteSpace(_activeDialogueArchiveName) Then
             title &= $" {{Archive: {_activeProjectTitle}}}"
+            If _activeDialogueVersion.Length > 0 Then title &= " (earlier version)"
         End If
 
         If Not String.IsNullOrEmpty(_knowledgeFilePath) Then
@@ -1076,7 +1085,11 @@ Public Class DiscussInky
         End If
 
         Try
-            Dim archiveDoc As XDocument = XDocument.Load(_activeDialogueArchiveFilePath)
+            Dim sourcePath = _activeDialogueArchiveFilePath
+            If _activeDialogueVersion.Length > 0 Then
+                sourcePath = System.IO.Path.Combine(DialogueVersionDirectory(_activeDialogueArchiveName), _activeDialogueVersion)
+            End If
+            Dim archiveDoc As XDocument = XDocument.Load(sourcePath)
             DecodeDialogueXml(archiveDoc.Root)
             Dim root As XElement = archiveDoc.Root
 
@@ -8003,6 +8016,7 @@ Public Class DiscussInky
         If HasTrackedDialogueArchive() Then
             sb.Append(" Current linked archive: ")
             sb.Append(_activeProjectTitle)
+            If _activeDialogueVersion.Length > 0 Then sb.Append(" (earlier version)")
             Select Case GetDialogueArchiveChangeState()
                 Case DialogueArchiveChangeState.Unchanged
                     sb.Append(" (unchanged).")
@@ -8014,6 +8028,7 @@ Public Class DiscussInky
         End If
 
         sb.Append(" Select one to restore or delete, store the current dialogue as a new archive, or update the linked archive.")
+        sb.Append($" Choose Previous Versions for up to {DialogueVersionLimit} earlier saves.")
         Return sb.ToString()
     End Function
 
@@ -8260,11 +8275,13 @@ Public Class DiscussInky
         End Try
     End Function
 
-    Private Sub SetCurrentActiveDialogueArchive(archiveName As String, archiveFilePath As String, baselineHash As String)
+    Private Sub SetCurrentActiveDialogueArchive(archiveName As String, archiveFilePath As String, baselineHash As String,
+                                                Optional versionLeaf As System.String = "")
         _activeProjectTitle = If(archiveName, "").Trim()
         _activeDialogueArchiveName = _activeProjectTitle
         _activeDialogueArchiveFilePath = If(archiveFilePath, "").Trim()
         _activeDialogueArchiveBaselineHash = If(baselineHash, "").Trim()
+        _activeDialogueVersion = If(System.Text.RegularExpressions.Regex.IsMatch(versionLeaf, DialogueVersionPattern), versionLeaf, "")
     End Sub
 
     Private Sub RestoreRunningArchiveLink()
@@ -8281,7 +8298,8 @@ Public Class DiscussInky
             Dim root = System.Xml.Linq.XDocument.Load(localPath).Root
             If root Is Nothing OrElse root.Name <> "DiscussInkyState" Then Return
             DecodeDialogueXml(root)
-            SetCurrentActiveDialogueArchive(key, localPath, GetXmlAttributeValue(link, "baselineHash", ""))
+            SetCurrentActiveDialogueArchive(key, localPath, GetXmlAttributeValue(link, "baselineHash", ""),
+                                            GetXmlAttributeValue(link, "previousVersion", ""))
             _activeProjectTitle = ProjectTitle(root, key)
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("Could not restore dialogue archive link: " & ex.Message)
@@ -8301,7 +8319,34 @@ Public Class DiscussInky
             System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)
     End Function
 
-    Private Sub WriteArchiveAtomically(path As System.String, document As System.Xml.Linq.XDocument)
+    Private Function DialogueVersionDirectory(key As System.String) As System.String
+        Return System.IO.Path.Combine(GetArchiveIndexDirectoryPath(key), "v")
+    End Function
+
+    ' The archive lock serializes writers. Fixed-width numbers preserve update order
+    ' even if the clock moves backwards or several saves share the same timestamp.
+    Private Function DialogueVersionFiles(key As System.String) As System.String()
+        Dim folder = DialogueVersionDirectory(key)
+        If Not System.IO.Directory.Exists(folder) Then Return System.Array.Empty(Of System.String)()
+        Return System.IO.Directory.GetFiles(folder, "*.xml", System.IO.SearchOption.TopDirectoryOnly).
+            Where(Function(item) System.Text.RegularExpressions.Regex.IsMatch(System.IO.Path.GetFileName(item), DialogueVersionPattern)).
+            OrderByDescending(Function(item) item, System.StringComparer.Ordinal).ToArray()
+    End Function
+
+    Private Function NextDialogueVersionPath(key As System.String) As System.String
+        Dim folder = DialogueVersionDirectory(key)
+        System.IO.Directory.CreateDirectory(folder)
+        Dim newest = DialogueVersionFiles(key).FirstOrDefault()
+        Dim number = System.DateTime.UtcNow.Ticks
+        If newest IsNot Nothing Then
+            Dim lastNumber = System.Int64.Parse(System.IO.Path.GetFileNameWithoutExtension(newest), System.Globalization.CultureInfo.InvariantCulture)
+            number = System.Math.Max(number, lastNumber + 1L)
+        End If
+        Return System.IO.Path.Combine(folder, number.ToString("D19", System.Globalization.CultureInfo.InvariantCulture) & ".xml")
+    End Function
+
+    Private Sub WriteArchiveAtomically(path As System.String, document As System.Xml.Linq.XDocument,
+                                       Optional previousVersionPath As System.String = Nothing)
         ' Keep listing metadata ahead of the potentially large session payload.
         Dim root = document.Root
         If root.Element("ProjectFolder") Is Nothing Then root.Add(New System.Xml.Linq.XElement("ProjectFolder", ""))
@@ -8317,8 +8362,9 @@ Public Class DiscussInky
         Dim temp = path & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
         Try
             document.Save(temp, System.Xml.Linq.SaveOptions.DisableFormatting)
-            If System.IO.File.Exists(path) Then
-                System.IO.File.Replace(temp, path, Nothing)
+            If previousVersionPath IsNot Nothing OrElse System.IO.File.Exists(path) Then
+                ' Keep the exact previous bytes as part of the replace. Never retry without the backup.
+                System.IO.File.Replace(temp, path, previousVersionPath)
             Else
                 System.IO.File.Move(temp, path)
             End If
@@ -8327,23 +8373,55 @@ Public Class DiscussInky
         End Try
     End Sub
 
-    Private Sub PruneReplacedArchiveIndexes(key As System.String, oldRoot As System.Xml.Linq.XElement, newRoot As System.Xml.Linq.XElement)
+    ' Read only index metadata. Never load ten transcripts into memory for cleanup.
+    Private Shared Function VersionIndexFiles(versionPath As System.String) As System.String()
+        Using reader = System.Xml.XmlReader.Create(versionPath, New System.Xml.XmlReaderSettings With {
+            .DtdProcessing = System.Xml.DtdProcessing.Prohibit})
+            If reader.MoveToContent() <> System.Xml.XmlNodeType.Element OrElse reader.Name <> "DiscussInkyState" Then
+                Throw New System.IO.InvalidDataException("Invalid dialogue version.")
+            End If
+            If Not reader.ReadToDescendant("Indexes") Then Return System.Array.Empty(Of System.String)()
+            Dim section = DirectCast(System.Xml.Linq.XNode.ReadFrom(reader), System.Xml.Linq.XElement)
+            DecodeDialogueXml(section)
+            Return section.Elements("Index").Where(Function(entry) GetXmlAttributeBoolean(entry, "archived", False)).
+                Select(Function(entry) GetXmlAttributeValue(entry, "file", "")).ToArray()
+        End Using
+    End Function
+
+    Private Sub TrimDialogueVersions(key As System.String, current As System.Xml.Linq.XElement)
         Try
-            Dim directoryPath = GetArchiveIndexDirectoryPath(key)
-            Dim referenced As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
-            For Each entry In newRoot.Elements("Indexes").SelectMany(Function(section) section.Elements("Index"))
-                referenced.Add(CStr(entry.Attribute("file")))
+            Dim versions = DialogueVersionFiles(key)
+            If versions.Length <= DialogueVersionLimit Then Return
+
+            Dim candidates As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            For Each expired In versions.Skip(DialogueVersionLimit)
+                Try
+                    candidates.UnionWith(VersionIndexFiles(expired))
+                Catch ex As System.Exception When TypeOf ex Is System.Xml.XmlException OrElse TypeOf ex Is System.IO.InvalidDataException
+                    ' A corrupt, expired snapshot must not block rotation. Keep any unknown index files.
+                    RiCrashLogger.LogException("DISCUSS_ARCHIVE_EXPIRED_INDEX_LIST_INVALID", ex)
+                    AppendSystemMessage("Red Ink could not identify indexes for an expired version and kept them for safety.")
+                End Try
+                System.IO.File.Delete(expired)
             Next
-            For Each entry In oldRoot.Elements("Indexes").SelectMany(Function(section) section.Elements("Index"))
-                If Not GetXmlAttributeBoolean(entry, "archived", False) Then Continue For
-                Dim leaf = CStr(entry.Attribute("file"))
+            For Each entry In current.Elements("Indexes").SelectMany(Function(section) section.Elements("Index"))
+                candidates.Remove(CStr(entry.Attribute("file")))
+            Next
+            For Each retained In versions.Take(DialogueVersionLimit)
+                If candidates.Count = 0 Then Return
+                candidates.ExceptWith(VersionIndexFiles(retained))
+            Next
+
+            Dim directoryPath = GetArchiveIndexDirectoryPath(key)
+            For Each leaf In candidates
                 If System.String.IsNullOrEmpty(leaf) OrElse Not System.String.Equals(System.IO.Path.GetFileName(leaf), leaf, System.StringComparison.Ordinal) OrElse
-                   Not leaf.EndsWith(IndexCopyFileExtension, System.StringComparison.OrdinalIgnoreCase) OrElse referenced.Contains(leaf) Then Continue For
+                   Not leaf.EndsWith(IndexCopyFileExtension, System.StringComparison.OrdinalIgnoreCase) Then Continue For
                 Dim candidate = System.IO.Path.Combine(directoryPath, leaf)
                 If Not _attachedIndexes.Any(Function(item) System.String.Equals(item.ActivePath, candidate, System.StringComparison.OrdinalIgnoreCase)) Then System.IO.File.Delete(candidate)
             Next
         Catch ex As System.Exception
-            System.Diagnostics.Trace.WriteLine("Archive index cleanup: " & ex.Message)
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_VERSION_CLEANUP_FAILED", ex)
+            AppendSystemMessage("Red Ink saved the dialogue but could not finish removing old versions or indexes. Check file access before the next update.")
         End Try
     End Sub
 
@@ -8637,6 +8715,9 @@ Public Class DiscussInky
             BuildIndexesElement(archiveName),
             historyElement)
 
+        If System.String.IsNullOrEmpty(archiveName) AndAlso _activeDialogueVersion.Length > 0 Then
+            root.Element("ActiveArchive").SetAttributeValue("previousVersion", _activeDialogueVersion)
+        End If
         Return New System.Xml.Linq.XDocument(root)
     End Function
 
@@ -8900,7 +8981,8 @@ Public Class DiscussInky
     Private Function RestoreSessionStateFromXml(stateXml As String,
                                             sourceLabel As String, archiveFilePath As System.String,
                                             Optional announceRestore As Boolean = True,
-                                            Optional resetChatHtml As Boolean = True) As Boolean
+                                            Optional resetChatHtml As Boolean = True,
+                                            Optional versionLeaf As System.String = "") As Boolean
         If String.IsNullOrWhiteSpace(stateXml) Then Return False
 
         Try
@@ -8911,6 +8993,19 @@ Public Class DiscussInky
             End If
 
             DecodeDialogueXml(root)
+            If versionLeaf.Length > 0 Then
+                ' Validate the complete version before changing the live session.
+                If root.Element("History") Is Nothing Then Throw New System.IO.InvalidDataException("Incomplete dialogue version.")
+                Dim indexFolder = GetArchiveIndexDirectoryPath(GetArchiveNameFromFilePath(archiveFilePath))
+                For Each entry In root.Elements("Indexes").SelectMany(Function(section) section.Elements("Index"))
+                    Dim leaf = GetXmlAttributeValue(entry, "file")
+                    If Not GetXmlAttributeBoolean(entry, "archived") OrElse System.String.IsNullOrWhiteSpace(leaf) OrElse
+                       System.IO.Path.GetFileName(leaf) <> leaf OrElse Not System.IO.File.Exists(System.IO.Path.Combine(indexFolder, leaf)) Then
+                        Throw New System.IO.InvalidDataException("This version lacks a required archive index.")
+                    End If
+                Next
+            End If
+
             Dim activeArchiveElement = root.Element("ActiveArchive")
             Dim personaElement = root.Element("Persona")
             Dim missionElement = root.Element("Mission")
@@ -8925,7 +9020,7 @@ Public Class DiscussInky
             SetCurrentActiveDialogueArchive(
                 GetArchiveNameFromFilePath(archiveFilePath),
                 archiveFilePath,
-                GetXmlAttributeValue(activeArchiveElement, "baselineHash", ""))
+                GetXmlAttributeValue(activeArchiveElement, "baselineHash", ""), versionLeaf)
 
             _currentPersonaName = GetXmlAttributeValue(personaElement, "name", DefaultPersonaName)
             Dim restoredPersonaPrompt = ""
@@ -9207,13 +9302,15 @@ Public Class DiscussInky
     End Function
 
     Private Function SaveCurrentDialogueArchive(archiveName As String,
-                                               Optional overwriteWithoutPrompt As Boolean = False, Optional targetPath As System.String = Nothing) As Boolean
+                                               Optional overwriteWithoutPrompt As Boolean = False, Optional targetPath As System.String = Nothing,
+                                               Optional versionToOpen As System.String = Nothing) As Boolean
         If String.IsNullOrWhiteSpace(archiveName) Then Return False
 
         Dim trimmedArchiveName = archiveName.Trim()
         Dim previousArchiveName = _activeDialogueArchiveName
         Dim previousArchiveFilePath = _activeDialogueArchiveFilePath
         Dim previousBaselineHash = _activeDialogueArchiveBaselineHash
+        Dim previousVersion = _activeDialogueVersion
         Dim previousTitle = _activeProjectTitle
         Try
             Using archiveLock = LockDialogueArchives()
@@ -9223,18 +9320,26 @@ Public Class DiscussInky
                     Dim matching = GetDialogueArchives().Where(Function(item) System.String.Equals(item.Name, trimmedArchiveName, System.StringComparison.OrdinalIgnoreCase)).ToList()
                     If matching.Count > 1 Then Throw New System.IO.IOException("Several archives have that name. Select the intended project.")
                     filePath = If(matching.Count = 1, matching(0).FilePath, GetDialogueArchiveFilePath(trimmedArchiveName))
-                    If matching.Count = 0 AndAlso System.IO.File.Exists(filePath) Then
+                    ' Never link a new project to leftover history from a deleted project.
+                    If matching.Count = 0 AndAlso (System.IO.File.Exists(filePath) OrElse
+                        System.IO.Directory.Exists(GetArchiveIndexDirectoryPath(GetArchiveNameFromFilePath(filePath)))) Then
                         filePath = GetDialogueArchiveFilePath(System.Guid.NewGuid().ToString("N"))
                     End If
                 End If
                 Dim fileAlreadyExists = System.IO.File.Exists(filePath)
                 If overwriteWithoutPrompt AndAlso Not fileAlreadyExists Then Throw New System.IO.FileNotFoundException("The linked archive no longer exists.")
                 If fileAlreadyExists AndAlso Not overwriteWithoutPrompt Then
-                    If ShowCustomYesNoBox($"Overwrite archived dialogue '{trimmedArchiveName}'?", "Yes, overwrite", "No, keep existing", $"{AN} - Overwrite Dialogue Archive") <> 1 Then Return False
+                    If ShowCustomYesNoBox($"Overwrite archived dialogue '{trimmedArchiveName}'?" & DialogueUpdateNotice, "Yes, overwrite", "No, keep existing", $"{AN} - Overwrite Dialogue Archive") <> 1 Then Return False
                 End If
                 Dim key = GetArchiveNameFromFilePath(filePath)
                 Dim oldRoot As System.Xml.Linq.XElement = Nothing
                 If fileAlreadyExists Then
+                    ' Do not evict the very version the user chose when saving before a switch.
+                    If versionToOpen IsNot Nothing AndAlso DialogueVersionFiles(key).Skip(DialogueVersionLimit - 1).
+                        Contains(versionToOpen, System.StringComparer.OrdinalIgnoreCase) Then
+                        ShowCustomMessageBox("Updating this archive would remove the version you chose. Use Store Current with a new name, then open the earlier version.")
+                        Return False
+                    End If
                     oldRoot = System.Xml.Linq.XDocument.Load(filePath).Root
                     If oldRoot Is Nothing OrElse oldRoot.Name <> "DiscussInkyState" Then Throw New System.IO.InvalidDataException("Invalid dialogue archive.")
                     DecodeDialogueXml(oldRoot)
@@ -9250,8 +9355,9 @@ Public Class DiscussInky
                 Dim document = BuildSessionStateDocument(key, includeTranscriptHtml:=True)
                 document.Root.SetElementValue("ProjectName", title)
                 If oldRoot IsNot Nothing Then document.Root.SetElementValue("ProjectFolder", CStr(oldRoot.Element("ProjectFolder")))
-                WriteArchiveAtomically(filePath, document)
-                If oldRoot IsNot Nothing Then PruneReplacedArchiveIndexes(key, oldRoot, document.Root)
+                Dim backupPath = If(fileAlreadyExists, NextDialogueVersionPath(key), Nothing)
+                WriteArchiveAtomically(filePath, document, backupPath)
+                If fileAlreadyExists Then TrimDialogueVersions(key, document.Root)
 
                 PersistCurrentSessionSettings()
                 UpdateWindowTitle()
@@ -9278,14 +9384,14 @@ Public Class DiscussInky
 
         Catch ex As System.Exception
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_SAVE_FAILED", ex)
-            SetCurrentActiveDialogueArchive(previousArchiveName, previousArchiveFilePath, previousBaselineHash)
+            SetCurrentActiveDialogueArchive(previousArchiveName, previousArchiveFilePath, previousBaselineHash, previousVersion)
             _activeProjectTitle = previousTitle
             AppendSystemMessage($"Failed to archive dialogue: {ex.Message}")
             Return False
         End Try
     End Function
 
-    Private Function PromptAndSaveCurrentDialogueArchive() As Boolean
+    Private Function PromptAndSaveCurrentDialogueArchive(Optional versionToOpen As System.String = Nothing) As Boolean
         If Not HasDialogueStateToArchive() Then
             AppendSystemMessage("There is no dialogue state to archive.")
             Return False
@@ -9303,13 +9409,13 @@ Public Class DiscussInky
             Return False
         End If
 
-        Return SaveCurrentDialogueArchive(archiveName.Trim())
+        Return SaveCurrentDialogueArchive(archiveName.Trim(), versionToOpen:=versionToOpen)
     End Function
 
-    Private Function PromptToPersistDirtyArchiveBackedDialogue() As Boolean
+    Private Function PromptToPersistDirtyArchiveBackedDialogue(Optional versionToOpen As System.String = Nothing) As Boolean
         If HasTrackedDialogueArchive() Then
             Dim answer = ShowCustomYesNoBox(
-                $"The current dialogue is linked to archive '{_activeProjectTitle}'. Do you want to update that archive or store the dialogue as a new archive?",
+                $"The current dialogue is linked to archive '{_activeProjectTitle}'. Do you want to update that archive or store the dialogue as a new archive?" & DialogueUpdateNotice,
                 "Update existing archive",
                 "Store as new archive",
                 $"{AN} - Save Dialogue Changes",
@@ -9319,22 +9425,28 @@ Public Class DiscussInky
                 CloseAfterExtra:=True)
 
             If answer = 1 Then
-                Return SaveCurrentDialogueArchive(_activeDialogueArchiveName, overwriteWithoutPrompt:=True)
+                Return SaveCurrentDialogueArchive(_activeDialogueArchiveName, overwriteWithoutPrompt:=True, versionToOpen:=versionToOpen)
             End If
 
             If answer = 2 Then
-                Return PromptAndSaveCurrentDialogueArchive()
+                Return PromptAndSaveCurrentDialogueArchive(versionToOpen)
             End If
 
             Return False
         End If
 
-        Return PromptAndSaveCurrentDialogueArchive()
+        Return PromptAndSaveCurrentDialogueArchive(versionToOpen)
     End Function
 
-    Private Function PromptToSaveCurrentDialogueBeforeSwitch() As Boolean
+    Private Function PromptToSaveCurrentDialogueBeforeSwitch(Optional versionToOpen As System.String = Nothing) As Boolean
         If Not HasTrackedDialogueArchive() Then
-            Return True
+            If versionToOpen Is Nothing OrElse Not HasDialogueStateToArchive() Then Return True
+            Dim choice = ShowCustomYesNoBox(
+                "Save the current dialogue before opening an earlier version?",
+                "Save first", "Open without saving", $"{AN} - Switch Dialogue",
+                extraButtonText:="Cancel", extraButtonAction:=Sub()
+                                                            End Sub, CloseAfterExtra:=True)
+            Return choice = 2 OrElse (choice = 1 AndAlso PromptAndSaveCurrentDialogueArchive(versionToOpen))
         End If
 
         Dim changeState = GetDialogueArchiveChangeState()
@@ -9354,7 +9466,7 @@ Public Class DiscussInky
             CloseAfterExtra:=True)
 
         If answer = 1 Then
-            Return PromptToPersistDirtyArchiveBackedDialogue()
+            Return PromptToPersistDirtyArchiveBackedDialogue(versionToOpen)
         End If
 
         If answer = 2 Then
@@ -9364,15 +9476,59 @@ Public Class DiscussInky
         Return False
     End Function
 
-    Private Function RestoreDialogueArchiveFromFile(filePath As String, displayName As String) As Boolean
+    Private Function RestorePreviousDialogueVersion(selected As DialogueArchiveInfo) As System.Boolean
+        Try
+            Dim key = GetArchiveNameFromFilePath(selected.FilePath)
+            Dim versions = DialogueVersionFiles(key).Take(DialogueVersionLimit).ToArray()
+            If versions.Length = 0 Then
+                ShowCustomMessageBox("This archive has no earlier versions. Each update keeps the previous save.")
+                Return False
+            End If
+
+            Dim choices As New System.Collections.Generic.List(Of SharedMethods.SelectionItem)()
+            For i As System.Int32 = 0 To versions.Length - 1
+                Dim info = ReadDialogueArchiveInfo(versions(i))
+                Dim labelText = $"{i + 1}.  {info.SavedAtLocal:yyyy-MM-dd HH:mm:ss}"
+                If i = 0 Then labelText &= "  (most recent previous save)"
+                choices.Add(New SharedMethods.SelectionItem(labelText, i + 1))
+            Next
+            Dim choice = SharedMethods.SelectValue(choices, 1,
+                "Open an earlier save. Only an archive update replaces the latest save.",
+                $"{AN} - Previous Versions - {selected.Name}")
+            If choice < 1 OrElse choice > versions.Length Then Return False
+
+            ' A save before switching can rotate this very archive. Keep the selected
+            ' file identity, never resolve a position in a potentially changed list.
+            Dim versionPath = versions(choice - 1)
+            If Not PromptToSaveCurrentDialogueBeforeSwitch(versionPath) Then Return False
+            If Not System.IO.File.Exists(versionPath) Then
+                ShowCustomMessageBox("This version is no longer available. Open Previous Versions again to choose another save.")
+                Return False
+            End If
+            If RestoreDialogueArchiveFromFile(selected.FilePath, selected.Name, versionPath) Then Return True
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_VERSION_OPEN_FAILED", ex)
+        End Try
+        ShowCustomMessageBox("Red Ink could not open this version. Check access to the archive and its indexes or choose another save.")
+        Return False
+    End Function
+
+    Private Function RestoreDialogueArchiveFromFile(filePath As String, displayName As String,
+                                                    Optional versionPath As System.String = Nothing) As Boolean
         Try
             If String.IsNullOrWhiteSpace(filePath) OrElse Not File.Exists(filePath) Then
                 AppendSystemMessage("The selected dialogue archive no longer exists.")
                 Return False
             End If
 
-            Dim stateXml = File.ReadAllText(filePath, Encoding.UTF8)
-            Dim restored = RestoreSessionStateFromXml(stateXml, displayName, filePath, announceRestore:=True)
+            Dim sourceLabel = displayName
+            Dim versionLeaf As System.String = ""
+            If versionPath IsNot Nothing Then
+                versionLeaf = System.IO.Path.GetFileName(versionPath)
+                sourceLabel &= $" (earlier version, {ReadDialogueArchiveInfo(versionPath).SavedAtLocal:yyyy-MM-dd HH:mm:ss})"
+            End If
+            Dim stateXml = System.IO.File.ReadAllText(If(versionPath, filePath), System.Text.Encoding.UTF8)
+            Dim restored = RestoreSessionStateFromXml(stateXml, sourceLabel, filePath, announceRestore:=True, versionLeaf:=versionLeaf)
 
             If restored Then
                 PersistCurrentSessionSettings()
@@ -9385,7 +9541,7 @@ Public Class DiscussInky
                 SetCurrentActiveDialogueArchive(
                     GetArchiveNameFromFilePath(filePath),
                     filePath,
-                    GetCurrentSessionComparisonHash())
+                    GetCurrentSessionComparisonHash(), versionLeaf)
                 _activeProjectTitle = displayName
                 UpdateWindowTitle()
                 PersistArchiveLinkSettings()
@@ -9393,7 +9549,8 @@ Public Class DiscussInky
 
             Return restored
 
-        Catch ex As Exception
+        Catch ex As System.Exception
+            RiCrashLogger.LogException("DISCUSS_ARCHIVE_READ_FAILED", ex)
             AppendSystemMessage($"Failed to load dialogue archive: {ex.Message}")
             Return False
         End Try
@@ -9480,12 +9637,14 @@ Public Class DiscussInky
             Dim btnSave As New Button() With {.Text = "Store Current", .AutoSize = True}
             Dim btnUpdate As New Button() With {.Text = "Update Current Archive", .AutoSize = True}
             Dim btnRestore As New Button() With {.Text = "Restore Selected", .AutoSize = True}
+            Dim btnVersions As New System.Windows.Forms.Button() With {.Text = "Previous Versions…", .AutoSize = True}
             Dim btnDelete As New Button() With {.Text = "Delete Selected", .AutoSize = True}
             Dim btnClose As New Button() With {.Text = "Close", .AutoSize = True}
 
             buttonBar.Controls.Add(btnSave)
             buttonBar.Controls.Add(btnUpdate)
             buttonBar.Controls.Add(btnRestore)
+            buttonBar.Controls.Add(btnVersions)
             buttonBar.Controls.Add(btnDelete)
             buttonBar.Controls.Add(btnRename)
             buttonBar.Controls.Add(btnFolder)
@@ -9509,6 +9668,7 @@ Public Class DiscussInky
                     Dim hasSelection = catalogLoaded AndAlso TypeOf lstArchives.SelectedItem Is DialogueArchiveInfo
                     btnSave.Enabled = catalogLoaded
                     btnRestore.Enabled = hasSelection
+                    btnVersions.Enabled = hasSelection
                     btnDelete.Enabled = hasSelection
                     btnRename.Enabled = hasSelection
                     btnFolder.Enabled = hasSelection
@@ -9737,7 +9897,7 @@ Public Class DiscussInky
                     If Not HasTrackedDialogueArchive() Then
                         Dim selected = TryCast(lstArchives.SelectedItem, DialogueArchiveInfo)
                         If selected Is Nothing OrElse Not HasDialogueStateToArchive() Then Return
-                        If ShowCustomYesNoBox($"Replace '{selected.Name}' with the current dialogue and link it to this project?", "Update selected archive", "Cancel", $"{AN} - Update Archive") <> 1 Then Return
+                        If ShowCustomYesNoBox($"Replace '{selected.Name}' with the current dialogue and link it to this project?" & DialogueUpdateNotice, "Update selected archive", "Cancel", $"{AN} - Update Archive") <> 1 Then Return
                         target = selected.FilePath
                         title = selected.Name
                     End If
@@ -9752,7 +9912,7 @@ Public Class DiscussInky
                     If selected Is Nothing Then Return
 
                     Dim deleteAnswer = ShowCustomYesNoBox(
-                        $"Do you want to delete the archived dialogue '{selected.Name}'?",
+                        $"Delete the archived dialogue '{selected.Name}' and all its previous versions?",
                         "Yes, delete",
                         "No, keep",
                         $"{AN} - Delete Dialogue Archive")
@@ -9794,6 +9954,22 @@ Public Class DiscussInky
                     If RestoreDialogueArchiveFromFile(selected.FilePath, selected.Name) Then
                         frm.DialogResult = DialogResult.OK
                         frm.Close()
+                    End If
+                End Sub
+
+            AddHandler btnVersions.Click,
+                Sub()
+                    Dim selected = TryCast(lstArchives.SelectedItem, DialogueArchiveInfo)
+                    If selected Is Nothing Then Return
+                    If RestorePreviousDialogueVersion(selected) Then
+                        frm.DialogResult = System.Windows.Forms.DialogResult.OK
+                        frm.Close()
+                    Else
+                        If HasTrackedDialogueArchive() AndAlso System.IO.File.Exists(_activeDialogueArchiveFilePath) Then
+                            updateCatalogEntry.Invoke(_activeDialogueArchiveFilePath)
+                        Else
+                            refreshArchiveInfo.Invoke()
+                        End If
                     End If
                 End Sub
 

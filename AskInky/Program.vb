@@ -52,6 +52,9 @@ Friend Module Program
             Dim autostart As Boolean = args IsNot Nothing AndAlso System.Array.Exists(args, Function(a) String.Equals(a, AutostartArgument, System.StringComparison.OrdinalIgnoreCase))
             If Not created Then
                 ' One Ask Inky per Windows session; the running one picks up the address, or opens itself.
+                ' 2.1.16 (DARO UID 2237): this start came from the person (it owns the foreground right); pass it on,
+                ' otherwise Windows keeps the running Ask Inky's window behind the current application.
+                If Not autostart Then WindowFront.PassForegroundToRunningInstance()
                 If connect.Length = 0 AndAlso setup.Length = 0 AndAlso Not autostart Then
                     Try
                         Using signal As New System.Threading.EventWaitHandle(False, System.Threading.EventResetMode.AutoReset, ShowSignalName)

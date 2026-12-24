@@ -37,12 +37,12 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Inventory check on 2026-12-17 across all five projects.
+'   described separately. Inventory check on 2026-12-24 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    522 hand-maintained VB source files and the embedded Markdown editor.
+' Scope:    524 hand-maintained VB source files and the embedded Markdown editor.
 '           The 22 generated or designer-maintained VB files are listed separately.
 ' Headers:  Start each new or revised hand-maintained .vb file with the product,
 '           copyright and license notice, then a delimited block containing the
@@ -51,6 +51,20 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2026-12-24 — V.241226. Dialogue update notices and startup summary layout.
+' Word explains how to reopen the previous save in the existing archive prompts.
+' Outlook requests a text-only countdown body with the standard title icon. The
+' linked startup form measures the message and controls within the working area.
+' The status and activation notices keep their original layout. All five projects
+' retain their existing compile entries and deployed dependencies.
+'
+' 2026-12-24 — V.241226. Word dialogue archive history.
+' DiscussInky keeps the last ten previous saves under <archive>.ix/v and reuses
+' immutable index copies across versions. Opening an earlier save keeps the latest
+' file and the current project identity. Metadata edits do not rotate the archive.
+' All five projects retain their compile entries and deployment dependencies.
+' Word, Excel and Outlook use the same release date and keep their version qualifier.
 '
 ' 2026-12-21 — V.211226 Develop. Security changes for shared services and Office hosts.
 ' SharedLibrary limits API records to diagnostic metadata, disables automatic redirects
@@ -184,9 +198,9 @@
 ' Both host routing paths check the requested action and result. Shared repair guidance lists pending batch mutations from the existing failure registry.
 '
 ' Project inventory (explicit Compile entries in the current .vbproj files):
-'   SharedLibrary                  - 300 hand-maintained + 5 generated = 305 Compile entries.
+'   SharedLibrary                  - 301 hand-maintained + 5 generated = 306 Compile entries.
 '   Red Ink for Word               - 91 hand-maintained + 6 generated = 97 Compile entries.
-'   Red Ink for Outlook            - 99 hand-maintained + 5 generated = 104 Compile entries.
+'   Red Ink for Outlook            - 100 hand-maintained + 5 generated = 105 Compile entries.
 '   Red Ink for Excel              - 35 hand-maintained + 6 generated = 41 Compile entries.
 '   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
 '   Word, Outlook and Excel link ThisAddIn.PdfFlatten.vb. It monitors rendering, validates page counts and stages complete PDFs. SharedLibrary owns Windows.Data.Pdf. Word and Outlook expose the renderer to agent tools.
@@ -540,7 +554,7 @@
 '   SharedMethods.WindowsOcr.vb                 - Keeps asynchronous Windows PDF rendering outside the VSTO hosts. Flags weak readings for optional page-level model recovery, retries weak content OCR at quarter turns, returns reading orientation and restores crop word coordinates. Reads configured PDF regions at original and enhanced contrast, selects Windows OCR routes and returns recognized scan lines with coordinates and a shared lossless copy of the OCR bitmap.
 '
 ' [HostAdapters]
-'   ThisAddIn.StartupAvailability.vb             - Office-thread handoff after background startup validation, ribbon availability, branded modeless status, two notice pulses, review, revalidation after repairs and approved restart coordination.
+'   ThisAddIn.StartupAvailability.vb             - Office-thread handoff after background startup validation, ribbon availability, branded modeless status, optional text-only notice sizing, two notice pulses, review, revalidation after repairs and approved restart coordination.
 '   ThisAddIn.PdfSplit.vb                      - Linked by Word and Excel. Explains when to select Standard or Large file and dispatches the chosen workflow.
 '   ThisAddIn.FileConversion.vb                 - Word and Excel file and folder conversion with one minimizable batch window, early extract reuse and atomic publication. ConversionFiles handles extended paths. Long PDF inputs use temporary copies and oversized output names use stable suffixes. Skip preserves every matching extract in the selected destination, including marked, older or empty files. Only usable existing extracts enter combine and index. Both long-path names are checked. The mirrored tree retains every source subfolder. Exact prior root fallback extracts are moved to their corresponding folders before the skip check, with incomplete markers preserved and no replacement on collision. Word and Excel checkpoint skipped and reused extracts before estimating the remaining conversion queue; the shared progress dialog uses measured conversion time for mixed batches. Flatten follows the selected reuse policy by default. A Windows rendering error or timeout fails the affected item and leaves the next file eligible for processing. For a single PDF with extracts only in the mirrored destination, the dialog preselects that destination. A single durable per-run report inventories every input, including skipped and interrupted work. Full reruns compare the rendered and original page counts, require page-level OCR coverage, and report incomplete results separately. Offers configured, Windows-only, model-only, page-count and Windows-first recovery routes per run. PDFs using Windows OCR produce TXT even when Markdown is requested.
 '
@@ -570,7 +584,7 @@
 '   ThisAddIn.OcrMarkdownCleanup.vb             - Offers optional OCR Markdown cleanup and publishes a separate file or Word document.
 '   BridgeSubs.vb                               - COM-visible automation bridge exposing selected Word add-in commands.
 '   ComparisonHtmlViewerForm.vb                 - WebView2 viewer for prepared Word comparison HTML, revision formatting and action-button callbacks.
-'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading, tool integration and independent archive listing and change checks.
+'   DiscussInky.vb                              - Multi-persona discussion UI with read-only active-document numbering, per-index follow-up search context, knowledge loading, tool integration, independent archive listing and change checks, and access to ten previous dialogue versions with recovery guidance in update prompts.
 '   DragDropForm.vb                             - File/folder drag-and-drop selector for Word workflows.
 '   DrawioEditorForm.vb                         - WebView2-hosted diagrams.net editor for `.drawio` content.
 '   Form1.vb                                    - Main Word chat UI with context-specific guidance for the cursor or selected text before sending, selection-scoped numbering, bounded continuation at verified original replacement targets, per-command failure details, immediate native send status, question-led indexed retrieval, chronological context, markdown rendering and on-demand tooling. The chat defaults to Inky Memory and TopMost and respects saved preferences.
@@ -711,7 +725,7 @@
 '   ThisAddIn.AutoPilot.Cleanup.vb              - Cleanup and retention helpers with elapsed-time diagnostics for group eligibility checks.
 '   ThisAddIn.AutoPilot.CommentProcessor.vb     - Adds Word comment bubbles to DOCX via OpenXML.
 '   ThisAddIn.Autopilot.CompleteTables.vb       - AutoPilot helpers for table-completion and structured attachment output.
-'   ThisAddIn.AutoPilot.Config.vb               - AutoPilot configuration and Office-thread startup countdown, choices and form lifetime.
+'   ThisAddIn.AutoPilot.Config.vb               - AutoPilot configuration and Office-thread startup countdown with an adaptive text-only body, choices and form lifetime.
 '   ThisAddIn.AutoPilot.DocProcessor.vb         - OpenXML attachment processor for DOCX, PPTX, and XLSX files.
 '   ThisAddIn.AutoPilot.HostNotices.vb          - Immutable host-owned notices for AutoPilot replies, approval previews and deterministic HTML assembly.
 '   ThisAddIn.AutoPilot.LogDiagnostics.vb       - Idle-time AutoPilot log analysis, report-only incident grouping, attempt provenance, bounded mutation outcomes, allowlisted Word probe evidence and privacy-redacted technical reasons.
@@ -876,8 +890,8 @@
 ' NOTES
 ' =============================================================================
 '
-' - Inventory covers 544 VB files on disk and 551 Compile entries.
-'   These entries resolve to 542 distinct source paths after deduplicating linked project entries.
+' - Inventory covers 546 VB files on disk and 553 Compile entries.
+'   These entries resolve to 544 distinct source paths after deduplicating linked project entries.
 ' - On case-sensitive hosts, Outlook project reference ThisAddIn.Tooling.vb
 '   differs in case from on-disk ThisAddin.Tooling.vb; Windows lookup is case-insensitive.
 ' - Shared logic stays independent of Office host, organization, template and model;

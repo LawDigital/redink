@@ -57,6 +57,30 @@ Public NotInheritable Class SignInOffer
     Public Property Reachable As Boolean
 End Class
 
+' 2.1.18 W925 (BUG-14481): result of the server search from the e-mail address.
+Friend NotInheritable Class HelperDiscovery
+    Public Property Url As String = ""
+    Public Property Domain As String = ""
+    Public Property UnlistedHost As String = ""     ' a Red Ink server answered, but its list does not name the domain
+    Public Property AnyReached As Boolean           ' at least one checked host answered (any HTTP status)
+    Public ReadOnly Property Checked As New System.Collections.Generic.List(Of String)()
+
+    ' The failure the person sees (kind stays desktop.helperNotFound, so the server field opens as before).
+    Friend Function Failure() As HelperFailure
+        Dim values As New System.Collections.Generic.Dictionary(Of String, String) From {
+            {"domain", Domain}, {"host", UnlistedHost}, {"hosts", String.Join(", ", Checked)}}
+        If UnlistedHost.Length > 0 Then Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotListed", values)
+        If Domain.Length = 0 Then Return New HelperFailure("desktop.helperNotFound")
+        If Not AnyReached Then Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotReachable", values)
+        Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotFoundFor", values)
+    End Function
+End Class
+
+Friend NotInheritable Class DiscoveryProbe
+    Public Property Doc As System.Text.Json.JsonElement?
+    Public Property Reached As Boolean
+End Class
+
 Public NotInheritable Class ClientUpdateInfo
     Public Property Version As String = ""
     Public Property FileName As String = ""
@@ -191,7 +215,7 @@ Public NotInheritable Class HelperModern
                 Dim answer As String = Await res.Content.ReadAsStringAsync(cancellation)
                 If Not res.IsSuccessStatusCode Then
                     If CInt(res.StatusCode) = 413 Then Throw New HelperFailure("desktop.historyTooLong", 413)
-                    Throw HelperClient.StatusFailure(res.StatusCode, config)
+                    Throw HelperClient.StatusFailure(res, config)
                 End If
                 Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(answer)
                     runId = HelperClient.TextValue(doc.RootElement, "run_id")
@@ -209,7 +233,7 @@ Public NotInheritable Class HelperModern
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/runs/" & runId)
                     AddDesktopHeaders(req, options.ConversationId)
                     Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, cancellation)
-                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
+                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
                         Dim content As String = Await res.Content.ReadAsStringAsync(cancellation)
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
                             Dim status As String = HelperClient.TextValue(doc.RootElement, "status")
@@ -272,14 +296,28 @@ Public NotInheritable Class HelperModern
     ' https://redink.<domain>, https://inky.<domain>. A candidate counts only when ITS OWN discovery document
     ' says product redink-helper AND lists the e-mail domain (so a foreign server cannot claim the domain).
     Public Shared Async Function DiscoverHelperAsync(email As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Return (Await DiscoverHelperDetailedAsync(email, cancellation)).Url
+    End Function
+
+    ' 2.1.18 W925 (DARO UID 2258, BUG-14481): the same search, but it also tells WHY nothing was found: which host
+    ' names were checked, whether any of them answered, and whether a Red Ink server answered that does not list the
+    ' e-mail domain (on Inky02 the admin switched the domain list off, OfficeDiscoveryDomainsMode=off, so the person
+    ' only read "kein Server gefunden"). Such a server is NEVER taken automatically (a foreign or test server must not
+    ' claim a domain); the person only gets its name and may type it as the server address.
+    Friend Shared Async Function DiscoverHelperDetailedAsync(email As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of HelperDiscovery)
+        Dim result As New HelperDiscovery()
         Dim at As Integer = If(email, "").LastIndexOf("@"c)
-        If at < 1 Then Return ""
+        If at < 1 Then Return result
         Dim domain As String = email.Substring(at + 1).Trim().ToLowerInvariant()
-        If Not System.Text.RegularExpressions.Regex.IsMatch(domain, "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$") Then Return ""
+        If Not System.Text.RegularExpressions.Regex.IsMatch(domain, "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$") Then Return result
+        result.Domain = domain
         Dim candidates As New System.Collections.Generic.List(Of String)()
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(25))
-            Dim pointer As System.Text.Json.JsonElement? = Await LookUpAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token, cancellation)
+            result.Checked.Add(domain)
+            Dim first As DiscoveryProbe = Await LookUpDetailedAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token, cancellation)
+            If first.Reached Then result.AnyReached = True
+            Dim pointer As System.Text.Json.JsonElement? = first.Doc
             If pointer.HasValue Then
                 Dim helper As String = HelperClient.TextValue(pointer.Value, "helper")
                 If helper.Length = 0 Then helper = HelperClient.TextValue(pointer.Value, "origin")
@@ -295,19 +333,55 @@ Public NotInheritable Class HelperModern
                     Continue For
                 End Try
                 If Not root.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Continue For
-                Dim doc As System.Text.Json.JsonElement? = Await LookUpAsync(root & "/.well-known/redink-helper", timeout.Token, cancellation)
+                Dim host As String = root
+                Try
+                    host = New System.Uri(root).Host
+                Catch
+                End Try
+                If Not result.Checked.Contains(host, System.StringComparer.OrdinalIgnoreCase) Then result.Checked.Add(host)
+                Dim probe As DiscoveryProbe = Await LookUpDetailedAsync(root & "/.well-known/redink-helper", timeout.Token, cancellation)
+                If probe.Reached Then result.AnyReached = True
+                Dim doc As System.Text.Json.JsonElement? = probe.Doc
                 If Not doc.HasValue OrElse HelperClient.TextValue(doc.Value, "product") <> "redink-helper" Then Continue For
                 Dim domains As System.Text.Json.JsonElement
                 If doc.Value.TryGetProperty("domains", domains) AndAlso domains.ValueKind = System.Text.Json.JsonValueKind.Array AndAlso
                    domains.EnumerateArray().Any(Function(d) d.ValueKind = System.Text.Json.JsonValueKind.String AndAlso String.Equals(d.GetString(), domain, System.StringComparison.OrdinalIgnoreCase)) Then
                     Dim origin As String = HelperClient.TextValue(doc.Value, "origin")
                     ClientLog.Write("helper.discovery.found")
-                    Return If(origin.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase), HelperClient.NormalizeHelperUrl(origin), root)
+                    result.Url = If(origin.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase), HelperClient.NormalizeHelperUrl(origin), root)
+                    Return result
                 End If
+                If result.UnlistedHost.Length = 0 Then result.UnlistedHost = host
             Next
         End Using
-        ClientLog.Write("helper.discovery.none")
-        Return ""
+        ClientLog.Write(If(result.UnlistedHost.Length > 0, "helper.discovery.unlisted", If(result.AnyReached, "helper.discovery.none", "helper.discovery.unreachable")))
+        Return result
+    End Function
+
+    ' One discovery request: the document (if any) and whether the host answered at all (any HTTP status).
+    Friend Shared Async Function LookUpDetailedAsync(url As String, overall As System.Threading.CancellationToken, caller As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of DiscoveryProbe)
+        caller.ThrowIfCancellationRequested()
+        Dim probe As New DiscoveryProbe()
+        If overall.IsCancellationRequested Then Return probe
+        Using one As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(overall)
+            one.CancelAfter(System.TimeSpan.FromSeconds(LookUpSeconds))
+            Try
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, one.Token)
+                    probe.Reached = True
+                    If res.IsSuccessStatusCode Then
+                        Dim text As String = Await ReadMetadataAsync(res, one.Token)
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
+                            If doc.RootElement.ValueKind = System.Text.Json.JsonValueKind.Object Then probe.Doc = doc.RootElement.Clone()
+                        End Using
+                    End If
+                End Using
+            Catch ex As System.OperationCanceledException When Not caller.IsCancellationRequested
+                ClientLog.Write("helper.discovery.timeout")
+            Catch ex As System.Exception When Not (TypeOf ex Is System.OperationCanceledException)
+                ' not reachable, no TLS, not JSON: not a Red Ink server
+            End Try
+        End Using
+        Return probe
     End Function
 
     ' 2.1.14 (BUG-13348, P41-O006): the search has its own time limits (8 s per address, 25 s in total). When one of
@@ -701,7 +775,7 @@ Public NotInheritable Class HelperModern
                     form.Add(New System.Net.Http.StringContent("true"), "allow_ocr")
                     req.Content = form
                     Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
+                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
                             Dim success As System.Text.Json.JsonElement
                             If doc.RootElement.TryGetProperty("success", success) AndAlso success.ValueKind = System.Text.Json.JsonValueKind.False Then Throw New HelperFailure("desktop.fileUnreadable")
@@ -785,7 +859,7 @@ Public NotInheritable Class HelperModern
         Dim temporary As String = target & ".part"
         Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, info.DownloadPath.TrimStart("/"c))
             Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
-                If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
+                If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
                 Using input As System.IO.Stream = Await res.Content.ReadAsStreamAsync(cancellation)
                     Using output As New System.IO.FileStream(temporary, System.IO.FileMode.Create, System.IO.FileAccess.Write)
                         Dim buffer(81919) As Byte

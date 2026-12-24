@@ -25,6 +25,8 @@ public static class Program
         var store = new ConfigStore();
         var command = args.Length > 0 ? args[0] : "status";
         if (command == "--agent") return await Agent.RunAsync(store, cts.Token);
+        // W911 (BUG-13918): long-running dictation receiver, one JSON line per event (see Dictation.cs).
+        if (command == "--dictation") return await Dictation.RunAsync(store, new HelperApi(), cts.Token);
         var app = new CoreCommands(store, new HelperApi(), MacSystem.OpenUrl);
         JsonObject answer;
         try
@@ -309,11 +311,14 @@ public sealed class CoreCommands
         {
             email = Dialog.Ask(title, Texts.Get("emailAsk", Language), "").Trim();
             if (email.Length == 0) return Cancelled();
-            url = await api.DiscoverHelperAsync(email, ct);
+            var search = await api.DiscoverHelperDetailedAsync(email, ct);
+            url = search.Url;
             if (url.Length == 0)
             {
                 // 2.2.9 (BUG-11901): internal servers are often not found from the e-mail domain -> type the address.
-                Dialog.Alert(title, Texts.Get("serverNotFound", Language));
+                // 2.2.13 W925 (BUG-14481): the message says why (server not set up for the domain, nothing answered).
+                var reason = search.Reason();
+                Dialog.Alert(title, Texts.Get(reason.Key, Language, reason.Args));
                 url = Dialog.Ask(title, Texts.Get("serverAsk", Language), "https://").Trim();
                 if (url.Length == 0 || url == "https://") return Cancelled();
             }

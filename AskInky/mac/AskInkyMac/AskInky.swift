@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.10 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.13 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
@@ -49,6 +49,20 @@ enum L {
         "access": ["Textauswahl und Ersetzen erlauben …", "Allow selection and replacement …", "Autoriser la sélection et le remplacement …", "Consenti selezione e sostituzione …"],
         "servicesHelp": ["So nutzen Sie die Dienste …", "How to use the Services …", "Comment utiliser les Services …", "Come usare i Servizi …"],
         "quit": ["Ask Inky beenden", "Quit Ask Inky", "Quitter Ask Inky", "Esci da Ask Inky"],
+        // W911 (2.2.11): dictation from the Inky Prompter phone
+        "dictation": ["Diktat vom Telefon empfangen", "Receive dictation from the phone", "Recevoir la dictée du téléphone", "Ricevere la dettatura dal telefono"],
+        "dictationReady": ["Diktat an: wartet auf das Telefon", "Dictation on: waiting for the phone", "Dictée activée : attend le téléphone", "Dettatura attiva: in attesa del telefono"],
+        "dictationActive": ["Diktat aktiv: tippt beim Cursor", "Dictation active: typing at the cursor", "Dictée active : saisie au curseur", "Dettatura in corso: scrive al cursore"],
+        "dictationHelperOff": ["Diktat ist im Helper ausgeschaltet", "Dictation is switched off in the Helper", "La dictée est désactivée dans le Helper", "La dettatura è disattivata nel Helper"],
+        "dictationSignIn": ["Für das Diktat zuerst bei Ask Inky anmelden", "Sign in to Ask Inky first to use dictation", "Connectez-vous d’abord à Ask Inky pour la dictée", "Per la dettatura accedere prima ad Ask Inky"],
+        "dictationOffline": ["Diktat: Helper nicht erreichbar, versuche erneut", "Dictation: Helper not reachable, trying again", "Dictée : Helper injoignable, nouvel essai", "Dettatura: Helper non raggiungibile, nuovo tentativo"],
+        "dictationAccess": ["Diktat: bitte Ask Inky unter Bedienungshilfen erlauben", "Dictation: please allow Ask Inky under Accessibility", "Dictée : autorisez Ask Inky dans Accessibilité", "Dettatura: consentire Ask Inky in Accessibilità"],
+        "dictationOff": ["Aus", "Off", "Désactiver", "Spegni"],
+        // 2.2.13 W925 (DARO UID 2258, BUG-14482): the Enter switch says what a spoken "Enter" does; the panel line is a switch.
+        "dictationEnter": ["Diktat: «Enter» / «neue Zeile» drückt die Eingabetaste", "Dictation: “Enter” / “new line” presses the Return key", "Dictée : « Entrée » / « nouvelle ligne » appuie sur la touche Entrée", "Dettatura: «Invio» / «nuova riga» preme il tasto Invio"],
+        "dictationEnterOn": ["«Enter» = neue Zeile", "“Enter” = new line", "« Entrée » = nouvelle ligne", "«Invio» = nuova riga"],
+        "dictationEnterOff": ["«Enter» = Leerzeichen", "“Enter” = space", "« Entrée » = espace", "«Invio» = spazio"],
+        "dictationEnterTip": ["Mit Häkchen: Sagen Sie «Enter» oder «neue Zeile», drückt Ask Inky die Eingabetaste (neue Zeile; in einem Chat kann das die Nachricht senden). Ohne Häkchen: Ask Inky tippt ein Leerzeichen. Klicken zum Umschalten.", "Ticked: when you say “Enter” or “new line”, Ask Inky presses the Return key (new line; in a chat this may send the message). Not ticked: Ask Inky types a space. Click to switch.", "Coché : quand vous dites « Entrée » ou « nouvelle ligne », Ask Inky appuie sur la touche Entrée (nouvelle ligne ; dans un chat, cela peut envoyer le message). Non coché : Ask Inky saisit un espace. Cliquez pour changer.", "Con la spunta: quando dice «Invio» o «nuova riga», Ask Inky preme il tasto Invio (nuova riga; in una chat può inviare il messaggio). Senza spunta: Ask Inky digita uno spazio. Clicchi per cambiare."],
         "notSignedIn": ["Nicht angemeldet", "Not signed in", "Non connecté", "Non connesso"],
         "signedInAt": ["Angemeldet bei %@", "Signed in at %@", "Connecté à %@", "Connesso a %@"],
         "pending": ["%d Freigabe(n) warten auf Ihre Zustimmung", "%d share(s) waiting for your approval", "%d partage(s) en attente", "%d condivisione/i in attesa"],
@@ -638,7 +652,7 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
         }
         showWindow(nil)
         window?.center()
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(selection.isEmpty && selectionHint != nil ? selectionView : questionView)
         loadCapabilities(preserveStatus: selection.isEmpty && selectionHint != nil)
@@ -946,10 +960,607 @@ final class StatusTextDrop: NSView {
     }
 }
 
+// MARK: - W911 (2.2.11, DARO UID 2225/2226): dictation from the person's own Inky Prompter phone
+//
+// "Diktat vom Telefon empfangen" in the menu (off by default). While on, askinky-core --dictation keeps the Helper
+// connection (the device token stays in the core) and sends one JSON line per event; this shell types the text with
+// CGEvent keystrokes (keyboardSetUnicodeString) where the cursor is. macOS asks once for "Bedienungshilfen"
+// (Accessibility) - without it no keystroke is sent. Rules as on Windows: text only as Unicode keystrokes, Return only
+// for a dictated new line and only with the option on, Delete only for this typer's own not yet final characters in the same front app, a final
+// segment is never touched again, no clipboard. The dictated text is never written anywhere.
+
+// Round 2 (check docs\p18\W911\check.md): Return only with the option "Zeilenumbruch als Eingabetaste senden" (default
+// off: a line break is a space, S2-1); control/format characters filtered here too (S3-1); Delete only while the same
+// focused element has the focus and the person did not click since our last keystroke (S3-2); modifier, "Aus" and focus
+// checked before every chunk (S3-3, S3-4); limit counted in code points like the Helper (S3-5).
+struct DictationPlan {
+    var seg: Int = -1
+    var session: String = ""
+    var backspaces: Int = 0
+    var text: [UInt16] = []
+    var enter: Bool = false
+    var typed: [UInt16] = []
+    var keep: Int = 0
+    var nextTyped: [UInt16] = []
+    var nextBase: Int = 0
+    var nextWindow: String = ""
+    var nextSeparator: [UInt16]? = nil
+    var nextFinal: Bool = false
+    var previousTyped: Bool = false
+    var previousEndsSpace: Bool = false   // 2.2.13 W925 (BUG-14486): last typed character of the previous segment was a space/line break
+}
+
+struct DictationPostResult {
+    var complete = false
+    var backspacesDone = 0
+    var unitsDone = 0
+    var reason = ""
+}
+
+struct DictationTyper {
+    static let maxBackspaces = 300
+    static let maxCodePoints = 2000
+    private var session = ""
+    private var curSeg = 0
+    private var curTyped: [UInt16] = []
+    private var curBase = 0
+    private var curWindow = ""
+    private var curSeparator: [UInt16]? = nil
+    private var curFinal = false
+    private var anyTyped = false
+    private var curEndsSpace = false
+
+    mutating func reset() { self = DictationTyper() }
+
+    /// Drops C0 (except line break), DEL, C1 and format characters (bidi controls, LRM/RLM, ZWSP, BOM, tags) except
+    /// ZWJ/ZWNJ; tab = space; without Enter a run of line breaks becomes one space (none at the start or after a space).
+    static func sanitize(_ raw: String, enter: Bool) -> [UInt16] {
+        var out = String.UnicodeScalarView()
+        for scalar in raw.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+            let v = scalar.value
+            if v == 10 || v == 13 || v == 0x2028 || v == 0x2029 {
+                if enter { out.append(Unicode.Scalar(UInt8(10))) }
+                else if let last = out.last, !CharacterSet.whitespacesAndNewlines.contains(last) { out.append(Unicode.Scalar(UInt8(32))) }
+                continue
+            }
+            if v == 9 { out.append(Unicode.Scalar(UInt8(32))); continue }
+            if v < 0x20 || (v >= 0x7F && v <= 0x9F) { continue }
+            if scalar.properties.generalCategory == .format && v != 0x200D && v != 0x200C { continue }
+            out.append(scalar)
+        }
+        return Array(String(out).utf16)
+    }
+
+    static func separator(_ previousTyped: Bool, _ text: [UInt16]) -> [UInt16] {
+        guard previousTyped, let first = text.first else { return [] }
+        if let scalar = Unicode.Scalar(first), CharacterSet.whitespacesAndNewlines.contains(scalar) || ".,;:!?)".unicodeScalars.contains(scalar) {
+            return []
+        }
+        return [32]
+    }
+
+    static func commonPrefix(_ a: [UInt16], _ b: [UInt16]) -> Int {
+        var i = 0
+        while i < min(a.count, b.count) && a[i] == b[i] { i += 1 }
+        if i > 0 && i < a.count && UTF16.isLeadSurrogate(a[i - 1]) { i -= 1 }
+        return i
+    }
+
+    static func codePoints(_ units: ArraySlice<UInt16>) -> Int {
+        return units.filter { !UTF16.isTrailSurrogate($0) }.count
+    }
+
+    func plan(session tag: String, seg: Int, text raw: String, isFinal: Bool, window front: String, enter: Bool) -> DictationPlan {
+        var p = DictationPlan()
+        p.session = tag
+        p.seg = seg
+        p.enter = enter
+        var typed = curTyped, base = curBase, window = curWindow, separator = curSeparator
+        var closed = curFinal, current = curSeg, previousTyped = anyTyped, previousSpace = curEndsSpace
+        if tag != session {
+            typed = []; base = 0; window = ""; separator = nil; closed = false; current = 0; previousTyped = false; previousSpace = false
+        }
+        if seg < current || (seg == current && closed) { p.seg = -1; return p }
+        if seg > current {
+            previousTyped = previousTyped || !typed.isEmpty
+            // 2.2.13 W925 (BUG-14486): after a dictated line break the next segment starts without a space
+            if let last = typed.last { previousSpace = Unicode.Scalar(last).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false }
+            typed = []; base = 0; window = front; separator = nil; closed = false
+        }
+        let text = DictationTyper.sanitize(raw, enter: enter)
+        if separator == nil && !text.isEmpty { separator = DictationTyper.separator(previousTyped && !previousSpace, text) }
+        let desired = (separator ?? []) + text
+        if window != front { base = typed.count; window = front }
+        var keep = max(DictationTyper.commonPrefix(typed, desired), base)
+        if DictationTyper.codePoints(typed[keep...]) > DictationTyper.maxBackspaces { base = typed.count; keep = typed.count }
+        p.typed = typed
+        p.keep = keep
+        p.backspaces = DictationTyper.codePoints(typed[keep...])
+        p.text = keep < desired.count ? Array(desired[keep...]) : []
+        p.nextTyped = Array(typed[..<keep]) + p.text
+        p.nextBase = min(base, p.nextTyped.count)
+        p.nextWindow = window
+        p.nextSeparator = separator
+        p.nextFinal = isFinal
+        p.previousTyped = previousTyped
+        p.previousEndsSpace = previousSpace
+        return p
+    }
+
+    mutating func commit(_ p: DictationPlan) {
+        guard p.seg >= 0 else { return }
+        session = p.session
+        anyTyped = p.previousTyped
+        curEndsSpace = p.previousEndsSpace
+        curSeg = p.seg
+        curTyped = p.nextTyped
+        curBase = p.nextBase
+        curWindow = p.nextWindow
+        curSeparator = p.nextSeparator
+        curFinal = p.nextFinal
+    }
+
+    /// Only part of the plan reached the app: keep exactly what was typed and never delete it later.
+    mutating func commitPartial(_ p: DictationPlan, backspacesDone: Int, unitsDone: Int) {
+        guard p.seg >= 0, backspacesDone > 0 || unitsDone > 0 else { return }
+        var now: [UInt16]
+        if backspacesDone < p.backspaces {
+            now = p.typed
+            var left = backspacesDone
+            while left > 0 && !now.isEmpty {
+                let last = now.removeLast()
+                if UTF16.isTrailSurrogate(last), let prev = now.last, UTF16.isLeadSurrogate(prev) { now.removeLast() }
+                left -= 1
+            }
+        } else {
+            now = Array(p.typed[..<p.keep]) + Array(p.text.prefix(unitsDone))
+        }
+        session = p.session
+        anyTyped = p.previousTyped
+        curEndsSpace = p.previousEndsSpace
+        curSeg = p.seg
+        curTyped = now
+        curBase = now.count
+        curWindow = p.nextWindow
+        curSeparator = p.nextSeparator
+        curFinal = false
+    }
+}
+
+enum DictationKeys {
+    /// Command, Control or Option held by the person: typing now would turn into a shortcut.
+    static func modifierHeld() -> Bool {
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        return flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate)
+    }
+
+    // 2.2.12 (W911 check-2116 S3-1, parity with Windows 2.1.16): Ask Inky never types into its own windows (e.g. the
+    // set-up question). Ask Inky in front, or about to come to the front (pauseTyping before NSApp.activate) = pause,
+    // like a held modifier.
+    private static let holdLock = NSLock()
+    private static var holdUntil = Date.distantPast
+
+    static func pauseTyping(_ seconds: TimeInterval) {
+        holdLock.lock()
+        holdUntil = Date().addingTimeInterval(seconds)
+        holdLock.unlock()
+    }
+
+    static func typingHeld() -> Bool {
+        holdLock.lock()
+        defer { holdLock.unlock() }
+        return Date() < holdUntil
+    }
+
+    static func ownAppInFront() -> Bool {
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    }
+
+    /// "" = may type; else the reason for the pause (modifier | ownwindow).
+    static func pauseReason() -> String {
+        if modifierHeld() { return "modifier" }
+        if typingHeld() || ownAppInFront() { return "ownwindow" }
+        return ""
+    }
+
+    static func paused() -> Bool { return !pauseReason().isEmpty }
+
+    /// The field without the click counter: front app + focused element.
+    static func fieldOf(_ key: String) -> String {
+        let parts = key.split(separator: ":", omittingEmptySubsequences: false)
+        return parts.count >= 2 ? "\(parts[0]):\(parts[1])" : key
+    }
+
+    private static func key(_ code: Int, _ source: CGEventSource?) {
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false) else { return }
+        down.flags = []
+        up.flags = []
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    private static func unicode(_ units: [UInt16], _ source: CGEventSource?) {
+        guard !units.isEmpty,
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return }
+        var chars = units
+        down.flags = []
+        up.flags = []
+        down.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
+        up.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    private static var lastPost = Date.distantPast
+    private static var clickGeneration = 0
+
+    /// S3-2: the focused element = front app PID + its AXFocusedUIElement (when readable) + a counter that moves when
+    /// the person clicked with the mouse since our last keystroke (we never post mouse events).
+    static func focusKey() -> String {
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        var element = "0"
+        if pid != 0 && AXIsProcessTrusted() {
+            let app = AXUIElementCreateApplication(pid)
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success, let v = value {
+                element = String(CFHash(v))
+            }
+        }
+        let sinceClick = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        if lastPost != Date.distantPast && sinceClick < Date().timeIntervalSince(lastPost) {
+            clickGeneration += 1
+            lastPost = Date()
+        }
+        return "\(pid):\(element):\(clickGeneration)"
+    }
+
+    /// Typable units of one plan character: nil = never typed (control character; sanitize removed it already).
+    static func isTypable(_ unit: UInt16) -> Bool {
+        if UTF16.isLeadSurrogate(unit) || UTF16.isTrailSurrogate(unit) { return true }
+        return !(unit < 0x20 || (unit >= 0x7F && unit <= 0x9F))
+    }
+
+    /// Posts the plan in chunks of up to 20 units. Before EVERY chunk: "Aus" -> stop at once and drop the rest;
+    /// modifier held or Ask Inky in front (2.2.12) -> wait up to 2 s, then stop; Delete only while the focus is still where the plan was made.
+    static func post(_ plan: DictationPlan, stopRequested: @escaping () -> Bool, focusNow: @escaping () -> String) -> DictationPostResult {
+        var r = DictationPostResult()
+        if plan.backspaces == 0 && plan.text.isEmpty { r.complete = true; return r }
+        guard AXIsProcessTrusted() else { r.reason = "access"; return r }
+        let source = CGEventSource(stateID: .hidSystemState)
+        func ready(backspace: Bool) -> Bool {
+            if stopRequested() { r.reason = "stopped"; return false }
+            var waited = 0
+            var pause = pauseReason()
+            while !pause.isEmpty {
+                if waited >= 2000 || stopRequested() { r.reason = pause; return false }
+                usleep(50_000)
+                waited += 50
+                pause = pauseReason()
+            }
+            if backspace && focusNow() != plan.nextWindow { r.reason = "focus"; return false }
+            return true
+        }
+        while r.backspacesDone < plan.backspaces {
+            guard ready(backspace: true) else { return r }
+            let n = min(20, plan.backspaces - r.backspacesDone)
+            for _ in 0..<n { key(kVK_Delete, source) }
+            lastPost = Date()
+            r.backspacesDone += n
+        }
+        var i = 0
+        let text = plan.text
+        while i < text.count {
+            guard ready(backspace: false) else { return r }
+            let unit = text[i]
+            if unit == 10 {
+                if plan.enter { key(kVK_Return, source) } else { unicode([32], source) }
+                lastPost = Date()
+                i += 1
+                r.unitsDone = i
+                continue
+            }
+            var chunk: [UInt16] = []
+            var j = i
+            while j < text.count && text[j] != 10 && (chunk.count < 20 || (chunk.last.map { UTF16.isLeadSurrogate($0) } ?? false)) {
+                if isTypable(text[j]) { chunk.append(text[j]) }
+                j += 1
+            }
+            unicode(chunk, source)
+            lastPost = Date()
+            i = j
+            r.unitsDone = i
+        }
+        r.complete = true
+        return r
+    }
+}
+
+/// 2.2.12 (BUG-13924 + W911 check-2116 S4-4/S4-5, parity with Windows 2.1.16): the rest of a segment whose typing
+/// stopped (modifier held, Ask Inky in front), or a newer segment that came meanwhile, waits here in order.
+struct DictationPending {
+    var session: String
+    var seg: Int
+    var text: String
+    var isFinal: Bool
+    var field: String          // front app + focused element when it stopped ("" = not typed yet)
+    var deadline: Date
+}
+
+final class DictationController: NSObject {
+    static let retryWindow: TimeInterval = 6      // a waiting rest is typed within 6 s or dropped (never later)
+    static let maxQueued = 64
+    private var process: Process?
+    private var buffer = Data()
+    private var typer = DictationTyper()
+    private var pending: [DictationPending] = []  // only touched on `queue`
+    private var retryScheduled = false
+    private let queue = DispatchQueue(label: "ai.redink.askinky.dictation")
+    private var panel: NSPanel?
+    private var label: NSTextField?
+    private var enterLabel: NSButton?
+    private let onLock = NSLock()
+    private var onFlag = false         // S3-4: false after "Aus"/stop -> nothing more is typed, queued data dropped
+    var changed: (() -> Void)?
+
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "dictationReceiver") }
+        set { UserDefaults.standard.set(newValue, forKey: "dictationReceiver") }
+    }
+
+    /// S2-1: "Zeilenumbruch als Eingabetaste senden", off by default (a line break is then a space).
+    var enterForNewline: Bool {
+        get { UserDefaults.standard.bool(forKey: "dictationEnter") }
+        set { UserDefaults.standard.set(newValue, forKey: "dictationEnter"); updateEnterLabel() }
+    }
+
+    private var isOn: Bool {
+        get { onLock.lock(); defer { onLock.unlock() }; return onFlag }
+        set { onLock.lock(); onFlag = newValue; onLock.unlock() }
+    }
+
+    func toggleEnter() {
+        enterForNewline = !enterForNewline
+        changed?()
+    }
+
+    private func updateEnterLabel() {
+        enterLabel?.title = L.t(enterForNewline ? "dictationEnterOn" : "dictationEnterOff")
+        if let p = panel, let screen = NSScreen.main {
+            p.setContentSize(p.contentView?.fittingSize ?? p.frame.size)
+            let frame = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: frame.maxX - p.frame.width - 12, y: frame.minY + 12))
+        }
+    }
+
+    @objc private func enterClicked() { toggleEnter() }
+
+    var running: Bool { process != nil }
+
+    func apply(signedIn: Bool) {
+        if enabled && signedIn { start() } else { stop() }
+    }
+
+    func toggle(signedIn: Bool) {
+        enabled = !enabled
+        if enabled && !Selection.trusted { Selection.askForPermission() }
+        apply(signedIn: signedIn)
+        if enabled && !signedIn { showPanel("dictationSignIn") }
+        changed?()
+    }
+
+    private func start() {
+        guard process == nil, Core.available else { return }
+        let p = Process()
+        p.executableURL = Core.executableURL
+        p.arguments = ["--dictation"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["ASKINKY_LANG"] = L.lang
+        p.environment = environment
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            guard let self = self, self.isOn else { return }          // S3-4: after "Aus" pipe data is ignored
+            self.queue.async { self.consume(data) }
+        }
+        p.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async { self?.coreEnded(ended) }
+        }
+        do {
+            isOn = true
+            try p.run()
+            process = p
+            showPanel(Selection.trusted ? "dictationReady" : "dictationAccess")
+        } catch {
+            isOn = false
+            showPanel("dictationOffline")
+        }
+    }
+
+    func stop() {
+        isOn = false                                   // S3-4 first: the typing loop stops before its next chunk
+        if let p = process {
+            process = nil
+            p.terminationHandler = nil
+            if p.isRunning { p.terminate() }       // SIGTERM: the core removes this Mac as receiver on the Helper
+        }
+        queue.async { self.typer.reset(); self.buffer = Data(); self.pending.removeAll() }
+        panel?.orderOut(nil)
+    }
+
+    private func coreEnded(_ ended: Process) {
+        guard process === ended else { return }
+        process = nil
+        // the core stopped by itself (crash, update): try again in 5 s while the switch is on
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self = self, self.enabled, self.process == nil else { return }
+            self.start()
+        }
+    }
+
+    private func consume(_ data: Data) {
+        guard isOn else { buffer = Data(); return }
+        buffer.append(data)
+        while let newline = buffer.firstIndex(of: 10) {
+            let line = buffer.subdata(in: buffer.startIndex..<newline)
+            buffer.removeSubrange(buffer.startIndex...newline)
+            handle(line)
+        }
+        if buffer.count > 2_000_000 { buffer = Data() }
+    }
+
+    private func handle(_ line: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: line, options: []) as? [String: Any] else { return }
+        if object["reset"] as? Bool == true { typer.reset(); pending.removeAll() }
+        if let state = object["state"] as? String {
+            let key: String
+            switch state {
+            case "active": key = "dictationActive"
+            case "helperOff": key = "dictationHelperOff"
+            case "signIn": key = "dictationSignIn"
+            case "offline": key = "dictationOffline"
+            default: key = "dictationReady"
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.process != nil else { return }
+                self.showPanel(Selection.trusted ? key : "dictationAccess")
+            }
+        }
+        guard let session = object["session"] as? String, let segments = object["segments"] as? [[String: Any]] else { return }
+        for segment in segments {
+            guard isOn else { return }
+            guard let seg = segment["seg"] as? Int, let text = segment["text"] as? String,
+                  text.unicodeScalars.count <= DictationTyper.maxCodePoints else { continue }   // S3-5: code points
+            let isFinal = segment["final"] as? Bool ?? false
+            receive(session: session, seg: seg, text: text, isFinal: isFinal)
+        }
+    }
+
+    /// 2.2.12 (S4-5): a newer update of a waiting segment replaces its text; any other segment that comes while one
+    /// waits is queued behind it (order kept, nothing older dropped).
+    private func receive(session: String, seg: Int, text: String, isFinal: Bool) {
+        if let i = pending.firstIndex(where: { $0.session == session && $0.seg == seg }) {
+            pending[i].text = text
+            pending[i].isFinal = isFinal
+        } else if !pending.isEmpty {
+            if pending.count >= DictationController.maxQueued { pending.removeFirst() }
+            pending.append(DictationPending(session: session, seg: seg, text: text, isFinal: isFinal, field: "",
+                                            deadline: Date().addingTimeInterval(DictationController.retryWindow)))
+        } else {
+            _ = typeOne(session: session, seg: seg, text: text, isFinal: isFinal, waiting: nil)
+            scheduleRetry()
+            return
+        }
+        flush()
+        scheduleRetry()
+    }
+
+    /// One segment update. False = typing stopped (pause) and the rest now waits at the front of the queue.
+    private func typeOne(session: String, seg: Int, text: String, isFinal: Bool, waiting: DictationPending?) -> Bool {
+        let focus = DictationKeys.focusKey()
+        let plan = typer.plan(session: session, seg: seg, text: text, isFinal: isFinal, window: focus, enter: enterForNewline)
+        if plan.seg < 0 { return true }
+        let result = DictationKeys.post(plan, stopRequested: { [weak self] in !(self?.isOn ?? false) },
+                                        focusNow: { DictationKeys.focusKey() })
+        if result.complete { typer.commit(plan); return true }
+        guard isOn else { return true }
+        typer.commitPartial(plan, backspacesDone: result.backspacesDone, unitsDone: result.unitsDone)
+        // Another field has the focus: the rest is never typed there. No Accessibility permission: nothing to retry.
+        if result.reason == "focus" || result.reason == "access" { return true }
+        var entry = waiting ?? DictationPending(session: session, seg: seg, text: text, isFinal: isFinal, field: "",
+                                                deadline: Date().addingTimeInterval(DictationController.retryWindow))
+        entry.field = DictationKeys.fieldOf(focus)
+        pending.insert(entry, at: 0)
+        return false
+    }
+
+    /// Types what waits, oldest first: only without a pause and in the field where it stopped; a rest older than
+    /// retryWindow is dropped (S4-4, never typed later). True while something still waits.
+    @discardableResult
+    private func flush() -> Bool {
+        while let first = pending.first, isOn {
+            if Date() > first.deadline { pending.removeFirst(); continue }
+            if DictationKeys.paused() { return true }
+            if !first.field.isEmpty && DictationKeys.fieldOf(DictationKeys.focusKey()) != first.field {
+                pending.removeFirst()
+                continue
+            }
+            pending.removeFirst()
+            if !typeOne(session: first.session, seg: first.seg, text: first.text, isFinal: first.isFinal, waiting: first) { return true }
+        }
+        if !isOn { pending.removeAll() }
+        return !pending.isEmpty
+    }
+
+    /// While something waits: try again every 300 ms on the dictation queue.
+    private func scheduleRetry() {
+        guard !pending.isEmpty, !retryScheduled else { return }
+        retryScheduled = true
+        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self else { return }
+            self.retryScheduled = false
+            guard self.isOn else { self.pending.removeAll(); return }
+            self.flush()
+            self.scheduleRetry()
+        }
+    }
+
+    private func showPanel(_ key: String) {
+        if panel == nil {
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 34),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.level = .floating
+            p.isFloatingPanel = true
+            p.hidesOnDeactivate = false
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.backgroundColor = NSColor.windowBackgroundColor
+            let dot = NSTextField(labelWithString: "\u{25CF}")
+            dot.textColor = NSColor(calibratedRed: 0.78, green: 0.06, blue: 0.18, alpha: 1)
+            let text = NSTextField(labelWithString: "")
+            text.font = NSFont.systemFont(ofSize: 12)
+            let off = NSButton(title: L.t("dictationOff"), target: self, action: #selector(turnOff))
+            off.bezelStyle = .inline
+            // 2.2.13 W925 (BUG-14482): the Enter line is a switch (click = change), with a tooltip that explains it.
+            let enter = NSButton(title: "", target: self, action: #selector(enterClicked))
+            enter.bezelStyle = .inline
+            enter.font = NSFont.systemFont(ofSize: 11)
+            enter.toolTip = L.t("dictationEnterTip")
+            enterLabel = enter
+            let stack = NSStackView(views: [dot, text, enter, off])
+            stack.orientation = .horizontal
+            stack.spacing = 6
+            stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            p.contentView = stack
+            panel = p
+            label = text
+        }
+        label?.stringValue = L.t(key)
+        updateEnterLabel()
+        if let p = panel, let screen = NSScreen.main {
+            p.setContentSize(p.contentView?.fittingSize ?? NSSize(width: 320, height: 34))
+            let frame = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: frame.maxX - p.frame.width - 12, y: frame.minY + 12))
+            p.orderFrontRegardless()
+        }
+    }
+
+    @objc private func turnOff() {
+        enabled = false
+        stop()
+        changed?()
+    }
+}
+
 // MARK: - App (menu-bar item)
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let dictation = DictationController()   // W911 (2.2.11)
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let provider = ServicesProvider()
@@ -973,7 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func runSetupLink(_ link: String) {
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         Core.run("setup-link", ["url": link]) { [weak self] answer in
             if !Core.ok(answer), let code = answer["code"] as? String, code != "cancelled", !Core.message(answer).isEmpty {
                 self?.showAlert(L.t("error"), Core.message(answer))
@@ -1063,7 +1674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.contentView?.addSubview(buttons)
         setupPanel = panel
         panel.center()
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         setupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkSetupPermissions() }
@@ -1145,6 +1756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             if Core.ok(answer) {
                 self.status = answer
+                self.dictation.apply(signedIn: answer["signedIn"] as? Bool ?? false)   // W911: stops on sign-out
                 if let lang = answer["language"] as? String, ["de", "en", "fr", "it"].contains(lang) { L.lang = lang }
             }
             then?(answer)
@@ -1187,6 +1799,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sharing.title = L.t("sharing") + "  (" + String(format: L.t("pending"), pending) + ")"
         }
         menu.addItem(sharing)
+        let dictate = item(L.t("dictation"), #selector(toggleDictation))   // W911 (2.2.11)
+        dictate.state = dictation.enabled ? .on : .off
+        menu.addItem(dictate)
+        let dictateEnter = item(L.t("dictationEnter"), #selector(toggleDictationEnter))   // W911 round 2 (S2-1)
+        dictateEnter.state = dictation.enterForNewline ? .on : .off
+        menu.addItem(dictateEnter)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(signedIn ? item(L.t("signout"), #selector(signOut)) : item(L.t("signin"), #selector(signIn)))
         menu.addItem(item(L.t("settings"), #selector(openSettings)))
@@ -1249,7 +1867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
 
@@ -1285,7 +1903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func runInteractive(_ command: String) {
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         Core.run(command) { [weak self] answer in
             if !Core.ok(answer), let code = answer["code"] as? String, code != "cancelled", !Core.message(answer).isEmpty {
                 self?.showAlert(L.t("error"), Core.message(answer))
@@ -1419,7 +2037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = String(format: L.t("updateText"), version, current)
         alert.addButton(withTitle: L.t("updateNow"))
         alert.addButton(withTitle: L.t("later"))
-        NSApp.activate(ignoringOtherApps: true)
+        DictationKeys.pauseTyping(2); NSApp.activate(ignoringOtherApps: true)
         let choice = alert.runModal()
         updateDialogOpen = false
         if choice == .alertFirstButtonReturn {
@@ -1488,6 +2106,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func servicesHelp() { showAlert("Ask Inky", L.t("servicesText")) }
 
     @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func toggleDictation() {
+        dictation.toggle(signedIn: status["signedIn"] as? Bool ?? false)
+    }
+
+    @objc private func toggleDictationEnter() {
+        dictation.toggleEnter()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        dictation.stop()   // W911: the core removes this Mac as receiver
+    }
 }
 
 // MARK: - Start

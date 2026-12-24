@@ -19,6 +19,7 @@
 '      * IsUnattended controls background UI and catch-up only.
 '  - Settings are persisted to My.Settings and loaded as defaults for subsequent runs.
 '  - Filter rule parsing is shared between the dialog and settings loader.
+'  - The modeless countdown requests a text-only summary with the standard title icon.
 ' =============================================================================
 
 
@@ -1096,7 +1097,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Function ChooseAutoPilotStartupAsync(message As System.String) As System.Threading.Tasks.Task(Of System.Int32)
         Dim completion As New System.Threading.Tasks.TaskCompletionSource(Of System.Int32)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message)
+        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message, fitTextOnly:=True)
         Dim clock As New System.Windows.Forms.Timer With {.Interval = 250}
         Dim choice As System.Int32 = 0
         Try
@@ -1110,10 +1111,11 @@ Partial Public Class ThisAddIn
                                                            End Sub
             form.CancelButton = form.AddChoice("Cancel", Sub() finish(0))
             form.AddChoice("Configure", Sub() finish(2))
-            Dim startButton = form.AddChoice("Start AutoPilot", Sub() finish(1))
+            Const countdownSeconds As System.Int32 = 30
+            Dim startButton = form.AddChoice($"Start AutoPilot ({countdownSeconds}s)", Sub() finish(1))
             Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
             AddHandler clock.Tick, Sub()
-                                       Dim remaining = System.Math.Max(0, 30 - CInt(System.Math.Floor(elapsed.Elapsed.TotalSeconds)))
+                                       Dim remaining = System.Math.Max(0, countdownSeconds - CInt(System.Math.Floor(elapsed.Elapsed.TotalSeconds)))
                                        startButton.Text = $"Start AutoPilot ({remaining}s)"
                                        If remaining = 0 Then finish(3)
                                    End Sub

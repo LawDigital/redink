@@ -19,6 +19,31 @@ public sealed class HelperFailure : Exception
     public HelperFailure(string key, int status = 0) : base(key) { Key = key; Status = status; }
 }
 
+/// <summary>2.2.13 W925 (BUG-14481): result of the server search with the reason when nothing was found.</summary>
+public sealed class DiscoveryResult
+{
+    public string Url { get; set; } = "";
+    public string Domain { get; set; } = "";
+    public string UnlistedHost { get; set; } = "";
+    public bool AnyReached { get; set; }
+    public List<string> Checked { get; } = new();
+
+    /// <summary>Text key and values for the message shown when Url is empty.</summary>
+    public (string Key, object[] Args) Reason()
+    {
+        if (Domain.Length == 0) return ("serverNotFound", Array.Empty<object>());
+        if (UnlistedHost.Length > 0) return ("serverNotListed", new object[] { UnlistedHost, Domain });
+        var hosts = string.Join(", ", Checked);
+        return AnyReached ? ("serverNotFoundFor", new object[] { hosts }) : ("serverNotReachable", new object[] { hosts });
+    }
+}
+
+public sealed class DiscoveryProbe
+{
+    public JsonElement? Doc { get; set; }
+    public bool Reached { get; set; }
+}
+
 public sealed class ModelCapability
 {
     public string Key { get; set; } = "";
@@ -85,7 +110,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.10";
+    public const string ClientVersion = "2.2.13";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -131,6 +156,26 @@ public sealed class HelperApi
         using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
         var body = await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false);
         return ((int)res.StatusCode, body);
+    }
+
+    /// <summary>W911 (BUG-13918): POST of a small JSON request on the signed-in Helper (device sign-in); returns status
+    /// and body (no throw on 4xx). waitSeconds = how long the Helper may hold the answer (long poll).</summary>
+    public async Task<(int Status, string Body)> PostJsonAsync(AskInkyConfig config, string path, string json, int waitSeconds, CancellationToken ct)
+    {
+        var (status, body, _) = await PostJsonExAsync(config, path, json, waitSeconds, ct).ConfigureAwait(false);
+        return (status, body);
+    }
+
+    /// <summary>2.2.12: as PostJsonAsync, plus whether the Helper blocks this source address for a while.</summary>
+    public async Task<(int Status, string Body, bool SourceBlocked)> PostJsonExAsync(AskInkyConfig config, string path, string json, int waitSeconds, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(waitSeconds + 15));
+        using var req = Request(config, HttpMethod.Post, path);
+        req.Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+        var body = await ReadBoundedAsync(res.Content, 1024 * 1024, timeout.Token).ConfigureAwait(false);
+        return ((int)res.StatusCode, body, IsSourceBlocked(res));
     }
 
     /// <summary>BUG-10097: discovery, status, options and update metadata are small JSON documents. One bounded
@@ -194,6 +239,37 @@ public sealed class HelperApi
         return req;
     }
 
+    /// <summary>2.2.12 (W914 parity with Windows 2.1.16): the Helper briefly blocks this computer's address
+    /// (X-RedInk-Refusal SOURCE_TEMPORARILY_BLOCKED): the device sign-in stays valid, only an own neutral text.</summary>
+    public static bool IsSourceBlocked(HttpResponseMessage? res)
+    {
+        if (res == null || !res.Headers.TryGetValues("X-RedInk-Refusal", out var values)) return false;
+        foreach (var v in values)
+            if (string.Equals((v ?? "").Trim(), "SOURCE_TEMPORARILY_BLOCKED", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>2.2.12 (W914 parity): 429 with code AUTH_DEVICE_RATE_LIMITED = signing in failed several times from
+    /// this computer -> "signInLimited" (sign in again); a blocked source address -> "sourceBlocked"; else as before.</summary>
+    public static HelperFailure StatusFailure(HttpResponseMessage res, string? body)
+    {
+        var status = (int)res.StatusCode;
+        if (status is 403 or 429 && IsSourceBlocked(res)) return new HelperFailure("sourceBlocked", status);
+        if (status == 429 && (body ?? "").Contains("AUTH_DEVICE_RATE_LIMITED", StringComparison.Ordinal)) return new HelperFailure("signInLimited", 429);
+        return StatusFailure(res.StatusCode);
+    }
+
+    static async Task<HelperFailure> FailureAsync(HttpResponseMessage res, CancellationToken ct)
+    {
+        string? body = null;
+        if ((int)res.StatusCode == 429)
+        {
+            try { body = await ReadBoundedAsync(res.Content, 4096, ct).ConfigureAwait(false); }
+            catch (Exception e) when (e is HelperFailure or HttpRequestException or IOException or OperationCanceledException) { body = null; }
+        }
+        return StatusFailure(res, body);
+    }
+
     static HelperFailure StatusFailure(HttpStatusCode status) => (int)status switch
     {
         401 or 403 => new HelperFailure("authRequired", (int)status),
@@ -220,7 +296,7 @@ public sealed class HelperApi
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
             using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web");
             using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-            if ((int)res.StatusCode is 401 or 403 or 402) throw StatusFailure(res.StatusCode);
+            if ((int)res.StatusCode is 401 or 403 or 402) throw await FailureAsync(res, timeout.Token).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
             using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, timeout.Token).ConfigureAwait(false));
             return ParseCapabilities(doc.RootElement);
@@ -261,7 +337,7 @@ public sealed class HelperApi
     {
         using var req = Request(config, HttpMethod.Get, "llm/models");
         using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(await ReadBoundedAsync(res.Content, MetadataMaxBytes, ct).ConfigureAwait(false));
         if (!doc.RootElement.TryGetProperty("models", out var records) || records.ValueKind != JsonValueKind.Array) throw new HelperFailure("invalidResponse");
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -323,7 +399,7 @@ public sealed class HelperApi
             req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
             using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
             var answer = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+            if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(answer);
             runId = Str(doc.RootElement, "run_id");
             outcome.ThreadId = Str(doc.RootElement, "thread_id");
@@ -340,7 +416,7 @@ public sealed class HelperApi
                 using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/runs/" + runId);
                 DesktopHeaders(req, options.ConversationId);
                 using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
-                if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+                if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 var status = Str(doc.RootElement, "status");
                 if (Terminal.Contains(status))
@@ -406,7 +482,7 @@ public sealed class HelperApi
         using var req = Request(config, HttpMethod.Post, "llm/chat");
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
         if (!True(doc.RootElement, "success") || !doc.RootElement.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String)
             throw new HelperFailure("invalidResponse");
@@ -428,7 +504,7 @@ public sealed class HelperApi
         form.Add(new StringContent("true"), "allow_ocr");
         req.Content = form;
         using var res = await http.SendAsync(req, timeout.Token).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw StatusFailure(res.StatusCode);
+        if (!res.IsSuccessStatusCode) throw await FailureAsync(res, timeout.Token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
         if (doc.RootElement.TryGetProperty("success", out var ok) && ok.ValueKind == JsonValueKind.False) throw new HelperFailure("fileUnreadable");
         var text = Str(doc.RootElement, "content");
@@ -442,19 +518,29 @@ public sealed class HelperApi
     /// <summary>Same zero-configuration discovery as Ask Inky Windows / Office add-in: a candidate counts only when its own
     /// discovery document says product redink-helper AND lists the e-mail domain.</summary>
     public async Task<string> DiscoverHelperAsync(string email, CancellationToken ct)
+        => (await DiscoverHelperDetailedAsync(email, ct).ConfigureAwait(false)).Url;
+
+    /// <summary>2.2.13 W925 (DARO UID 2258, BUG-14481, parity with Windows 2.1.18): the same search, plus why nothing
+    /// was found: a Red Ink server that answers but does not list the e-mail domain is named (never taken over
+    /// automatically), and "nothing answered" is told apart from "no Red Ink server there".</summary>
+    public async Task<DiscoveryResult> DiscoverHelperDetailedAsync(string email, CancellationToken ct)
     {
+        var result = new DiscoveryResult();
         var at = (email ?? "").LastIndexOf('@');
-        if (at < 1) return "";
+        if (at < 1) return result;
         var domain = email![(at + 1)..].Trim().ToLowerInvariant();
-        if (!Regex.IsMatch(domain, @"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")) return "";
+        if (!Regex.IsMatch(domain, @"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")) return result;
+        result.Domain = domain;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(25));
         var candidates = new List<string>();
-        var pointer = await LookUpAsync("https://" + domain + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
-        if (pointer.HasValue)
+        result.Checked.Add(domain);
+        var pointer = await LookUpDetailedAsync("https://" + domain + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
+        result.AnyReached |= pointer.Reached;
+        if (pointer.Doc.HasValue)
         {
-            var h = Str(pointer.Value, "helper");
-            if (h.Length == 0) h = Str(pointer.Value, "origin");
+            var h = Str(pointer.Doc.Value, "helper");
+            if (h.Length == 0) h = Str(pointer.Doc.Value, "origin");
             if (h.Length > 0) candidates.Add(h);
         }
         candidates.Add("https://redink." + domain);
@@ -464,16 +550,43 @@ public sealed class HelperApi
             string root;
             try { root = NormalizeHelperUrl(candidate); } catch (HelperFailure) { continue; }
             if (!root.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
-            var doc = await LookUpAsync(root + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
+            var host = new Uri(root).Host;
+            if (!result.Checked.Contains(host, StringComparer.OrdinalIgnoreCase)) result.Checked.Add(host);
+            var probe = await LookUpDetailedAsync(root + "/.well-known/redink-helper", timeout.Token, ct).ConfigureAwait(false);
+            result.AnyReached |= probe.Reached;
+            var doc = probe.Doc;
             if (!doc.HasValue || Str(doc.Value, "product") != "redink-helper") continue;
             if (doc.Value.TryGetProperty("domains", out var domains) && domains.ValueKind == JsonValueKind.Array &&
                 domains.EnumerateArray().Any(d => d.ValueKind == JsonValueKind.String && string.Equals(d.GetString(), domain, StringComparison.OrdinalIgnoreCase)))
             {
                 var origin = Str(doc.Value, "origin");
-                return origin.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? NormalizeHelperUrl(origin) : root;
+                result.Url = origin.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? NormalizeHelperUrl(origin) : root;
+                return result;
             }
+            if (result.UnlistedHost.Length == 0) result.UnlistedHost = host;
         }
-        return "";
+        return result;
+    }
+
+    internal async Task<DiscoveryProbe> LookUpDetailedAsync(string url, CancellationToken overall, CancellationToken caller)
+    {
+        caller.ThrowIfCancellationRequested();
+        var probe = new DiscoveryProbe();
+        if (overall.IsCancellationRequested) return probe;
+        using var one = CancellationTokenSource.CreateLinkedTokenSource(overall);
+        one.CancelAfter(TimeSpan.FromSeconds(LookUpSeconds));
+        try
+        {
+            using var res = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, one.Token).ConfigureAwait(false);
+            probe.Reached = true;
+            if (!res.IsSuccessStatusCode) return probe;
+            var text = await ReadBoundedAsync(res.Content, MetadataMaxBytes, one.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object) probe.Doc = doc.RootElement.Clone();
+        }
+        catch (OperationCanceledException) when (!caller.IsCancellationRequested) { }
+        catch (Exception e) when (e is not OperationCanceledException) { }
+        return probe;
     }
 
     /// <summary>2.2.10 (BUG-13348, P41-O006): the search has its own time limits (8 s per address, 25 s in total). When one

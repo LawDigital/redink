@@ -66,6 +66,18 @@ Friend NotInheritable Class OcrProgressForm
         AddHandler animationTimer.Tick, AddressOf AdvanceAnimation
     End Sub
 
+    ' 2.1.18 W925 (BUG-14480): the 120 px square, ring and logo follow the display scaling of the monitor.
+    Private pixelScale As Single = 1.0F
+
+    Protected Overrides Sub OnLoad(e As System.EventArgs)
+        pixelScale = CSng(WindowPlacement.DpiFactor(DeviceDpi))
+        WindowPlacement.ScaleForDpi(Me, 1.0)
+        Dim workingArea As System.Drawing.Rectangle = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
+        Left = workingArea.Left + (workingArea.Width - Width) \ 2
+        Top = workingArea.Top + (workingArea.Height - Height) \ 2
+        MyBase.OnLoad(e)
+    End Sub
+
     Protected Overrides Sub OnShown(e As System.EventArgs)
         MyBase.OnShown(e)
         animationTimer.Start()
@@ -84,14 +96,14 @@ Friend NotInheritable Class OcrProgressForm
         Dim area As System.Drawing.Rectangle = Me.ClientRectangle
         Dim centerX As Single = CSng(area.Left) + CSng(area.Width) / 2.0F
         Dim centerY As Single = CSng(area.Top) + CSng(area.Height) / 2.0F
-        Dim diameter As Single = System.Math.Max(40.0F, System.Math.Min(CSng(area.Width), CSng(area.Height)) - 18.0F)
+        Dim diameter As Single = System.Math.Max(40.0F * pixelScale, System.Math.Min(CSng(area.Width), CSng(area.Height)) - 18.0F * pixelScale)
         Dim ring As New System.Drawing.RectangleF(centerX - diameter / 2.0F, centerY - diameter / 2.0F, diameter, diameter)
         ' Fill the complete square client area with white (no transparency key).
         e.Graphics.Clear(System.Drawing.Color.White)
-        Using track As New System.Drawing.Pen(System.Drawing.Color.FromArgb(235, 235, 235), 5.0F)
+        Using track As New System.Drawing.Pen(System.Drawing.Color.FromArgb(235, 235, 235), 5.0F * pixelScale)
             e.Graphics.DrawEllipse(track, ring)
         End Using
-        Using active As New System.Drawing.Pen(System.Drawing.Color.FromArgb(185, 19, 18), 5.0F)
+        Using active As New System.Drawing.Pen(System.Drawing.Color.FromArgb(185, 19, 18), 5.0F * pixelScale)
             active.StartCap = System.Drawing.Drawing2D.LineCap.Round
             active.EndCap = System.Drawing.Drawing2D.LineCap.Round
             e.Graphics.DrawArc(active, ring, angle, 102.0F)
@@ -99,7 +111,7 @@ Friend NotInheritable Class OcrProgressForm
         If mark IsNot Nothing Then
             ' Center the visible alpha content, not transparent padding in the icon.
             Dim visible As System.Drawing.Rectangle = visibleLogoBounds
-            Dim ratio As Single = System.Math.Min(48.0F / CSng(visible.Width), 48.0F / CSng(visible.Height))
+            Dim ratio As Single = System.Math.Min(48.0F * pixelScale / CSng(visible.Width), 48.0F * pixelScale / CSng(visible.Height))
             Dim logoWidth As Single = visible.Width * ratio
             Dim logoHeight As Single = visible.Height * ratio
             Dim destination As New System.Drawing.RectangleF(centerX - logoWidth / 2.0F,

@@ -22,12 +22,26 @@ Friend NotInheritable Class ConfirmForm
         dark = darkMode
         question = If(questionText, "")
         yesKey = yesTextKey
-        MinimumSize = New System.Drawing.Size(360, 260)
+        ' 2.1.16 (DARO UID 2237): the size follows the content (FitToContent); this is only the lower bound.
+        MinimumSize = New System.Drawing.Size(300, 180)
+        ClientSize = New System.Drawing.Size(480, 300)   ' the base class minimum (376 x 420) had stretched it before
         MinimizeBox = False
         MaximizeBox = False
         ShowInTaskbar = True
         StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
     End Sub
+
+    Protected Overrides ReadOnly Property FitToContent As Boolean
+        Get
+            Return True
+        End Get
+    End Property
+
+    Protected Overrides ReadOnly Property FitWidth As Integer
+        Get
+            Return 480
+        End Get
+    End Property
 
     Protected Overrides ReadOnly Property Language As String
         Get
@@ -41,20 +55,11 @@ Friend NotInheritable Class ConfirmForm
     End Sub
 
     ' Windows may deny the first foreground request; a short TopMost transition brings the window forward.
-    Friend Sub BringForward()
-        Try
-            BringToFront()
-            Activate()
-            If Not ContainsFocus Then
-                TopMost = True
-                BringToFront()
-                Activate()
-                TopMost = False
-            End If
-        Catch ex As System.Exception
-            ClientLog.Write("confirm.foreground.failed", ex)
-        End Try
-    End Sub
+    ' 2.1.16 (DARO UID 2237): shared rule WindowFront.Bring. The question follows the person's own click on a set-up or
+    ' connect link (the starting process passed its foreground right on), so it is a person action.
+    Friend Function BringForward() As String
+        Return WindowFront.Bring(Me, True)
+    End Function
 
     Protected Overrides Sub PageReady()
         SendView(New With {.[type] = "confirm", .strings = UiStrings.GetBundle(uiLanguage), .language = uiLanguage, .darkMode = dark,

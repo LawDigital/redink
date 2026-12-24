@@ -5,6 +5,7 @@
 ' Purpose: Coordinate Office startup, on-demand status, setup, retry and approved restarts.
 ' Architecture: All hosts link this partial class. The Office thread owns state transitions,
 '   ribbon updates and modeless forms. Only a completed, licensed configuration reaches host services.
+'   Notices can opt into a text-only body that fits the message and choices to the current screen.
 ' =============================================================================
 Option Strict On
 Option Explicit On
@@ -353,7 +354,8 @@ Friend NotInheritable Class OfficeStartupNoticeForm
     Private ReadOnly dialogFont As New System.Drawing.Font("Segoe UI", 9.0F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point)
     Private ReadOnly passiveNotice As System.Boolean
 
-    Public Sub New(caption As System.String, message As System.String, Optional passive As System.Boolean = True)
+    Public Sub New(caption As System.String, message As System.String, Optional passive As System.Boolean = True,
+                   Optional fitTextOnly As System.Boolean = False)
         passiveNotice = passive
         Text = caption
         ShowInTaskbar = False
@@ -368,15 +370,20 @@ Friend NotInheritable Class OfficeStartupNoticeForm
         SLib.ApplyStandardDialogIcon(Me, embeddedOnly:=True)
 
         Dim layout As New System.Windows.Forms.TableLayoutPanel With {
-            .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 2, .RowCount = 2}
-        layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+            .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = If(fitTextOnly, 1, 2), .RowCount = 2}
+        If Not fitTextOnly Then
+            layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+        End If
         layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
         layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
         layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
-        Dim logo As New System.Windows.Forms.PictureBox With {
-            .Image = SLib.GetLogoBitmap(SLib.LogoType.Large, True), .Size = New System.Drawing.Size(40, 40),
-            .SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom, .TabStop = False,
-            .Margin = New System.Windows.Forms.Padding(0, 0, 12, 0), .AccessibleName = "Red Ink logo"}
+        If Not fitTextOnly Then
+            Dim logo As New System.Windows.Forms.PictureBox With {
+                .Image = SLib.GetLogoBitmap(SLib.LogoType.Large, True), .Size = New System.Drawing.Size(40, 40),
+                .SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom, .TabStop = False,
+                .Margin = New System.Windows.Forms.Padding(0, 0, 12, 0), .AccessibleName = "Red Ink logo"}
+            layout.Controls.Add(logo, 0, 0)
+        End If
         messageBox.ReadOnly = True
         messageBox.DetectUrls = False
         messageBox.BorderStyle = System.Windows.Forms.BorderStyle.None
@@ -392,11 +399,66 @@ Friend NotInheritable Class OfficeStartupNoticeForm
         choices.FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft
         choices.WrapContents = True
         choices.Padding = New System.Windows.Forms.Padding(0, 6, 0, 0)
-        layout.Controls.Add(logo, 0, 0)
-        layout.Controls.Add(messageBox, 1, 0)
+        layout.Controls.Add(messageBox, layout.ColumnCount - 1, 0)
         layout.Controls.Add(choices, 0, 1)
-        layout.SetColumnSpan(choices, 2)
+        layout.SetColumnSpan(choices, layout.ColumnCount)
         Controls.Add(layout)
+        If fitTextOnly Then AddHandler Me.Load, AddressOf FitNoticeToText
+    End Sub
+
+    ' Load runs after the caller adds all choices and WinForms applies font scaling.
+    ' Let RichEdit wrap at the actual width, including long unbroken values.
+    Private Sub FitNoticeToText(sender As System.Object, e As System.EventArgs)
+        Try
+            Dim area = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
+            Dim initial = Me.Bounds
+            Me.PerformLayout()
+            messageBox.Parent.PerformLayout()
+            Dim lineHeight = messageBox.Font.Height
+            Dim textWidth As System.Int32 = 0
+            Dim flags = System.Windows.Forms.TextFormatFlags.NoPrefix Or System.Windows.Forms.TextFormatFlags.SingleLine
+            Using graphics = messageBox.CreateGraphics()
+                For Each line As System.String In messageBox.Lines
+                    Dim measured = System.Windows.Forms.TextRenderer.MeasureText(
+                        graphics, line, messageBox.Font, New System.Drawing.Size(System.Int32.MaxValue, System.Int32.MaxValue), flags)
+                    textWidth = System.Math.Max(textWidth, measured.Width)
+                Next
+            End Using
+
+            Dim frameWidth = Me.Width - messageBox.Width
+            Dim desiredWidth = frameWidth + System.Math.Min(textWidth + lineHeight, 48 * lineHeight)
+            Dim buttonWidth = Me.Width - choices.Width + choices.GetPreferredSize(System.Drawing.Size.Empty).Width
+            Me.Width = System.Math.Min(area.Width, System.Math.Max(Me.Width, System.Math.Max(desiredWidth, buttonWidth)))
+
+            ' Account for the real button row, borders and padding. If necessary, use
+            ' the remaining screen width before falling back to native vertical scrolling.
+            For pass As System.Int32 = 1 To 2
+                messageBox.Parent.PerformLayout()
+                Dim lastChar = System.Math.Max(0, messageBox.TextLength - 1)
+                Dim lines = messageBox.GetLineFromCharIndex(lastChar) + 1
+                Dim lastBottom = messageBox.GetPositionFromCharIndex(lastChar).Y + lineHeight
+                Dim textHeight = System.Math.Max(lines * lineHeight, lastBottom) + lineHeight
+                Dim desiredHeight = Me.Height - messageBox.Height + textHeight
+                If desiredHeight <= area.Height OrElse Me.Width >= area.Width OrElse pass = 2 Then
+                    Me.Height = System.Math.Min(area.Height, System.Math.Max(Me.Height, desiredHeight))
+                    If desiredHeight > area.Height Then
+                        Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker(
+                            "STARTUP_NOTICE_SCREEN_LIMIT", $"Required height {desiredHeight}, available {area.Height}.")
+                    End If
+                    Exit For
+                End If
+                Me.Width = area.Width
+            Next
+
+            Dim x = initial.Left + (initial.Width - Me.Width) \ 2
+            Dim y = initial.Top + (initial.Height - Me.Height) \ 2
+            Me.Location = New System.Drawing.Point(
+                System.Math.Max(area.Left, System.Math.Min(x, area.Right - Me.Width)),
+                System.Math.Max(area.Top, System.Math.Min(y, area.Bottom - Me.Height)))
+        Catch ex As System.Exception
+            ' Keep the existing resizable, scrollable notice available on measurement failure.
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogException("STARTUP_NOTICE_FIT_FAILED", ex)
+        End Try
     End Sub
 
     Public WriteOnly Property MessageText As System.String
