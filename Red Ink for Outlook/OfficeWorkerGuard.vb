@@ -106,6 +106,8 @@ Friend NotInheritable Class OfficeWorkerGuard
         Dim elapsedStartup = System.Diagnostics.Stopwatch.StartNew()
         Dim attempt As System.Int32 = 0
         Dim windowCount As System.Int32 = 0
+        Dim probeState As System.String = "add"
+        Dim probeError As System.String = ""
         Try
             phase = "word_worker_probe"
             probe = app.Documents.Add(Visible:=False)
@@ -120,14 +122,21 @@ Friend NotInheritable Class OfficeWorkerGuard
                 End If
                 attempt += 1
                 phase = "word_worker_windows"
+                probeState = "collection"
                 windows = probe.Windows
+                probeState = "count"
                 windowCount = If(windows Is Nothing, 0, windows.Count)
+                probeState = If(windows Is Nothing, "missing_collection", "empty_collection")
                 If windowCount > 0 Then
                     phase = "word_worker_window"
+                    probeState = "lookup"
                     window = windows(1)
+                    probeState = "missing_window"
                     If window IsNot Nothing Then
                         phase = "word_worker_identity"
+                        probeState = "handle"
                         hwnd = window.Hwnd
+                        probeState = If(hwnd = 0, "zero_handle", "handle_found")
                         If hwnd <> 0 Then Exit For
                     End If
                 End If
@@ -139,11 +148,15 @@ Friend NotInheritable Class OfficeWorkerGuard
             If windowCount < 1 Then Throw New System.InvalidOperationException("Word created no window for its private startup document.")
             If hwnd = 0 Then Throw New System.InvalidOperationException("Word returned no usable startup window.")
             guard = New OfficeWorkerGuard(New System.IntPtr(hwnd), "WINWORD", started)
+            probeState = "verified"
             phase = "word_worker_close_probe"
             probe.Close(SaveChanges:=False)
             startupComplete = True
             Return guard
-        Catch
+        Catch startupError As System.Exception
+            If TypeOf startupError Is System.Runtime.InteropServices.COMException Then
+                probeError = "; probeComHResult=" & startupError.HResult.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+            End If
             If guard IsNot Nothing Then guard.Dispose()
             If probe IsNot Nothing AndAlso phase <> "word_worker_close_probe" Then
                 Try
@@ -161,7 +174,7 @@ Friend NotInheritable Class OfficeWorkerGuard
                 ThisAddIn.ToolingFileLogger.LogDiag("Recovery evidence; phase=word_worker_start; stage=" & phase &
                     "; attempt=" & attempt.ToString() & "; windowCount=" & windowCount.ToString() &
                     "; elapsedMs=" & elapsedStartup.ElapsedMilliseconds.ToString() &
-                    "; success=" & startupComplete.ToString())
+                    "; success=" & startupComplete.ToString() & "; probeState=" & probeState & probeError)
             Catch logError As System.Exception
                 System.Diagnostics.Trace.TraceWarning(logError.GetType().FullName)
             End Try

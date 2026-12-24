@@ -268,8 +268,7 @@ Public Class frmAIChat
     Private Const MaxIncludeDocumentCharacters As Integer = 2000000
 
     ''' <summary>
-    ''' When checked, includes current selection or cursor context in prompt.
-    ''' If no selection exists, GetCursorContext() extracts CursorPositionCount chars before/after cursor.
+    ''' When checked, requires a current selection of text or table cells at send time.
     ''' Mutually exclusive with chkIncludeDocText in UI logic.
     ''' Persisted to My.Settings.IncludeSelection.
     ''' </summary>
@@ -942,7 +941,7 @@ Public Class frmAIChat
         Dim discontinuousCells As System.Boolean = False
         Dim cursorCellId As System.String = System.String.Empty
         Dim selectionCaptureFailed As System.Boolean = False
-        Dim selectionCaptureMessage As System.String = "Word could not bind the active main-text selection safely. No request was sent. Select the passage in the document body and retry."
+        Dim selectionCaptureMessage As System.String = System.String.Empty
         Dim requestDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim requestWindow As Microsoft.Office.Interop.Word.Window = Nothing
         Dim includeDocumentAtSend As System.Boolean = chkIncludeDocText.Checked
@@ -978,7 +977,7 @@ Public Class frmAIChat
                             pinnedSelection = requestSelection.Range.Duplicate
                             If requestSelection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionBlock Then
                                 ' The bounding range of a vertical text block includes unselected words.
-                                selectionCaptureMessage = "A vertical block can contain gaps. Select a continuous passage or native table cells to edit."
+                                selectionCaptureMessage = "In Word, select a continuous passage or individual table cells. A vertical block can include gaps."
                                 selectionCaptureFailed = True
                             ElseIf pinnedSelection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
                                 selectionCaptureFailed = True
@@ -992,7 +991,7 @@ Public Class frmAIChat
                             ElseIf pinnedSelection.Start < pinnedSelection.End Then
                                 CaptureChatCells(requestSelection, selectedCells, discontinuousCells)
                                 If selectedCells.Count = 0 AndAlso requestSelection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionColumn Then
-                                    selectionCaptureMessage = "Word could not determine which cells belong to this column. Select the intended table cells again."
+                                    selectionCaptureMessage = "In Word, select the individual cells you want to edit in this column."
                                     selectionCaptureFailed = True
                                 ElseIf Not discontinuousCells Then
                                     Try
@@ -1022,7 +1021,13 @@ Public Class frmAIChat
         End Try
         If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) AndAlso selectionCaptureFailed Then
             ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-            ShowCustomMessageBox(selectionCaptureMessage)
+            If System.String.IsNullOrEmpty(selectionCaptureMessage) Then
+                selectionCaptureMessage = If(chkIncludeselection.Checked,
+                    "In Word, select the passage or table cells you want to use in the main body of the document.",
+                    "Click in the main text of the Word document you want to use. To edit only part of it, select that passage.")
+            End If
+            ShowCustomMessageBox(selectionCaptureMessage & " Then return to the chat and click Send." &
+                                 vbCrLf & vbCrLf & "Red Ink hasn't sent your request.")
             Return
         End If
         Dim requestAllowsCommands As System.Boolean = CanApplyChatCommands(includeDocumentAtSend)
@@ -1051,14 +1056,14 @@ Public Class frmAIChat
                 Dim story As Microsoft.Office.Interop.Word.WdStoryType = Globals.ThisAddIn.Application.Selection.StoryType
                 If story = Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory OrElse story = Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then
                     ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-                    ShowCustomMessageBox("Select the passage in the main document, not the footnote or endnote body, for Word chat editing.")
+                    ShowCustomMessageBox("In Word, select the passage you want to edit in the main text. Then return to the chat and click Send.")
                     Return
                 End If
             End If
 
             If Not hasCurrentSelection Then
                 ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-                ShowCustomMessageBox("'Include selection' is enabled, but the selection has no current document text. Select the text and try again; your chat access preferences have been preserved.")
+                ShowCustomMessageBox("With 'Include selection' on, select the text or table cells you want to use in Word. Then return to the chat and click Send. Your chat settings are unchanged.")
                 Return
             End If
         End If

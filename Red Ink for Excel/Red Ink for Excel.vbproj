@@ -55,7 +55,7 @@
     <FriendlyName>Red Ink for Excel %28Develop%29</FriendlyName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Preview'">
-    <ApplicationVersion>1.9.3.200</ApplicationVersion>
+    <ApplicationVersion>1.9.4.200</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\preview\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/preview/excel/</InstallUrl>
     <ProductName>Red Ink for Excel %28Preview%29</ProductName>
@@ -298,6 +298,7 @@
     <Reference Include="System.Web" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Data.DataSetExtensions" />
@@ -419,6 +420,12 @@
     </Compile>
     <Compile Include="ThisAddIn.CSVAnalyzer.vb" />
     <Compile Include="ThisAddIn.DirectoryAnalyzer.vb" />
+    <Compile Include="ThisAddIn.DirectoryLinks.vb" />
+    <Compile Include="DirectoryAnalysisProfile.vb" />
+    <Compile Include="ThisAddIn.DirectoryAssistant.vb" />
+    <Compile Include="DirectoryJournal.vb" />
+    <Compile Include="DirectoryBatchBudget.vb" />
+    <Compile Include="ThisAddIn.DirectoryReport.vb" />
     <Compile Include="ThisAddIn.ExcelHelpers.vb" />
     <Compile Include="ThisAddIn.FactExtractor.vb" />
     <Compile Include="ThisAddIn.CollectionAnalyzer.vb" />

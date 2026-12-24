@@ -793,6 +793,13 @@ Namespace SharedLibrary
                                         AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile)
         End Function
 
+        ' Callers that can recover from an oversized request require a complete prompt or a failure.
+        Public Shared Function RequestCompleteTextAsync(context As ISharedContext, promptSystem As System.String,
+                promptUser As System.String, secondary As System.Boolean, instruction As System.String) As System.Threading.Tasks.Task(Of System.String)
+            Return LlmWithFileMimeAsync(context, promptSystem, promptUser, UseSecondAPI:=secondary, Hidesplash:=True,
+                                        AddUserPrompt:=instruction, propagateFailure:=True, rejectPromptTruncation:=True)
+        End Function
+
         Private Shared ReadOnly reviewEndpoints As New System.Collections.Concurrent.ConcurrentDictionary(Of System.String, System.Threading.SemaphoreSlim)(System.StringComparer.OrdinalIgnoreCase)
 
         ' Structured callers use an isolated context and handle transport failures separately from model content.
@@ -801,7 +808,7 @@ Namespace SharedLibrary
             Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Timeout:=timeout, UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation, propagateFailure:=True)
         End Function
 
-        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
@@ -1162,6 +1169,12 @@ Namespace SharedLibrary
                     restartCountdownAndTimeout(Nothing)
 
                     ValidateIsolatedEndpointPromptBudget(context, Endpoint, promptSystem, promptUser)
+                    ' Check the final size after any anonymization and before legacy URL substitution.
+                    If rejectPromptTruncation AndAlso
+                        ((Endpoint.Contains("{promptuser}") AndAlso If(promptUser, "").Length > 32000) OrElse
+                         (Endpoint.Contains("{promptsystem}") AndAlso If(promptSystem, "").Length > 32000)) Then
+                        Throw New System.IO.InvalidDataException("The complete prompt exceeds the endpoint's 32000-character URL limit.")
+                    End If
                     Endpoint = Endpoint.Replace("{promptsystem}", CleanString(Left(promptSystem, 32000)))
                     Endpoint = Endpoint.Replace("{promptuser}", CleanString(Left(promptUser, 32000).Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "").Trim()))
                     Endpoint = Endpoint.Replace("{userinstruction}", CleanString(AddUserPrompt))

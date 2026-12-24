@@ -5,6 +5,7 @@
 ' File: SharedMethods.WindowsOcr.vb
 ' Purpose:
 '   Selects and runs Windows OCR for supported images and PDF pages.
+'   Streams rendered PDF pages to .NET callers without exposing Windows Runtime types.
 '
 ' Architecture:
 '   Resolves model and local OCR routes from preferences, language availability and request
@@ -190,6 +191,64 @@ Namespace SharedLibrary
             Await System.Threading.Tasks.Task.CompletedTask
 #End If
             Return New System.Collections.Generic.List(Of OcrLineLayout)()
+        End Function
+
+        ' Keep Windows Runtime types, including state machine fields, outside VSTO add-in assemblies.
+        ' consumePage must read the PNG synchronously. The stream belongs to this method.
+        Public Shared Async Function RenderWindowsPdfPagesAsync(inputPath As System.String, dpi As System.Int32,
+                mark As System.Action(Of System.String), opened As System.Action(Of System.Int32),
+                validateSize As System.Action(Of System.Double, System.Double),
+                consumePage As System.Action(Of System.IO.Stream, System.Double, System.Double),
+                token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+#If PDF_LAYOUT_WINRT Then
+            mark("opening the PDF file")
+            Dim storageFile = Await System.WindowsRuntimeSystemExtensions.AsTask(
+                Global.Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath), token).ConfigureAwait(False)
+            mark("loading the PDF document")
+            Dim winPdf = Await System.WindowsRuntimeSystemExtensions.AsTask(
+                Global.Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile), token).ConfigureAwait(False)
+            If winPdf.PageCount = 0 Then Throw New System.IO.InvalidDataException("The PDF contains no pages.")
+            mark($"reading metadata for {winPdf.PageCount} pages")
+            opened(CInt(winPdf.PageCount))
+            ' Scale factor: Windows.Data.Pdf renders at 96 DPI by default.
+            Dim scaleFactor As System.Double = dpi / 96.0
+
+            For pageIndex As System.UInt32 = 0 To CUInt(winPdf.PageCount - 1)
+                token.ThrowIfCancellationRequested()
+                mark($"rendering page {pageIndex + 1} of {winPdf.PageCount}")
+                Using page As Global.Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
+                    Dim pageWidthPt As System.Double = page.Size.Width * 72.0 / 96.0
+                    Dim pageHeightPt As System.Double = page.Size.Height * 72.0 / 96.0
+
+                    validateSize(page.Size.Width * scaleFactor, page.Size.Height * scaleFactor)
+                    Dim renderWidthPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Width * scaleFactor))
+                    Dim renderHeightPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Height * scaleFactor))
+
+                    System.Diagnostics.Debug.WriteLine($"[FlattenPDF] Page {pageIndex + 1}: {pageWidthPt:F0}x{pageHeightPt:F0} pts, render {renderWidthPx}x{renderHeightPx} px")
+
+                    Using renderStream As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
+                        Dim renderOptions As New Global.Windows.Data.Pdf.PdfPageRenderOptions()
+                        renderOptions.DestinationWidth = renderWidthPx
+                        renderOptions.DestinationHeight = renderHeightPx
+                        renderOptions.BitmapEncoderId = Global.Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
+
+                        Await System.WindowsRuntimeSystemExtensions.AsTask(
+                            page.RenderToStreamAsync(renderStream, renderOptions), token).ConfigureAwait(False)
+                        mark($"encoding page {pageIndex + 1} of {winPdf.PageCount}")
+
+                        renderStream.Seek(0)
+                        Using png As System.IO.Stream = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
+                            consumePage(png, pageWidthPt, pageHeightPt)
+                        End Using
+                    End Using
+                End Using
+            Next
+            token.ThrowIfCancellationRequested()
+#Else
+            Await System.Threading.Tasks.Task.CompletedTask
+            token.ThrowIfCancellationRequested()
+            Throw New System.PlatformNotSupportedException("Windows PDF rendering is unavailable in this SharedLibrary build.")
+#End If
         End Function
 
         ' Read a user-selected area in displayed-page coordinates. The contrast pass

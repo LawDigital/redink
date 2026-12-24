@@ -3803,6 +3803,36 @@ Namespace Agents
 
             Private Const RetryCorrelationMaskValue As System.String = "__REDINK_HOST_REPAIRABLE_FIELD__"
 
+            ' Only the blocked-turn review uses this predicate. A proposed alternative
+            ' cannot clear a mandatory same-tool retry for the sole outstanding output.
+            Public Function RequiresSameToolForOnlyOutput() As System.Boolean
+                If Not RequestRequiresCreatedDeliverable OrElse Not HasUnresolvedToolFailure OrElse
+                   OutputContractReviewRequired OrElse Not (ExpectedDeliverableContractLocked OrElse OutputContractPinned) OrElse
+                   ExpectedDeliverableSlots Is Nothing OrElse ExpectedDeliverableSlots.Count <> 1 OrElse
+                   UnresolvedToolFailures Is Nothing Then Return False
+
+                Dim target = ExpectedDeliverableSlots(0)
+                If target Is Nothing OrElse GetExpectedDeliverableSlot(target.LogicalDeliverableId, target.OutputSlotId) IsNot target Then Return False
+                Dim identity As New System.Collections.Generic.Dictionary(Of System.String, System.Object) From {
+                    {"logical_deliverable_id", target.LogicalDeliverableId}, {"output_slot_id", target.OutputSlotId}}
+                Dim signature As System.String = Nothing
+                If Not TryBuildDeliverableTargetCorrelation(identity, signature) Then Return False
+
+                For Each failure As ToolFailureRecord In UnresolvedToolFailures
+                    If failure Is Nothing OrElse failure.Terminal OrElse failure.RejectedBeforeExecution OrElse
+                       failure.RecoveryEvidenceObserved OrElse failure.SkippedByPolicy OrElse failure.ReturnedToParent OrElse
+                       failure.RecoveryPolicy <> ToolFailureRecoveryPolicy.SameToolSuccessOnly OrElse
+                       Not System.String.IsNullOrEmpty(failure.InputReadIdentity) OrElse
+                       Not System.String.IsNullOrEmpty(failure.AlternativeOutputSet) OrElse
+                       If(failure.FailedDelegationSlots?.Count, 0) > 0 OrElse
+                       Not System.String.Equals(failure.DeliverableTargetCorrelationSignature, signature, System.StringComparison.Ordinal) Then Continue For
+                    If IsBlockingFailureRecord(Me, failure) Then
+                        Return Not IsExpectedDeliverableSlotSatisfied(target.LogicalDeliverableId, target.OutputSlotId)
+                    End If
+                Next
+                Return False
+            End Function
+
             Private Shared Function TryBuildDeliverableTargetCorrelation(
                 arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
                 ByRef signature As System.String) As System.Boolean
@@ -5999,7 +6029,9 @@ Namespace Agents
                     Return "The user explicitly requires agent work. Invoke an available agent on a meaningful part of the task and use its result. Loading an agent alone does not count. If unavailable, return blocked with the limitation."
                 Case "whole_source_coverage_required"
                     Return "The requested whole-source review lacks coverage. For stored references, use a complete isolated analysis with input_result_ref or context_expand from each first missing start_char. For file: hashes, analyze the corresponding input_path with expected_snapshot_sha256 or read smaller text windows from the indicated offset. Preserve prior work. Missing ranges (end exclusive): " &
-                        If(runState?.MissingSourceRanges, "") & ". Do not repeat the draft. If you cannot cover the sources, return blocked and describe findings and limitations."
+                        If(runState?.MissingSourceRanges, "") & ". Use an authorized read or analysis call now for a remaining gap if possible. Check the updated ranges before claiming coverage. " &
+                        "Do not repeat a successful analysis that left the same gaps. Try the missing windows directly when available. " &
+                        "If no authorized path can progress, return blocked with the concrete limitation, uncovered portions and findings so far."
                 Case "delegated_work_disclosure_required"
                     Return "A delegated result has outstanding requested work. Keep its usable output. Retry only explicitly retryable missing steps under the same task identity, within its remaining budget. " &
                         "Otherwise explain each task's actual remaining work in the user's language, including the count and concrete limitation, and present the available file. " &

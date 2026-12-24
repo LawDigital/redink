@@ -80,6 +80,7 @@ Partial Class Ribbon1
         Me.RI_SplitPdf = Me.Factory.CreateRibbonButton
         Me.RI_CSVAnalyze = Me.Factory.CreateRibbonButton
         Me.RI_TXTAnalyze = Me.Factory.CreateRibbonButton
+        Me.RI_TXTAssistant = Me.Factory.CreateRibbonButton
         Me.RI_Extractor = Me.Factory.CreateRibbonButton
         Me.RI_CollectionAnalyzer = Me.Factory.CreateRibbonButton
         Me.RI_TabularReview = Me.Factory.CreateRibbonButton
@@ -238,6 +239,7 @@ Partial Class Ribbon1
         Me.Menu3.Items.Add(Me.RI_SplitPdf)
         Me.Menu3.Items.Add(Me.RI_CSVAnalyze)
         Me.Menu3.Items.Add(Me.RI_TXTAnalyze)
+        Me.Menu3.Items.Add(Me.RI_TXTAssistant)
         Me.Menu3.Items.Add(Me.RI_Extractor)
         Me.Menu3.Items.Add(Me.RI_CollectionAnalyzer)
         Me.Menu3.Items.Add(Me.RI_TabularReview)
@@ -268,6 +270,14 @@ Partial Class Ribbon1
         Me.RI_TXTAnalyze.OfficeImageId = "GetPowerQueryDataFromText"
         Me.RI_TXTAnalyze.ScreenTip = "Analyzes TXT and Markdown (.md) files in a directory"
         Me.RI_TXTAnalyze.ShowImage = True
+        '
+        'RI_TXTAssistant
+        '
+        Me.RI_TXTAssistant.Label = "Analyze TXT Assistant"
+        Me.RI_TXTAssistant.Name = "RI_TXTAssistant"
+        Me.RI_TXTAssistant.OfficeImageId = "FileNewDefault"
+        Me.RI_TXTAssistant.ScreenTip = "Create an Analyze TXT report profile with AI from your instructions."
+        Me.RI_TXTAssistant.ShowImage = True
         '
         'RI_Extractor
         '
@@ -654,6 +664,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_ConvertFilesAnalyze As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_ConvertFiles As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_TXTAnalyze As RibbonButton
+    Friend WithEvents RI_TXTAssistant As Microsoft.Office.Tools.Ribbon.RibbonButton
 End Class
 
 Partial Class ThisRibbonCollection

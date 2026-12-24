@@ -110,6 +110,9 @@
     <Setting Name="DIR_ChunkSize" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">10</Value>
     </Setting>
+    <Setting Name="DIR_ContextTokens" Type="System.Int32" Scope="User">
+      <Value Profile="(Default)">0</Value>
+    </Setting>
     <Setting Name="DIR_MaxContentChars" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">4000</Value>
     </Setting>

@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.8 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.9 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
@@ -978,7 +978,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !Core.ok(answer), let code = answer["code"] as? String, code != "cancelled", !Core.message(answer).isEmpty {
                 self?.showAlert(L.t("error"), Core.message(answer))
             }
-            self?.refreshStatus()
+            // 2.2.9 (BUG-11906/11907, as Windows 2.1.13): signed in -> the question window; still not signed in
+            // (declined, expired or used link) -> the sign-in opens by itself.
+            let succeeded = Core.ok(answer)
+            self?.refreshStatus { status in
+                if status["signedIn"] as? Bool ?? false {
+                    if succeeded { self?.showQuestionWindow(selection: "", from: nil) }
+                } else {
+                    self?.runInteractive("signin")
+                }
+            }
         }
     }
 

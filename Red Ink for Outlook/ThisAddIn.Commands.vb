@@ -1333,6 +1333,9 @@ Partial Public Class ThisAddIn
                 CheckPhishing(mail)
             Case "QuickTranslate"
                 ShowQuickTranslate(sourceWindow)
+            Case "Clipboard"
+                Global.SharedLibrary.SharedLogger.Log(_context, _context.RDV, "Clipboard_Outlook invoked")
+                InsertClipboard(clipboardOnly:=True)
             Case "MailMover"
                 MailMover(mail)
         End Select
@@ -3361,7 +3364,7 @@ SkipPromptWin:
         End Try
     End Sub
 
-    Private Async Function InsertClipboard() As System.Threading.Tasks.Task
+    Private Async Function InsertClipboard(Optional clipboardOnly As System.Boolean = False) As System.Threading.Tasks.Task
         Try
             Await EnsureUIThread()
             Dim result As System.String = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context, InterpolateAtRuntime(SP_InsertClipboard))
@@ -3388,6 +3391,13 @@ SkipPromptWin:
             Await EnsureUIThread()
 
             If String.IsNullOrWhiteSpace(result) Then Return
+
+            ' A read window must never target a draft that gained focus during conversion.
+            If clipboardOnly Then
+                Await HandleNoInsertableMailAsync(result).ConfigureAwait(False)
+                Await EnsureUIThread()
+                Return
+            End If
 
             ' Determine Outlook context
             Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application

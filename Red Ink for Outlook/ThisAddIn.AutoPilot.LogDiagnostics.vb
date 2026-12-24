@@ -999,6 +999,7 @@ Partial Public Class ThisAddIn
         If Not start.Success Then Return System.String.Empty
         Const fieldPattern As System.String =
             "(?:\A|; )(?<field>phase=(?:input_inspection|output_retry|word_worker_start|work_outcome|mutation_batch|mutation_split|read_proof|excel_read|excel_read_evidence|excel_read_arguments|excel_read_worker|excel_read_open|excel_read_sheet|excel_read_range|excel_read_protection|excel_read_writability|excel_read_range_metadata|excel_read_cells|excel_read_value_block|excel_read_cell_details|conversion_recovery|sse_connect|sse_endpoint|sse_initialize|sse_initialize_response|sse_notification|sse_dispatch|sse_tool_response|sse_stream_response)" &
+            "|probeState=(?:add|collection|count|missing_collection|empty_collection|lookup|missing_window|handle|zero_handle|handle_found|verified)|probeComHResult=[0-9A-F]{8}" &
             "|stage=(?:word_worker_probe|word_worker_windows|word_worker_window|word_worker_identity|word_worker_close_probe)" &
             "|outcome=(?:partial|unknown|parent_in_batch|single_part|single_evidence_missing|single_content_mismatch|single_step_verified|part_evidence_missing|ordered_split_verified|parent_still_open|plan_missing|ordered_content_mismatch|reader_failed|source_not_bound|includes_outputs|read_data_missing|version_or_coverage_mismatch|verified_input_read)" &
             "|status=(?:partial|none|complete)|workerChange=(?:same|different|unknown)|expectedFormat=(?:pdf|docx)" &

@@ -4,12 +4,12 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <!-- P18 W472: everything of Ask Inky lives in this one folder; the shared library, its tests and the
          Mac sources are sub folders and are not part of this project. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);Lesedienst.Core\**;Lesedienst.Tests\**;mac\**;dist\**;.tools\**;.wix\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Lesedienst.Core\**;Lesedienst.Tests\**;mac\**;SelfTest\**;dist\**;.tools\**;.wix\**</DefaultItemExcludes>
     <UseWindowsForms>true</UseWindowsForms>
     <!-- P18 W367: UI Automation (System.Windows.Automation) for selection capture. -->
     <UseWPF>true</UseWPF>
-    <Version>2.1.12</Version>
-    <FileVersion>2.1.12.0</FileVersion>
+    <Version>2.1.13</Version>
+    <FileVersion>2.1.13.0</FileVersion>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky (Red Ink)</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
@@ -56,6 +56,8 @@
     <EmbeddedResource Include="Web\rendering.js" LogicalName="AskInky.Web.rendering.js" WithCulture="false" />
     <EmbeddedResource Include="Web\settings.html" LogicalName="AskInky.Web.settings.html" WithCulture="false" />
     <EmbeddedResource Include="Web\settings.js" LogicalName="AskInky.Web.settings.js" WithCulture="false" />
+    <EmbeddedResource Include="Web\confirm.html" LogicalName="AskInky.Web.confirm.html" WithCulture="false" />
+    <EmbeddedResource Include="Web\confirm.js" LogicalName="AskInky.Web.confirm.js" WithCulture="false" />
   </ItemGroup>
     <!-- P18 W367: no certificate thumbprint in the project. Signing is done after publish by
          build\sign-askinky.ps1 (or Alles-signieren on the release mirror), which selects the

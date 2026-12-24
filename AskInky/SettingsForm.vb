@@ -29,7 +29,8 @@ Friend NotInheritable Class SettingsForm
         MyBase.New("settings.html", "Ask Inky – " & UiStrings.GetText("settings", config.UiLanguage), New System.Drawing.Size(480, 620))
         context = parent
         draft = ConfigStore.Clone(config)
-        registryManaged = RegistryRegistration.IsAppliedLinkPresent(draft.AppliedRegistryLinkFingerprint)
+        ' 2.1.13 (BUG-11900): an address-only value (HELPERURL) never locks the sign-in.
+        registryManaged = RegistryRegistration.IsManagedLinkPresent(draft.AppliedRegistryLinkFingerprint)
         previewLanguage = draft.UiLanguage
         showRegistrationHelp = needsRegistration
         initialFeedback = startupFeedback
@@ -248,9 +249,10 @@ Friend NotInheritable Class SettingsForm
                     Return
                 End If
                 Dim offer As SignInOffer = Await HelperModern.GetSignInOfferAsync(url, Lifetime.Token)
-                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft})
+                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft, .reachable = offer.Reachable, .helperUrl = url})
             Catch ex As System.Exception
-                SendView(New With {.[type] = "signInOffer", .mailPairing = False, .microsoft = False})
+                ' 2.1.13 (BUG-11901): an address that cannot be used is reported, so the person can correct it.
+                SendView(New With {.[type] = "signInOffer", .mailPairing = False, .microsoft = False, .reachable = False, .helperUrl = HelperClient.TextValue(message, "helperUrl")})
             End Try
             Return
         End If
@@ -267,10 +269,12 @@ Friend NotInheritable Class SettingsForm
                 If found.Length = 0 Then Throw New HelperFailure("desktop.helperNotFound")
                 SendView(New With {.[type] = "helperDiscovered", .helperUrl = found})
                 Dim offer As SignInOffer = Await HelperModern.GetSignInOfferAsync(found, Lifetime.Token)
-                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft})
+                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft, .reachable = offer.Reachable, .helperUrl = found})
             Catch ex As System.Exception
                 ClientLog.Write("settings.discover.failed", ex)
                 SendView(New With {.[type] = "error", .message = HelperClient.Describe(ex, previewLanguage)})
+                ' 2.1.13 (BUG-11901): internal servers are often not found by the e-mail domain -> type the address.
+                If TypeOf ex Is HelperFailure AndAlso DirectCast(ex, HelperFailure).ResourceKey = "desktop.helperNotFound" Then SendView(New With {.[type] = "askServer"})
             Finally
                 working = False
                 SendView(New With {.[type] = "busy", .busy = False})
@@ -427,7 +431,9 @@ Friend NotInheritable Class SettingsForm
             End If
             receivedCredentials = True
             pendingCredentialSave = True
-            signedIn.AppliedRegistryLinkFingerprint = ""
+            ' 2.1.13 (BUG-11900): an address-only registry value stays marked as applied, so the next start does not
+            ' put the registry address back over the server this person just signed in to.
+            signedIn.AppliedRegistryLinkFingerprint = RegistryRegistration.AddressOnlyFingerprint()
             context.CommitCredentials(signedIn)
             draft = signedIn
             pendingCredentialSave = False
@@ -446,6 +452,7 @@ Friend NotInheritable Class SettingsForm
             End If
             SendView(New With {.[type] = "pairingDone"})
             SendView(New With {.[type] = "error", .message = feedback})
+            If TypeOf ex Is HelperFailure AndAlso DirectCast(ex, HelperFailure).ResourceKey = "desktop.helperNotFound" Then SendView(New With {.[type] = "askServer"})
         Finally
             pairing.Dispose()
             pairing = Nothing

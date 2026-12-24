@@ -1,4 +1,4 @@
-' Part of "Red Ink" (Ask Inky)
+﻿' Part of "Red Ink" (Ask Inky)
 ' Copyright (c) LawDigital AG, Switzerland. All rights reserved. For license to use see https://redink.ai.
 ' =============================================================================
 ' File: WebAssets.vb
@@ -27,7 +27,7 @@ Friend NotInheritable Class WebAssets
 
     Public Shared Function IsPublicAsset(name As String) As Boolean
         Select Case name
-            Case "assistant.html", "settings.html", "office-web.css", "desktop.css", "common.js", "rendering.js", "assistant.js", "settings.js", "redink-logo.png"
+            Case "assistant.html", "settings.html", "office-web.css", "desktop.css", "common.js", "rendering.js", "assistant.js", "settings.js", "redink-logo.png", "confirm.html", "confirm.js"
                 Return True
             Case Else
                 Return False

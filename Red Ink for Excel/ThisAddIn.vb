@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 17.12.2026
+' 20.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -77,7 +77,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.171226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.201226" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
@@ -218,6 +218,14 @@ Partial Public Class ThisAddIn
     Private Sub ThisAddIn_Startup() Handles Me.Startup
         Try
             InitializeOfficeHost()
+            Try
+                AddHandler Me.Application.SheetBeforeDoubleClick, AddressOf DirectoryLinkDoubleClick
+                AddHandler Me.Application.WorkbookBeforeClose, AddressOf DirectoryWorkbookBeforeClose
+                AddHandler Me.Application.WorkbookBeforeSave, AddressOf DirectoryWorkbookBeforeSave
+                directorySaveEvents = True
+            Catch hookFailure As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Analyze TXT double-click fallback unavailable. " & hookFailure.Message)
+            End Try
         Catch ex As System.Exception
             System.Threading.Volatile.Write(startupAvailable, False)
             startupServicesEntered = True
@@ -331,6 +339,15 @@ Partial Public Class ThisAddIn
 
     Private Sub ThisAddIn_Shutdown() Handles Me.Shutdown
         startupStopping = True
+        Try
+            directorySaveEvents = False
+            pendingDirectoryBases.Clear()
+            RemoveHandler Me.Application.WorkbookBeforeSave, AddressOf DirectoryWorkbookBeforeSave
+            RemoveHandler Me.Application.WorkbookBeforeClose, AddressOf DirectoryWorkbookBeforeClose
+            RemoveHandler Me.Application.SheetBeforeDoubleClick, AddressOf DirectoryLinkDoubleClick
+        Catch hookFailure As System.Exception
+            System.Diagnostics.Trace.TraceWarning("Analyze TXT double-click fallback cleanup. " & hookFailure.Message)
+        End Try
         UpdateHandler.RestartOfficeAfterUpdate = Nothing
         System.Threading.Volatile.Write(startupAvailable, False)
         If licenseCounterReporter IsNot Nothing Then
