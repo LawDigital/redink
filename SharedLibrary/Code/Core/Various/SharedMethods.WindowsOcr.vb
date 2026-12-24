@@ -195,55 +195,66 @@ Namespace SharedLibrary
 
         ' Keep Windows Runtime types, including state machine fields, outside VSTO add-in assemblies.
         ' consumePage must read the PNG synchronously. The stream belongs to this method.
-        Public Shared Async Function RenderWindowsPdfPagesAsync(inputPath As System.String, dpi As System.Int32,
+        Public Shared Function RenderWindowsPdfPagesAsync(inputPath As System.String, dpi As System.Int32,
                 mark As System.Action(Of System.String), opened As System.Action(Of System.Int32),
                 validateSize As System.Action(Of System.Double, System.Double),
                 consumePage As System.Action(Of System.IO.Stream, System.Double, System.Double),
                 token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+            Return RenderWindowsPdfPagesAsync(inputPath, dpi, mark, opened, validateSize, consumePage, token, False)
+        End Function
+
+        Public Shared Async Function RenderWindowsPdfPagesAsync(inputPath As System.String, dpi As System.Int32,
+                mark As System.Action(Of System.String), opened As System.Action(Of System.Int32),
+                validateSize As System.Action(Of System.Double, System.Double),
+                consumePage As System.Action(Of System.IO.Stream, System.Double, System.Double),
+                token As System.Threading.CancellationToken,
+                firstPageOnly As System.Boolean) As System.Threading.Tasks.Task
 #If PDF_LAYOUT_WINRT Then
             mark("opening the PDF file")
-            Dim storageFile = Await System.WindowsRuntimeSystemExtensions.AsTask(
-                Global.Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath), token).ConfigureAwait(False)
-            mark("loading the PDF document")
-            Dim winPdf = Await System.WindowsRuntimeSystemExtensions.AsTask(
-                Global.Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile), token).ConfigureAwait(False)
-            If winPdf.PageCount = 0 Then Throw New System.IO.InvalidDataException("The PDF contains no pages.")
-            mark($"reading metadata for {winPdf.PageCount} pages")
-            opened(CInt(winPdf.PageCount))
-            ' Scale factor: Windows.Data.Pdf renders at 96 DPI by default.
-            Dim scaleFactor As System.Double = dpi / 96.0
+            ' Keep one seekable read handle through the last page, as in the Windows OCR path.
+            Using input = System.IO.File.OpenRead(inputPath), stream = System.IO.WindowsRuntimeStreamExtensions.AsRandomAccessStream(input)
+                mark("loading the PDF document")
+                Dim winPdf = Await System.WindowsRuntimeSystemExtensions.AsTask(
+                    Global.Windows.Data.Pdf.PdfDocument.LoadFromStreamAsync(stream), token).ConfigureAwait(False)
+                If winPdf.PageCount = 0 Then Throw New System.IO.InvalidDataException("The PDF contains no pages.")
+                mark($"reading metadata for {winPdf.PageCount} pages")
+                opened(CInt(winPdf.PageCount))
+                ' Scale factor: Windows.Data.Pdf renders at 96 DPI by default.
+                Dim scaleFactor As System.Double = dpi / 96.0
 
-            For pageIndex As System.UInt32 = 0 To CUInt(winPdf.PageCount - 1)
-                token.ThrowIfCancellationRequested()
-                mark($"rendering page {pageIndex + 1} of {winPdf.PageCount}")
-                Using page As Global.Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
-                    Dim pageWidthPt As System.Double = page.Size.Width * 72.0 / 96.0
-                    Dim pageHeightPt As System.Double = page.Size.Height * 72.0 / 96.0
+                Dim pagesToRender As System.UInt32 = If(firstPageOnly, 1UI, winPdf.PageCount)
+                For pageIndex As System.UInt32 = 0 To pagesToRender - 1UI
+                    token.ThrowIfCancellationRequested()
+                    mark($"rendering page {pageIndex + 1} of {winPdf.PageCount}")
+                    Using page As Global.Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
+                        Dim pageWidthPt As System.Double = page.Size.Width * 72.0 / 96.0
+                        Dim pageHeightPt As System.Double = page.Size.Height * 72.0 / 96.0
 
-                    validateSize(page.Size.Width * scaleFactor, page.Size.Height * scaleFactor)
-                    Dim renderWidthPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Width * scaleFactor))
-                    Dim renderHeightPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Height * scaleFactor))
+                        validateSize(page.Size.Width * scaleFactor, page.Size.Height * scaleFactor)
+                        Dim renderWidthPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Width * scaleFactor))
+                        Dim renderHeightPx As System.UInt32 = CUInt(System.Math.Round(page.Size.Height * scaleFactor))
 
-                    System.Diagnostics.Debug.WriteLine($"[FlattenPDF] Page {pageIndex + 1}: {pageWidthPt:F0}x{pageHeightPt:F0} pts, render {renderWidthPx}x{renderHeightPx} px")
+                        System.Diagnostics.Debug.WriteLine($"[FlattenPDF] Page {pageIndex + 1}: {pageWidthPt:F0}x{pageHeightPt:F0} pts, render {renderWidthPx}x{renderHeightPx} px")
 
-                    Using renderStream As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
-                        Dim renderOptions As New Global.Windows.Data.Pdf.PdfPageRenderOptions()
-                        renderOptions.DestinationWidth = renderWidthPx
-                        renderOptions.DestinationHeight = renderHeightPx
-                        renderOptions.BitmapEncoderId = Global.Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
+                        Using renderStream As New Global.Windows.Storage.Streams.InMemoryRandomAccessStream()
+                            Dim renderOptions As New Global.Windows.Data.Pdf.PdfPageRenderOptions()
+                            renderOptions.DestinationWidth = renderWidthPx
+                            renderOptions.DestinationHeight = renderHeightPx
+                            renderOptions.BitmapEncoderId = Global.Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
 
-                        Await System.WindowsRuntimeSystemExtensions.AsTask(
-                            page.RenderToStreamAsync(renderStream, renderOptions), token).ConfigureAwait(False)
-                        mark($"encoding page {pageIndex + 1} of {winPdf.PageCount}")
+                            Await System.WindowsRuntimeSystemExtensions.AsTask(
+                                page.RenderToStreamAsync(renderStream, renderOptions), token).ConfigureAwait(False)
+                            mark($"encoding page {pageIndex + 1} of {winPdf.PageCount}")
 
-                        renderStream.Seek(0)
-                        Using png As System.IO.Stream = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-                            consumePage(png, pageWidthPt, pageHeightPt)
+                            renderStream.Seek(0)
+                            Using png As System.IO.Stream = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
+                                consumePage(png, pageWidthPt, pageHeightPt)
+                            End Using
                         End Using
                     End Using
-                End Using
-            Next
-            token.ThrowIfCancellationRequested()
+                Next
+                token.ThrowIfCancellationRequested()
+            End Using
 #Else
             Await System.Threading.Tasks.Task.CompletedTask
             token.ThrowIfCancellationRequested()

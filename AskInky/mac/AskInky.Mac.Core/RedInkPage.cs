@@ -23,9 +23,9 @@ internal static class RedInkPage
 
     static readonly Dictionary<string, string[]> T = new()
     {
-        ["doneTitle"] = new[] { "Anmeldung abgeschlossen", "Sign-in complete", "Connexion terminée", "Accesso completato" },
-        ["doneText"] = new[] { "Sie sind bei Red Ink angemeldet. Ask Inky übernimmt die Anmeldung jetzt automatisch.", "You are signed in to Red Ink. Ask Inky takes over the sign-in automatically now.", "Vous êtes connecté à Red Ink. Ask Inky reprend maintenant la connexion automatiquement.", "Ha effettuato l'accesso a Red Ink. Ask Inky riprende ora l'accesso automaticamente." },
-        ["back"] = new[] { "Sie können zu Ask Inky zurückkehren.", "You can return to Ask Inky.", "Vous pouvez revenir à Ask Inky.", "Può tornare ad Ask Inky." },
+        ["doneTitle"] = new[] { "Microsoft-Anmeldung erfolgt", "Microsoft sign-in done", "Connexion Microsoft effectuée", "Accesso Microsoft eseguito" },
+        ["doneText"] = new[] { "Microsoft hat die Anmeldung bestätigt. Ask Inky schliesst sie jetzt ab.", "Microsoft has confirmed the sign-in. Ask Inky is now completing it.", "Microsoft a confirmé la connexion. Ask Inky la termine maintenant.", "Microsoft ha confermato l'accesso. Ask Inky lo sta completando." },
+        ["back"] = new[] { "Wechseln Sie zu Ask Inky. Dort sehen Sie, ob die Anmeldung geklappt hat.", "Switch to Ask Inky. It shows whether the sign-in worked.", "Passez à Ask Inky. Vous y verrez si la connexion a réussi.", "Passi ad Ask Inky. Lì vede se l'accesso è riuscito." },
         ["close"] = new[] { "Dieses Browserfenster können Sie schliessen.", "You can close this browser window.", "Vous pouvez fermer cette fenêtre du navigateur.", "Può chiudere questa finestra del browser." },
         ["failedTitle"] = new[] { "Anmeldung nicht abgeschlossen", "Sign-in not completed", "Connexion non terminée", "Accesso non completato" },
         ["failedText"] = new[] { "Die Anmeldung mit Microsoft ist fehlgeschlagen.", "Sign-in with Microsoft failed.", "La connexion avec Microsoft a échoué.", "L'accesso con Microsoft non è riuscito." },

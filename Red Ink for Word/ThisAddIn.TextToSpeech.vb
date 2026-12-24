@@ -352,7 +352,7 @@ Partial Public Class ThisAddIn
             Debug.WriteLine($"[TTS] OpenAI input    = '{Left(input, 200)}'")
             Debug.WriteLine($"[TTS] OpenAI API Key  = '{If(String.IsNullOrEmpty(apiKey), "(empty)", Left(apiKey, 8) & "...")}'")
 
-            Using client As New System.Net.Http.HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.DefaultRequestHeaders.Authorization =
                 New Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey)
 
@@ -417,7 +417,7 @@ Partial Public Class ThisAddIn
                                        SpeakingRate)
             End If
 
-            Using httpClient As New HttpClient()
+            Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
 
                 Dim AccessToken As String = Await GetFreshTTSToken(UseSecondaryFor(TTSEngine.Google))
                 If String.IsNullOrEmpty(AccessToken) Then
@@ -623,7 +623,7 @@ Partial Public Class ThisAddIn
             Dim Exited As Boolean = False
             Dim eng = TTS_SelectedEngine
 
-            Using httpClient As New HttpClient()
+            Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 ' Configure HTTP client authorization based on selected TTS engine
                 If eng = TTSEngine.Google Then
                     Debug.WriteLine($"[TTS] Using Google TTS engine with endpoint '{TTS_GoogleEndpoint}'")

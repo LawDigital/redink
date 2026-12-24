@@ -1130,7 +1130,7 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Shared Sub ConfigureHandler(handler As HttpClientHandler, auth As MCPAuthInfo)
-        handler.AllowAutoRedirect = String.IsNullOrEmpty(auth.HeaderA)
+        handler.AllowAutoRedirect = False
         handler.AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
         handler.UseProxy = True
         handler.Proxy = System.Net.WebRequest.DefaultWebProxy

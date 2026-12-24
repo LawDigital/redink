@@ -455,7 +455,7 @@ Namespace SharedLibrary
             Try
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 Or SecurityProtocolType.Tls13
 
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromSeconds(10)
                     client.DefaultRequestHeaders.Add("User-Agent", $"{AN}/1.0")
 

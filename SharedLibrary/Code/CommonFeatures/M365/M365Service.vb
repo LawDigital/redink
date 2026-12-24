@@ -71,11 +71,9 @@ Namespace SharedLibrary
         Private Const TokenCacheClientIdKey As String = "RedInk.M365"
 
         Private Const DefaultTenant As String = "common"
-        Private Const DefaultScopesIfMissing As String =
-            "openid profile offline_access User.Read Mail.Read Files.Read Files.Read.All Sites.Read.All Calendars.Read Chat.Read ChannelMessage.Read.All Notes.Read.All People.Read Contacts.Read"
 
         ''' <summary>Single shared HttpClient for all Graph calls (recommended pattern).</summary>
-        Private ReadOnly _http As New HttpClient() With {.Timeout = TimeSpan.FromSeconds(120)}
+        Private ReadOnly _http As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False}) With {.Timeout = TimeSpan.FromSeconds(120)}
 
         ''' <summary>Per-process MSAL app instance, lazily created.</summary>
         Private _app As IPublicClientApplication
@@ -88,95 +86,172 @@ Namespace SharedLibrary
         '  AUTHENTICATION
         ' ═══════════════════════════════════════════════════════════════════════
 
-        ''' <summary>
-        ''' Ensures an interactive MSAL sign-in has been performed and a usable
-        ''' access token can be acquired. Safe to call repeatedly — uses silent
-        ''' acquisition when possible.
-        ''' </summary>
-        Public Async Function SignInAsync(context As ISharedContext,
-                                          Optional ct As CancellationToken = Nothing) As Task(Of String)
-            EnsureModernTls()
+        Private ReadOnly SelectionGate As New System.Threading.SemaphoreSlim(1, 1)
 
-            Dim app = Await EnsureAppAsync(context).ConfigureAwait(False)
-            Dim scopes = ParseScopes(context)
+        ' Store one explicit home-account choice per configured client and authority. Include the
+        ' issuing tenant for multi-tenant authorities and guest accounts. Never store tokens here.
+        Private NotInheritable Class AccountChoice
+            Public Property Home As System.String
+            Public Property Tenant As System.String
+        End Class
 
-            ' Try silent first.
-            Dim accounts = Await app.GetAccountsAsync().ConfigureAwait(False)
-            Dim acct = accounts.FirstOrDefault()
-            If acct IsNot Nothing Then
-                Try
-                    Dim silent = Await app.AcquireTokenSilent(scopes, acct).ExecuteAsync(ct).ConfigureAwait(False)
-                    Return silent.AccessToken
-                Catch ex As MsalUiRequiredException
-                    ' fall through to interactive
-                End Try
-            End If
-
-            Dim result = Await app.AcquireTokenInteractive(scopes) _
-                                  .WithPrompt(Prompt.SelectAccount) _
-                                  .ExecuteAsync(ct).ConfigureAwait(False)
-            Return result.AccessToken
+        Private Function SelectionFile(client As System.String, tenant As System.String) As System.String
+            Dim key = (client.Trim() & "|" & tenant.Trim()).ToLowerInvariant()
+            Using digest = System.Security.Cryptography.SHA256.Create()
+                Dim fileKey = System.BitConverter.ToString(digest.ComputeHash(System.Text.Encoding.UTF8.GetBytes(key))).Replace("-", "")
+                Return System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData), "RedInk", "m365-account-" & fileKey & ".bin")
+            End Using
         End Function
 
-        ''' <summary>Removes the cached account(s) and clears the token cache.</summary>
-        Public Async Function SignOutAsync(context As ISharedContext) As Task
+        Private Function ReadSelection(fileName As System.String) As AccountChoice
+            If Not System.IO.File.Exists(fileName) Then Return Nothing
+            Try
+                Dim raw = System.Security.Cryptography.ProtectedData.Unprotect(System.IO.File.ReadAllBytes(fileName),
+                    System.Text.Encoding.UTF8.GetBytes(System.IO.Path.GetFileName(fileName)), System.Security.Cryptography.DataProtectionScope.CurrentUser)
+                Dim item = Newtonsoft.Json.JsonConvert.DeserializeObject(Of AccountChoice)(System.Text.Encoding.UTF8.GetString(raw))
+                If item IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(item.Home) AndAlso Not System.String.IsNullOrWhiteSpace(item.Tenant) Then Return item
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Microsoft 365 could not read the account selection. Sign in again.")
+            End Try
+            Return Nothing
+        End Function
+
+        Private Sub SaveSelection(fileName As System.String, choice As AccountChoice)
+            Dim raw = System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(choice))
+            Dim payload = System.Security.Cryptography.ProtectedData.Protect(raw, System.Text.Encoding.UTF8.GetBytes(System.IO.Path.GetFileName(fileName)),
+                System.Security.Cryptography.DataProtectionScope.CurrentUser)
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fileName))
+            Dim temp = fileName & "." & System.Guid.NewGuid().ToString("N") & ".tmp"
+            Try
+                System.IO.File.WriteAllBytes(temp, payload)
+                If System.IO.File.Exists(fileName) Then
+                    System.IO.File.Replace(temp, fileName, Nothing)
+                Else
+                    System.IO.File.Move(temp, fileName)
+                End If
+            Finally
+                If System.IO.File.Exists(temp) Then System.IO.File.Delete(temp)
+            End Try
+        End Sub
+
+        Private Function MatchesChoice(choice As AccountChoice, home As System.String, tenant As System.String) As System.Boolean
+            Return choice IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(home) AndAlso Not System.String.IsNullOrWhiteSpace(tenant) AndAlso
+                System.String.Equals(home, choice.Home, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                System.String.Equals(tenant, choice.Tenant, System.StringComparison.OrdinalIgnoreCase)
+        End Function
+
+        Private Function SelectedAccount(accounts As System.Collections.Generic.IEnumerable(Of Microsoft.Identity.Client.IAccount),
+                                         choice As AccountChoice) As Microsoft.Identity.Client.IAccount
+            If choice Is Nothing OrElse accounts Is Nothing Then Return Nothing
+            Dim unique As Microsoft.Identity.Client.IAccount = Nothing
+            For Each candidate In accounts
+                If Not MatchesChoice(choice, candidate?.HomeAccountId?.Identifier, choice.Tenant) Then Continue For
+                If unique IsNot Nothing Then Return Nothing
+                unique = candidate
+            Next
+            Return unique
+        End Function
+
+        ' The Sign In button always opens the account picker. Automatic calls require a stored selection.
+        Public Async Function SignInAsync(context As ISharedContext, Optional ct As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
+            Return Await AcquireSelectedAsync(context, ct, "", True, True).ConfigureAwait(False)
+        End Function
+
+        Public Async Function SignOutAsync(context As ISharedContext) As System.Threading.Tasks.Task
+            Await SelectionGate.WaitAsync().ConfigureAwait(False)
             Try
                 Dim app = Await EnsureAppAsync(context).ConfigureAwait(False)
-                Dim accounts = Await app.GetAccountsAsync().ConfigureAwait(False)
-                For Each a In accounts.ToList()
-                    Await app.RemoveAsync(a).ConfigureAwait(False)
-                Next
-            Catch ex As Exception
-                Debug.WriteLine($"[M365] SignOut error: {ex.Message}")
+                Dim fileName = SelectionFile(_appClientId, _appTenantId)
+                Dim saved = ReadSelection(fileName)
+                System.IO.File.Delete(fileName)
+                Dim chosen = SelectedAccount(Await app.GetAccountsAsync().ConfigureAwait(False), saved)
+                If chosen IsNot Nothing Then Await app.RemoveAsync(chosen).ConfigureAwait(False)
+            Finally
+                SelectionGate.Release()
             End Try
         End Function
 
-        ''' <summary>Returns True when a silent token can be acquired (no UI shown).</summary>
-        Public Async Function IsSignedInAsync(context As ISharedContext,
-                                              Optional ct As CancellationToken = Nothing) As Task(Of Boolean)
+        Public Async Function IsSignedInAsync(context As ISharedContext, Optional ct As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.Boolean)
             Try
-                Dim token = Await TryGetTokenSilentAsync(context, ct).ConfigureAwait(False)
-                Return Not String.IsNullOrEmpty(token)
-            Catch
+                Return Not System.String.IsNullOrEmpty(Await AcquireSelectedAsync(context, ct, "", False, False).ConfigureAwait(False))
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
                 Return False
             End Try
         End Function
 
-        ''' <summary>Returns the signed-in user's UPN/email, or empty string.</summary>
-        Public Async Function GetSignedInUserAsync(context As ISharedContext,
-                                                   Optional ct As CancellationToken = Nothing) As Task(Of String)
+        Public Async Function GetSignedInUserAsync(context As ISharedContext, Optional ct As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
             Try
-                Dim app = Await EnsureAppAsync(context).ConfigureAwait(False)
-                Dim accounts = Await app.GetAccountsAsync().ConfigureAwait(False)
-                Return If(accounts.FirstOrDefault()?.Username, "")
-            Catch
+                Return Await AcquireSelectedAsync(context, ct, "", False, False, True).ConfigureAwait(False)
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
                 Return ""
             End Try
         End Function
 
-        ''' <summary>
-        ''' Acquires a Graph access token (silent if possible, interactive otherwise).
-        ''' All public retrieval methods use this internally.
-        ''' </summary>
-        Public Async Function GetAccessTokenAsync(context As ISharedContext,
-                                                  Optional ct As CancellationToken = Nothing) As Task(Of String)
-            Dim silent = Await TryGetTokenSilentAsync(context, ct).ConfigureAwait(False)
-            If Not String.IsNullOrEmpty(silent) Then Return silent
-            Return Await SignInAsync(context, ct).ConfigureAwait(False)
+        Public Async Function GetAccessTokenAsync(context As ISharedContext, Optional ct As System.Threading.CancellationToken = Nothing,
+                                                  Optional featureScopes As System.String = "") As System.Threading.Tasks.Task(Of System.String)
+            Return Await AcquireSelectedAsync(context, ct, featureScopes, False, True).ConfigureAwait(False)
         End Function
 
-        Private Async Function TryGetTokenSilentAsync(context As ISharedContext,
-                                                      ct As CancellationToken) As Task(Of String)
-            Dim app = Await EnsureAppAsync(context).ConfigureAwait(False)
-            Dim scopes = ParseScopes(context)
-            Dim accounts = Await app.GetAccountsAsync().ConfigureAwait(False)
-            Dim acct = accounts.FirstOrDefault()
-            If acct Is Nothing Then Return ""
+        Private Async Function AcquireSelectedAsync(context As ISharedContext, ct As System.Threading.CancellationToken,
+                                                    featureScopes As System.String, choose As System.Boolean, allowPrompt As System.Boolean,
+                                                    Optional displayName As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
+            Dim headless As System.Boolean = SharedMethods.IsHeadlessExecution
+            Await SelectionGate.WaitAsync(ct).ConfigureAwait(False)
             Try
-                Dim r = Await app.AcquireTokenSilent(scopes, acct).ExecuteAsync(ct).ConfigureAwait(False)
-                Return r.AccessToken
-            Catch ex As MsalUiRequiredException
-                Return ""
+                Dim app = Await EnsureAppAsync(context).ConfigureAwait(False)
+                Dim fileName = SelectionFile(_appClientId, _appTenantId)
+                Dim scopes = ParseScopes(context.INI_M365Scopes, featureScopes)
+                Dim selected As AccountChoice = If(choose, Nothing, ReadSelection(fileName))
+                Dim account As Microsoft.Identity.Client.IAccount = Nothing
+                Dim result As Microsoft.Identity.Client.AuthenticationResult = Nothing
+                If selected IsNot Nothing Then
+                    account = SelectedAccount(Await app.GetAccountsAsync().ConfigureAwait(False), selected)
+                    If account IsNot Nothing Then
+                        Try
+                            result = Await app.AcquireTokenSilent(scopes, account).WithTenantId(selected.Tenant).ExecuteAsync(ct).ConfigureAwait(False)
+                        Catch ex As Microsoft.Identity.Client.MsalUiRequiredException
+                            ' Only the foreground path below may request additional consent.
+                        End Try
+                    End If
+                End If
+                If result Is Nothing Then
+                    If Not allowPrompt Then Return ""
+                    If headless Then Throw New System.InvalidOperationException("Open Microsoft 365 search and sign in or grant access before retrying the unattended job.")
+                    SharedMethods.RequireInteractiveExecution("Microsoft 365 sign-in")
+                    Await SharedMethods.SwitchToHostUiThread()
+                    ct.ThrowIfCancellationRequested()
+                    Dim request = app.AcquireTokenInteractive(scopes)
+                    Dim owner As System.IntPtr = SharedMethods.GetHostWindowHandle()
+                    If owner <> System.IntPtr.Zero Then request = request.WithParentActivityOrWindow(owner)
+                    If account Is Nothing Then
+                        request = request.WithPrompt(Microsoft.Identity.Client.Prompt.SelectAccount)
+                    Else
+                        request = request.WithAccount(account).WithTenantId(selected.Tenant)
+                    End If
+                    result = Await request.ExecuteAsync(ct).ConfigureAwait(False)
+                End If
+                ct.ThrowIfCancellationRequested()
+                Dim home = result.Account?.HomeAccountId?.Identifier
+                Dim tenant = result.TenantId
+                Dim tenantGuid As System.Guid
+                If System.String.IsNullOrWhiteSpace(home) OrElse System.String.IsNullOrWhiteSpace(tenant) OrElse
+                    (System.Guid.TryParse(_appTenantId, tenantGuid) AndAlso Not System.String.Equals(tenantGuid.ToString("D"), tenant, System.StringComparison.OrdinalIgnoreCase)) OrElse
+                    (selected IsNot Nothing AndAlso Not MatchesChoice(selected, home, tenant)) Then
+                    Throw New System.InvalidOperationException("Microsoft 365 returned a different account or tenant. Use Sign In to choose the account explicitly.")
+                End If
+                If selected Is Nothing Then
+                    SaveSelection(fileName, New AccountChoice With {.Home = home, .Tenant = tenant})
+                ElseIf Not MatchesChoice(ReadSelection(fileName), home, tenant) Then
+                    Throw New System.InvalidOperationException("The Microsoft 365 account changed during sign-in. Retry with the selected account.")
+                End If
+                If displayName Then Return If(result.Account.Username, "")
+                Return result.AccessToken
+            Finally
+                SelectionGate.Release()
             End Try
         End Function
 
@@ -221,7 +296,7 @@ Namespace SharedLibrary
                 _cacheHelper = helper
             Catch ex As Exception
                 ' Cache is best-effort: log and continue with in-memory cache.
-                Debug.WriteLine($"[M365] Token cache unavailable, falling back to memory: {ex.Message}")
+                System.Diagnostics.Trace.TraceWarning("Microsoft 365 could not persist tokens. Sign-in will be necessary after restart.")
             End Try
 
             SyncLock _appLock
@@ -232,16 +307,25 @@ Namespace SharedLibrary
             Return app
         End Function
 
-        Private Function ParseScopes(context As ISharedContext) As String()
-            Dim raw = If(context.INI_M365Scopes, "")
-            If String.IsNullOrWhiteSpace(raw) Then raw = DefaultScopesIfMissing
-            ' MSAL filters out openid/profile/offline_access automatically; pass them anyway.
-            Return raw.Split({" "c, ","c, ";"c, ControlChars.Tab},
-                             StringSplitOptions.RemoveEmptyEntries) _
-                      .Select(Function(s) s.Trim()) _
-                      .Where(Function(s) s.Length > 0) _
-                      .Distinct(StringComparer.OrdinalIgnoreCase) _
-                      .ToArray()
+        Private Function ParseScopes(raw As System.String, featureScopes As System.String) As System.String()
+            Dim separators As System.Char() = {" "c, ","c, ";"c, ControlChars.Tab, ControlChars.Cr, ControlChars.Lf}
+            Dim standard = SharedMethods.DEFAULT_M365SCOPES.Split(" "c)
+            Dim requested = If(raw, "").Split(separators, System.StringSplitOptions.RemoveEmptyEntries).Distinct(System.StringComparer.OrdinalIgnoreCase).ToArray()
+            ' An explicit custom list remains authoritative. Never expand a restricted configuration.
+            If requested.Length > 0 AndAlso Not New System.Collections.Generic.HashSet(Of System.String)(standard, System.StringComparer.OrdinalIgnoreCase).SetEquals(requested) Then Return requested
+            Return standard.Concat(If(featureScopes, "").Split(separators, System.StringSplitOptions.RemoveEmptyEntries)).Distinct(System.StringComparer.OrdinalIgnoreCase).ToArray()
+        End Function
+
+        Private Function SearchPermissions(sources As M365SearchSources) As System.String
+            Dim needed As New System.Collections.Generic.List(Of System.String)()
+            If (sources And M365SearchSources.Mail) <> 0 Then needed.Add("Mail.Read")
+            If (sources And M365SearchSources.Calendar) <> 0 Then needed.Add("Calendars.Read")
+            If (sources And M365SearchSources.Teams) <> 0 Then needed.Add("Chat.Read ChannelMessage.Read.All")
+            If (sources And M365SearchSources.People) <> 0 Then needed.Add("People.Read")
+            If (sources And M365SearchSources.OneNote) <> 0 Then needed.Add("Notes.Read.All")
+            If (sources And (M365SearchSources.OneDrive Or M365SearchSources.SharePoint)) <> 0 Then needed.Add("Files.Read.All")
+            If (sources And (M365SearchSources.SharePointSites Or M365SearchSources.SharePointListItems)) <> 0 Then needed.Add("Sites.Read.All")
+            Return System.String.Join(" ", needed)
         End Function
 
         ' ═══════════════════════════════════════════════════════════════════════
@@ -276,7 +360,7 @@ Namespace SharedLibrary
             Report(progress, M365ProgressStage.SigningIn, M365SearchSources.None, "Signing in to Microsoft 365…", -1, 0)
             Dim token As String
             Try
-                token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+                token = Await GetAccessTokenAsync(context, ct, SearchPermissions(sources)).ConfigureAwait(False)
             Catch ex As OperationCanceledException
                 Report(progress, M365ProgressStage.Cancelled, M365SearchSources.None, "Cancelled", 0, 0)
                 Throw
@@ -1253,7 +1337,7 @@ Namespace SharedLibrary
             Dim normalizedMessageId = ToGraphUrlSafeId(messageId)
             If String.IsNullOrWhiteSpace(normalizedMessageId) Then Return Nothing
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim selectFields = New List(Of String) From {
                 "id", "subject", "from", "receivedDateTime", "sentDateTime", "importance",
                 "hasAttachments", "bodyPreview", "internetMessageId", "conversationId", "webLink"
@@ -1285,7 +1369,7 @@ Namespace SharedLibrary
             Dim raw As String = internetMessageId.Trim()
             Dim core As String = raw.Trim("<"c, ">"c)
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
 
             Dim selectFields = New List(Of String) From {
                 "id", "subject", "from", "receivedDateTime", "sentDateTime", "importance",
@@ -1338,7 +1422,7 @@ Namespace SharedLibrary
             Dim out As New List(Of M365Message)()
             If ids Is Nothing OrElse ids.Count = 0 Then Return out
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim selectFields = New List(Of String) From {
                 "id", "subject", "from", "receivedDateTime", "sentDateTime", "importance",
                 "hasAttachments", "bodyPreview", "internetMessageId", "conversationId", "webLink"
@@ -1392,7 +1476,7 @@ Namespace SharedLibrary
         Public Async Function ListAttachmentsAsync(context As ISharedContext,
                                                    messageId As String,
                                                    Optional ct As CancellationToken = Nothing) As Task(Of List(Of M365AttachmentInfo))
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim url = $"{GraphV1}/me/messages/{Uri.EscapeDataString(messageId)}/attachments?$select=id,name,contentType,size,isInline"
             Dim j = Await GraphGetAsync(token, url, ct).ConfigureAwait(False)
             Dim out As New List(Of M365AttachmentInfo)()
@@ -1418,7 +1502,7 @@ Namespace SharedLibrary
                                                       attachmentId As String,
                                                       targetPath As String,
                                                       Optional ct As CancellationToken = Nothing) As Task(Of String)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             ' /$value returns the raw bytes for fileAttachment.
             Dim url = $"{GraphV1}/me/messages/{Uri.EscapeDataString(messageId)}/attachments/{Uri.EscapeDataString(attachmentId)}/$value"
             Using req As New HttpRequestMessage(HttpMethod.Get, url)
@@ -1541,7 +1625,7 @@ Namespace SharedLibrary
                                                 driveItemId As String,
                                                 Optional driveId As String = Nothing,
                                                 Optional ct As CancellationToken = Nothing) As Task(Of M365DriveItem)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, If(System.String.IsNullOrEmpty(driveId), "Files.Read", "Files.Read.All")).ConfigureAwait(False)
             Dim url As String
             If String.IsNullOrEmpty(driveId) Then
                 url = $"{GraphV1}/me/drive/items/{Uri.EscapeDataString(driveItemId)}"
@@ -1558,15 +1642,12 @@ Namespace SharedLibrary
                                                 targetPath As String,
                                                 Optional driveId As String = Nothing,
                                                 Optional ct As CancellationToken = Nothing) As Task(Of String)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
-            Dim url As String
-            If String.IsNullOrEmpty(driveId) Then
-                url = $"{GraphV1}/me/drive/items/{Uri.EscapeDataString(driveItemId)}/content"
-            Else
-                url = $"{GraphV1}/drives/{Uri.EscapeDataString(driveId)}/items/{Uri.EscapeDataString(driveItemId)}/content"
-            End If
-            Using req As New HttpRequestMessage(HttpMethod.Get, url)
-                req.Headers.Authorization = New AuthenticationHeaderValue("Bearer", token)
+            Dim item = Await GetDriveItemAsync(context, driveItemId, driveId, ct).ConfigureAwait(False)
+            Dim link = If(item Is Nothing, "", SafeStr(item.RawJson, "@microsoft.graph.downloadUrl"))
+            Dim destination As System.Uri = Nothing
+            If Not IsDirectDownloadLink(link, destination) Then Throw New System.IO.IOException("Graph did not supply a direct HTTPS file URL.")
+            ' Graph supplies a short-lived URL. Never attach the Graph token to the file host.
+            Using req As New System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, destination)
                 Using resp = Await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(False)
                     If Not resp.IsSuccessStatusCode Then Await ThrowGraphErrorAsync(resp).ConfigureAwait(False)
                     Directory.CreateDirectory(Path.GetDirectoryName(targetPath))
@@ -1576,6 +1657,12 @@ Namespace SharedLibrary
                 End Using
             End Using
             Return targetPath
+        End Function
+
+        Private Function IsDirectDownloadLink(link As System.String, ByRef destination As System.Uri) As System.Boolean
+            Return System.Uri.TryCreate(link, System.UriKind.Absolute, destination) AndAlso
+                destination.Scheme = System.Uri.UriSchemeHttps AndAlso destination.UserInfo.Length = 0 AndAlso
+                destination.Host.Length > 0 AndAlso Not destination.IsLoopback
         End Function
 
         Private Function ParseDriveItem(j As JObject) As M365DriveItem
@@ -1610,7 +1697,7 @@ Namespace SharedLibrary
         Public Async Function GetEventAsync(context As ISharedContext,
                                             eventId As String,
                                             Optional ct As CancellationToken = Nothing) As Task(Of M365Event)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Calendars.Read").ConfigureAwait(False)
             Dim url = $"{GraphV1}/me/events/{Uri.EscapeDataString(eventId)}"
             Dim j = Await GraphGetAsync(token, url, ct).ConfigureAwait(False)
             If j Is Nothing Then Return Nothing
@@ -1648,7 +1735,7 @@ Namespace SharedLibrary
                                                   Optional teamId As String = Nothing,
                                                   Optional channelId As String = Nothing,
                                                   Optional ct As CancellationToken = Nothing) As Task(Of M365ChatMessage)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, If(Not System.String.IsNullOrEmpty(teamId) AndAlso Not System.String.IsNullOrEmpty(channelId), "ChannelMessage.Read.All", "Chat.Read")).ConfigureAwait(False)
             Dim url As String
             If Not String.IsNullOrEmpty(teamId) AndAlso Not String.IsNullOrEmpty(channelId) Then
                 url = $"{GraphV1}/teams/{Uri.EscapeDataString(teamId)}/channels/{Uri.EscapeDataString(channelId)}/messages/{Uri.EscapeDataString(messageId)}"
@@ -1683,7 +1770,7 @@ Namespace SharedLibrary
                                                   pageId As String,
                                                   Optional includeContent As Boolean = False,
                                                   Optional ct As CancellationToken = Nothing) As Task(Of M365OneNotePage)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Notes.Read.All").ConfigureAwait(False)
             Dim metaUrl = $"{GraphV1}/me/onenote/pages/{Uri.EscapeDataString(pageId)}"
             Dim j = Await GraphGetAsync(token, metaUrl, ct).ConfigureAwait(False)
             If j Is Nothing Then Return Nothing
@@ -1711,7 +1798,7 @@ Namespace SharedLibrary
         Public Async Function GetPersonAsync(context As ISharedContext,
                                              personId As String,
                                              Optional ct As CancellationToken = Nothing) As Task(Of M365Person)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "People.Read").ConfigureAwait(False)
             Dim url = $"{GraphV1}/me/people/{Uri.EscapeDataString(personId)}"
             Dim j = Await GraphGetAsync(token, url, ct).ConfigureAwait(False)
             If j Is Nothing Then Return Nothing

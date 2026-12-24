@@ -27,4 +27,10 @@ Friend NotInheritable Class LicenseForm
         }
         Controls.Add(viewer)
     End Sub
+
+    ' 2.1.18 W925 (BUG-14480): logical size -> monitor scaling, before the base OnLoad centres the window.
+    Protected Overrides Sub OnLoad(e As System.EventArgs)
+        WindowPlacement.ScaleForDpi(Me, AutoScaleFactor.Width)
+        MyBase.OnLoad(e)
+    End Sub
 End Class

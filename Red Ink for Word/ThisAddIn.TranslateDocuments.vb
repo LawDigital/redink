@@ -245,70 +245,13 @@ Partial Public Class ThisAddIn
             Return File.Exists(destinationPath)
         End If
 
-        ' Remote source (e.g., SharePoint): materialize a local copy through Word using SaveAs2.
-        ' Prefer REUSING the already-running primary Word instance so we do NOT start a second
-        ' Word process (which would load any document-management add-in a second time — a known
-        ' crash / re-entrancy vector). Only if reuse is not possible do we fall back to an
-        ' isolated secondary instance.
-        If TryCreateRemoteCopyViaPrimaryInstance(sourcePath, destinationPath, fileFormat) Then
-            Return True
+        ' Use a private worker for remote copies. The active document stays in the foreground session.
+        If fileFormat = Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatDocument97 AndAlso Not INI_AllowLegacyDocFiles Then
+            Throw New System.NotSupportedException("AllowLegacyDocFiles blocks .doc files.")
         End If
-
         Return CreateRemoteCopyViaSecondaryInstance(sourcePath, destinationPath, fileFormat)
     End Function
 
-    ''' <summary>
-    ''' Attempts to create a local copy of a remote (e.g., SharePoint) document by reusing the
-    ''' primary Word instance. Only proceeds if Word actually opens a NEW document; if the source
-    ''' was already open (e.g., it is the active document), the returned reference points at the
-    ''' live document and must not be overwritten via SaveAs2, so this returns False to let the
-    ''' caller fall back to an isolated secondary instance.
-    ''' </summary>
-    Private Shared Function TryCreateRemoteCopyViaPrimaryInstance(sourcePath As String, destinationPath As String, fileFormat As WdSaveFormat) As Boolean
-        Dim wordApp As Word.Application = Nothing
-        Dim openedDoc As Word.Document = Nothing
-
-        Try
-            wordApp = Globals.ThisAddIn.Application
-            If wordApp Is Nothing OrElse wordApp.Documents Is Nothing Then Return False
-
-            Dim countBefore As Integer = wordApp.Documents.Count
-
-            openedDoc = wordApp.Documents.Open(
-                FileName:=sourcePath,
-                ReadOnly:=True,
-                Visible:=False,
-                AddToRecentFiles:=False)
-
-            ' If the document count did not grow, Word returned an already-open document
-            ' (the live active document). Do NOT SaveAs2 over it and do NOT close it.
-            If wordApp.Documents.Count <= countBefore Then
-                openedDoc = Nothing
-                Return False
-            End If
-
-            openedDoc.SaveAs2(
-                FileName:=destinationPath,
-                FileFormat:=fileFormat,
-                AddToRecentFiles:=False)
-
-            Return File.Exists(destinationPath)
-
-        Catch
-            Return False
-        Finally
-            If openedDoc IsNot Nothing Then
-                Try : openedDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(openedDoc) : Catch : End Try
-            End If
-        End Try
-    End Function
-
-    ''' <summary>
-    ''' Fallback that creates a local copy of a remote document in an isolated secondary Word
-    ''' instance. Used only when the primary instance cannot be reused safely (e.g., the remote
-    ''' source is already open as the active document).
-    ''' </summary>
     Private Shared Function CreateRemoteCopyViaSecondaryInstance(sourcePath As String, destinationPath As String, fileFormat As WdSaveFormat) As Boolean
         Dim secondaryWordApp As Word.Application = Nothing
         Dim secondaryDoc As Word.Document = Nothing
@@ -319,6 +262,13 @@ Partial Public Class ThisAddIn
             .DisplayAlerts = WdAlertLevel.wdAlertsNone
         }
 
+            Dim remote As System.Uri = Nothing
+            If Not System.Uri.TryCreate(sourcePath, System.UriKind.Absolute, remote) OrElse remote.Scheme <> System.Uri.UriSchemeHttps Then
+                Throw New System.InvalidOperationException("Use a direct HTTPS document URL.")
+            End If
+            Dim extension = System.IO.Path.GetExtension(remote.AbsolutePath).ToLowerInvariant()
+            If extension <> ".docx" AndAlso (extension <> ".doc" OrElse Not INI_AllowLegacyDocFiles) Then Throw New System.NotSupportedException("Check the Word format and legacy setting.")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.SecurePrivateWord(secondaryWordApp)
             secondaryDoc = secondaryWordApp.Documents.Open(
             FileName:=sourcePath,
             ReadOnly:=True,
@@ -889,6 +839,9 @@ Partial Public Class ThisAddIn
         ProgressBarModule.CancelOperation = False
         ProgressBarModule.ShowProgressBarInSeparateThread(AN & " " & modeNoun, "Starting...")
 
+        Dim pdfIssues As New System.Collections.Generic.List(Of System.String)()
+        Dim pdfLogs As New System.Collections.Generic.List(Of System.String)()
+        Dim skippedPdfs As System.Int32 = 0
         Dim successCount As Integer = 0
         Dim failedFiles As New List(Of String)()
 
@@ -930,7 +883,10 @@ Partial Public Class ThisAddIn
                         Dim canReplace = approvedPdfReplacements.Contains(outputPath)
                         If System.IO.File.Exists(outputPath) AndAlso Not canReplace Then
                             Dim choice = ShowCustomYesNoBox($"Replace the existing {System.IO.Path.GetFileName(outputPath)} after the translation verifies?", "Replace", "Skip")
-                            If choice <> 1 Then Continue For
+                            If choice <> 1 Then
+                                skippedPdfs += 1
+                                Continue For
+                            End If
                             canReplace = True
                         End If
                         pdfNotice = Await TranslatePdfFile(filePath, outputPath, targetLanguage, canReplace)
@@ -1008,7 +964,13 @@ Partial Public Class ThisAddIn
                     Exit For
                 Catch ex As System.Exception
                     LogWordCommandDiagnostic("ProcessDocumentBatch", ex.ToString())
-                    failedFiles.Add(If(isPdf, $"{fileName}: {ex.Message}", $"{fileName}: Inky could not finish processing this file."))
+                    If isPdf Then
+                        Dim issue = Global.SharedLibrary.Agents.PdfFileTranslation.DescribeIssue(ex)
+                        If System.IO.File.Exists(issue.DiagnosticPath) Then pdfLogs.Add(issue.DiagnosticPath)
+                        pdfIssues.Add(PdfErrorSummary(fileName, issue.Explanation))
+                    Else
+                        failedFiles.Add($"{fileName}: Inky could not finish processing this file.")
+                    End If
                 End Try
             Next
         Finally
@@ -1028,12 +990,13 @@ Partial Public Class ThisAddIn
 
         ' Summary
         Dim summary As New StringBuilder()
-        If (successCount + failedFiles.Count) < filesToProcess.Count Then
+        If (successCount + failedFiles.Count + pdfIssues.Count + skippedPdfs) < filesToProcess.Count Then
             summary.AppendLine("Operation was cancelled.")
             summary.AppendLine()
         End If
 
-        summary.AppendLine($"Successfully {modeVerbPast}: {successCount} file(s)")
+        If successCount > 0 Then summary.AppendLine($"Successfully {modeVerbPast}: {successCount} file(s)")
+        If skippedPdfs > 0 Then summary.AppendLine($"Skipped by request — {skippedPdfs} PDF(s)")
         If mode = DocumentProcessMode.Translate Then
             summary.AppendLine($"Target language: {targetLanguage}")
         Else
@@ -1072,9 +1035,14 @@ Partial Public Class ThisAddIn
             summary.AppendLine(detail)
         Next
 
+        For Each problem In pdfIssues
+            summary.AppendLine()
+            summary.AppendLine(problem)
+        Next
+
         If failedFiles.Count > 0 Then
             summary.AppendLine()
-            summary.AppendLine($"Failed: {failedFiles.Count} file(s)")
+            summary.AppendLine($"Files needing attention — {failedFiles.Count}")
             For Each f In failedFiles.Take(10)
                 summary.AppendLine($"  • {f}")
             Next
@@ -1087,19 +1055,32 @@ Partial Public Class ThisAddIn
 
         Dim summaryText = summary.ToString().TrimEnd()
         Dim summaryTitle = AN & " " & modeNoun
+        Dim pdfToOpen As System.String = Nothing
+        Dim openCaption As System.String = "Open PDF"
         If distinctResultPaths.Count = 1 AndAlso System.String.Equals(System.IO.Path.GetExtension(distinctResultPaths(0)), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
-            If ShowCustomYesNoBox(summaryText, "Open PDF", "Close", summaryTitle) = 1 Then
+            pdfToOpen = distinctResultPaths(0)
+        End If
+        Dim copyLogs As System.Action = Nothing
+        If pdfLogs.Count > 0 AndAlso (SharedMethods.IsOnHostUiThread OrElse SharedMethods.IsOnHostNeutralSta) Then
+            copyLogs = Sub() SharedMethods.PutInClipboard(System.String.Join(System.Environment.NewLine, pdfLogs))
+        End If
+        If pdfToOpen IsNot Nothing Then
+            If ShowCustomYesNoBox(summaryText, openCaption, "Close", summaryTitle, extraButtonText:="Copy log path", extraButtonAction:=copyLogs) = 1 Then
                 Try
-                    Dim openResult As New System.Diagnostics.ProcessStartInfo(distinctResultPaths(0)) With {.UseShellExecute = True}
+                    Dim openResult As New System.Diagnostics.ProcessStartInfo(pdfToOpen) With {.UseShellExecute = True}
                     System.Diagnostics.Process.Start(openResult)
                 Catch ex As System.Exception
                     LogWordCommandDiagnostic("OpenTranslatedPdf", ex.ToString())
-                    ShowCustomMessageBox("The PDF was saved. You can open it from this location:" & System.Environment.NewLine & distinctResultPaths(0), summaryTitle)
+                    ShowCustomMessageBox("Open the saved PDF from this location" & System.Environment.NewLine & pdfToOpen, summaryTitle)
                 End Try
             End If
         Else
-            ShowCustomMessageBox(summaryText, summaryTitle)
+            ShowCustomMessageBox(summaryText, summaryTitle, extraButtonText:="Copy log path", extraButtonAction:=copyLogs)
         End If
+    End Function
+
+    Private Shared Function PdfErrorSummary(name As System.String, explanation As System.String) As System.String
+        Return name & " — No new PDF was saved." & System.Environment.NewLine & explanation
     End Function
 
     ''' <summary>
@@ -1141,10 +1122,7 @@ Partial Public Class ThisAddIn
             ' the hidden comparison process must be closed deterministically and must not leave
             ' comparison documents or state in the user's interactive Word instance.
             wordApp = New Word.Application()
-            wordApp.Visible = False
-            wordApp.DisplayAlerts = WdAlertLevel.wdAlertsNone
-            wordApp.ScreenUpdating = False
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch : End Try
+            Global.SharedLibrary.SharedLibrary.SharedMethods.SecurePrivateWord(wordApp)
 
             ' Determine final compare output path.
             Dim comparePath As String = GetCompareFilePath(correctedPath)
@@ -1162,12 +1140,14 @@ Partial Public Class ThisAddIn
             File.Copy(originalPath, tempOriginalPath, overwrite:=True)
             File.Copy(correctedPath, tempCorrectedPath, overwrite:=True)
 
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, tempOriginalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             originalDoc = wordApp.Documents.Open(
                 FileName:=tempOriginalPath,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, tempCorrectedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             correctedDoc = wordApp.Documents.Open(
                 FileName:=tempCorrectedPath,
                 ReadOnly:=True,
@@ -1351,13 +1331,13 @@ Partial Public Class ThisAddIn
             ' If .doc, convert to .docx first
             If Path.GetExtension(inputPath).ToLowerInvariant() = ".doc" Then
                 tempDocxPath = Path.Combine(Path.GetTempPath(), $"{AN2}_conv_{Guid.NewGuid():N}.docx")
-                wordApp = Globals.ThisAddIn.Application
-                wordApp.ScreenUpdating = False
+                wordApp = New Microsoft.Office.Interop.Word.Application()
+                Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
                 doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                 doc.SaveAs2(tempDocxPath, WdSaveFormat.wdFormatXMLDocument)
                 doc.Close(WdSaveOptions.wdDoNotSaveChanges)
                 doc = Nothing
-                wordApp.ScreenUpdating = True
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             Else
                 tempDocxPath = inputPath
             End If
@@ -1378,6 +1358,7 @@ Partial Public Class ThisAddIn
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
             ' Clean up temp file if we created one
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             If tempDocxPath IsNot Nothing AndAlso tempDocxPath <> inputPath AndAlso File.Exists(tempDocxPath) Then
                 Try : File.Delete(tempDocxPath) : Catch : End Try
             End If

@@ -218,6 +218,23 @@ public sealed class PathJail
         catch { h.Dispose(); throw; }
     }
 
+    /// <summary>Opens an existing file for check-then-write on one handle: verified inside the root, no other program may
+    /// read, write or delete it meanwhile (Windows sharing rules; macOS: exclusive advisory lock). Not emptied.</summary>
+    public FileStream OpenWriteHeld(string relative)
+    {
+        RequireWritable();
+        var full = Resolve(relative);
+        var parent = Path.GetDirectoryName(full) ?? throw new JailException("PATH_INVALID", "No parent folder.");
+        if (!Directory.Exists(parent)) throw new JailException("PARENT_MISSING", "The target folder does not exist.");
+        using var hold = HoldParents(full);
+        var h = fs.OpenExclusive(full);
+        try { VerifyHandle(h); return new FileStream(h, FileAccess.ReadWrite, 81920); }
+        catch { h.Dispose(); throw; }
+    }
+
+    /// <summary>Deletes the file behind a handle of <see cref="OpenForCommit"/> (never by its path).</summary>
+    public void DeleteHeld(SafeFileHandle handle) { VerifyHandle(handle); fs.DeleteByHandle(handle); }
+
     /// <summary>Gives the object behind <paramref name="handle"/> the target name in the same folder (Windows: by
     /// handle; macOS: relative to the checked folder descriptor, then verified to be the same object).</summary>
     public void RenameTo(SafeFileHandle handle, string sourceFull, string targetFull, bool replace)
@@ -301,6 +318,8 @@ internal interface INativeFs
     void DeleteByHandle(SafeFileHandle handle);
     /// <summary>Opens a file for check-then-rename (Windows: read + delete access, others may only read).</summary>
     SafeFileHandle OpenForCommit(string fullPath);
+    /// <summary>Opens an existing file to read and write it while nobody else may (macOS: advisory lock).</summary>
+    SafeFileHandle OpenExclusive(string fullPath);
     /// <summary>Renames the object behind the handle to targetFull (same folder).</summary>
     void RenameByHandle(SafeFileHandle handle, string sourceFull, string targetFull, bool replace);
 }
@@ -361,7 +380,9 @@ internal sealed class WindowsFs : INativeFs
 
     public SafeFileHandle Open(string fullPath, NativeOpen mode) => Open(fullPath, mode, followRoot: false);
 
-    SafeFileHandle Open(string fullPath, NativeOpen mode, bool followRoot)
+    public SafeFileHandle OpenExclusive(string fullPath) => Open(fullPath, NativeOpen.WriteExisting, followRoot: false, share: 0);
+
+    SafeFileHandle Open(string fullPath, NativeOpen mode, bool followRoot, uint share = SHARE_ALL)
     {
         uint access, disp, flags = followRoot ? FLAG_BACKUP_SEMANTICS : FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT;
         switch (mode)
@@ -373,7 +394,7 @@ internal sealed class WindowsFs : INativeFs
             case NativeOpen.TruncateExisting: access = GENERIC_WRITE | GENERIC_READ; disp = TRUNCATE_EXISTING; break;
             default: access = GENERIC_WRITE | GENERIC_READ; disp = OPEN_EXISTING; break;
         }
-        var h = CreateFileW(Long(fullPath), access, SHARE_ALL, IntPtr.Zero, disp, flags, IntPtr.Zero);
+        var h = CreateFileW(Long(fullPath), access, share, IntPtr.Zero, disp, flags, IntPtr.Zero);
         if (h.IsInvalid)
         {
             var err = Marshal.GetLastWin32Error();
@@ -610,10 +631,14 @@ internal sealed unsafe class MacFs : INativeFs
     // holds an exclusive advisory lock (flock). Programs that also lock - .NET FileStream does for every open
     // file on macOS, FileShare.None as LOCK_EX, otherwise LOCK_SH - make the commit refuse with FILE_IN_USE.
     // Programs that never lock are not seen (advisory locks only); the size and SHA-256 checks still apply.
-    public SafeFileHandle OpenForCommit(string fullPath)
+    public SafeFileHandle OpenForCommit(string fullPath) => OpenLocked(fullPath, NativeOpen.ReadExisting);
+
+    public SafeFileHandle OpenExclusive(string fullPath) => OpenLocked(fullPath, NativeOpen.WriteExisting);
+
+    SafeFileHandle OpenLocked(string fullPath, NativeOpen mode)
     {
         const int LOCK_EX = 2, LOCK_NB = 4, EINTR = 4, EWOULDBLOCK = 35;
-        var handle = Open(fullPath, NativeOpen.ReadExisting);
+        var handle = Open(fullPath, mode);
         while (flock(handle, LOCK_EX | LOCK_NB) != 0)
         {
             int error = Marshal.GetLastWin32Error();

@@ -16,9 +16,10 @@
 '      * EnableVoicemailProcessing — transcribes and processes incoming voicemails
 '        (requires VoicemailSenderAddress and VoicemailCallerIdMapPath).
 '      * ReprocessLookbackHours — re-proposes already-processed mails in catch-up.
-'      * IsUnattended — auto-start mode (skips catch-up preview, auto-approves replies).
+'      * IsUnattended controls background UI and catch-up only.
 '  - Settings are persisted to My.Settings and loaded as defaults for subsequent runs.
 '  - Filter rule parsing is shared between the dialog and settings loader.
+'  - The modeless countdown requests a text-only summary with the standard title icon.
 ' =============================================================================
 
 
@@ -84,8 +85,7 @@ Partial Public Class ThisAddIn
 
         ''' <summary>
         ''' When True, the session was auto-started (timer expired) without explicit user interaction.
-        ''' Unattended mode skips the catch-up preview dialog (auto-selects all) and auto-approves
-        ''' replies for non-whitelisted senders instead of blocking with an approval dialog.
+        ''' The timer skips the catch-up preview. Both start paths enforce the same approval policy.
         ''' </summary>
         Public Property IsUnattended As Boolean = False
 
@@ -156,6 +156,10 @@ Partial Public Class ThisAddIn
         ''' information in search queries at the admin's discretion.
         ''' </summary>
         Public Property EnablePrivacyProtection As Boolean = False
+        Public Property RequireAuthenticatedMail As System.Boolean = False
+        Public Property LogMailAuthentication As System.Boolean = False
+        Public Property MailAuthVerifier As System.String = "Exchange"
+        Public Property MailAuthMailbox As System.String = ""
 
         ''' <summary>
         ''' Full path to the optional per-sender policy file. When set, the file hard-limits
@@ -437,6 +441,21 @@ Partial Public Class ThisAddIn
             .ToolTipText = "Enable per-user file storage (home directory)",
             .Value = saved.EnableUserFiles
         }
+        Dim pRequireAuth As New InputParameter() With {
+            .Name = "Only internal or DKIM-verified mail",
+            .ToolTipText = "Checked: process authenticated internal Exchange mail even without DKIM, or mail with verified DKIM for the sender domain. Other mail is skipped. Sender rules and approvals still apply.",
+            .Value = saved.RequireAuthenticatedMail
+        }
+        Dim pLogAuth As New InputParameter() With {
+            .Name = "Log checks (alone = test only)",
+            .ToolTipText = "On its own this option only logs PASS or WOULD SKIP. With the restriction above it also logs accepted mail. Skipped mail is always logged.",
+            .Value = saved.LogMailAuthentication
+        }
+        Dim pVerifier As New InputParameter() With {
+            .Name = "Receiver (M365 = Exchange)",
+            .ToolTipText = "Keep Exchange for Microsoft 365, Exchange Online or Exchange Server. It selects the verification method, not a server name. For IMAP use the receiving gateway’s exact Authentication-Results service ID and select one mailbox. The receiver must remove untrusted copies.",
+            .Value = If(System.String.IsNullOrWhiteSpace(saved.MailAuthVerifier), AP_ExchangeVerifier, saved.MailAuthVerifier)
+        }
         Dim pEnablePrivacyProtection As New InputParameter() With {
             .Name = "Privacy protection",
             .ToolTipText = "Enable privacy protection for web/search queries (restrict personal data in queries)",
@@ -496,6 +515,9 @@ Partial Public Class ThisAddIn
             pEnableScan,
             pEnableUserMemory,
             pEnableUserFiles,
+            pRequireAuth,
+            pLogAuth,
+            pVerifier,
             pEnablePrivacyProtection,
             pIncludeSourcesFooter,
             pThreadRetentionDays,
@@ -536,11 +558,30 @@ Partial Public Class ThisAddIn
         End If
 
         Dim limitsOk = ShowCustomVariableInputForm(
-            "Configure rate limits, restrictions, and optional features:",
+            "Mail checks are optional. Keep Exchange for Microsoft 365 or Exchange Server. " &
+            "Select only Log checks to test without skipping mail.",
             "Red Ink AutoPilot — Limits & Features",
             paramsList.ToArray(), labelMaxWidth:=250)
 
         If Not limitsOk Then Return Nothing
+
+        config.RequireAuthenticatedMail = System.Convert.ToBoolean(pRequireAuth.Value)
+        config.LogMailAuthentication = System.Convert.ToBoolean(pLogAuth.Value)
+        config.MailAuthVerifier = System.Convert.ToString(pVerifier.Value).Trim()
+        If config.MailAuthVerifier.Equals(AP_ExchangeVerifier, System.StringComparison.OrdinalIgnoreCase) Then
+            config.MailAuthVerifier = AP_ExchangeVerifier
+        ElseIf config.RequireAuthenticatedMail OrElse config.LogMailAuthentication Then
+            If Not IsAPAuthDomain(config.MailAuthVerifier) Then
+                ShowCustomMessageBox("Enter Exchange or the exact receiving authentication service name, such as mx.example.org.", AN)
+                Return Nothing
+            End If
+            config.MailAuthMailbox = config.MonitoredMailbox
+            If accounts.Count = 1 Then config.MailAuthMailbox = accounts.Item(1).SmtpAddress
+            If APAuthMailboxDomain(config.MailAuthMailbox).Length = 0 Then
+                ShowCustomMessageBox("Select one monitored mailbox to bind the named mail verifier to its receiving account.", AN)
+                Return Nothing
+            End If
+        End If
 
         Dim cooldown As Integer
         If Integer.TryParse(pCooldown.Value?.ToString(), cooldown) AndAlso cooldown >= 0 Then
@@ -700,7 +741,7 @@ Partial Public Class ThisAddIn
             "  person@example.com = ONLY skill_example || Always answer through this skill." & vbCrLf & vbCrLf &
             "Combined example:" & vbCrLf &
             "  *@vischer.com = *, designs=block, design_sets=block, disclaimer=""Confidential.\nFor the intended recipient only.""" & vbCrLf & vbCrLf &
-            "The policy is re-read for each new AutoPilot mail. It does not change intake filters or the auto-send whitelist. AutoPilotLogTopics.txt is automatically created beside this file for diagnostics exclusions and WATCH topics. Leave empty to disable per-sender policy restrictions.",
+            "AutoPilot reads the file for each mail. After three failed reads it uses the last valid rules for that path or blocks protected work until the file loads. It does not change intake filters or the auto-send whitelist. AutoPilotLogTopics.txt is automatically created beside this file for diagnostics exclusions and WATCH topics. Leave empty to disable per-sender policy restrictions.",
             $"{AN6} AutoPilot — Per-Sender Rules", True, defaultPolicyPath)
         If policyInput Is Nothing Then Return Nothing
         config.SenderToolPolicyPath = If(String.IsNullOrWhiteSpace(policyInput), "", policyInput.Trim())
@@ -732,6 +773,10 @@ Partial Public Class ThisAddIn
         summaryBuilder.AppendLine($"Sources used footer: {If(String.Equals(config.SourcesFooterMode, "off", StringComparison.OrdinalIgnoreCase), "disabled", "external evidence only")}")
         summaryBuilder.AppendLine($"User memory: {If(config.EnableUserMemory, "enabled", "disabled")}")
         summaryBuilder.AppendLine($"User file storage: {If(config.EnableUserFiles, "enabled", "disabled")}")
+        summaryBuilder.AppendLine(APAuthenticationSummary(config))
+        If config.RequireAuthenticatedMail Then
+            summaryBuilder.AppendLine("Use only if your inbound mail service protects its authentication headers against forgery. Missing or ambiguous proof skips the message, including scans and voicemail.")
+        End If
         summaryBuilder.AppendLine($"Privacy protection: {If(config.EnablePrivacyProtection, "enabled (queries sanitized)", "disabled (unrestricted)")}")
         summaryBuilder.AppendLine($"Sender tool policy: {If(String.IsNullOrWhiteSpace(config.SenderToolPolicyPath), "disabled", config.SenderToolPolicyPath)}")
         summaryBuilder.AppendLine($"Engineering diagnostics: {If(String.IsNullOrWhiteSpace(config.LogDiagnosticsReportEmail), "disabled", "enabled → " & config.LogDiagnosticsReportEmail)}")
@@ -922,6 +967,10 @@ Partial Public Class ThisAddIn
         My.Settings.AP_EnableUserMemory = config.EnableUserMemory
         My.Settings.AP_EnableUserFiles = config.EnableUserFiles
         My.Settings.AP_EnablePrivacyProtection = config.EnablePrivacyProtection
+        My.Settings.AP_RequireAuthenticatedMail = config.RequireAuthenticatedMail
+        My.Settings.AP_LogMailAuthentication = config.LogMailAuthentication
+        My.Settings.AP_MailAuthVerifier = config.MailAuthVerifier
+        My.Settings.AP_MailAuthMailbox = config.MailAuthMailbox
         My.Settings.AP_AutoDeleteAfterHours = config.AutoDeleteAfterHours
         My.Settings.AP_SenderToolPolicyPath = If(config.SenderToolPolicyPath, "")
         My.Settings.AP_ThreadRetentionDays = config.ThreadRetentionDays
@@ -979,6 +1028,10 @@ Partial Public Class ThisAddIn
         config.EnableUserMemory = My.Settings.AP_EnableUserMemory
         config.EnableUserFiles = My.Settings.AP_EnableUserFiles
         config.EnablePrivacyProtection = My.Settings.AP_EnablePrivacyProtection
+        config.RequireAuthenticatedMail = My.Settings.AP_RequireAuthenticatedMail
+        config.LogMailAuthentication = My.Settings.AP_LogMailAuthentication
+        config.MailAuthVerifier = My.Settings.AP_MailAuthVerifier
+        config.MailAuthMailbox = My.Settings.AP_MailAuthMailbox
         config.AutoDeleteAfterHours = If(My.Settings.AP_AutoDeleteAfterHours >= 0, My.Settings.AP_AutoDeleteAfterHours, 0)
         config.SenderToolPolicyPath = If(My.Settings.AP_SenderToolPolicyPath, "")
         config.ThreadRetentionDays = If(My.Settings.AP_ThreadRetentionDays >= 0, My.Settings.AP_ThreadRetentionDays, 0)
@@ -1044,7 +1097,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Function ChooseAutoPilotStartupAsync(message As System.String) As System.Threading.Tasks.Task(Of System.Int32)
         Dim completion As New System.Threading.Tasks.TaskCompletionSource(Of System.Int32)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message)
+        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message, fitTextOnly:=True)
         Dim clock As New System.Windows.Forms.Timer With {.Interval = 250}
         Dim choice As System.Int32 = 0
         Try
@@ -1058,10 +1111,11 @@ Partial Public Class ThisAddIn
                                                            End Sub
             form.CancelButton = form.AddChoice("Cancel", Sub() finish(0))
             form.AddChoice("Configure", Sub() finish(2))
-            Dim startButton = form.AddChoice("Start AutoPilot", Sub() finish(1))
+            Const countdownSeconds As System.Int32 = 30
+            Dim startButton = form.AddChoice($"Start AutoPilot ({countdownSeconds}s)", Sub() finish(1))
             Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
             AddHandler clock.Tick, Sub()
-                                       Dim remaining = System.Math.Max(0, 30 - CInt(System.Math.Floor(elapsed.Elapsed.TotalSeconds)))
+                                       Dim remaining = System.Math.Max(0, countdownSeconds - CInt(System.Math.Floor(elapsed.Elapsed.TotalSeconds)))
                                        startButton.Text = $"Start AutoPilot ({remaining}s)"
                                        If remaining = 0 Then finish(3)
                                    End Sub
@@ -1085,7 +1139,9 @@ Partial Public Class ThisAddIn
 
             EnsureAutoPilotSettingsRestoredFromRegistry()
 
-            If Not HasSavedAutoPilotConfig() Then Return
+            ' A completed setup may use authentication as its only incoming filter.
+            If Not HasSavedAutoPilotConfig() AndAlso Not My.Settings.AP_RequireAuthenticatedMail AndAlso
+               Not My.Settings.AP_LogMailAuthentication Then Return
 
             ' Load the last saved configuration
             Dim config = LoadAutoPilotConfigDefaults()
@@ -1104,8 +1160,10 @@ Partial Public Class ThisAddIn
             summary.AppendLine($"{AN6} AutoPilot will start automatically with the last used settings:")
             summary.AppendLine()
             summary.AppendLine($"Model: {modelLabel}")
+            summary.AppendLine(APAuthenticationSummary(config))
             summary.AppendLine($"Filters: {config.FilterRules.Count} rule(s)")
             summary.AppendLine($"Whitelisted senders: {config.WhitelistedSenders.Count}")
+            summary.AppendLine("New non-whitelisted requests require dashboard approval, including after the countdown.")
             summary.AppendLine($"Cooldown: {config.CooldownSeconds}s | Max replies: {If(config.MaxRepliesPerSession = 0, "unlimited", config.MaxRepliesPerSession.ToString())}")
             summary.AppendLine($"Auto-delete: {If(config.AutoDeleteAfterHours > 0, $"{config.AutoDeleteAfterHours}h", "disabled")}")
             If Not String.IsNullOrWhiteSpace(config.MonitoredMailbox) Then
@@ -1131,9 +1189,9 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
-            ' choice = 1 (user clicked Start) → attended; choice = 3 (timer expired) → unattended
-            Dim unattended As Boolean = (choice = 3)
-            config.IsUnattended = unattended
+            ' The setup always requires approval. Ignore legacy auto-send settings at startup.
+            config.IsUnattended = (choice = 3)
+            config.RequireApprovalForNonWhitelisted = True
 
             ' Apply the saved model configuration to the context before starting.
             ' This replicates what ShowModelSelection does interactively.

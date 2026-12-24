@@ -569,10 +569,11 @@ Namespace Agents
             Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).
                 Where(Function(name) Not System.String.IsNullOrWhiteSpace(name)).
                 Select(Function(name) System.IO.Path.GetFileName(name)).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+            Const incompleteNotice As System.String = "I could not complete your request."
             Dim opening As System.String = additionalNotice
-            If System.String.IsNullOrWhiteSpace(opening) Then opening = "I could not complete your request."
+            If System.String.IsNullOrWhiteSpace(opening) Then opening = incompleteNotice
             If readOnlyRetrieval Then opening = "Here is what I could recover from your earlier request."
-            Dim blocking = ToolCallSequencing.OutcomeBlockingFailure(runState)
+            Dim blocking = ToolCallSequencing.ReportedOutcomeFailure(runState)
             If blocking IsNot Nothing AndAlso Not readOnlyRetrieval AndAlso System.String.IsNullOrWhiteSpace(additionalNotice) Then
                 Select Case blocking.Category
                     Case ToolCallSequencing.ToolFailureCategory.DocumentProcessing
@@ -584,6 +585,33 @@ Namespace Agents
                     Case ToolCallSequencing.ToolFailureCategory.Model
                         opening = "I could not finish one part of your request because I received no usable answer."
                 End Select
+            End If
+            If Not readOnlyRetrieval Then
+                If System.String.IsNullOrWhiteSpace(additionalNotice) Then
+                    If blocking IsNot Nothing Then
+                        Select Case If(blocking.IncidentCode, blocking.ErrorCode)
+                            Case "unresolved_tool_failure"
+                                opening = "A delegated step could not be completed."
+                        End Select
+                    Else
+                        Select Case runState?.FinalOutcomeCode
+                            Case "llm_transport_timeout", "llm_transport_retry_exhausted", "model_http_failure"
+                                opening = "The model service could not finish this request."
+                            Case "empty_model_response", SubAgentRuntimeHardening.ModelEmptyResponseCode, "non_user_facing_final_text"
+                                opening = "I could not obtain a usable final answer."
+                            Case "max_iterations_no_user_facing_final"
+                                opening = "I reached the processing limit before I could finish the request."
+                        End Select
+                    End If
+                End If
+                If names.Count > 0 Then
+                    Const partialNotice As System.String = "I prepared files for part of your request. Please check them before use."
+                    If opening = incompleteNotice Then
+                        opening = partialNotice
+                    Else
+                        opening = partialNotice & " " & opening
+                    End If
+                End If
             End If
             sb.AppendLine(opening).AppendLine()
             If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then

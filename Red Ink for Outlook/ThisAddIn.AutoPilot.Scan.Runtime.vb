@@ -351,6 +351,27 @@ Partial Public Class ThisAddIn
         Using gate As New System.IO.FileStream(System.IO.Path.Combine(root, "processing.lock"), System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)
             operation = ScanInbox.Registry.Parse(Of ScanInbox.Operation)(System.IO.File.ReadAllText(System.IO.Path.Combine(root, "operation.json")))
             If operation.Status = "complete" OrElse Not operation.ApprovedForProcessing OrElse operation.NextRetryUtc > System.DateTime.UtcNow Then Return
+            ' Revalidate even when a checkpoint already contains extracted documents.
+            If APAuthenticationActive() Then
+                Dim verified As System.Boolean = Await SwitchToUi(
+                    Function() As System.Boolean
+                        Dim original = mail
+                        Try
+                            If original Is Nothing Then original = ResolveScanOriginal(operation)
+                            If original Is Nothing Then
+                                ApDashboardLog("Scan authentication unavailable. Original mail is missing.", "warn")
+                                Return Not _apConfig.RequireAuthenticatedMail
+                            End If
+                            Return APCheckOriginal(original, mail Is Nothing, operation.ScannerSender)
+                        Catch ex As System.Exception
+                            ApDashboardLog("Scan authentication unavailable. Could not resolve original mail.", "warn")
+                            Return Not _apConfig.RequireAuthenticatedMail
+                        Finally
+                            If mail Is Nothing Then ReleaseScanCom(original)
+                        End Try
+                    End Function)
+                If Not verified Then Return
+            End If
             Dim rule = config.RuleSets.SingleOrDefault(Function(r) r.Active AndAlso r.Id = operation.RuleSetId)
             If rule Is Nothing Then Throw New System.IO.InvalidDataException("Scan rule set was removed/disabled; delivery stopped.")
             ApDashboardLog("Processing scan email: " & operation.Subject.Replace(vbCr, " ").Replace(vbLf, " ") & " · " & rule.Name, "info")

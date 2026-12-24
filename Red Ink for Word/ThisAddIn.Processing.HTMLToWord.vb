@@ -234,8 +234,8 @@ Partial Public Class ThisAddIn
                     System.IO.Path.GetTempPath(),
                     System.IO.Path.GetFileName(uri.LocalPath)
                 )
-                Using client As New System.Net.WebClient()
-                    client.DownloadFile(uri, tempFile)
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
+                    System.IO.File.WriteAllBytes(tempFile, client.GetByteArrayAsync(uri).GetAwaiter().GetResult())
                 End Using
                 fileName = tempFile
             End If

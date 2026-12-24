@@ -244,7 +244,7 @@ Namespace SharedLibrary
                     Try
                         metadata = Await GetAutomaticMCPJsonAsync(candidate, cancellationToken).ConfigureAwait(False)
                     Catch ex As System.Net.Http.HttpRequestException
-                        LogMCPOAuth("Automatic resource metadata candidate unavailable", candidate)
+                        LogMCPOAuth("Automatic resource metadata candidate unavailable")
                     End Try
                     If metadata IsNot Nothing Then Exit For
                 Next
@@ -272,7 +272,7 @@ Namespace SharedLibrary
                 Try
                     serverMetadata = Await GetAutomaticMCPJsonAsync(candidate, cancellationToken).ConfigureAwait(False)
                 Catch ex As System.Net.Http.HttpRequestException
-                    LogMCPOAuth("Automatic authorization metadata candidate unavailable", candidate)
+                    LogMCPOAuth("Automatic authorization metadata candidate unavailable")
                 End Try
                 If serverMetadata IsNot Nothing Then Exit For
             Next
@@ -323,7 +323,7 @@ Namespace SharedLibrary
                                 Dim errorCode As System.String = If(json("error")?.ToString(), "")
                                 If response.StatusCode = System.Net.HttpStatusCode.BadRequest AndAlso
                                    (errorCode = "invalid_redirect_uri" OrElse errorCode = "invalid_client_metadata") AndAlso redirect.StartsWith("http:", System.StringComparison.Ordinal) Then
-                                    LogMCPOAuth("Automatic registration redirect rejected", "Retrying with HTTPS loopback.")
+                                    LogMCPOAuth("Automatic registration redirect rejected")
                                     Continue For
                                 End If
                                 Throw New System.InvalidOperationException("MCP OAuth client registration failed (HTTP " & CInt(response.StatusCode).ToString() & ").")
@@ -435,7 +435,7 @@ Namespace SharedLibrary
                                 If errorCode <> "invalid_grant" AndAlso errorCode <> "invalid_client" Then
                                     Throw New System.InvalidOperationException("MCP OAuth token renewal failed (HTTP " & CInt(response.StatusCode).ToString() & "). Retry later.")
                                 End If
-                                LogMCPOAuth("Automatic token renewal requires sign-in", errorCode)
+                                LogMCPOAuth("Automatic token renewal requires sign-in")
                                 discovered.RefreshToken = ""
                                 If errorCode = "invalid_client" Then discovered.ClientId = ""
                                 WriteAutomaticMCPState(path, state)
@@ -476,10 +476,10 @@ Namespace SharedLibrary
 
             RequireInteractiveExecution("MCP protected-resource authorization", "noninteractive_auth_required")
 
-            LogMCPOAuth("AcquireMCPProtectedResourceOAuthAsync: starting", "protectedResourceUrl=" & protectedResourceUrl)
+            LogMCPOAuth("AcquireMCPProtectedResourceOAuthAsync: starting")
 
             Dim challenge = Await GetBearerChallengeAsync(protectedResourceUrl).ConfigureAwait(False)
-            LogMCPOAuth("Bearer challenge", If(challenge Is Nothing, "(none)", String.Join(", ", challenge.Select(Function(kv) kv.Key & "=" & kv.Value))))
+            LogMCPOAuth("Bearer challenge")
 
             Dim resourceMetadataUrl As String = ""
             Dim authorizationServerHint As String = ""
@@ -498,7 +498,7 @@ Namespace SharedLibrary
                 protectedResourceMetadata = Await GetProtectedResourceMetadataAsync(protectedResourceUrl).ConfigureAwait(False)
             End If
 
-            LogMCPOAuth("Protected resource metadata", If(protectedResourceMetadata Is Nothing, "(none)", protectedResourceMetadata.ToString()))
+            LogMCPOAuth("Protected resource metadata")
 
             If challenge Is Nothing AndAlso protectedResourceMetadata Is Nothing Then
                 Return Nothing
@@ -526,11 +526,11 @@ Namespace SharedLibrary
             End If
 
             authorizationServer = RequireMcpOAuthHttpsEndpoint(authorizationServer, "authorization server")
-            LogMCPOAuth("Authorization server candidate", authorizationServer)
+            LogMCPOAuth("Authorization server candidate")
 
             Dim authorizationServerMetadata = Await GetAuthorizationServerMetadataAsync(authorizationServer).ConfigureAwait(False)
 
-            LogMCPOAuth("Authorization server metadata", authorizationServerMetadata.ToString())
+            LogMCPOAuth("Authorization server metadata")
 
             Dim authorizationEndpoint As String = If(authorizationServerMetadata("authorization_endpoint")?.ToString(), "")
             Dim tokenEndpoint As String = If(authorizationServerMetadata("token_endpoint")?.ToString(), "")
@@ -606,7 +606,7 @@ Namespace SharedLibrary
                     End If
                 End If
 
-                LogMCPOAuth("Registration succeeded", $"client_id={clientId}; acceptedRedirectUri={acceptedRedirectUri}")
+                LogMCPOAuth("Registration succeeded")
 
                 If String.IsNullOrWhiteSpace(clientId) Then
                     Throw New Exception("Dynamic OAuth client registration did not return a client_id.")
@@ -694,9 +694,7 @@ Namespace SharedLibrary
 
                     Using request As New HttpRequestMessage(HttpMethod.Get, protectedResourceUrl)
                         Using response = Await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(False)
-                            Dim allHeaders As String = String.Join(Environment.NewLine,
-                                response.Headers.SelectMany(Function(h) h.Value.Select(Function(v) h.Key & ": " & v)))
-                            LogMCPOAuth($"Bearer probe GET {protectedResourceUrl} -> HTTP {CInt(response.StatusCode)}", allHeaders)
+                            LogMCPOAuth("Bearer probe", CInt(response.StatusCode))
 
                             If response.StatusCode <> HttpStatusCode.Unauthorized Then
                                 Return Nothing
@@ -824,22 +822,22 @@ Namespace SharedLibrary
             Dim lastError As Exception = Nothing
 
             For Each candidate In candidates.Distinct(StringComparer.OrdinalIgnoreCase)
-                LogMCPOAuth("Trying auth server metadata candidate", candidate)
+                LogMCPOAuth("Trying auth server metadata candidate")
 
                 Try
                     Dim json = Await GetJsonAsync(candidate).ConfigureAwait(False)
-                    LogMCPOAuth("Candidate response", If(json Is Nothing, "(null)", json.ToString()))
+                    LogMCPOAuth("Candidate response")
 
                     If json("token_endpoint") IsNot Nothing AndAlso
                        (json("authorization_endpoint") IsNot Nothing OrElse
                         json("device_authorization_endpoint") IsNot Nothing) Then
-                        LogMCPOAuth("Accepted candidate", candidate)
+                        LogMCPOAuth("Accepted candidate")
                         Return json
                     End If
 
-                    LogMCPOAuth("Rejected candidate (missing required endpoints)", candidate)
+                    LogMCPOAuth("Rejected candidate (missing required endpoints)")
                 Catch ex As Exception
-                    LogMCPOAuth("Candidate threw", $"{candidate}: {ex.Message}")
+                    LogMCPOAuth("Candidate threw")
                     lastError = ex
                 End Try
             Next
@@ -848,7 +846,7 @@ Namespace SharedLibrary
         End Function
 
         Private Shared Async Function GetJsonAsync(url As String) As Task(Of JObject)
-            Using client As New HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = TimeSpan.FromSeconds(30)
                 client.DefaultRequestHeaders.Accept.Clear()
                 client.DefaultRequestHeaders.Accept.Add(New Headers.MediaTypeWithQualityHeaderValue("application/json"))
@@ -883,19 +881,19 @@ Namespace SharedLibrary
                 payload("redirect_uris") = New JArray(redirectUri)
             End If
 
-            LogMCPOAuth("Registration request -> " & registrationEndpoint, payload.ToString())
+            LogMCPOAuth("Registration request")
 
-            Using client As New HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = TimeSpan.FromSeconds(30)
 
                 Dim content As New StringContent(payload.ToString(Formatting.None), Encoding.UTF8, "application/json")
                 Dim response = Await client.PostAsync(registrationEndpoint, content).ConfigureAwait(False)
                 Dim responseText = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
 
-                LogMCPOAuth($"Registration response HTTP {CInt(response.StatusCode)}", responseText)
+                LogMCPOAuth("Registration response", CInt(response.StatusCode))
 
                 If Not response.IsSuccessStatusCode Then
-                    Throw New Exception($"HTTP {CInt(response.StatusCode)} {responseText}")
+                    Throw New System.Exception($"HTTP {CInt(response.StatusCode)}")
                 End If
 
                 Return JObject.Parse(responseText)
@@ -1023,7 +1021,7 @@ Namespace SharedLibrary
                 formData("resource") = resource
             End If
 
-            Using client As System.Net.Http.HttpClient = If(strictOAuth, NewAutomaticMCPHttpClient(), New System.Net.Http.HttpClient())
+            Using client As System.Net.Http.HttpClient = If(strictOAuth, NewAutomaticMCPHttpClient(), New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False}))
                 client.Timeout = TimeSpan.FromSeconds(60)
 
                 Dim response = Await client.PostAsync(tokenEndpoint, New FormUrlEncodedContent(formData), cancellationToken).ConfigureAwait(False)
@@ -1032,7 +1030,7 @@ Namespace SharedLibrary
                 If Not response.IsSuccessStatusCode Then
                     Throw New System.Exception(If(strictOAuth,
                         "OAuth token exchange failed (HTTP " & CInt(response.StatusCode).ToString() & "). Start sign-in again.",
-                        $"OAuth token exchange failed: HTTP {CInt(response.StatusCode)} {responseText}"))
+                        $"OAuth token exchange failed: HTTP {CInt(response.StatusCode)}."))
                 End If
 
                 Dim tokenJson = JObject.Parse(responseText)
@@ -1085,7 +1083,7 @@ Namespace SharedLibrary
                 Throw New Exception("OAuth device_authorization_endpoint is missing.")
             End If
 
-            Using client As New HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = TimeSpan.FromSeconds(60)
 
                 Dim deviceRequest As New Dictionary(Of String, String) From {
@@ -1111,7 +1109,7 @@ Namespace SharedLibrary
                 Dim deviceResponseText = Await deviceResponse.Content.ReadAsStringAsync().ConfigureAwait(False)
 
                 If Not deviceResponse.IsSuccessStatusCode Then
-                    Throw New Exception($"OAuth device authorization request failed: HTTP {CInt(deviceResponse.StatusCode)} {deviceResponseText}")
+                    Throw New System.Exception($"OAuth device authorization request failed: HTTP {CInt(deviceResponse.StatusCode)}")
                 End If
 
                 Dim deviceJson As JObject = JObject.Parse(deviceResponseText)
@@ -1225,7 +1223,7 @@ Namespace SharedLibrary
                             Throw New Exception("OAuth device authorization expired before completion.")
 
                         Case Else
-                            Throw New Exception($"OAuth device token polling failed: HTTP {CInt(tokenResponse.StatusCode)} {tokenResponseText}")
+                            Throw New System.Exception($"OAuth device token polling failed: HTTP {CInt(tokenResponse.StatusCode)}")
                     End Select
                 Loop
             End Using
@@ -1324,14 +1322,14 @@ Namespace SharedLibrary
                     formData("resource") = resource
                 End If
 
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromSeconds(60)
 
                     Dim response = Await client.PostAsync(tokenEndpoint, New FormUrlEncodedContent(formData)).ConfigureAwait(False)
                     Dim responseText = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
 
                     If Not response.IsSuccessStatusCode Then
-                        Throw New Exception($"OAuth token exchange failed: HTTP {CInt(response.StatusCode)} {responseText}")
+                        Throw New System.Exception($"OAuth token exchange failed: HTTP {CInt(response.StatusCode)}")
                     End If
 
                     Dim tokenJson = JObject.Parse(responseText)
@@ -1361,7 +1359,7 @@ Namespace SharedLibrary
 
         Private Shared ReadOnly _mcpOAuthLogLock As New Object()
 
-        Private Shared Sub LogMCPOAuth(label As String, content As String)
+        Private Shared Sub LogMCPOAuth(label As System.String, Optional status As System.Int32 = 0)
             If Not _mcpOAuthDebugEnabled Then
                 Return
             End If
@@ -1370,7 +1368,7 @@ Namespace SharedLibrary
                 Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
                 Dim path As String = IO.Path.Combine(desktopPath, "RI_MCPOAuth_Log.txt")
                 Dim stamp As String = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")
-                Dim entry As String = $"[{stamp}] {label}{Environment.NewLine}{If(content, "(null)")}{Environment.NewLine}{New String("-"c, 60)}{Environment.NewLine}"
+                Dim entry As System.String = $"[{stamp}] {label} HTTP {status}{System.Environment.NewLine}"
 
                 SyncLock _mcpOAuthLogLock
                     IO.File.AppendAllText(path, entry, Encoding.UTF8)

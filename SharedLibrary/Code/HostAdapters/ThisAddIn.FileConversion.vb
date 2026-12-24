@@ -413,7 +413,6 @@ Partial Public Class ThisAddIn
             report.RunIssues.Add("Linked folder skipped during long-path inventory: " & link)
         Next
         Dim flattenedPdfCount As Integer = 0
-        Dim pdfiumRenderCount As System.Int32 = 0
         Dim markdownOutputCount As Integer = 0
         Dim windowsTxtCount As System.Int32 = 0
         Dim markdownPdfCount As Integer = 0
@@ -474,7 +473,6 @@ Partial Public Class ThisAddIn
                 progress.SetProgress(0, remainingIndices.Count)
             End If
             ' A successful timeout fallback changes the preferred renderer only for this sequential queue.
-            Dim renderRun As New PdfFlattenRun()
             For position As System.Int32 = 0 To remainingIndices.Count - 1
                 Dim i = remainingIndices(position)
                 If run.IsCancellationRequested OrElse report.WriteIssue.Length > 0 Then Exit For
@@ -539,9 +537,8 @@ Partial Public Class ThisAddIn
                             tempFlattenedPath = IO.Path.Combine(scratchRoot, $"{AN2}_flatten_{Guid.NewGuid():N}.pdf")
                             entry.Note = "Flattening did not finish. No new extract."
                             sourcePages = Await System.Threading.Tasks.Task.Run(
-                                Function() FlattenPdfForRun(effectiveFilePath, tempFlattenedPath, 200, run.Token,
-                                    Sub(message) entry.Details.AppendLine(message), renderRun), run.Token)
-                            If renderRun.UsedPdfium Then pdfiumRenderCount += 1
+                                Function() FlattenPdfToImageOnly(effectiveFilePath, tempFlattenedPath, 200, run.Token,
+                                    Sub(message) entry.Details.AppendLine(message)), run.Token)
                             If sourcePages <= 0 Then Throw New System.IO.InvalidDataException("The source renderer reported no pages.")
                             effectiveFilePath = tempFlattenedPath
                             flattenedPdfCount += 1
@@ -892,7 +889,6 @@ Partial Public Class ThisAddIn
             Next
         End If
         If doOcr Then runNotes.AppendLine($"OCR enabled. PDFs rendered to images: {flattenedPdfCount}. Windows OCR TXT extracts: {windowsTxtCount}.")
-        If pdfiumRenderCount > 0 Then runNotes.AppendLine($"PDFs rendered with PDFium: {pdfiumRenderCount}. Layered transparency can differ. See the renderer details for each file.")
         If useMarkdownOutputWhenSupported Then runNotes.AppendLine($"Markdown outputs: {markdownOutputCount} (PDF: {markdownPdfCount}, DOCX: {markdownDocxCount}). Preparation skipped: {markdownPreparationSkippedCount}.")
         ShowConversionReport(report, runNotes.ToString())
     End Sub

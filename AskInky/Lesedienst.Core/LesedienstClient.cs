@@ -166,7 +166,7 @@ public sealed class LesedienstClient : IDisposable
             ["clientVersion"] = ClientVersion,
             ["platform"] = platform,
             ["roots"] = rootsArr,
-            ["operations"] = new JsonArray(FileService.Operations.Select(o => (JsonNode)o).ToArray()),
+            ["operations"] = new JsonArray(FileService.Operations.Concat(FileService.Features).Select(o => (JsonNode)o).ToArray()),
             ["results"] = resArr,
         };
         JsonObject? sharing = null;

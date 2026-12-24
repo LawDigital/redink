@@ -22,6 +22,18 @@ if (args.Length >= 4 && args[0] == "--e2e")
     return 0;
 }
 
+// --ops <folder>: the real file service for the helper's tests (P18 W856, BUG-13351). Line 1 = what the device announces;
+// then one JSON operation per input line, one JSON result per output line. Root id "r", scratch folder only.
+if (args.Length == 2 && args[0] == "--ops")
+{
+    Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+    var roots = new[] { new GrantedRoot("r", "Test", args[1], true) };
+    var service = new FileService(() => roots);
+    Console.WriteLine(new JsonArray(FileService.Operations.Concat(FileService.Features).Select(x => (JsonNode)x).ToArray()).ToJsonString());
+    while (Console.ReadLine() is { } line) Console.WriteLine(service.Execute(JsonNode.Parse(line)!.AsObject()).ToJsonString());
+    return 0;
+}
+
 int pass = 0, fail = 0, skip = 0;
 void Check(string name, bool ok, string detail = "")
 {
@@ -254,6 +266,108 @@ Check("share check allowed stays allowed", LesedienstClient.CheckShared(new Json
         Check("held temp file cannot be opened for writing", blocked);
     }
     Run(Op("discard", tmp4));
+    // P18 W856 (BUG-13351): "expectSha256" - the target is replaced only while it still is the version the helper saw
+    {
+        var dir = Path.Combine(rootDir, "ersetzen"); Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "Resultat.xlsx");
+        byte[] seen = Encoding.UTF8.GetBytes("Fassung 1 (fiktiv)"), person = Encoding.UTF8.GetBytes("von Hand ergänzt (fiktiv)"), neu = Encoding.UTF8.GetBytes("neues Resultat (fiktiv)");
+        const string tmpX = "ersetzen/.~redink-cccccccccccccccc.part";
+        JsonObject Replace(byte[]? expected = null)
+        {
+            Run(Op("write", tmpX, ("data", Convert.ToBase64String(neu)), ("mode", "create")));
+            return Run(Op("commit", tmpX, ("to", "ersetzen/Resultat.xlsx"), ("mode", "overwrite"), ("size", neu.Length), ("sha256", Hex(neu)), ("expectSha256", Hex(expected ?? seen))));
+        }
+        JsonObject Direct() => Run(Op("write", "ersetzen/Resultat.xlsx", ("data", Convert.ToBase64String(neu)), ("mode", "overwrite"), ("expectSha256", Hex(seen))));
+        bool Is(byte[] want) => File.Exists(file) && File.ReadAllBytes(file).SequenceEqual(want);
+        bool Alone(int n = 1) => Directory.GetFiles(dir).Length == n; // no temporary and no moved-aside file is left
+        void Reset(byte[] content) { foreach (var f in Directory.GetFiles(dir)) { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } File.WriteAllBytes(file, content); }
+
+        Check("expect: ability announced, no operation of its own", FileService.Features.Contains("expectSha256") && !FileService.Operations.Contains("expectSha256")
+              && Code(Run(Op("expectSha256", "a.txt"))) == "OP_UNKNOWN");
+        foreach (var (kind, run) in new (string, Func<JsonObject>)[] { ("commit", () => Replace()), ("write", Direct) })
+        {
+            Reset(seen); var r = run();
+            Check($"expect {kind}: unchanged target is replaced", Ok(r) && Is(neu) && Alone(), r.ToJsonString());
+            Reset(person); r = run();
+            Check($"expect {kind}: changed target is kept", Code(r) == "TARGET_CHANGED" && Is(person) && Alone(), r.ToJsonString());
+            Reset(seen); File.Delete(file); r = run();
+            Check($"expect {kind}: deleted target is not created again", Code(r) == "TARGET_CHANGED" && Alone(0), r.ToJsonString());
+            Reset(seen); File.SetAttributes(file, FileAttributes.ReadOnly); r = run();
+            Check($"expect {kind}: read-only target is kept", Code(r) == "ACCESS_DENIED" && Is(seen) && Alone(), r.ToJsonString());
+            Reset(seen);
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)) r = run();
+            Check($"expect {kind}: target open for writing is kept", Code(r) == "FILE_IN_USE" && Is(seen) && Alone(), r.ToJsonString());
+            Reset(seen);
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) r = run();
+            Check($"expect {kind}: locked target is kept", Code(r) == "FILE_IN_USE" && Is(seen) && Alone(), r.ToJsonString());
+        }
+        // the new file keeps who may open the old one, and the hidden mark
+        Reset(seen);
+        if (OperatingSystem.IsWindows())
+        {
+            string Rights() => new FileInfo(file).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access)
+                .GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.Access);
+            var plainRights = Rights();
+            var acl = new FileInfo(file).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+            acl.SetAccessRuleProtection(true, false);
+            acl.AddAccessRule(new(System.Security.Principal.WindowsIdentity.GetCurrent().User!, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            new FileInfo(file).SetAccessControl(acl);
+            File.SetAttributes(file, FileAttributes.Hidden);
+            var before = Rights(); var kept = Replace();
+            Check("expect: own permissions and hidden mark are kept", Ok(kept) && Is(neu) && Rights() == before && before != plainRights
+                  && File.GetAttributes(file).HasFlag(FileAttributes.Hidden) && Alone(), before + " / " + Rights() + " " + kept.ToJsonString());
+            Reset(seen); plainRights = Rights(); kept = Replace();
+            Check("expect: inherited permissions stay inherited", Ok(kept) && Rights() == plainRights, plainRights + " / " + Rights());
+            Reset(seen);
+            try { FileService.ReplaceStep = (step, path) => { if (step == "access") throw new IOException("test"); }; kept = Replace(); }
+            finally { FileService.ReplaceStep = null; }
+            Check("expect: unreadable permissions refuse the replacement", !Ok(kept) && Is(seen) && Alone(), kept.ToJsonString());
+        }
+        else
+        {
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); var kept = Replace();
+            Check("expect: file mode is kept", Ok(kept) && Is(neu) && File.GetUnixFileMode(file) == (UnixFileMode.UserRead | UnixFileMode.UserWrite), kept.ToJsonString());
+        }
+        // a change exactly during the replacement
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Reset(seen); bool wrote = true, removed = true;
+                FileService.ReplaceStep = (step, path) =>
+                {
+                    if (step != "held") return;
+                    try { File.WriteAllBytes(path, person); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { wrote = false; }
+                    try { File.Move(path, path + ".weg"); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { removed = false; }
+                };
+                var held = Replace();
+                Check("expect: nobody can change or move the checked file", !wrote && !removed && Ok(held) && Is(neu) && Alone(), held.ToJsonString());
+            }
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") File.WriteAllBytes(path, person); };
+            var late = Replace();
+            Check("expect: a file saved at the last moment stays", Code(late) == "TARGET_CHANGED" && Is(person) && Alone(), late.ToJsonString());
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") throw new IOException("test"); };
+            var broken = Replace();
+            Check("expect: a failure gives the old version its name back", !Ok(broken) && Is(seen) && Alone(), broken.ToJsonString());
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") throw new IOException("test"); if (step == "back") File.WriteAllBytes(path, person); };
+            var both = Replace();
+            Check("expect: both versions stay when the name is taken after a failure", !Ok(both) && Is(person) && Alone(2)
+                  && File.ReadAllBytes(Path.Combine(dir, "Resultat (1).xlsx")).SequenceEqual(seen), both.ToJsonString());
+        }
+        finally { FileService.ReplaceStep = null; }
+        // older helper: no field -> replaced as before; invalid value -> refused, nothing changed
+        Reset(person);
+        Run(Op("write", tmpX, ("data", Convert.ToBase64String(neu)), ("mode", "create")));
+        var plain = Run(Op("commit", tmpX, ("to", "ersetzen/Resultat.xlsx"), ("mode", "overwrite"), ("size", neu.Length), ("sha256", Hex(neu))));
+        Check("expect: without the field as before (older helper)", Ok(plain) && Is(neu) && Alone(), plain.ToJsonString());
+        Reset(seen);
+        var bad = Run(Op("write", "ersetzen/Resultat.xlsx", ("data", ""), ("mode", "overwrite"), ("expectSha256", "xyz")));
+        Check("expect: invalid value refused", Code(bad) == "EXPECT_INVALID" && Is(seen), bad.ToJsonString());
+        Directory.Delete(dir, true);
+    }
     // every read part carries the file version (helper refuses a change between parts)
     var gen1 = Run(Op("read", "a.txt", ("offset", 0), ("length", 4)));
     var gen2 = Run(Op("read", "a.txt", ("offset", 4), ("length", 4)));

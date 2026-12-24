@@ -429,7 +429,7 @@ Namespace SharedLibrary
 
                 context.INI_M365ClientId = If(configDict.ContainsKey("M365ClientID"), configDict("M365ClientID"), "")
                 context.INI_M365TenantId = If(configDict.ContainsKey("M365TenantID"), configDict("M365TenantID"), "")
-                context.INI_M365Scopes = If(configDict.ContainsKey("M365Scopes"), configDict("M365Scopes"), DEFAULT_M365SCOPES)
+                context.INI_M365Scopes = If(configDict.ContainsKey("M365Scopes") AndAlso Not System.String.IsNullOrWhiteSpace(configDict("M365Scopes")), configDict("M365Scopes"), DEFAULT_M365SCOPES)
 
                 ' Other parameters.
 

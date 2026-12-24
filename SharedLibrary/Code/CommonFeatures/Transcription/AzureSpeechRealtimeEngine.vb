@@ -259,7 +259,7 @@ Namespace Transcription
                 tokenUri = "https://" & region & ".api.cognitive.microsoft.com/sts/v1.0/issueToken"
             End If
 
-            Using http As New System.Net.Http.HttpClient()
+            Using http As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 http.Timeout = System.TimeSpan.FromSeconds(20)
 
                 Using req As New System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, tokenUri)

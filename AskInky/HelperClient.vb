@@ -11,11 +11,33 @@ Friend NotInheritable Class HelperFailure
     Inherits System.Exception
     Public ReadOnly Property ResourceKey As String
     Public ReadOnly Property HttpStatus As Integer
+    ' 2.1.18 W925 (BUG-14481): a more precise text for the same failure kind, with {name} values (e.g. the server
+    ' search says which addresses were checked). ResourceKey stays the kind the callers test for.
+    Public ReadOnly Property TextKey As String
+    Public ReadOnly Property Args As System.Collections.Generic.IReadOnlyDictionary(Of String, String)
     Public Sub New(key As String, Optional status As Integer = 0)
         MyBase.New(key)
         ResourceKey = key
+        TextKey = key
         HttpStatus = status
     End Sub
+
+    Public Sub New(key As String, textKey As String, values As System.Collections.Generic.IReadOnlyDictionary(Of String, String))
+        MyBase.New(key)
+        ResourceKey = key
+        Me.TextKey = If(String.IsNullOrEmpty(textKey), key, textKey)
+        Args = values
+    End Sub
+
+    Friend Function Text(language As String) As String
+        Dim value As String = UiStrings.GetText(TextKey, language)
+        If Args IsNot Nothing Then
+            For Each pair As System.Collections.Generic.KeyValuePair(Of String, String) In Args
+                value = value.Replace("{" & pair.Key & "}", If(pair.Value, ""))
+            Next
+        End If
+        Return value
+    End Function
 End Class
 
 Friend NotInheritable Class HelperProbe
@@ -24,6 +46,7 @@ Friend NotInheritable Class HelperProbe
     Public Property LicenseProduct As String = ""
     Public Property Authorized As Boolean
     Public Property HttpStatus As Integer
+    Public Property SourceBlocked As Boolean          ' 403 carried X-RedInk-Refusal SOURCE_TEMPORARILY_BLOCKED
 End Class
 
 Public NotInheritable Class HelperModelOption
@@ -85,7 +108,7 @@ Public NotInheritable Class HelperClient
             timeout.CancelAfter(System.TimeSpan.FromSeconds(15))
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "llm/models")
                 Using response As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                    If Not response.IsSuccessStatusCode Then Throw StatusFailure(response.StatusCode, config)
+                    If Not response.IsSuccessStatusCode Then Throw StatusFailure(response, config)
                     Dim content As String = Await HelperModern.ReadMetadataAsync(response, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
                         Dim records As System.Text.Json.JsonElement
@@ -120,10 +143,52 @@ Public NotInheritable Class HelperClient
         Return New System.Uri(NormalizeHelperUrl(config.HelperUrl)).IsLoopback
     End Function
 
-    Friend Shared Function StatusFailure(status As System.Net.HttpStatusCode, config As ClientConfig) As HelperFailure
+    ' 2.1.16 (W914, BUG-13970): reason for a refused GET /config in 'Testen'. Before, everything except 401/402/403 was
+    ' 'configuration unavailable' - also the Helper's 429 after repeated failed device sign-ins (10 per 10 min and IP).
+    ' On /config the Helper answers 429 only from that sign-in limiter (P18V42 without a code, later with
+    ' code AUTH_DEVICE_RATE_LIMITED), so every 429 here means: sign in again, then wait.
+    Friend Shared Function ConfigRefusalKey(status As Integer, config As ClientConfig, Optional sourceBlocked As Boolean = False) As String
+        ' 2.1.16 (W914 check S4-1): 403 with X-RedInk-Refusal SOURCE_TEMPORARILY_BLOCKED = the Helper briefly blocks
+        ' this computer's address; the device itself is not the problem (own neutral text, device kept).
+        If status = 403 AndAlso sourceBlocked Then Return "desktop.sourceBlocked"
+        Select Case status
+            Case 402 : Return "desktop.licenseRequired"
+            Case 401, 403
+                If IsLoopbackHelper(config) Then Return "desktop.localServerDenied"
+                If Not String.IsNullOrWhiteSpace(config.UserId) AndAlso Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then Return "desktop.deviceRejected"
+                Return "desktop.authRequired"
+            Case 429 : Return "desktop.signInLimited"
+        End Select
+        If status >= 500 Then Return "desktop.configServerError"
+        Return "desktop.configUnavailable"
+    End Function
+
+    ' 2.1.16 (W914, BUG-13972): /config refused with 401/403 (device rejected) or 429 (failed sign-in limiter; a
+    ' valid device is never limited) = the stored device is no longer accepted. Anything else keeps it.
+    Friend Shared Function StoredDeviceAccepted(probe As HelperProbe) As Boolean
+        If probe Is Nothing OrElse probe.SourceBlocked Then Return True
+        Return Not (probe.HttpStatus = 401 OrElse probe.HttpStatus = 403 OrElse probe.HttpStatus = 429)
+    End Function
+
+    ' S4-1: the Helper marks a temporary block of the source address with this header (main.py, 403).
+    Friend Shared Function IsSourceBlocked(res As System.Net.Http.HttpResponseMessage) As Boolean
+        Dim values As System.Collections.Generic.IEnumerable(Of String) = Nothing
+        If res Is Nothing OrElse Not res.Headers.TryGetValues("X-RedInk-Refusal", values) Then Return False
+        For Each v As String In values
+            If String.Equals(If(v, "").Trim(), "SOURCE_TEMPORARILY_BLOCKED", System.StringComparison.OrdinalIgnoreCase) Then Return True
+        Next
+        Return False
+    End Function
+
+    Friend Shared Function StatusFailure(res As System.Net.Http.HttpResponseMessage, config As ClientConfig) As HelperFailure
+        Return StatusFailure(res.StatusCode, config, IsSourceBlocked(res))
+    End Function
+
+    Friend Shared Function StatusFailure(status As System.Net.HttpStatusCode, config As ClientConfig, Optional sourceBlocked As Boolean = False) As HelperFailure
         Dim key As String = "desktop.httpError"
         Select Case CInt(status)
-            Case 401, 403 : key = If(IsLoopbackHelper(config), "desktop.localServerDenied", "desktop.authRequired")
+            ' 2.1.16 (W914): same reason as 'Testen' for a rejected device sign-in (shared rule ConfigRefusalKey).
+            Case 401, 403 : key = ConfigRefusalKey(CInt(status), config, sourceBlocked)
             Case 402 : key = "desktop.licenseRequired"
             Case 429 : key = "desktop.rateLimited"
         End Select
@@ -223,7 +288,7 @@ Public NotInheritable Class HelperClient
             timeout.CancelAfter(System.TimeSpan.FromSeconds(15))
             Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Get, "health")
                 Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                    If Not res.IsSuccessStatusCode Then Throw StatusFailure(res.StatusCode, config)
+                    If Not res.IsSuccessStatusCode Then Throw StatusFailure(res, config)
                     Dim json As String = Await HelperModern.ReadMetadataAsync(res, timeout.Token)
                     Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(json)
                         If TextValue(doc.RootElement, "status") <> "ok" Then Throw New HelperFailure("desktop.invalidResponse")
@@ -236,7 +301,11 @@ Public NotInheritable Class HelperClient
                 Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                     result.HttpStatus = CInt(res.StatusCode)
                     If Not res.IsSuccessStatusCode Then
-                        result.LicenseKey = If(CInt(res.StatusCode) = 402, "desktop.licenseRequired", If(CInt(res.StatusCode) = 401 OrElse CInt(res.StatusCode) = 403, If(IsLoopbackHelper(config), "desktop.localServerDenied", "desktop.authRequired"), "desktop.configUnavailable"))
+                        ' 2.1.16 (W914, BUG-13970): every refusal of /config gets its own reason; the status is logged
+                        ' (diagnostics.log, no body/URL/credential) and shown in the generic text.
+                        result.SourceBlocked = IsSourceBlocked(res)
+                        result.LicenseKey = ConfigRefusalKey(CInt(res.StatusCode), config, result.SourceBlocked)
+                        ClientLog.Write("probe.config.refused." & result.HttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture) & "." & result.LicenseKey)
                         Return result
                     End If
                     Dim json As String = Await HelperModern.ReadMetadataAsync(res, HelperModern.ConfigMaxBytes, timeout.Token)
@@ -273,7 +342,7 @@ Public NotInheritable Class HelperClient
                     form.Add(New System.Net.Http.StringContent("true"), "allow_ocr")
                     req.Content = form
                     Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, timeout.Token)
-                        If Not res.IsSuccessStatusCode Then Throw StatusFailure(res.StatusCode, config)
+                        If Not res.IsSuccessStatusCode Then Throw StatusFailure(res, config)
                         Dim content As String = Await res.Content.ReadAsStringAsync(timeout.Token)
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
                             Dim payload As System.Text.Json.JsonElement = doc.RootElement
@@ -315,7 +384,7 @@ Public NotInheritable Class HelperClient
         Using req As System.Net.Http.HttpRequestMessage = CreateRequest(config, System.Net.Http.HttpMethod.Post, "llm/chat")
             req.Content = New System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json")
             Using res As System.Net.Http.HttpResponseMessage = Await Http.SendAsync(req, cancellation)
-                If Not res.IsSuccessStatusCode Then Throw StatusFailure(res.StatusCode, config)
+                If Not res.IsSuccessStatusCode Then Throw StatusFailure(res, config)
                 Dim response As String = Await res.Content.ReadAsStringAsync(cancellation)
                 If config.ShowLlmDebug Then LastResponse = response
                 Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(response)
@@ -330,7 +399,7 @@ Public NotInheritable Class HelperClient
 
     Friend Shared Function Describe(failure As System.Exception, language As String) As String
         Dim known As HelperFailure = TryCast(failure, HelperFailure)
-        If known IsNot Nothing Then Return UiStrings.GetText(known.ResourceKey, language) & If(known.HttpStatus > 0, " (HTTP " & known.HttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")", "")
+        If known IsNot Nothing Then Return known.Text(language) & If(known.HttpStatus > 0," (HTTP " & known.HttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")", "")
         If TypeOf failure Is System.OperationCanceledException Then Return UiStrings.GetText("desktop.timeout", language)
         If TypeOf failure Is System.Net.Http.HttpRequestException Then Return UiStrings.GetText("desktop.networkError", language)
         If TypeOf failure Is System.Security.Cryptography.CryptographicException Then Return UiStrings.GetText("desktop.decryptFailed", language)

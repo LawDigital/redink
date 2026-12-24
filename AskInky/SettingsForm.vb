@@ -59,6 +59,21 @@ Friend NotInheritable Class SettingsForm
         End Get
     End Property
 
+    ' 2.1.18 W925 (DARO UID 2258, BUG-14480): the welcome / sign-in window sizes itself to its content (like the
+    ' confirm question), so it never scrolls at 100-250 % display scaling. The full settings page keeps its scaled
+    ' size and may scroll (it is long by design).
+    Protected Overrides ReadOnly Property FitToContent As Boolean
+        Get
+            Return welcomeMode
+        End Get
+    End Property
+
+    Protected Overrides ReadOnly Property FitWidth As Integer
+        Get
+            Return 480
+        End Get
+    End Property
+
     Protected Overrides Sub PageReady()
         PublishSettings(initialFeedback)
     End Sub
@@ -265,8 +280,9 @@ Friend NotInheritable Class SettingsForm
             Try
                 Dim email As String = HelperClient.TextValue(message, "email").Trim()
                 If email.Length < 3 OrElse email.Length > 320 OrElse Not email.Contains("@"c) Then Throw New HelperFailure("desktop.emailInvalid")
-                Dim found As String = Await HelperModern.DiscoverHelperAsync(email, Lifetime.Token)
-                If found.Length = 0 Then Throw New HelperFailure("desktop.helperNotFound")
+                Dim search As HelperDiscovery = Await HelperModern.DiscoverHelperDetailedAsync(email, Lifetime.Token)
+                If search.Url.Length = 0 Then Throw search.Failure()   ' W925: says what was checked and why
+                Dim found As String = search.Url
                 SendView(New With {.[type] = "helperDiscovered", .helperUrl = found})
                 Dim offer As SignInOffer = Await HelperModern.GetSignInOfferAsync(found, Lifetime.Token)
                 SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft, .reachable = offer.Reachable, .helperUrl = found})
@@ -415,8 +431,9 @@ Friend NotInheritable Class SettingsForm
                 If email.Length < 3 OrElse email.Length > 320 OrElse Not email.Contains("@"c) Then Throw New HelperFailure("desktop.emailInvalid")
                 If HelperModern.IsUnconfigured(candidate.HelperUrl) Then
                     SendView(New With {.[type] = "status", .message = UiStrings.GetText("desktop.helperSearching", previewLanguage)})
-                    Dim found As String = Await HelperModern.DiscoverHelperAsync(email, pairing.Token)
-                    If found.Length = 0 Then Throw New HelperFailure("desktop.helperNotFound")
+                    Dim search As HelperDiscovery = Await HelperModern.DiscoverHelperDetailedAsync(email, pairing.Token)
+                    If search.Url.Length = 0 Then Throw search.Failure()   ' W925: says what was checked and why
+                    Dim found As String = search.Url
                     candidate.HelperUrl = found
                     candidate.CredentialOrigin = HelperClient.GetOrigin(found)
                     candidate.UserId = "" : candidate.DeviceTokenProtected = "" : candidate.ApiKeyProtected = ""

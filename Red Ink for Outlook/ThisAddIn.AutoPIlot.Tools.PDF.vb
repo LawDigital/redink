@@ -38,7 +38,7 @@
 '   - PDF processing:
 '       * Direct PDF operations via PdfSharp for watermarking and merging.
 '       * PdfPig for text extraction with OCR-aware handling.
-'       * Rasterization fallback for encrypted/restricted PDFs.
+'       * Windows.Data.Pdf rasterization when direct editing fails.
 '       * Font resolution via `EnsureApPdfSharpFontResolver`.
 '   - Error handling:
 '       * Returns structured `ToolResponse` with success flag, message, and
@@ -348,12 +348,14 @@ Partial Public Class ThisAddIn
         For Each argument As System.Collections.Generic.KeyValuePair(Of System.String, System.Object) In arguments
             Dim key As System.String = argument.Key.ToLowerInvariant()
             Select Case key
-                Case "output_format", "operation_id", "step_id"
+                Case "output_format", "operation_id", "step_id",
+                     "ocr_engine", "ocr_language", "ocr_batch_pages", "ocr_large_min_pages"
+                    ' AgentPdfOcrPolicy.Parse validates these options after filename selection.
                     Continue For
                 Case "attachment_names", "attachment_name", "filename"
                     ' Only these selector names are accepted. Unknown fields must not cause a batch fallback.
                 Case Else
-                    failureMessage = "Unsupported argument for extract_pdf_text. Use attachment_names (or attachment_name/filename for one PDF), output_format, and any supported operation_id/step_id metadata."
+                    failureMessage = "Unsupported argument for extract_pdf_text. Use attachment_names (or attachment_name/filename for one PDF), output_format, supported OCR options and operation_id/step_id metadata."
                     Return False
             End Select
 
@@ -2103,93 +2105,26 @@ Partial Public Class ThisAddIn
     End Sub
 
     ''' <summary>
-    ''' Rasterize fallback for watermark: renders every page via PdfiumViewer, then
-    ''' invokes a callback to draw the watermark on each rasterized page.
-    ''' CRITICAL: PdfiumViewer types must NOT appear in the calling method's signature
-    ''' to avoid JIT resolution before pdfium.dll is loaded.
+    ''' Draw the watermark on each complete Windows-rendered page.
     ''' </summary>
     Private Shared Sub APOverlayViaRasterize(
             inputPath As String,
             outputPath As String,
             drawCallback As Action(Of PdfSharp.Drawing.XGraphics, Double, Double, Integer))
 
-        APRedactEnsurePdfiumLoaded()
         EnsureApPdfSharpFontResolver()
-        APOverlayViaRasterizeCore(inputPath, outputPath, drawCallback)
-    End Sub
-
-    ''' <summary>
-    ''' Core rasterize implementation for watermark, separated to ensure pdfium.dll
-    ''' is loaded before PdfiumViewer types are JIT-resolved.
-    ''' </summary>
-    <Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>
-    Private Shared Sub APOverlayViaRasterizeCore(
-            inputPath As String,
-            outputPath As String,
-            drawCallback As Action(Of PdfSharp.Drawing.XGraphics, Double, Double, Integer))
-
-        Const renderDpi As Integer = 200
-
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-            If pdf.PageCount = 0 Then
-                Throw New InvalidOperationException("The PDF contains no pages.")
-            End If
-
-            Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-
-            Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                PdfiumViewer.PdfRenderFlags.Annotations Or
-                PdfiumViewer.PdfRenderFlags.LcdText Or
-                PdfiumViewer.PdfRenderFlags.ForPrinting
-
-            For pageIndex As Integer = 0 To pdf.PageCount - 1
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                Dim widthPx As Integer = CInt(Math.Round(sizePt.Width / 72.0 * renderDpi))
-                Dim heightPx As Integer = CInt(Math.Round(sizePt.Height / 72.0 * renderDpi))
-
-                ' Declare outPage OUTSIDE the Using rendered block so it stays in scope
-                Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                Using rendered As System.Drawing.Image =
-                    pdf.Render(pageIndex, widthPx, heightPx, renderDpi, renderDpi, renderFlags)
-
-                    ' Draw rasterized page image
-                    Using ms As New MemoryStream()
-                        Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                        For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                            If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                        Next
-                        If jpegEncoder IsNot Nothing Then
-                            Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                            ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                System.Drawing.Imaging.Encoder.Quality, 85L)
-                            rendered.Save(ms, jpegEncoder, ep)
-                        Else
-                            rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        End If
-
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-
-                ' Draw overlay content on top of the rasterized page
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                    PdfSharp.Drawing.XGraphics.FromPdfPage(outPage, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
-                    drawCallback(gfx, outPage.Width.Point, outPage.Height.Point, pageIndex)
+        Dim pages As System.Int32
+        Using document = RenderWindowsPdfDocument(inputPath, 200, System.Threading.CancellationToken.None, pages)
+            For index As System.Int32 = 0 To pages - 1
+                Dim page = document.Pages(index)
+                Using gfx = PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                    drawCallback(gfx, page.Width.Point, page.Height.Point, index)
                 End Using
             Next
-
-            outDoc.Save(outputPath)
-            outDoc.Close()
+            SaveRenderedPdf(document, outputPath)
         End Using
     End Sub
+
     Private Sub APOverlayViaRasterizeWithElements(
             inputPath As String,
             outputPath As String,
@@ -2201,241 +2136,11 @@ Partial Public Class ThisAddIn
 
         EnsureApPdfSharpFontResolver()
 
-        Dim usedWindowsPdf As Boolean = False
-
-#If HAS_WINRT Then
-        If Environment.OSVersion.Version.Major >= 10 Then
-            Try
-                APOverlayViaRasterizeWithElementsWindowsPdf(inputPath, outputPath, elementsArray,
-                                                             imageCache, context, textCount, imageCount)
-                usedWindowsPdf = True
-            Catch ex As Exception
-                Debug.WriteLine($"APOverlayViaRasterizeWithElements: Windows.Data.Pdf failed: {ex.Message} — falling back to PdfiumViewer")
-                usedWindowsPdf = False
-            End Try
-        End If
-#End If
-
-        If Not usedWindowsPdf Then
-            APRedactEnsurePdfiumLoaded()
-            APOverlayViaRasterizeWithElementsCore(inputPath, outputPath, elementsArray,
-                                                   imageCache, context, textCount, imageCount)
-        End If
-    End Sub
-
-    Private Sub APOverlayViaRasterizeWithElementsWindowsPdf(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Dim tc As Integer = 0
-        Dim ic As Integer = 0
-        Dim renderException As Exception = Nothing
-
-        Dim staThread As New System.Threading.Thread(
-            Sub()
-                Try
-                    APOverlayViaRasterizeWithElementsWindowsPdfCore(
-                        inputPath, outputPath, elementsArray, imageCache, context, tc, ic)
-                Catch ex As Exception
-                    renderException = ex
-                End Try
-            End Sub)
-
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA)
-        staThread.IsBackground = True
-        staThread.Start()
-
-        If Not staThread.Join(TimeSpan.FromMinutes(5)) Then
-            Try : staThread.Abort() : Catch : End Try
-            Throw New TimeoutException("Windows.Data.Pdf rendering timed out after 5 minutes.")
-        End If
-
-        textCount = tc
-        imageCount = ic
-
-        If renderException IsNot Nothing Then
-            Throw renderException
-        End If
-#End If
-    End Sub
-
-    Private Sub APOverlayViaRasterizeWithElementsWindowsPdfCore(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Const renderDpi As Integer = 200
-
-        Dim storageFile As Windows.Storage.StorageFile =
-            Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath).GetAwaiter().GetResult()
-        Dim winPdf As Windows.Data.Pdf.PdfDocument =
-            Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile).GetAwaiter().GetResult()
-
-        If winPdf.PageCount = 0 Then
-            Throw New InvalidOperationException("The PDF contains no pages.")
-        End If
-
-        Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-        Dim totalPages As Integer = CInt(winPdf.PageCount)
-        Dim scaleFactor As Double = renderDpi / 96.0
-
-        ' Rasterize all pages
-        For pageIndex As UInteger = 0 To CUInt(totalPages - 1)
-            Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
-
-            Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
-            Dim pageHeightPt As Double = page.Size.Height * 72.0 / 96.0
-            Dim renderWidthPx As UInteger = CUInt(Math.Round(page.Size.Width * scaleFactor))
-            Dim renderHeightPx As UInteger = CUInt(Math.Round(page.Size.Height * scaleFactor))
-
-            Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-            outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(pageWidthPt)
-            outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(pageHeightPt)
-
-            Using renderStream As New Windows.Storage.Streams.InMemoryRandomAccessStream()
-                Dim renderOptions As New Windows.Data.Pdf.PdfPageRenderOptions()
-                renderOptions.DestinationWidth = renderWidthPx
-                renderOptions.DestinationHeight = renderHeightPx
-                renderOptions.BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
-
-                page.RenderToStreamAsync(renderStream, renderOptions).GetAwaiter().GetResult()
-                renderStream.Seek(0)
-
-                Dim netStream As System.IO.Stream =
-                    System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-
-                Using pngMs As New MemoryStream()
-                    netStream.CopyTo(pngMs)
-                    pngMs.Position = 0
-
-                    Using bmp As New System.Drawing.Bitmap(pngMs)
-                        Using jpegMs As New MemoryStream()
-                            Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                            For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                            Next
-                            If jpegEncoder IsNot Nothing Then
-                                Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                                ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                bmp.Save(jpegMs, jpegEncoder, ep)
-                            Else
-                                bmp.Save(jpegMs, System.Drawing.Imaging.ImageFormat.Png)
-                            End If
-                            jpegMs.Position = 0
-
-                            Using xgfx As PdfSharp.Drawing.XGraphics =
-                                PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                Using ximg As PdfSharp.Drawing.XImage =
-                                    PdfSharp.Drawing.XImage.FromStream(jpegMs)
-                                    xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                End Using
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            End Using
-
-            page.Dispose()
-        Next
-
-        ' Draw overlay elements on the rasterized pages
-        APOverlayDrawElements(outDoc, totalPages, elementsArray, imageCache, context,
-                              textCount, imageCount)
-
-        outDoc.Save(outputPath)
-        outDoc.Close()
-#End If
-    End Sub
-
-    ''' <summary>
-    ''' Core rasterize + overlay implementation, separated to ensure pdfium.dll
-    ''' is loaded before PdfiumViewer types are JIT-resolved.
-    ''' </summary>
-    <Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>
-    Private Sub APOverlayViaRasterizeWithElementsCore(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-
-        Const renderDpi As Integer = 200
-
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-            If pdf.PageCount = 0 Then
-                Throw New InvalidOperationException("The PDF contains no pages.")
-            End If
-
-            Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-            Dim totalPages = pdf.PageCount
-
-            Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                PdfiumViewer.PdfRenderFlags.Annotations Or
-                PdfiumViewer.PdfRenderFlags.LcdText Or
-                PdfiumViewer.PdfRenderFlags.ForPrinting
-
-            ' Rasterize all pages first
-            For pageIndex As Integer = 0 To totalPages - 1
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                Dim widthPx As Integer = CInt(Math.Round(sizePt.Width / 72.0 * renderDpi))
-                Dim heightPx As Integer = CInt(Math.Round(sizePt.Height / 72.0 * renderDpi))
-
-                ' Declare outPage OUTSIDE the Using rendered block so it stays in scope
-                Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                Using rendered As System.Drawing.Image =
-                    pdf.Render(pageIndex, widthPx, heightPx, renderDpi, renderDpi, renderFlags)
-
-                    Using ms As New MemoryStream()
-                        Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                        For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                            If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                        Next
-                        If jpegEncoder IsNot Nothing Then
-                            Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                            ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                System.Drawing.Imaging.Encoder.Quality, 85L)
-                            rendered.Save(ms, jpegEncoder, ep)
-                        Else
-                            rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        End If
-
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            Next
-
-            ' Now draw overlay elements on the rasterized pages
-            APOverlayDrawElements(outDoc, totalPages, elementsArray, imageCache, context,
-                                  textCount, imageCount)
-
-            outDoc.Save(outputPath)
-            outDoc.Close()
+        Dim pages As System.Int32
+        Using document = RenderWindowsPdfDocument(inputPath, 200, System.Threading.CancellationToken.None, pages)
+            APOverlayDrawElements(document, pages, elementsArray, imageCache, context, textCount, imageCount)
+            SaveRenderedPdf(document, outputPath)
         End Using
     End Sub
-
 
 End Class

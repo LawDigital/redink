@@ -790,7 +790,7 @@ Partial Public Class ThisAddIn
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim searchResponse As String = ""
-            Using httpClient As New System.Net.Http.HttpClient()
+            Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36")
                 httpClient.Timeout = TimeSpan.FromSeconds(30)
@@ -857,7 +857,7 @@ Partial Public Class ThisAddIn
                         Dim pageResult = Await RetrieveWebsiteContent_WebView2(url, ISearch_MaxChars)
                         content = If(pageResult?.TextContent, "")
                     Else
-                        Using httpClient As New System.Net.Http.HttpClient()
+                        Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
                                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                             httpClient.Timeout = TimeSpan.FromSeconds(30)

@@ -1,5 +1,29 @@
 # Tasks
 
+## 2026-12-21 — Combined delivery for the 09:21 dependency update (V.211226 Develop)
+
+- Use RI_Gen2_261221_0921.zip as the delivery baseline. The combined snapshot supersedes the separate PDF delivery. Apply it once. The earlier checkpoints below document the order of development.
+- Preserve all five application configuration files, updated package versions, runtime imports and the Whisper readme. Keep Google.Protobuf 3.37.1, Markdig 1.8.0, Microsoft.Playwright 1.66.1 and Whisper.net 1.9.6 with the separate CUDA 12 parts. Remove the three obsolete PDF viewer package IDs from each of the three add-ins as part of the Windows PDF change.
+- Keep all 150 .inky files and the eight security changes. Verify the actual browser installation, native acceleration and installed Office add-ins separately before deployment.
+
+## 2026-12-21 — Office and shared service security changes (V.211226 Develop)
+
+- Continue from RI_Gen2_261221_WindowsPDF_Cumulative.zip. Retain Windows PDF rendering, managed file splitting, project membership and package versions.
+- F01 and F09. Constrain API diagnostics to event metadata. Reject automatic HTTP redirects for requests made directly by Red Ink. Use final endpoint URLs. A Graph download uses its direct HTTPS URL separately from the authenticated metadata request.
+- F02 and F03. Keep the 30-second AutoPilot countdown and dashboard queue. Hold new requests outside the whitelist for approval on automatic startup. Validate sender rules as one snapshot before protected processing. Retry after 100 ms and 200 ms. Only reuse a complete snapshot for the same configured path. An empty path switches the policy off.
+- F04 and F13. Check Word inputs and legacy-file policy, enforce macro and link protection on private workers and verify the settings. Distinguish literal cell values, comments and formulas. Require interactive approval before evaluating external references and unknown formula constructs.
+- F10. Verify Chromium sandbox startup flags on all launch paths. Separate login profiles by origin. Use private job profiles and mandatory WebView2 network controls. Request approval for a single HTTPS origin per online script. Unattended scripts stay offline.
+- F12. Choose a Microsoft 365 account interactively and bind its protected selection to the client, authority and issuing tenant. Use consistent minimal defaults and feature-specific scopes. A user-supplied custom list remains authoritative.
+- Before production deployment, exercise the signed installation in Office, test the browser sign-in flow with the target runtime and verify actual Microsoft 365 consent, account changes and sign-out. Review historical diagnostic files separately.
+
+## 2026-12-21 — Windows PDF rendering and managed large-file splitting (V.211226)
+
+- Baseline RI_Gen2_261221_0652.zip. This supersedes the historical PDF worker deployment and per-run native renderer preference below.
+- Word and Excel share LargePdfPages.vb. Use seekable PdfPig streams, bounded intermediate writes, inherited rotation, range-local destinations, detached widget parents and physical page checks. Preserve the indexed workflow, OCR, plan, digest checks, restart and publication.
+- Word, Excel and Outlook share the Windows.Data.Pdf adapter, including the renderer used by the agents. Keep all Windows Runtime calls in SharedLibrary. Stop the affected item on rendering failure. Preserve drawing and metadata rules, check page counts and publish only finished documents.
+- Remove legacy package imports, native loaders, deployment entries and related notices. No new package. The previous deployment instructions no longer apply to this build.
+- Release checks still needed in installed Office with the production signing profile, actual deployment files and representative large case files.
+
 ## 2026-12-20 — Analyze TXT single resume decision (V.201226)
 
 - Input RI_261220_PickerResume_Cumulative.zip, SHA-256 e1fec4d86f2d069b63d3c9cf66ea5392ae0b5d7f102ddc3b586c08d507cc8ade. Supersedes the separate import question and subsequent resume decision. Retain the Browse and drag-and-drop changes.
@@ -3641,3 +3665,16 @@ Cumulative H24d source ZIP contains exactly15 genuinely changed VB files; increm
 - Word settings omitted both deselection properties, so dynamic assignment silently lost user choices. Add typed, empty opt-out defaults across the settings schema, generated settings and application config. Default advanced tools on for new profiles and retain explicit user values. Honour opt-outs on sources (shared source metadata / selected-online-source registry classification), skills and agents during dependency expansion; a selected skill may still activate a declared work tool. Preserve an unavailable tool's opt-out until reselected.
 - Word Freestyle accepts the selector on its own with the predefined agentic model or directly with a tooling-capable second model. Consume mixed-case control tokens. Keep explicit empty and cancelled selections distinct. Stage the advanced-mode checkbox until outer confirmation. Prevent Discuss Inky close from overwriting choices using obsolete positive lists. Archive actual selections and opt-outs, read earlier usable positive lists, and retain current choices for ambiguous empty legacy archives.
 - QA checkpoint: 51 static contract checks against baseline and updated sources, including two-host wiring, exact preservation of completion validation and source reconciliation, settings defaults and dialog/registry paths. Separate package verification replays exact replacements and reconstructs every source and .inky file from the input plus overlay. Windows/VSTO compile, real selectors, worker runs and original-log replay remain open. See the separate QA package for the test script and native acceptance cases. Use this cumulative basis for later edits.
+
+## 2026-12-24 – Word Discuss this archive history
+
+- Input RI_Gen2_261224_1127.zip. Review of DiscussInky.vb showed that each update discarded the prior XML and pruned indexes that only the preceding save referenced. Preserve the existing archive format, latest restore, project metadata, version-independent change checks, XML encoding, selection order and owned dialogs.
+- DiscussInky.vb now keeps ten earlier saves per archive via the backup argument of File.Replace under the archive lock. The version picker uses the original project key and local save dates. The running session records which earlier save it opened. Content updates preserve the previous head. Rename and folder changes keep the existing history. On expiry, retain indexes that the current save, other versions or the running session still need. Archive deletion includes its history.
+- Review caught a possible eviction when saving before switching to the oldest version. The save now stops before replacing the archive in that case. The user can store the current dialogue under a new name first. A malformed expired snapshot cannot indefinitely block normal rotation. The cleanup log identifies failures without treating a committed update as a failed save.
+- Checks against the supplied baseline passed for 51 source contracts and an independent Python filesystem model including 250 randomized update cycles. Synchronize the three ThisAddIn.vb release dates and the source overview. No changes to projects, dependencies or .inky. Next check on Windows with VS 2022 and Word VSTO covers File.Replace, dialog ownership, restart, index retrieval, switching and deletion. No native build or Office runtime test here.
+
+## 2026-12-24 – Discuss this update notices and AutoPilot startup summary
+
+- Input RI_261224_Discuss_Full.tar.gz. Verified the extracted tree against the previous package. The overwrite prompts did not explain retention. The common startup form always created a second 40 by 40 logo in the body and gave passive messages a fixed 490 by 260 client area.
+- Word DiscussInky.vb points to Archive > Previous Versions in all three existing update questions and takes the limit from the retention constant. Keep the entire prior storage, restore and confirmation flow. Outlook ThisAddIn.AutoPilot.Config.vb opts into the text-only layout in ThisAddIn.StartupAvailability.vb. Preserve the standard title icon, modeless owner, 30-second timer, choices, settings summary, activation and status dialogs. Fit actual wrapped lines and controls to the working area, keeping vertical scrolling available for extreme overflow.
+- Verification passed for 26 prompt and layout source checks, 51 archive source checks, 250 randomized reference updates and 19 approximate layout cases. The source overview records the responsibilities. No new dependencies, changes to project membership or .inky edits. Native compilation and visual acceptance in Word and Outlook remain open. Verify title icon, absence of body logo, all buttons and the last line at several DPI settings in Visual Studio 2022 and Office.

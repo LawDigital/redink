@@ -59,7 +59,7 @@ await CheckAsync("ask: interactive run contract", async () =>
     var req = fake.Requests.First(r => r.Path == "/runtime/v1/interactive/runs" && r.Method == "POST");
     return outcome.Text == "Antwort" && outcome.ThreadId == "t-9" && outcome.Status == "COMPLETED"
         && posted["interaction_mode"]!.GetValue<string>() == "STANDARD" && posted["channel"]!.GetValue<string>() == "office_web"
-        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.9"
+        && hc["host_kind"]!.GetValue<string>() == "desktop" && hc["client_version"]!.GetValue<string>() == "askinky-mac-2.2.13"
         && posted["thinking_level"]!.GetValue<string>() == "high" && posted["web_grounding"]!.GetValue<bool>()
         && posted["model_selection"]!.GetValue<string>() == "m1"
         && posted["message"]!.GetValue<string>() == "Ausgewählter Text:\nEin Text\n\nFrage:\nWas steht da?"
@@ -125,6 +125,11 @@ await CheckAsync("ask: 402 -> licence text", async () =>
 Check("sign-in licence refusal: seats full", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"licenseReason\":\"SEATS_FULL\"}").Key == "license.seatsFull"
     && CoreCommands.Failure(HelperApi.LicenseFailure("{\"licenseReason\":\"SEATS_FULL\"}"), "de")["message"]!.GetValue<string>().Contains("keine Office-Web-Lizenz mehr frei"));
 Check("sign-in licence refusal: mail reason field", HelperApi.LicenseFailure("{\"code\":\"LICENSE_REQUIRED\",\"reason\":\"SERVER_UNREACHABLE\"}").Key == "license.serverUnreachable");
+Check("sign-in licence refusal: uncertain booking names the administration (O004)", HelperApi.LicenseFailure("{\"reason\":\"ACTIVATION_UNCERTAIN\"}").Key == "license.uncertain"
+    && new[] { "de", "en", "fr", "it" }.All(l => Texts.Get("license.uncertain", l) != Texts.Get("license.serverUnreachable", l) && Texts.Get("license.uncertain", l) != "license.uncertain"));
+foreach (var l in new[] { "de", "en", "fr", "it" })
+    Check("browser page after Microsoft promises no finished sign-in (O003) " + l, RedInkPage.SignInResult(l, true) is var page && page.Contains("Microsoft") && page.Contains("Ask Inky")
+        && !page.Contains("Anmeldung abgeschlossen") && !page.Contains("Sign-in complete") && !page.Contains("Connexion termin") && !page.Contains("Accesso completato"));
 Check("sign-in licence refusal: unknown -> refused", HelperApi.LicenseFailure("not json").Key == "license.refused" && HelperApi.LicenseFailure("{\"licenseReason\":\"X\"}").Key == "license.refused");
 
 await CheckAsync("sign-in offer: no answer -> not reachable", async () =>
@@ -275,6 +280,20 @@ await CheckAsync("discovery: domain must be listed by the helper itself", async 
     return found == "https://inky.example.test" && none == "";
 });
 
+await CheckAsync("discovery: own time limit = not found, real cancel stays a cancel (O006)", async () =>
+{
+    HelperApi.LookUpSeconds = 0.3;
+    try
+    {
+        var none = await new HelperApi(new Hanging()).DiscoverHelperAsync("anna@example.test", default);
+        using var user = new CancellationTokenSource(100);
+        var stopped = false;
+        try { await new HelperApi(new Hanging()).DiscoverHelperAsync("anna@example.test", user.Token); } catch (OperationCanceledException) { stopped = true; }
+        return none == "" && stopped;
+    }
+    finally { HelperApi.LookUpSeconds = 8; }
+});
+
 await CheckAsync("sign-in offer: mail pairing + Microsoft", async () =>
 {
     var fake = new FakeHelper();
@@ -296,7 +315,7 @@ await CheckAsync("Microsoft sign-in: loopback + PKCE + exchange", async () =>
     using (var http = new HttpClient())
     {
         var page = await http.GetStringAsync(q["desktop_redirect"] + "?code=C1&state=" + q["desktop_state"]);
-        if (!page.Contains("Anmeldung abgeschlossen") || page.Contains("<script")) return false;
+        if (!page.Contains("Microsoft-Anmeldung erfolgt") || page.Contains("<script")) return false;
     }
     var cfg = await task;
     return q["purpose"] == "desktop" && q["desktop_challenge"]!.Length > 20 && exchange!["code"]!.GetValue<string>() == "C1"
@@ -468,6 +487,21 @@ async Task<SetupPreview> PreviewWith(Func<HttpResponseMessage> answer)
 }
 await CheckAsync("w626c: preview ok names account", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://inky.example.test\",\"account\":\"anna@example.test\",\"displayName\":\"Anna\",\"signIn\":\"link\"}"))) is { Problem: "", Account: "anna@example.test", DisplayName: "Anna" });
 await CheckAsync("w626c: preview from a server naming another address refused", async () => (await PreviewWith(() => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://evil.example.test\",\"account\":\"a@b.c\"}"))).Problem == "mismatch");
+await CheckAsync("Microsoft-only set-up link fills in the server address, an existing sign-in stays (O005)", async () =>
+{
+    async Task<ConfigStore> Open(AskInkyConfig before)
+    {
+        var store = new ConfigStore(Temp()); store.Save(before);
+        var fk = new FakeHelper();
+        fk.On("GET", "/askinky/setup/preview", _ => FakeHelper.Json("{\"status\":\"ok\",\"helper\":\"https://inky.example.test\",\"account\":\"anna@example.test\",\"signIn\":\"microsoft\"}"));
+        var a = await new CoreCommands(store, Fast(fk), _ => { }).ExecuteAsync("setup-link", new JsonObject { ["url"] = "redink-askinky://setup?helper=https%3A%2F%2Finky.example.test&setup_token=T-1" }, default);
+        return a["code"]!.GetValue<string>() == "setup.microsoft" ? store : throw new Exception("code");
+    }
+    var fresh = (await Open(new AskInkyConfig())).Load();
+    var other = Signed(); other.HelperUrl = "https://other.example.test";
+    var kept = (await Open(other)).Load();
+    return fresh.HelperUrl.TrimEnd('/') == "https://inky.example.test" && !fresh.SignedIn && kept.HelperUrl.Contains("other.example.test") && kept.SignedIn;
+});
 await CheckAsync("w626c: preview used", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_USED\"}", HttpStatusCode.Conflict))).Problem == "used");
 await CheckAsync("w626c: preview revoked", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_REVOKED\"}", HttpStatusCode.Gone))).Problem == "revoked");
 await CheckAsync("w626c: preview unknown token", async () => (await PreviewWith(() => FakeHelper.Json("{\"code\":\"ASKINKY_SETUP_INVALID\"}", HttpStatusCode.NotFound))).Problem == "invalid");
@@ -883,15 +917,15 @@ bool PasteCheck()
 {
     var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
     return s.Contains("normalisedForCompare(after).contains(expected)") && !s.Contains("text.prefix(200)")
-        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.9");
+        && s.Contains("maxVerifiedPasteLength") && s.Contains("// Ask Inky for macOS 2.2.13");
 }
-Check("w757/w834: version 2.2.9 in plist, project and client", MacVersion());
+Check("w757/w834: version 2.2.13 in plist, project and client", MacVersion());
 bool MacVersion()
 {
     var root = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..");
     var plist = File.ReadAllText(Path.Combine(root, "AskInkyMac", "Info.plist"));
     var proj = File.ReadAllText(Path.Combine(root, "AskInky.Mac.Core", "AskInky.Mac.Core.csproj"));
-    return plist.Contains("<string>2.2.9</string>") && !plist.Contains("<string>2.2.8</string>") && proj.Contains("<Version>2.2.9</Version>") && HelperApi.ClientVersion == "2.2.9";
+    return plist.Contains("<string>2.2.13</string>") && !plist.Contains("<string>2.2.12</string>") && proj.Contains("<Version>2.2.13</Version>") && HelperApi.ClientVersion == "2.2.13";
 }
 // P18 W757 (BUG-10350): every metadata call that uses the bounded reader sends with ResponseHeadersRead, so the
 // whole body is never buffered before the size limit is checked; the body read keeps a 120-second bound.
@@ -917,7 +951,203 @@ await CheckAsync("w757: bounded reader still refuses a too large answer without 
     try { await Fast(fake).GetModelsAsync(Signed(), default); return false; }
     catch (HelperFailure f) { return f.Key == "answerTooLarge"; }
 });
-Console.WriteLine();
+// ---- W911 (2.2.11, BUG-13918): dictation receiver of the core (register, poll, segments out as JSON lines, unregister)
+await CheckAsync("w911: dictation core registers, passes segments on, removes itself at the end", async () =>
+{
+    var fake = new FakeHelper();
+    var polls = 0;
+    fake.On("POST", "/v1/prompter/dictation", seen =>
+    {
+        if (seen.Body.Contains("\"register\"")) return FakeHelper.Json("{\"receiver\":\"r" + new string('a', 24) + "\",\"pollSeconds\":25,\"state\":\"idle\"}");
+        if (seen.Body.Contains("\"unregister\"")) return FakeHelper.Json("{\"state\":\"off\"}");
+        polls++;
+        return polls == 1
+            ? FakeHelper.Json("{\"state\":\"active\",\"session\":\"s0123456789abcdef\",\"cursor\":\"s0123456789abcdef:2\",\"segments\":[{\"seg\":1,\"text\":\"Guten Tag\",\"final\":false}]}")
+            : FakeHelper.Json("{\"state\":\"stopped\",\"cursor\":\"\"}");
+    });
+    var store = new ConfigStore(Temp());
+    store.Save(Signed());
+    var lines = new List<string>();
+    using var cts = new CancellationTokenSource();
+    var run = Dictation.RunAsync(store, Fast(fake), cts.Token, line => { lock (lines) { lines.Add(line); if (lines.Any(l => l.Contains("\"reset\":true")) && polls >= 2) cts.Cancel(); } });
+    await Task.WhenAny(run, Task.Delay(10000));
+    cts.Cancel();
+    await run;
+    var all = string.Join("\n", lines);
+    var device = fake.Requests.All(r => r.Headers.ContainsKey("X-Device-Token"));
+    return all.Contains("\"state\":\"ready\"") && all.Contains("\"text\":\"Guten Tag\"") && all.Contains("\"reset\":true")
+        && fake.Requests.Any(r => r.Body.Contains("\"unregister\"")) && device
+        && !all.Contains(Signed().DeviceToken) && fake.Requests.Any(r => r.Body.Contains("\"kind\":\"desktop\""));
+});
+Check("w911: dictation shell types only Unicode keystrokes, Return for a new line, Delete for own corrections", ((Func<bool>)(() =>
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("keyboardSetUnicodeString") && s.Contains("key(kVK_Return, source)") && s.Contains("key(kVK_Delete, source)")
+        && s.Contains("AXIsProcessTrusted()") && s.Contains("\"--dictation\"") && s.Contains("maxBackspaces = 300")
+        && !s.Contains("NSPasteboard.general.setString(plan");
+}))());
+// ---- W911 round 2 (check docs\p18\W911\check.md S2-1, S3-1..S3-5)
+Check("w911 r2: core filters control/format characters, keeps line break + ZWJ, tab = space", ((Func<bool>)(() =>
+{
+    var dirty = "a\u001b[2J\u0003b\u0085\u007f\u200b\u202e\ufeff\u200ec\td\U000E0041e\ud83df\r\ng" + "\U0001F469\u200d\U0001F4BB";
+    return Dictation.Clean(dirty) == "a[2Jbc def\ng\U0001F469\u200d\U0001F4BB";
+}))());
+Check("w911 r2: core counts code points (2000 emoji = 2000, like the Helper)", ((Func<bool>)(() =>
+{
+    var emoji = string.Concat(Enumerable.Repeat("\U0001F600", 2000));
+    return Dictation.CodePoints(emoji) == Dictation.MaxCodePoints && emoji.Length == 4000;
+}))());
+await CheckAsync("w911 r2: core passes 2000 emoji on, drops 2001, never a control character", async () =>
+{
+    var fake = new FakeHelper();
+    var polls = 0;
+    var ok = string.Concat(Enumerable.Repeat("\\ud83d\\ude00", 2000));
+    var tooLong = string.Concat(Enumerable.Repeat("\\ud83d\\ude00", 2001));
+    fake.On("POST", "/v1/prompter/dictation", seen =>
+    {
+        if (seen.Body.Contains("\"register\"")) return FakeHelper.Json("{\"receiver\":\"r" + new string('a', 24) + "\",\"pollSeconds\":25,\"state\":\"idle\"}");
+        if (seen.Body.Contains("\"unregister\"")) return FakeHelper.Json("{\"state\":\"off\"}");
+        polls++;
+        return polls == 1
+            ? FakeHelper.Json("{\"state\":\"active\",\"session\":\"s0123456789abcdef\",\"cursor\":\"s0123456789abcdef:2\",\"segments\":[{\"seg\":1,\"text\":\"" + ok + "\",\"final\":false},{\"seg\":2,\"text\":\"" + tooLong + "\",\"final\":false},{\"seg\":3,\"text\":\"x\\u001by\",\"final\":false}]}")
+            : FakeHelper.Json("{\"state\":\"stopped\",\"cursor\":\"\"}");
+    });
+    var store = new ConfigStore(Temp());
+    store.Save(Signed());
+    var lines = new List<string>();
+    using var cts = new CancellationTokenSource();
+    var run = Dictation.RunAsync(store, Fast(fake), cts.Token, line => { lock (lines) { lines.Add(line); if (lines.Any(l => l.Contains("\"reset\":true")) && polls >= 2) cts.Cancel(); } });
+    await Task.WhenAny(run, Task.Delay(10000));
+    cts.Cancel();
+    await run;
+    var segs = lines.Where(l => l.Contains("\"segments\"")).ToList();
+    if (segs.Count != 1) return false;
+    using var doc = System.Text.Json.JsonDocument.Parse(segs[0]);
+    var list = doc.RootElement.GetProperty("segments").EnumerateArray().ToList();
+    return list.Count == 2 && list[0].GetProperty("seg").GetInt32() == 1 && Dictation.CodePoints(list[0].GetProperty("text").GetString()!) == 2000
+        && list[1].GetProperty("seg").GetInt32() == 3 && list[1].GetProperty("text").GetString() == "xy";
+});
+await CheckAsync("BUG-13924: after a 410 the core registers again and polls with the OLD cursor", async () =>
+{
+    var fake = new FakeHelper();
+    var polls = new List<string>();
+    fake.On("POST", "/v1/prompter/dictation", seen =>
+    {
+        if (seen.Body.Contains("\"register\"")) return FakeHelper.Json("{\"receiver\":\"r" + new string('a', 24) + "\",\"pollSeconds\":25,\"state\":\"idle\"}");
+        if (seen.Body.Contains("\"unregister\"")) return FakeHelper.Json("{\"state\":\"off\"}");
+        lock (polls) polls.Add(seen.Body);
+        return polls.Count switch
+        {
+            1 => FakeHelper.Json("{\"state\":\"active\",\"session\":\"s0123456789abcdef\",\"cursor\":\"s0123456789abcdef:3\",\"segments\":[]}"),
+            2 => FakeHelper.Json("{\"error\":\"receiver_gone\"}", HttpStatusCode.Gone),
+            _ => FakeHelper.Json("{\"state\":\"stopped\",\"cursor\":\"\"}"),
+        };
+    });
+    var store = new ConfigStore(Temp());
+    store.Save(Signed());
+    using var cts = new CancellationTokenSource();
+    var run = Dictation.RunAsync(store, Fast(fake), cts.Token, line => { lock (polls) { if (polls.Count >= 3) cts.Cancel(); } });
+    await Task.WhenAny(run, Task.Delay(10000));
+    cts.Cancel();
+    await run;
+    lock (polls) return polls.Count >= 3 && polls[0].Contains("\"cursor\":\"\"") && polls[2].Contains("\"cursor\":\"s0123456789abcdef:3\"");
+});
+Check("w911 r2: shell has Enter option (off by default), filter, focus key, per-chunk checks, Aus flag", ((Func<bool>)(() =>
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("forKey: \"dictationEnter\"") && s.Contains("if plan.enter { key(kVK_Return, source) } else { unicode([32], source) }")
+        && s.Contains("static func sanitize(") && s.Contains("generalCategory == .format")
+        && s.Contains("kAXFocusedUIElementAttribute") && s.Contains("focusNow() != plan.nextWindow")
+        && s.Contains("guard ready(backspace: true)") && s.Contains("guard ready(backspace: false)")
+        && s.Contains("self.isOn else { return }") && s.Contains("text.unicodeScalars.count <= DictationTyper.maxCodePoints")
+        && s.Contains("\"dictationEnterOn\"") && s.Contains("toggleDictationEnter")
+        && s.Contains("@MainActor\nfinal class AppDelegate") && !s.Contains("@MainActor\n// MARK: - W911");
+}))());
+// ---- 2.2.12 (W911 check-2116 S3-1/S4-1/S4-4/S4-5 + W914 parity with Windows 2.1.16)
+Check("2.2.12: blocked source address = offline, plain 403 = signIn, 404 = helperOff", Dictation.ProblemState(403, true) == "offline"
+    && Dictation.ProblemState(403, false) == "signIn" && Dictation.ProblemState(404, false) == "helperOff" && Dictation.ProblemState(429, false) == "offline");
+await CheckAsync("2.2.12: dictation register refused with SOURCE_TEMPORARILY_BLOCKED -> state offline, not signIn", async () =>
+{
+    var fake = new FakeHelper();
+    fake.On("POST", "/v1/prompter/dictation", seen =>
+    {
+        var res = FakeHelper.Json("{\"detail\":\"Forbidden\"}", HttpStatusCode.Forbidden);
+        res.Headers.Add("X-RedInk-Refusal", "SOURCE_TEMPORARILY_BLOCKED");
+        return res;
+    });
+    var store = new ConfigStore(Temp());
+    store.Save(Signed());
+    var lines = new List<string>();
+    using var cts = new CancellationTokenSource();
+    var run = Dictation.RunAsync(store, Fast(fake), cts.Token, line => { lock (lines) { lines.Add(line); if (line.Contains("\"state\"")) cts.Cancel(); } });
+    await Task.WhenAny(run, Task.Delay(10000));
+    cts.Cancel();
+    await run;
+    lock (lines) return lines.Any(l => l.Contains("\"offline\"")) && !lines.Any(l => l.Contains("\"signIn\""));
+});
+Check("2.2.12: 429 AUTH_DEVICE_RATE_LIMITED -> signInLimited, blocked 403 -> sourceBlocked, plain 429/403 unchanged", ((Func<bool>)(() =>
+{
+    HttpResponseMessage R(HttpStatusCode code, bool blocked)
+    {
+        var r = new HttpResponseMessage(code);
+        if (blocked) r.Headers.Add("X-RedInk-Refusal", "SOURCE_TEMPORARILY_BLOCKED");
+        return r;
+    }
+    return HelperApi.StatusFailure(R((HttpStatusCode)429, false), "{\"detail\":\"Too many requests\",\"code\":\"AUTH_DEVICE_RATE_LIMITED\"}").Key == "signInLimited"
+        && HelperApi.StatusFailure(R((HttpStatusCode)429, false), "{\"detail\":\"Too many requests\"}").Key == "rateLimited"
+        && HelperApi.StatusFailure(R(HttpStatusCode.Forbidden, true), null).Key == "sourceBlocked"
+        && HelperApi.StatusFailure(R(HttpStatusCode.Forbidden, false), null).Key == "authRequired"
+        && new[] { "de", "en", "fr", "it" }.All(l => Texts.Get("signInLimited", l) != "signInLimited" && Texts.Get("sourceBlocked", l) != "sourceBlocked"
+            && !Texts.Get("signInLimited", l).Contains('ß') && !Texts.Get("sourceBlocked", l).Contains('ß'));
+}))());
+Check("2.2.12: shell pauses in front of its own windows, queues newer segments, drops a rest after 6 s", ((Func<bool>)(() =>
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    var activates = System.Text.RegularExpressions.Regex.Matches(s, @"NSApp\.activate\(ignoringOtherApps: true\)").Count;
+    var paused = System.Text.RegularExpressions.Regex.Matches(s, @"DictationKeys\.pauseTyping\(2\); NSApp\.activate\(ignoringOtherApps: true\)").Count;
+    return s.Contains("static func ownAppInFront()") && s.Contains("ProcessInfo.processInfo.processIdentifier")
+        && s.Contains("if typingHeld() || ownAppInFront() { return \"ownwindow\" }") && s.Contains("r.reason = pause; return false")
+        && s.Contains("static let retryWindow: TimeInterval = 6") && s.Contains("if Date() > first.deadline { pending.removeFirst(); continue }")
+        && s.Contains("pending.append(DictationPending(") && s.Contains("queue.asyncAfter(deadline: .now() + 0.3)")
+        && s.Contains("if result.reason == \"focus\" || result.reason == \"access\" { return true }")
+        && s.Contains("self.pending.removeAll()") && activates > 0 && activates == paused;
+}))());
+// ---- 2.2.13 W925 (DARO UID 2258, BUG-14481/14482/14486, parity with Windows 2.1.18)
+await CheckAsync("2.2.13: search names a Red Ink server without the domain, tells 'nothing answered' from 'not set up'", async () =>
+{
+    var liar = new FakeHelper();
+    liar.On("GET", "/.well-known/redink-helper", _ => FakeHelper.Json("{\"product\":\"redink-helper\",\"domains\":[]}"));
+    var unlisted = await Fast(liar).DiscoverHelperDetailedAsync("anna@example.test", default);
+    var r1 = unlisted.Reason();
+    var empty = new FakeHelper();
+    empty.On("GET", "/.well-known/redink-helper", _ => new HttpResponseMessage(HttpStatusCode.NotFound));
+    var notSetUp = await Fast(empty).DiscoverHelperDetailedAsync("anna@example.test", default);
+    HelperApi.LookUpSeconds = 0.3;
+    DiscoveryResult silent;
+    try { silent = await new HelperApi(new Hanging()).DiscoverHelperDetailedAsync("anna@example.test", default); }
+    finally { HelperApi.LookUpSeconds = 8; }
+    var text = Texts.Get(r1.Key, "de", r1.Args);
+    return unlisted.Url == "" && r1.Key == "serverNotListed" && unlisted.UnlistedHost == "redink.example.test"
+        && text.Contains("redink.example.test") && text.Contains("example.test") && !text.Contains("{0}")
+        && notSetUp.Reason().Key == "serverNotFoundFor" && notSetUp.AnyReached
+        && silent.Reason().Key == "serverNotReachable" && !silent.AnyReached
+        && Texts.Get("serverNotReachable", "en", silent.Reason().Args).Contains("redink.example.test, inky.example.test")
+        && new DiscoveryResult().Reason().Key == "serverNotFound";
+});
+Check("2.2.13: search texts in four languages, no sharp s", new[] { "serverNotListed", "serverNotReachable", "serverNotFoundFor" }
+    .All(k => Texts.Has(k) && new[] { "de", "en", "fr", "it" }.All(l => Texts.Get(k, l, "h", "d") != k && !Texts.Get(k, l, "h", "d").Contains('ß'))));
+// W925 check S4-6: the search texts keep the second way (connect Ask Inky from the download page in the online chat).
+Check("2.2.13: search texts keep the download page", new[] { "serverNotListed", "serverNotReachable", "serverNotFoundFor" }
+    .All(k => new[] { ("de", "Download-Seite"), ("en", "download page"), ("fr", "page de téléchargement"), ("it", "pagina di download") }
+        .All(p => Texts.Get(k, p.Item1, "h", "d").Contains(p.Item2) && Texts.Get(k, p.Item1, "h", "d").Contains("Ask Inky"))));
+Check("2.2.13: Enter line is a switch with an explanation; no space after a dictated line break", ((Func<bool>)(() =>
+{
+    var s = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AskInkyMac", "AskInky.swift"));
+    return s.Contains("NSButton(title: \"\", target: self, action: #selector(enterClicked))") && s.Contains("@objc private func enterClicked() { toggleEnter() }")
+        && s.Contains("enter.toolTip = L.t(\"dictationEnterTip\")") && s.Contains("\"dictationEnterTip\": [")
+        && s.Contains("separator = DictationTyper.separator(previousTyped && !previousSpace, text)")
+        && s.Contains("curEndsSpace = p.previousEndsSpace") && s.Contains("p.previousEndsSpace = previousSpace");
+}))());Console.WriteLine();
 Console.WriteLine($"{passed} passed, {failed.Count} failed");
 foreach (var f in failed) Console.WriteLine("  FAILED: " + f);
 return failed.Count == 0 ? 0 : 1;
@@ -932,6 +1162,11 @@ static bool Throws(string key, Action a)
 static HelperApi Fast(FakeHelper fake) => new(fake) { PollFirst = TimeSpan.FromMilliseconds(5), PollMax = TimeSpan.FromMilliseconds(10) };
 
 sealed record Seen(string Method, string Host, string Path, string Body, Dictionary<string, string> Headers);
+
+sealed class Hanging : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) { await Task.Delay(Timeout.Infinite, ct); return new(HttpStatusCode.OK); }
+}
 
 sealed class FakeHelper : HttpMessageHandler
 {

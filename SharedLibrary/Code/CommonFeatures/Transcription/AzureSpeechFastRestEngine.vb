@@ -73,7 +73,7 @@ Namespace Transcription
             EnsureTls12()
 
             Dim handler As New System.Net.Http.HttpClientHandler() With {
-                .AllowAutoRedirect = True,
+                .AllowAutoRedirect = False,
                 .AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
             }
 

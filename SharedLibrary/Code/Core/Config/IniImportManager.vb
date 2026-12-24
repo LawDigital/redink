@@ -1886,12 +1886,15 @@ Public NotInheritable Class IniImportManager
 
         Dim req As System.Net.HttpWebRequest = CType(System.Net.WebRequest.Create(u), System.Net.HttpWebRequest)
         req.Method = "GET"
-        req.AllowAutoRedirect = True
+        req.AllowAutoRedirect = False
         req.UserAgent = "RedInk-Importer"
         req.Timeout = 15000
         req.ReadWriteTimeout = 15000
 
         Using resp As System.Net.HttpWebResponse = CType(req.GetResponse(), System.Net.HttpWebResponse)
+                    If CInt(resp.StatusCode) < 200 OrElse CInt(resp.StatusCode) >= 300 Then
+                        Throw New System.IO.InvalidDataException($"Configuration download returned HTTP {CInt(resp.StatusCode)}. Use the final HTTPS URL.")
+                    End If
             Using s As System.IO.Stream = resp.GetResponseStream()
                 If s Is Nothing Then Throw New System.Exception("No response stream.")
                 Using ms As New System.IO.MemoryStream()
