@@ -48,7 +48,8 @@ Public NotInheritable Class SelectionService
 
         ' 1. UI Automation (bounded: a hung target must never block Ask Inky).
         Try
-            Dim uia As SelectionResult = Await RunStaAsync(Function() UiaSelection(), 1500)
+            ' 2.1.26 W1040 (BUG-18405): in a separate process, because a crash in there cannot be caught.
+            Dim uia As SelectionResult = Await SelectionReader.RequestAsync("S"c, 1500)
             If uia IsNot Nothing AndAlso uia.Text.Length > 0 Then
                 uia.SourceWindow = expectedWindow : uia.ProcessName = result.ProcessName
                 Log(uia)
@@ -147,10 +148,7 @@ Public NotInheritable Class SelectionService
         Return Await work
     End Function
 
-    Private Shared Function UiaSelection() As SelectionResult
-        Return UiaSelectionFrom(System.Windows.Automation.AutomationElement.FocusedElement)
-    End Function
-
+    ' Runs only in the reader process (SelectionReaderChild) and in the self-test, never in Ask Inky itself.
     Friend Shared Function UiaSelectionFrom(focused As System.Windows.Automation.AutomationElement) As SelectionResult
         If focused Is Nothing Then Return Nothing
         Dim result As New SelectionResult With {.Method = "uia"}
@@ -245,8 +243,37 @@ Public NotInheritable Class SelectionService
         inputs(1).type = NativeCapture.INPUT_KEYBOARD : inputs(1).ki.wVk = key : inputs(1).ki.dwFlags = extra
         inputs(2).type = NativeCapture.INPUT_KEYBOARD : inputs(2).ki.wVk = key : inputs(2).ki.dwFlags = extra Or NativeCapture.KEYEVENTF_KEYUP
         inputs(3).type = NativeCapture.INPUT_KEYBOARD : inputs(3).ki.wVk = modifier : inputs(3).ki.dwFlags = NativeCapture.KEYEVENTF_KEYUP
-        NativeCapture.SendInput(4UI, inputs, System.Runtime.InteropServices.Marshal.SizeOf(Of NativeCapture.INPUT)())
+        Dim sent As UInteger = NativeCapture.SendInput(4UI, inputs, System.Runtime.InteropServices.Marshal.SizeOf(Of NativeCapture.INPUT)())
+        ' 2.1.20 W951 (P43-P013 sibling, BUG-16045): Windows accepted only part of the chord -> release what is still
+        ' pressed (never press a key again), so Ctrl does not stay down for the person's next keystrokes.
+        If sent > 0UI AndAlso sent < 4UI Then
+            Dim release As NativeCapture.INPUT() = ReleaseRest(inputs, CInt(sent))
+            If release.Length > 0 Then NativeCapture.SendInput(CUInt(release.Length), release, System.Runtime.InteropServices.Marshal.SizeOf(Of NativeCapture.INPUT)())
+            ClientLog.Write("selection.chord.partial sent=" & sent.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        End If
     End Sub
+
+    ' W951 round 2 (F1): paste only when the field did not change during the modifier wait and no modifier is held.
+    Friend Shared Function PasteStillAllowed(fieldBefore As String, fieldNow As String, modifiersHeld As Boolean, targetInFront As Boolean) As Boolean
+        Return targetInFront AndAlso Not modifiersHeld AndAlso Not String.IsNullOrEmpty(fieldBefore) AndAlso fieldBefore = fieldNow
+    End Function
+
+    ' W951: the key-up events of the not accepted rest of a chord, only for keys whose key-down WAS accepted (no key is
+    ' pressed again, no stray key-up). Pure (self-test).
+    Friend Shared Function ReleaseRest(inputs As NativeCapture.INPUT(), accepted As Integer) As NativeCapture.INPUT()
+        Dim down As New System.Collections.Generic.HashSet(Of UShort)()
+        For i As Integer = 0 To System.Math.Min(accepted, inputs.Length) - 1
+            If (inputs(i).ki.dwFlags And NativeCapture.KEYEVENTF_KEYUP) <> 0UI Then down.Remove(inputs(i).ki.wVk) Else down.Add(inputs(i).ki.wVk)
+        Next
+        Dim rest As New System.Collections.Generic.List(Of NativeCapture.INPUT)()
+        For i As Integer = System.Math.Max(0, accepted) To inputs.Length - 1
+            If (inputs(i).ki.dwFlags And NativeCapture.KEYEVENTF_KEYUP) <> 0UI AndAlso down.Contains(inputs(i).ki.wVk) Then
+                rest.Add(inputs(i))
+                down.Remove(inputs(i).ki.wVk)
+            End If
+        Next
+        Return rest.ToArray()
+    End Function
 
     Private Shared Async Function ClipboardCopyAsync(expectedWindow As System.IntPtr) As System.Threading.Tasks.Task(Of CopyOutcome)
         Dim outcome As New CopyOutcome()
@@ -308,11 +335,19 @@ Public NotInheritable Class SelectionService
                 Await System.Threading.Tasks.Task.Delay(25)
             Next
             If Native.GetForegroundWindow() <> target Then Return False
+            Dim fieldBefore As String = DictationKeys.FieldNow()
             Dim waited As Integer = 0
             Do While ModifiersDown() AndAlso waited < 3000
                 Await System.Threading.Tasks.Task.Delay(30)
                 waited += 30
             Loop
+            ' 2.1.20 W951 round 2 (F1, BUG-16050, P43-P010 sibling): the wait above can be an Alt+Tab. Right before Ctrl+V
+            ' the same window and control must still have the focus and no modifier may be held; otherwise nothing is
+            ' pasted (the answer stays on the clipboard, as for any other refused paste).
+            If Not PasteStillAllowed(fieldBefore, DictationKeys.FieldNow(), ModifiersDown(), Native.GetForegroundWindow() = target) Then
+                ClientLog.Write("selection.paste-back.target-changed")
+                Return False
+            End If
             SendChord(NativeCapture.VK_CONTROL_U, NativeCapture.VK_V, False)
             ' The target reads the clipboard asynchronously; wait before restoring.
             Await System.Threading.Tasks.Task.Delay(700)

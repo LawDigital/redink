@@ -106,13 +106,19 @@ Friend NotInheritable Class WordAutoReview
         "Each entry of items has an integer id and strings kind, quote, message, reason and replacement. Omit unused fields. " &
         "Use id of a focus passage. quote must occur verbatim in it, one line, 1 to 160 characters unless a longer limit is specified. Require a unique match except for a single misspelled word. " &
         "Quote whole words and include nearby words when needed for uniqueness. No invented evidence. " &
+        "Preserve every quotation mark exactly as supplied, including straight, typographic, nested and mixed styles. " &
+        "Never add, remove or restyle quotation marks. Preserve the shape of existing apostrophes. This also applies to rewrites and house style. " &
         "message is a specific observation up to 180 characters. reason is a helpful explanation or proposal up to 350 characters. " &
         "Use exact zero-based ids from passages. Use an empty array when no findings apply."
 
     Private Const Proof As System.String =
-        " Check only spelling, grammar and house style. Use kinds spelling, grammar, style. Up to 12 findings. " &
-        "Give the exact minimal replacement for the quote, maximum 160 characters, preserving whitespace. " &
-        "For spelling, quote only the individual misspelled word. Report a repeated misspelling once only when the correction fits every occurrence in the focus passages. Otherwise give unique context. No rewrites, deletion, names, numbers, dates, citations, URLs or identifiers."
+        " Check spelling, grammar, punctuation and house style. Use kinds spelling, grammar, punctuation, style. Up to 12 findings. " &
+        "Check the first focus passage first. Check every sentence for missing, extra, duplicated or misplaced punctuation, " &
+        "including commas between clauses, sentence endings, spacing and matching parentheses or brackets. Follow the language of the text. " &
+        "For punctuation use a unique quote with adjacent whole words and change only punctuation or spacing. " &
+        "When removing a mark, repeat the surrounding words in replacement. Preserve deliberate ellipses, abbreviations, numbers, paths and URLs. " &
+        "Give the exact minimal replacement for the quote, maximum 160 characters, preserving unrelated whitespace. " &
+        "For spelling, quote only the individual misspelled word. Report a repeated misspelling once only when the correction fits every occurrence in the focus passages. Otherwise give unique context. No rewrites or deletion of words. Do not change names, numbers, dates, citations, URLs or identifiers."
 
     Private Const Review As System.String =
         " Use position for document order. Compare focus passages with the other supplied passages. Review the substance and readability. Up to 10 useful findings across the focus passages, no quota. Use only the enabled kinds. " &
@@ -239,6 +245,47 @@ Friend NotInheritable Class WordAutoReview
         Return matches
     End Function
 
+    ' Only mechanical errors with an intact word boundary. Never collapse an
+    ' ellipsis or infer punctuation in identifiers, decimals, paths or URLs.
+    Private Shared ReadOnly MechanicalMarks As New System.Text.RegularExpressions.Regex(
+        "(?<![^\s«\u201C\u201E""\(\[])(?<word>[\p{L}\p{M}]{1,64}[\)\]»\u201D\u2019""]?)" &
+        "(?:(?:(?<pair>\.\.|,,|;;)| {1,4}(?<mark>[.,])(?! *[.,]))(?=\s|\z|\x07|[»\u201C\u201D\u2019""\)\]])|" &
+        ",(?<following>[\p{L}\p{M}]{2,64})(?=\s|\z|[.!?](?:\s|\z)))",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromMilliseconds(50))
+
+    Friend Shared Function LocalPunctuation(source As AutoSource) As System.Collections.Generic.List(Of AutoSuggestion)
+        Dim findings As New System.Collections.Generic.List(Of AutoSuggestion)()
+        Try
+            For Each hit As System.Text.RegularExpressions.Match In MechanicalMarks.Matches(source.Text)
+                Dim pair As System.String = hit.Groups("pair").Value
+                Dim mark As System.String = If(pair.Length > 0, pair.Substring(0, 1), hit.Groups("mark").Value)
+                Dim following As System.String = hit.Groups("following").Value
+                Dim replacement As System.String = hit.Groups("word").Value & If(following.Length > 0, ", " & following, mark)
+                Dim explanation As System.String = If(following.Length > 0, "Missing space after a comma.",
+                    If(pair.Length > 0, "Repeated punctuation.", "Unnecessary space before punctuation."))
+                findings.Add(New AutoSuggestion With {
+                    .Source = source, .Offset = hit.Index, .Kind = "punctuation", .Quote = hit.Value,
+                    .Replacement = replacement, .Evidence = "", .Reason = "", .Deep = False, .Direct = False,
+                    .Message = explanation})
+            Next
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            System.Diagnostics.Trace.WriteLine("InkyAuto.Punctuation: local scan timed out, retaining model review.")
+        End Try
+        Return findings
+    End Function
+
+    ' Two findings with different quote lengths can describe the very same
+    ' punctuation change. Compare the resulting text only in the shared span.
+    Friend Shared Function SameCorrection(a As AutoSuggestion, b As AutoSuggestion) As System.Boolean
+        If a.Source IsNot b.Source OrElse a.Replacement.Length = 0 OrElse b.Replacement.Length = 0 Then Return False
+        If a.Offset > b.Offset + b.Quote.Length OrElse b.Offset > a.Offset + a.Quote.Length Then Return False
+        Dim first As System.Int32 = System.Math.Min(a.Offset, b.Offset)
+        Dim finish As System.Int32 = System.Math.Max(a.Offset + a.Quote.Length, b.Offset + b.Quote.Length)
+        Dim span As System.String = a.Source.Text.Substring(first, finish - first)
+        Return span.Remove(a.Offset - first, a.Quote.Length).Insert(a.Offset - first, a.Replacement) =
+            span.Remove(b.Offset - first, b.Quote.Length).Insert(b.Offset - first, b.Replacement)
+    End Function
+
     Private Shared Function SmallEdit(before As System.String, after As System.String) As System.Boolean
         If before.Length > 31 OrElse after.Length > 31 OrElse before.Length + after.Length > 44 Then Return False
         If Not System.Text.RegularExpressions.Regex.IsMatch(before & after, "\A[\p{L}\p{M}]+\z") Then Return False
@@ -258,11 +305,54 @@ Friend NotInheritable Class WordAutoReview
         Return before.Length >= 3 AndAlso d(before.Length, after.Length) = 1
     End Function
 
+    ' Quote glyphs belong to the source, including mixed and nested styles.
+    ' Identify word-internal apostrophes separately so correcting a contraction
+    ' cannot consume a quotation mark elsewhere in the same sentence.
+    Private Shared ReadOnly QuotationMarks As New System.Text.RegularExpressions.Regex(
+        "(?<word>(?<=[\p{L}\p{M}\p{Nd}])[\u0027\u2018\u2019\u02BC\uFF07](?=[\p{L}\p{M}\p{Nd}]))|" &
+        "[\u0022\u0027\p{Pi}\p{Pf}\u201A\u201E\u275B-\u2760\u300C-\u300F\u301D-\u301F\uFF02\uFF07\uFF62\uFF63]",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
+    Friend Shared Function PreserveQuotationMarks(original As System.String, proposed As System.String) As System.String
+        Dim before = QuotationMarks.Matches(original)
+        Dim after = QuotationMarks.Matches(proposed)
+        If before.Count = 0 AndAlso after.Count = 0 Then Return proposed
+
+        Dim delimiters As New System.Collections.Generic.Queue(Of System.Char)()
+        Dim apostrophes As New System.Collections.Generic.Queue(Of System.Char)()
+        For Each token As System.Text.RegularExpressions.Match In before
+            If token.Groups("word").Success Then
+                apostrophes.Enqueue(original(token.Index))
+            Else
+                delimiters.Enqueue(original(token.Index))
+            End If
+        Next
+
+        Dim corrected As System.Char() = proposed.ToCharArray()
+        Dim hasApostrophes As System.Boolean = apostrophes.Count > 0
+        Dim usedApostrophe As System.Boolean = False
+        For Each token As System.Text.RegularExpressions.Match In after
+            If token.Groups("word").Success Then
+                If Not hasApostrophes Then Continue For
+                If apostrophes.Count = 0 Then Return Nothing
+                corrected(token.Index) = apostrophes.Dequeue()
+                usedApostrophe = True
+            Else
+                If delimiters.Count = 0 Then Return Nothing
+                corrected(token.Index) = delimiters.Dequeue()
+            End If
+        Next
+        If delimiters.Count <> 0 OrElse (usedApostrophe AndAlso apostrophes.Count <> 0) Then Return Nothing
+        Return New System.String(corrected)
+    End Function
+
     Private Shared Function Validate(item As Newtonsoft.Json.Linq.JObject, samples As AutoSource(), count As System.Int32,
-            deep As System.Boolean, checks As System.String, ByRef positions As System.Collections.Generic.List(Of System.Int32)) As AutoSuggestion
+            deep As System.Boolean, checks As System.String, ByRef positions As System.Collections.Generic.List(Of System.Int32),
+            ByRef filteredTypography As System.Boolean) As AutoSuggestion
         Dim id As System.Int32 = Index(item, "id")
         Dim verbatim As System.String = Field(item, "quote")
         Dim kind As System.String = Field(item, "kind").Trim().ToLowerInvariant()
+        If Not deep AndAlso (kind = "punctuation_error" OrElse kind = "punctuation error") Then kind = "punctuation"
         Dim sentence As System.Boolean = deep AndAlso (kind = "wording" OrElse kind = "goal")
         Dim limit As System.Int32 = If(sentence, SentenceLimit, 160)
         If System.String.IsNullOrWhiteSpace(verbatim) OrElse verbatim.Length > limit Then Return Nothing
@@ -307,11 +397,30 @@ Friend NotInheritable Class WordAutoReview
         End If
         If deep AndAlso Not sentence AndAlso h.Kind <> "flow" AndAlso h.Kind <> "clarity" Then h.Replacement = ""
         If h.Replacement.Length > 0 Then
-            Dim value As System.String = h.Replacement
-            If value.Length > limit OrElse System.String.IsNullOrWhiteSpace(value) OrElse value = h.Quote OrElse
+            If h.Replacement.Length > limit Then Return Nothing
+            Dim value As System.String = PreserveQuotationMarks(h.Quote, h.Replacement)
+            If value Is Nothing Then
+                ' No unambiguous mapping. Never present a speculative edit.
+                filteredTypography = True
+                System.Diagnostics.Trace.WriteLine("InkyAuto.Typography: skipped an ambiguous quotation change.")
+                Return Nothing
+            End If
+            If Not System.String.Equals(value, h.Replacement, System.StringComparison.Ordinal) Then
+                If System.String.Equals(value, h.Quote, System.StringComparison.Ordinal) Then
+                    filteredTypography = True
+                    Return Nothing
+                End If
+                h.Replacement = value
+            End If
+            If System.String.IsNullOrWhiteSpace(value) OrElse value = h.Quote OrElse
                 System.Text.RegularExpressions.Regex.IsMatch(value, "[\p{Cc}\p{Cf}\uFFFC]") Then Return Nothing
             If System.Text.RegularExpressions.Regex.Replace(value, "\D+", "|").Trim("|"c) <>
                 System.Text.RegularExpressions.Regex.Replace(h.Quote, "\D+", "|").Trim("|"c) Then Return Nothing
+            If h.Kind = "punctuation" Then
+                If System.Text.RegularExpressions.Regex.Replace(value, "[\p{P}\p{Zs}]", "") <>
+                    System.Text.RegularExpressions.Regex.Replace(h.Quote, "[\p{P}\p{Zs}]", "") Then Return Nothing
+                If h.Quote.Contains("...") AndAlso Not value.Contains("...") Then Return Nothing
+            End If
             Dim finish As System.Int32 = pos + h.Quote.Length
             If pos > 0 AndAlso System.Char.IsLetterOrDigit(h.Source.Text(pos - 1)) AndAlso System.Char.IsLetterOrDigit(h.Quote(0)) Then Return Nothing
             If finish < h.Source.Text.Length AndAlso System.Char.IsLetterOrDigit(h.Source.Text(finish)) AndAlso System.Char.IsLetterOrDigit(h.Quote(h.Quote.Length - 1)) Then Return Nothing
@@ -444,7 +553,9 @@ Friend NotInheritable Class WordAutoReview
                 Dim item As Newtonsoft.Json.Linq.JObject = TryCast(token, Newtonsoft.Json.Linq.JObject)
                 If item Is Nothing Then Throw New System.IO.InvalidDataException()
                 Dim positions As System.Collections.Generic.List(Of System.Int32) = Nothing
-                Dim h As AutoSuggestion = Validate(item, samples, count, deep, checks, positions)
+                Dim filteredTypography As System.Boolean = False
+                Dim h As AutoSuggestion = Validate(item, samples, count, deep, checks, positions, filteredTypography)
+                If filteredTypography Then Continue For
                 If h IsNot Nothing Then
                     If positions IsNot Nothing AndAlso h.Other Is Nothing Then
                         For Each source As AutoSource In samples.Take(count)

@@ -110,7 +110,7 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.13";
+    public const string ClientVersion = "2.2.20";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
     static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
@@ -363,8 +363,9 @@ public sealed class HelperApi
     }
 
     /// <summary>The user content, the same wording as Ask Inky Windows.</summary>
-    public static string UserContent(string prompt, string? text) =>
-        string.IsNullOrWhiteSpace(text) ? prompt : "Ausgewählter Text:\n" + text + "\n\nFrage:\n" + prompt;
+    public static string UserContent(string prompt, string? text, bool edit, bool ownChoicePossible) =>
+        edit ? ModelTexts.EditContent(prompt, text ?? "") :
+        ModelTexts.UserContent(prompt, text, ownChoicePossible);
 
     public async Task<AskOutcome> AskAsync(AskInkyConfig config, Capabilities? caps, string prompt, string? text, AskOptions options,
         Action<int>? progress, CancellationToken ct)
@@ -374,7 +375,7 @@ public sealed class HelperApi
         {
             ["channel"] = "office_web",
             ["interaction_mode"] = "STANDARD",
-            ["message"] = UserContent(prompt, text),
+            ["message"] = UserContent(prompt, text, options.SystemPromptOverride != null, ownChoicePossible: true),
             ["current_user_text"] = prompt,
             ["interface_language"] = Texts.Lang(config.UiLanguage),
             ["client_request_id"] = Guid.NewGuid().ToString(),
@@ -474,8 +475,8 @@ public sealed class HelperApi
     {
         var body = JsonSerializer.Serialize(new
         {
-            prompt_system = options.SystemPromptOverride ?? config.SystemPrompt,
-            prompt_user = UserContent(prompt, text),
+            prompt_system = options.SystemPromptOverride ?? ModelTexts.EffectiveInstruction(config.SystemPrompt),
+            prompt_user = UserContent(prompt, text, options.SystemPromptOverride != null, ownChoicePossible: ModelTexts.EffectiveInstruction(config.SystemPrompt) != ModelTexts.DefaultInstruction),
             temperature = options.TemperatureOverride ?? config.Temperature,
             model = string.IsNullOrWhiteSpace(config.Model) ? null : config.Model.Trim(),
         });

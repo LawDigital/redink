@@ -98,7 +98,7 @@ Friend NotInheritable Class SettingsForm
                            .language = previewLanguage, .darkMode = draft.DarkMode, .fontSize = draft.FontSize,
                            .values = New With {.helperUrl = draft.HelperUrl, .apiKey = key, .apiKeyReadable = keyReadable,
                                .licenseUser = draft.LicenseUser, .language = previewLanguage, .darkMode = draft.DarkMode,
-                               .fontSize = draft.FontSize, .temperature = draft.Temperature, .model = draft.Model, .systemPrompt = draft.SystemPrompt,
+                               .fontSize = draft.FontSize, .temperature = draft.Temperature, .model = draft.Model, .systemPrompt = draft.SystemPrompt, .defaultSystemPrompt = RedInk.AskInky.ModelTexts.DefaultInstruction,
                                .showLlmDebug = draft.ShowLlmDebug, .enableReplace = draft.EnableReplace, .startWithWindows = If(draft.StartWithWindows.HasValue, draft.StartWithWindows.Value, Autostart.IsEnabled()), .ignoreRegistryHelperLink = draft.IgnoreRegistryHelperLink,
                                .registryManaged = registryManaged, .hotkeyModifiers = draft.HotkeyModifiers, .hotkeyKey = draft.HotkeyKey,
                                .ocrHotkeyModifiers = draft.OcrHotkeyModifiers, .ocrHotkeyKey = draft.OcrHotkeyKey,

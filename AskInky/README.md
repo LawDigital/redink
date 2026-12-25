@@ -92,6 +92,8 @@ Registration failures in `%LOCALAPPDATA%\AskInky\diagnostics.log` now include `R
 ## 2026-10-12 – Antwortstil, Verarbeitung, UI-Stall-Diagnose
 
 - Neuer Systemprompt: kurz, unmittelbar, ohne Floskeln; bestehende individuell gesetzte Systemprompts bleiben erhalten. Der exakt frühere Standardprompt erhält denselben neuen Standard bei Anfragen.
+- 2.1.25 / Mac 2.2.20 (W1040): eine sprachneutrale Standard-Systemanweisung für alle Oberflächensprachen (Antwort in der Sprache der Frage), gemeinsam in `Lesedienst.Core/ModelTexts.cs`. Unveränderte frühere Standardtexte in `config.json` gelten als nicht angepasst; jeder andere Text bleibt. Wird der Standard geändert, kommt der alte Text in `FormerDefaults`.
+- 2.1.26 (W1040, BUG-18405; Mac bleibt 2.2.20): Ask Inky liest markierten Text (und den Feldtyp beim Diktat) über UI Automation nur noch in einem getrennten Hilfsprozess derselben `AskInky.exe` (`--selection-reader`, `SelectionReader.vb`). Macht ein anderes Programm dabei einen Fehler, läuft Ask Inky weiter und nimmt die Zwischenablage. Tests: `SelfTest\ReaderChecks.vb`.
 - Selektions-Ctrl+C wird mit `SendKeys.Send` statt UI-blockierendem `SendWait` ausgelöst; die vorhandene begrenzte Zwischenablage-Abfrage und Wiederherstellung bleiben erhalten.
 - UI-Heartbeat (2 s) und Worker-Monitor (5 s) melden `ui.message-pump.unresponsive.over-15s` einmal je beobachtetem Stillstand; kein Nachweis der alleinigen Ursache, keine Nutzdaten im Log.
 - Busy-Spinner behält die CSS-Animation und bekommt eine Compositor-Transform-Optimierung. Windows-/RDP-WebView2-Abnahme erforderlich.

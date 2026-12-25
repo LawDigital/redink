@@ -104,7 +104,7 @@ Partial Friend NotInheritable Class WordAutoPane
     Private ReadOnly _content As System.Windows.Forms.CheckBox = Check("Content review", True)
     Private ReadOnly _rest As System.Windows.Forms.CheckBox = Check("Full document", True)
     Private ReadOnly _idleDelay As New System.Windows.Forms.NumericUpDown With {
-        .Minimum = 1D, .Maximum = 300D, .Value = CInt(IdleDefault), .Increment = 1D, .Width = 84, .DecimalPlaces = 0}
+        .Minimum = 0D, .Maximum = 300D, .Value = CInt(IdleDefault), .Increment = 1D, .Width = 84, .DecimalPlaces = 0}
     Private Shared _idleSeconds As System.Int32 = CInt(IdleDefault)
     Private _initialIdleDelay As System.Int32
     Private ReadOnly _proofDelay As System.Windows.Forms.NumericUpDown = IntervalInput(CInt(ProofDefault))
@@ -153,7 +153,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Shared Function IntervalInput(seconds As System.Int32) As System.Windows.Forms.NumericUpDown
-        Return New System.Windows.Forms.NumericUpDown With {.Minimum = 1D, .Maximum = 86400D, .Value = seconds,
+        Return New System.Windows.Forms.NumericUpDown With {.Minimum = 0D, .Maximum = 86400D, .Value = seconds,
             .Increment = 5D, .Width = 84, .DecimalPlaces = 0}
     End Function
 
@@ -234,9 +234,9 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Shared Sub LoadIntervals()
         If _loadedIntervals Then Return
         Try
-            _idleSeconds = System.Math.Max(1, System.Math.Min(300, My.Settings.InkyAutoIdleSeconds))
-            _proofSeconds = System.Math.Max(1, System.Math.Min(86400, My.Settings.InkyAutoProofSeconds))
-            _contentSeconds = System.Math.Max(1, System.Math.Min(86400, My.Settings.InkyAutoContentSeconds))
+            _idleSeconds = System.Math.Max(0, System.Math.Min(300, My.Settings.InkyAutoIdleSeconds))
+            _proofSeconds = System.Math.Max(0, System.Math.Min(86400, My.Settings.InkyAutoProofSeconds))
+            _contentSeconds = System.Math.Max(0, System.Math.Min(86400, My.Settings.InkyAutoContentSeconds))
             _loadedIntervals = True
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("InkyAuto.LoadIntervals: " & ex.GetType().Name)
@@ -301,8 +301,8 @@ Partial Friend NotInheritable Class WordAutoPane
         _layout.Controls.Add(footer, 0, 2)
         Me.Controls.Add(_layout)
         ConfigureHostOptions()
-        _options.Controls.Add(IntervalRow("Typing pause (seconds)", _idleDelay))
-        _options.Controls.Add(Caption("Minimum seconds between checks"))
+        _options.Controls.Add(IntervalRow("Typing pause (s, 0 = none)", _idleDelay))
+        _options.Controls.Add(Caption("Minimum seconds between checks (0 = none)"))
         _options.Controls.Add(IntervalRow("Spelling and grammar", _proofDelay))
         _options.Controls.Add(IntervalRow("Content", _contentDelay))
         _options.Controls.Add(_content)
@@ -1374,6 +1374,13 @@ Partial Friend NotInheritable Class WordAutoPane
                         suffix = "Stopped outside the current paragraph."
                         Exit For
                     End If
+                End If
+                ' Apply, Preview, Apply same and Apply all share this final guard.
+                Dim protectedText As System.String = WordAutoReview.PreserveQuotationMarks(h.Quote, h.Replacement)
+                If Not System.String.Equals(protectedText, h.Replacement, System.StringComparison.Ordinal) Then
+                    suffix = "Skipped a change to quotation marks."
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.Apply: quotation guard blocked a changed proposal.")
+                    Exit For
                 End If
                 Dim outcomeValue As Outcome = ReplaceOnce(h, warning, returnTo)
                 If outcomeValue = Outcome.Verified Then
