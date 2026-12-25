@@ -89,7 +89,8 @@
             // Report the total client height needed to read the answer without scrolling.
             // The native window constrains it to the monitor work area.
             const deficit = Math.max(0, answerScroll.scrollHeight - answerScroll.clientHeight);
-            const preferred = Math.ceil(window.innerHeight + deficit + 6);
+            // 2.1.18 W925 (BUG-14480): the host sizes in device pixels; CSS px x devicePixelRatio (display scaling).
+            const preferred = Math.ceil((window.innerHeight + deficit + 6) * (window.devicePixelRatio || 1));
             ui.post('preferredHeight', { height: preferred });
         });
     }

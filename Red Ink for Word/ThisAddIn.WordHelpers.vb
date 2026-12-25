@@ -44,20 +44,14 @@
 ' - PDF Operations:
 '     - `FlattenPdfToImages` / `FlattenPdfToImageOnly`:
 '         - Rasterizes PDF pages to image-only PDFs, removing text layers.
-'         - Prefers Windows.Data.Pdf (Win10+ built-in renderer) via `FlattenPdfViaWindowsApi`;
-'           falls back to PdfiumViewer when unavailable.
-'         - Requires HAS_WINRT compilation constant (auto-detected from Windows SDK).
+'         - Uses the common Windows.Data.Pdf adapter in ThisAddIn.PdfFlatten.vb.
 '         - Supports per-page JPEG encoding at configurable DPI, metadata preservation,
 '           recursive directory processing, and progress bar with cancellation.
-'     - `RenderPageViaWindowsPdf` / `RenderAllPagesViaWindowsPdf`:
-'         - Single-page and full-document Windows.Data.Pdf rendering helpers
-'           used by both flattening and exhibit stamping (Stamper.vb).
-'         - Execute on STA threads with timeout protection.
 '     - `SplitPdfByExhibits`:
 '         - Standard mode extracts page text (PdfPig, with optional OCR fallback),
 '           sends to LLM for exhibit boundary detection, and splits via PdfSharp.
 '         - Large file mode delegates bounded analysis, review and verified export
-'           to ThisAddIn.WordHelpers.LargePdf.vb using the bundled PDF engine.
+'           to ThisAddIn.WordHelpers.LargePdf.vb using the managed PdfPig range writer.
 '         - Supports configurable output language for descriptions and user
 '           confirmation of proposed splits.
 '
@@ -90,21 +84,13 @@
 '   while prompts are visible.
 ' - Long-running work uses progress/splash patterns, and asynchronous UI rendering uses STA threads
 '   where required by WinForms/embedded browser controls.
-' - Windows.Data.Pdf calls execute on dedicated STA threads with 2–5 minute timeout protection.
-'
-' Build Configuration (Windows SDK / WinRT):
-' - The HAS_WINRT conditional compilation constant is auto-defined in the .vbproj
-'   when Windows.winmd is found at the expected SDK path.
-' - Currently requires Windows SDK 10.0.26100.0 (see .vbproj for update instructions).
-' - When HAS_WINRT is NOT defined, all Windows.Data.Pdf code is compiled out and
-'   PdfiumViewer is used as fallback (reduced rendering fidelity for complex PDFs).
+' - SharedLibrary owns the WinRT calls. The linked PDF adapter monitors progress.
 '
 ' Dependencies:
 ' - Microsoft Office Interop Word (`Microsoft.Office.Interop.Word`)
 ' - Markdig (Markdown → HTML rendering)
 ' - PdfSharp (PDF creation/manipulation)
 ' - PdfPig (PDF text extraction / page counting)
-' - PdfiumViewer (PDF rendering fallback when Windows.Data.Pdf unavailable)
 ' - Windows.Data.Pdf (Win10+ built-in PDF renderer, via WinRT projection)
 ' - DocumentFormat.OpenXml (Open XML post-processing for comment date removal)
 ' - SharedLibrary (`SharedLibrary.SharedMethods`) for dialogs, clipboard helpers, LLM access,
@@ -126,12 +112,6 @@ Imports Slib = SharedLibrary.SharedLibrary.SharedMethods
 
 
 Partial Public Class ThisAddIn
-    Private Shared Sub EnsureConversionPdfiumLoaded()
-        PdfRedactionService.EnsurePdfiumLoadedPublic()
-    End Sub
-
-
-
     ''' <summary>
     ''' CSS styling applied to all HTML summary windows for consistent formatting of LLM-generated content.
     ''' </summary>
@@ -1475,220 +1455,6 @@ Partial Public Class ThisAddIn
 
 
 
-
-    ''' <summary>
-    ''' Renders a single page of a PDF to a JPEG MemoryStream using Windows.Data.Pdf (Win10+).
-    ''' Returns Nothing if the API is unavailable or fails (caller should fall back to PdfiumViewer).
-    ''' </summary>
-    Friend Shared Function RenderPageViaWindowsPdf(inputPath As String, pageIndex As Integer, dpi As Integer) As Tuple(Of MemoryStream, Double, Double)
-#If Not HAS_WINRT Then
-        Return Nothing
-#Else
-        If Environment.OSVersion.Version.Major < 10 Then Return Nothing
-
-        Dim result As Tuple(Of MemoryStream, Double, Double) = Nothing
-        Dim renderException As Exception = Nothing
-
-        Dim staThread As New System.Threading.Thread(
-            Sub()
-                Try
-                    result = RenderPageViaWindowsPdfCore(inputPath, pageIndex, dpi)
-                Catch ex As Exception
-                    renderException = ex
-                End Try
-            End Sub)
-
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA)
-        staThread.IsBackground = True
-        staThread.Start()
-
-        If Not staThread.Join(TimeSpan.FromMinutes(2)) Then
-            Try : staThread.Abort() : Catch : End Try
-            Return Nothing
-        End If
-
-        If renderException IsNot Nothing Then Return Nothing
-        Return result
-#End If
-    End Function
-
-    ''' <summary>
-    ''' Core STA implementation for single-page Windows.Data.Pdf rendering.
-    ''' </summary>
-    Private Shared Function RenderPageViaWindowsPdfCore(inputPath As String, pageIndex As Integer, dpi As Integer) As Tuple(Of MemoryStream, Double, Double)
-#If Not HAS_WINRT Then
-        Return Nothing
-#Else
-        Dim storageFile As Windows.Storage.StorageFile =
-            Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath).GetAwaiter().GetResult()
-
-        Dim winPdf As Windows.Data.Pdf.PdfDocument =
-            Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile).GetAwaiter().GetResult()
-
-        If pageIndex < 0 OrElse pageIndex >= CInt(winPdf.PageCount) Then Return Nothing
-
-        Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(CUInt(pageIndex))
-
-        Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
-        Dim pageHeightPt As Double = page.Size.Height * 72.0 / 96.0
-
-        Dim scaleFactor As Double = dpi / 96.0
-        Dim renderWidthPx As UInteger = CUInt(System.Math.Round(page.Size.Width * scaleFactor))
-        Dim renderHeightPx As UInteger = CUInt(System.Math.Round(page.Size.Height * scaleFactor))
-
-        Using renderStream As New Windows.Storage.Streams.InMemoryRandomAccessStream()
-            Dim renderOptions As New Windows.Data.Pdf.PdfPageRenderOptions()
-            renderOptions.DestinationWidth = renderWidthPx
-            renderOptions.DestinationHeight = renderHeightPx
-            renderOptions.BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
-
-            page.RenderToStreamAsync(renderStream, renderOptions).GetAwaiter().GetResult()
-
-            renderStream.Seek(0)
-            Dim netStream As System.IO.Stream = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-
-            Using pngMs As New MemoryStream()
-                netStream.CopyTo(pngMs)
-                pngMs.Position = 0
-
-                Using bmp As New System.Drawing.Bitmap(pngMs)
-                    Dim jpegMs As New MemoryStream()
-                    Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = GetJpegEncoder()
-                    If jpegEncoder IsNot Nothing Then
-                        Dim encoderParams As New System.Drawing.Imaging.EncoderParameters(1)
-                        encoderParams.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                            System.Drawing.Imaging.Encoder.Quality, 85L)
-                        bmp.Save(jpegMs, jpegEncoder, encoderParams)
-                    Else
-                        bmp.Save(jpegMs, System.Drawing.Imaging.ImageFormat.Png)
-                    End If
-                    jpegMs.Position = 0
-
-                    page.Dispose()
-                    Return Tuple.Create(jpegMs, pageWidthPt, pageHeightPt)
-                End Using
-            End Using
-        End Using
-#End If
-    End Function
-
-    ''' <summary>
-    ''' Renders all pages of a PDF to a new image-only PdfSharp document using Windows.Data.Pdf.
-    ''' Returns Nothing if the API is unavailable or fails.
-    ''' </summary>
-    Friend Shared Function RenderAllPagesViaWindowsPdf(inputPath As String, dpi As Integer) As PdfSharp.Pdf.PdfDocument
-#If Not HAS_WINRT Then
-        Return Nothing
-#Else
-        If Environment.OSVersion.Version.Major < 10 Then Return Nothing
-
-        Dim result As PdfSharp.Pdf.PdfDocument = Nothing
-        Dim renderException As Exception = Nothing
-
-        Dim staThread As New System.Threading.Thread(
-            Sub()
-                Try
-                    result = RenderAllPagesViaWindowsPdfCore(inputPath, dpi)
-                Catch ex As Exception
-                    renderException = ex
-                End Try
-            End Sub)
-
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA)
-        staThread.IsBackground = True
-        staThread.Start()
-
-        If Not staThread.Join(TimeSpan.FromMinutes(5)) Then
-            Try : staThread.Abort() : Catch : End Try
-            Return Nothing
-        End If
-
-        If renderException IsNot Nothing Then Return Nothing
-        Return result
-#End If
-    End Function
-
-    ''' <summary>
-    ''' Core STA implementation for full-document Windows.Data.Pdf rendering.
-    ''' </summary>
-    Private Shared Function RenderAllPagesViaWindowsPdfCore(inputPath As String, dpi As Integer) As PdfSharp.Pdf.PdfDocument
-#If Not HAS_WINRT Then
-        Return Nothing
-#Else
-        Dim storageFile As Windows.Storage.StorageFile =
-            Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath).GetAwaiter().GetResult()
-
-        Dim winPdf As Windows.Data.Pdf.PdfDocument =
-            Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile).GetAwaiter().GetResult()
-
-        Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-        Dim scaleFactor As Double = dpi / 96.0
-
-        For pageIndex As UInteger = 0 To CUInt(winPdf.PageCount - 1)
-            Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
-
-            Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
-            Dim pageHeightPt As Double = page.Size.Height * 72.0 / 96.0
-
-            Dim renderWidthPx As UInteger = CUInt(System.Math.Round(page.Size.Width * scaleFactor))
-            Dim renderHeightPx As UInteger = CUInt(System.Math.Round(page.Size.Height * scaleFactor))
-
-            Using renderStream As New Windows.Storage.Streams.InMemoryRandomAccessStream()
-                Dim renderOptions As New Windows.Data.Pdf.PdfPageRenderOptions()
-                renderOptions.DestinationWidth = renderWidthPx
-                renderOptions.DestinationHeight = renderHeightPx
-                renderOptions.BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
-
-                page.RenderToStreamAsync(renderStream, renderOptions).GetAwaiter().GetResult()
-
-                renderStream.Seek(0)
-                Dim netStream As System.IO.Stream = System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-
-                Using pngMs As New MemoryStream()
-                    netStream.CopyTo(pngMs)
-                    pngMs.Position = 0
-
-                    Using bmp As New System.Drawing.Bitmap(pngMs)
-                        Using jpegMs As New MemoryStream()
-                            Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = GetJpegEncoder()
-                            If jpegEncoder IsNot Nothing Then
-                                Dim encoderParams As New System.Drawing.Imaging.EncoderParameters(1)
-                                encoderParams.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                bmp.Save(jpegMs, jpegEncoder, encoderParams)
-                            Else
-                                bmp.Save(jpegMs, System.Drawing.Imaging.ImageFormat.Png)
-                            End If
-
-                            jpegMs.Position = 0
-
-                            Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                            outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(pageWidthPt)
-                            outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(pageHeightPt)
-
-                            Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(jpegMs)
-                                    xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                End Using
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            End Using
-
-            page.Dispose()
-        Next
-
-        Return outDoc
-#End If
-    End Function
-
-
-
-
-    <System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet:=System.Runtime.InteropServices.CharSet.Auto, SetLastError:=True)>
-    Private Shared Function LoadLibrary(lpFileName As String) As IntPtr
-    End Function
 
     ''' <summary>
     ''' Extracts text from a comparison document with revisions marked using &lt;ins&gt; and &lt;del&gt; tags,

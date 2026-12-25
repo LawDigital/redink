@@ -24,13 +24,13 @@
 '    grouped by page and line; coordinates transformed from PdfPig (bottom-left) to PdfSharp (top-left).
 '  - Annotation Creation: Adds /Square PDF annotations (removable boxes) in red (transparent) or black;
 '    optionally includes reason codes in /Contents field; optionally strips metadata.
-'  - Finalization (Flattening): Burns annotations into rasterized images using PdfiumViewer,
+'  - Finalization (Flattening): Burns annotations into rasterized images using Windows.Data.Pdf,
 '    preserving metadata; sticky notes and popup annotations excluded from burning.
 '  - Progress & Cancellation: ProgressBarModule tracks state in multi-file mode; user can abort mid-iteration.
 '  - Font Handling: ArialFontResolver implements PdfSharp.Fonts.IFontResolver for rendering reason
 '    code labels when flattening; falls back to Base-14 Helvetica if Arial unavailable.
 '  - External Dependencies: SharedLibrary.SharedMethods supplies UI, LLM, progress, model selection;
-'    UglyToad.PdfPig for text extraction; PdfSharp for PDF manipulation; PdfiumViewer for rendering.
+'    UglyToad.PdfPig for text extraction; PdfSharp for PDF manipulation; Windows.Data.Pdf for rendering.
 ' =============================================================================
 
 Option Explicit On
@@ -1317,58 +1317,6 @@ Partial Public Class ThisAddIn
             Return arr
         End Function
 
-        <DllImport("kernel32.dll", CharSet:=CharSet.Auto, SetLastError:=True)>
-        Private Shared Function LoadLibrary(lpFileName As String) As IntPtr
-        End Function
-
-        <DllImport("kernel32.dll", CharSet:=CharSet.Auto, SetLastError:=True)>
-        Private Shared Function SetDllDirectory(lpPathName As String) As Boolean
-        End Function
-
-        Public Shared Sub EnsurePdfiumLoadedPublic()
-            EnsurePdfiumLoaded()
-        End Sub
-
-        ''' <summary>
-        ''' Preloads pdfium.dll from bin directory or x64 subdirectory to avoid loading failures.
-        ''' Uses kernel32.dll LoadLibrary and SetDllDirectory APIs.
-        ''' </summary>
-        Private Shared Sub EnsurePdfiumLoaded()
-            Static isLoaded As Boolean = False
-            If isLoaded Then Return
-
-            Try
-                ' Get the actual bin directory (not shadow copy location)
-                Dim binDir As String = AppDomain.CurrentDomain.BaseDirectory
-
-                ' Try to load pdfium.dll from bin directory
-                Dim pdfiumPath As String = System.IO.Path.Combine(binDir, "pdfium.dll")
-
-                If System.IO.File.Exists(pdfiumPath) Then
-                    ' Method 1: Direct load
-                    Dim handle As IntPtr = LoadLibrary(pdfiumPath)
-                    If handle <> IntPtr.Zero Then
-                        isLoaded = True
-                        Return
-                    End If
-                End If
-
-                ' Method 2: Try adding bin directory to DLL search path
-                SetDllDirectory(binDir)
-
-                ' Method 3: Try x64 subdirectory (common for native packages)
-                Dim x64Path As String = System.IO.Path.Combine(binDir, "x64", "pdfium.dll")
-                If System.IO.File.Exists(x64Path) Then
-                    LoadLibrary(x64Path)
-                End If
-
-                isLoaded = True
-
-            Catch ex As Exception
-                System.Diagnostics.Debug.WriteLine($"Failed to preload pdfium.dll: {ex.Message}")
-            End Try
-        End Sub
-
         ''' <summary>
         ''' Finalizes PDF by burning annotations into rasterized images.
         ''' Excludes sticky notes and popup annotations; optionally renders reason code labels.
@@ -1382,9 +1330,7 @@ Partial Public Class ThisAddIn
                                 outputPath As String, Optional Label As Boolean = False,
                                 Optional dpi As Integer = 300)
 
-            EnsurePdfiumLoaded()
-
-            Dim tempPath As String = System.IO.Path.GetTempFileName() & ".pdf"
+            Dim tempPath As System.String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & ".pdf")
 
             Try
                 Using inputDoc As PdfSharp.Pdf.PdfDocument =
@@ -1473,60 +1419,11 @@ Partial Public Class ThisAddIn
                     inputDoc.Save(tempPath)
                 End Using
 
-                ' Rasterize to new PDF — try Windows.Data.Pdf first, fallback to PdfiumViewer
-                Dim winPdfDoc As PdfSharp.Pdf.PdfDocument = Nothing
-                Try
-                    winPdfDoc = RenderAllPagesViaWindowsPdf(tempPath, dpi)
-                Catch
-                End Try
-
-                If winPdfDoc IsNot Nothing Then
-                    ' Windows.Data.Pdf succeeded — copy metadata and save
-                    CopyPdfInfoFromPath(tempPath, winPdfDoc)
-                    winPdfDoc.Save(outputPath)
-                    winPdfDoc.Close()
-                Else
-                    ' Fallback to PdfiumViewer
-                    Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(tempPath)
-                        Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-
-                        ' Preserve metadata from the source PDF
-                        CopyPdfInfoFromPath(tempPath, outDoc)
-
-                        For pageIndex As Integer = 0 To pdf.PageCount - 1
-                            Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                            Dim widthPx As Integer = CInt(System.Math.Round(sizePt.Width / 72.0 * dpi))
-                            Dim heightPx As Integer = CInt(System.Math.Round(sizePt.Height / 72.0 * dpi))
-
-                            Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                PdfiumViewer.PdfRenderFlags.Annotations Or
-                PdfiumViewer.PdfRenderFlags.LcdText Or
-                PdfiumViewer.PdfRenderFlags.ForPrinting
-
-                            Using rendered As System.Drawing.Image =
-                pdf.Render(pageIndex, widthPx, heightPx, dpi, dpi, renderFlags)
-
-                                Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                                outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                                outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                                Using ms As New System.IO.MemoryStream()
-                                    rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                                    ms.Position = 0
-                                    Using xgfx As PdfSharp.Drawing.XGraphics =
-                    PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                        Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                            xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                        End Using
-                                    End Using
-                                End Using
-                            End Using
-                        Next
-
-                        outDoc.Save(outputPath)
-                        outDoc.Close()
-                    End Using
-                End If
+                Dim pages As System.Int32
+                Using rendered = RenderWindowsPdfDocument(tempPath, dpi, System.Threading.CancellationToken.None, pages)
+                    CopyPdfInfoFromPath(tempPath, rendered)
+                    SaveRenderedPdf(rendered, outputPath)
+                End Using
             Finally
                 If System.IO.File.Exists(tempPath) Then
                     System.IO.File.Delete(tempPath)

@@ -91,6 +91,7 @@ Namespace Agents
         Private Shared BrowserContext As Microsoft.Playwright.IBrowserContext
         Private Shared CurrentPage As Microsoft.Playwright.IPage
         Private Shared LoadedAuthProfileKey As System.String = System.String.Empty
+        Private Shared LoadedAuthOrigin As System.String = System.String.Empty
         Private Shared SnapshotIsValid As System.Boolean
         Private Shared SnapshotGeneration As System.Int64
         Private Shared LastSnapshotRefs As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
@@ -661,7 +662,7 @@ Namespace Agents
                     cancellationToken,
                     storageState,
                     If(authenticationMode = "none", System.String.Empty, authProfileKey),
-                    runtimePreference).ConfigureAwait(False)
+                    runtimePreference, OriginOf(url)).ConfigureAwait(False)
 
                 If CurrentPage Is Nothing OrElse CurrentPage.IsClosed Then
                     failurePhase = "page_create"
@@ -894,6 +895,9 @@ Namespace Agents
 
                 If action = "click" OrElse action = "double_click" Then
                     directNavigationUrl = Await TryGetDirectNavigationUrlAsync(locator, CurrentPage.Url).ConfigureAwait(False)
+                    If Not System.String.IsNullOrWhiteSpace(directNavigationUrl) AndAlso Not BoundPageAllowed(directNavigationUrl) Then
+                        Return CreateErrorPayload(BrowserTools.BrowserInteractToolName, "PROFILE_ORIGIN_CHANGED", "Open the other site in a separate browser session.", False, False)
+                    End If
                     If Not System.String.IsNullOrWhiteSpace(directNavigationUrl) AndAlso
                        Not EnsurePrivateNavigationApproved(directNavigationUrl) Then
                         Return CreateErrorPayload(
@@ -1226,13 +1230,14 @@ Namespace Agents
             cancellationToken As System.Threading.CancellationToken,
             Optional storageState As System.String = Nothing,
             Optional authProfileKey As System.String = Nothing,
-            Optional runtimePreference As RuntimeResolutionPreference = RuntimeResolutionPreference.Auto
+            Optional runtimePreference As RuntimeResolutionPreference = RuntimeResolutionPreference.Auto,
+            Optional origin As System.String = ""
         ) As System.Threading.Tasks.Task
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim normalizedProfileKey As System.String = If(authProfileKey, System.String.Empty)
             If Browser IsNot Nothing AndAlso Browser.IsConnected AndAlso BrowserContext IsNot Nothing Then
-                If storageState Is Nothing OrElse System.String.Equals(LoadedAuthProfileKey, normalizedProfileKey, System.StringComparison.Ordinal) Then
+                If System.String.Equals(LoadedAuthProfileKey, normalizedProfileKey, System.StringComparison.Ordinal) AndAlso BoundPageAllowed(origin) Then
                     Return
                 End If
             End If
@@ -1242,50 +1247,7 @@ Namespace Agents
 
             PlaywrightInstance = Await CreatePlaywrightAsync(runtimePreference).ConfigureAwait(False)
 
-            Dim launchedBrowser As Microsoft.Playwright.IBrowser = Nothing
-            Dim channelFailure As System.Exception = Nothing
-
-            If Not System.String.IsNullOrWhiteSpace(options.BrowserChannel) Then
-                Dim channelOptions As New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
-                    .Headless = options.Headless,
-                    .Channel = options.BrowserChannel
-                }
-
-                Try
-                    launchedBrowser = Await PlaywrightInstance.Chromium.LaunchAsync(channelOptions).ConfigureAwait(False)
-                Catch ex As System.Exception
-                    channelFailure = ex
-                End Try
-            End If
-
-            If launchedBrowser Is Nothing AndAlso
-               (System.String.IsNullOrWhiteSpace(options.BrowserChannel) OrElse options.FallbackToBundledChromium) Then
-                Dim bundledFailure As System.Exception = Nothing
-                Dim bundledOptions As New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
-                    .Headless = options.Headless
-                }
-
-                Try
-                    launchedBrowser = Await PlaywrightInstance.Chromium.LaunchAsync(bundledOptions).ConfigureAwait(False)
-                Catch ex As System.Exception
-                    bundledFailure = ex
-                End Try
-
-                If launchedBrowser Is Nothing Then
-                    Dim combinedMessage As System.String = BuildBrowserLaunchFailureMessage(channelFailure, bundledFailure)
-                    Throw New System.InvalidOperationException(combinedMessage, bundledFailure)
-                End If
-            End If
-
-            If launchedBrowser Is Nothing Then
-                Dim message As System.String = "Unable to launch configured browser channel '" & options.BrowserChannel & "'."
-                If channelFailure IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(channelFailure.Message) Then
-                    message &= " " & channelFailure.Message
-                End If
-                Throw New System.InvalidOperationException(message, channelFailure)
-            End If
-
-            Browser = launchedBrowser
+            Browser = Await LaunchBrowserAsync(PlaywrightInstance, options, options.Headless).ConfigureAwait(False)
 
             Dim contextOptions As New Microsoft.Playwright.BrowserNewContextOptions() With {
                 .IgnoreHTTPSErrors = options.IgnoreHTTPSErrors
@@ -1295,6 +1257,8 @@ Namespace Agents
             End If
             BrowserContext = Await Browser.NewContextAsync(contextOptions).ConfigureAwait(False)
             LoadedAuthProfileKey = normalizedProfileKey
+            LoadedAuthOrigin = If(System.String.IsNullOrEmpty(storageState), "", origin)
+            Await EnforceProfileOriginAsync(BrowserContext, LoadedAuthOrigin).ConfigureAwait(False)
             BrowserContext.SetDefaultTimeout(CSng(options.DefaultTimeoutMs))
             BrowserContext.SetDefaultNavigationTimeout(CSng(options.NavigationTimeoutMs))
             CurrentPage = Await BrowserContext.NewPageAsync().ConfigureAwait(False)
@@ -1311,6 +1275,7 @@ Namespace Agents
             CurrentPage = Nothing
             PlaywrightInstance = Nothing
             LoadedAuthProfileKey = System.String.Empty
+            LoadedAuthOrigin = System.String.Empty
             InvalidateSnapshot()
 
             If contextToClose IsNot Nothing Then
@@ -1354,6 +1319,10 @@ Namespace Agents
             Dim pages As System.Collections.Generic.IReadOnlyList(Of Microsoft.Playwright.IPage) = BrowserContext.Pages
             For index As System.Int32 = pages.Count - 1 To 0 Step -1
                 If pages(index) IsNot Nothing AndAlso Not pages(index).IsClosed Then
+                    If Not BoundPageAllowed(pages(index).Url) Then
+                        InvalidateSnapshot()
+                        Throw New System.InvalidOperationException("The authenticated page changed origin. Open that site separately.")
+                    End If
                     CurrentPage = pages(index)
                     Exit For
                 End If
@@ -1634,14 +1603,17 @@ Namespace Agents
                 If Not System.Text.RegularExpressions.Regex.IsMatch(trimmed, "^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant) Then
                     Return System.String.Empty
                 End If
-                Return "named:" & trimmed
+                Dim authority As System.String = OriginOf(url)
+                If authority.Length = 0 Then Return System.String.Empty
+                Return "named:" & trimmed & "|" & authority
             End If
 
             Dim uri As System.Uri = Nothing
             If Not System.Uri.TryCreate(url, System.UriKind.Absolute, uri) Then
                 Return System.String.Empty
             End If
-            Return "origin:" & uri.GetLeftPart(System.UriPartial.Authority).ToLowerInvariant()
+            If OriginOf(url).Length = 0 Then Return System.String.Empty
+            Return "origin:" & OriginOf(url)
         End Function
 
         Private Shared Function CreateAuthenticationRequiredPayload(
@@ -1687,18 +1659,6 @@ Namespace Agents
                 authBrowser = Await LaunchBrowserAsync(authPlaywright, options, False).ConfigureAwait(False)
 
                 Dim seedState As System.String = TryLoadProtectedStorageState(authProfileKey)
-                If seedState Is Nothing AndAlso
-                   BrowserContext IsNot Nothing AndAlso
-                   (System.String.IsNullOrEmpty(LoadedAuthProfileKey) OrElse
-                    System.String.Equals(LoadedAuthProfileKey, authProfileKey, System.StringComparison.Ordinal)) Then
-                    Try
-                        seedState = Await BrowserContext.StorageStateAsync(New Microsoft.Playwright.BrowserContextStorageStateOptions() With {
-                            .IndexedDB = True
-                        }).ConfigureAwait(False)
-                    Catch ex As System.Exception
-                        System.Diagnostics.Trace.WriteLine(ex.ToString())
-                    End Try
-                End If
 
                 Dim contextOptions As New Microsoft.Playwright.BrowserNewContextOptions() With {
                     .IgnoreHTTPSErrors = options.IgnoreHTTPSErrors
@@ -1766,9 +1726,9 @@ Namespace Agents
 
                 Global.SharedLibrary.SharedLibrary.UpdateHandler.WriteUpdateLog(
                     "[BrowserRuntime] interactive authentication waiting for user; profile=" & CompactLogValue(authProfileKey) &
-                    "; requested_url=" & CompactLogValue(url) &
+                    "; requested_origin=" & CompactLogValue(OriginOf(url)) &
                     "; page_count=" & authContext.Pages.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-                    "; active_url=" & CompactLogValue(authPage.Url))
+                    "; active_origin=" & CompactLogValue(OriginOf(authPage.Url)))
 
                 Dim promptResultText As System.String = AskUserTool.Execute(promptArguments)
                 Dim promptResult As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(promptResultText)
@@ -1791,15 +1751,22 @@ Namespace Agents
                     Global.SharedLibrary.SharedLibrary.UpdateHandler.WriteUpdateLog(
                         "[BrowserRuntime] interactive authentication user confirmed; profile=" & CompactLogValue(authProfileKey) &
                         "; page_count=" & authContext.Pages.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-                        "; continuation_url=" & CompactLogValue(If(authenticatedPage Is Nothing, System.String.Empty, authenticatedPage.Url)))
+                        "; continuation_origin=" & CompactLogValue(If(authenticatedPage Is Nothing, System.String.Empty, OriginOf(authenticatedPage.Url))))
 
-                    If authenticatedPage Is Nothing OrElse authenticatedPage.IsClosed Then
+                    If authenticatedPage Is Nothing OrElse authenticatedPage.IsClosed OrElse OriginOf(url).Length = 0 OrElse
+                        Not System.String.Equals(OriginOf(authenticatedPage.Url), OriginOf(url), System.StringComparison.Ordinal) Then
                         result = CreateAuthenticationRequiredPayload(
                             url,
                             authProfileKey,
-                            "Interactive authentication was confirmed, but the visible browser no longer has an open page. Please retry the sign-in.")
+                            "Complete sign-in, return to the requested site, then confirm.")
                     Else
                         failurePhase = "interactive_storage_state"
+                        Dim confirmedOrigin As System.String = OriginOf(url)
+                        For Each page In authContext.Pages.ToArray()
+                            If page IsNot authenticatedPage AndAlso Not page.IsClosed Then Await page.CloseAsync().ConfigureAwait(False)
+                        Next
+                        Await EnforceProfileOriginAsync(authContext, confirmedOrigin).ConfigureAwait(False)
+                        If OriginOf(authenticatedPage.Url) <> confirmedOrigin Then Throw New System.InvalidOperationException("The sign-in page changed origin.")
                         Dim storageState As System.String = Await authContext.StorageStateAsync(New Microsoft.Playwright.BrowserContextStorageStateOptions() With {
                             .IndexedDB = True
                         }).ConfigureAwait(False)
@@ -1818,6 +1785,7 @@ Namespace Agents
                         BrowserContext = authContext
                         CurrentPage = authenticatedPage
                         LoadedAuthProfileKey = authProfileKey
+                        LoadedAuthOrigin = confirmedOrigin
                         InvalidateSnapshot()
 
                         authPlaywright = Nothing
@@ -1839,7 +1807,7 @@ Namespace Agents
 
                         Global.SharedLibrary.SharedLibrary.UpdateHandler.WriteUpdateLog(
                             "[BrowserRuntime] interactive authentication context adopted; profile=" & CompactLogValue(authProfileKey) &
-                            "; url=" & CompactLogValue(CurrentPage.Url) &
+                            "; origin=" & CompactLogValue(OriginOf(CurrentPage.Url)) &
                             "; action=continue_in_live_context" &
                             "; browser_windows_detected=" & interactiveBrowserWindows.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) &
                             "; browser_windows_hidden=" & hiddenWindowCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -2035,6 +2003,64 @@ Namespace Agents
             End If
         End Function
 
+        Private Shared Function OriginOf(url As System.String) As System.String
+            Dim destination As System.Uri = Nothing
+            If Not System.Uri.TryCreate(url, System.UriKind.Absolute, destination) OrElse destination.UserInfo.Length > 0 OrElse
+                (destination.Scheme <> System.Uri.UriSchemeHttps AndAlso destination.Scheme <> System.Uri.UriSchemeHttp) Then Return ""
+            Return destination.GetLeftPart(System.UriPartial.Authority).ToLowerInvariant()
+        End Function
+
+        Private Shared Function BoundPageAllowed(url As System.String) As System.Boolean
+            Return LoadedAuthOrigin.Length = 0 OrElse System.String.Equals(LoadedAuthOrigin, OriginOf(url), System.StringComparison.Ordinal)
+        End Function
+
+        Private Shared Async Function EnforceProfileOriginAsync(context As Microsoft.Playwright.IBrowserContext,
+                                                                origin As System.String) As System.Threading.Tasks.Task
+            If System.String.IsNullOrEmpty(origin) Then Return
+            Await context.RouteAsync("**/*", Async Function(route As Microsoft.Playwright.IRoute) As System.Threading.Tasks.Task
+                Dim request = route.Request
+                If request.IsNavigationRequest AndAlso Not System.String.Equals(OriginOf(request.Url), origin, System.StringComparison.Ordinal) Then
+                    Await route.AbortAsync().ConfigureAwait(False)
+                Else
+                    Await route.ContinueAsync().ConfigureAwait(False)
+                End If
+            End Function).ConfigureAwait(False)
+        End Function
+
+        Private Shared Function SandboxArgumentsAccepted(arguments As Newtonsoft.Json.Linq.JArray) As System.Boolean
+            If arguments Is Nothing OrElse arguments.Count < 2 Then Return False
+            Dim automation As System.Boolean = False
+            For Each arg In arguments
+                Dim flag As System.String = arg.ToString().Split("="c)(0).Trim().ToLowerInvariant()
+                Select Case flag
+                    Case "--no-sandbox", "--disable-sandbox", "--disable-gpu-sandbox", "--disable-renderer-sandbox", "--single-process", "--disable-web-security"
+                        Return False
+                    Case "--enable-automation"
+                        automation = True
+                End Select
+            Next
+            Return automation
+        End Function
+
+        Private Shared Async Function LaunchSandboxedAsync(playwright As Microsoft.Playwright.IPlaywright,
+                                                            options As Microsoft.Playwright.BrowserTypeLaunchOptions) As System.Threading.Tasks.Task(Of Microsoft.Playwright.IBrowser)
+            options.ChromiumSandbox = True
+            Dim instance = Await playwright.Chromium.LaunchAsync(options).ConfigureAwait(False)
+            Dim problem As System.Exception = Nothing
+            Try
+                Dim session = Await instance.NewBrowserCDPSessionAsync().ConfigureAwait(False)
+                Dim command = Await session.SendAsync("Browser.getBrowserCommandLine").ConfigureAwait(False)
+                Await session.DetachAsync().ConfigureAwait(False)
+                Dim args = TryCast(Newtonsoft.Json.Linq.JObject.Parse(command.ToString())("arguments"), Newtonsoft.Json.Linq.JArray)
+                If Not SandboxArgumentsAccepted(args) Then Throw New System.InvalidOperationException("Chromium rejected the required launch policy.")
+                Return instance
+            Catch ex As System.Exception
+                problem = ex
+            End Try
+            Await instance.CloseAsync().ConfigureAwait(False)
+            Throw New System.InvalidOperationException("Red Ink could not verify the Chromium sandbox launch options. Check your browser installation.", problem)
+        End Function
+
         Private Shared Async Function LaunchBrowserAsync(
             playwright As Microsoft.Playwright.IPlaywright,
             options As BrowserToolOptions,
@@ -2043,7 +2069,7 @@ Namespace Agents
             Dim channelFailure As System.Exception = Nothing
             If Not System.String.IsNullOrWhiteSpace(options.BrowserChannel) Then
                 Try
-                    Return Await playwright.Chromium.LaunchAsync(New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
+                    Return Await LaunchSandboxedAsync(playwright, New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
                         .Headless = headless,
                         .Channel = options.BrowserChannel
                     }).ConfigureAwait(False)
@@ -2054,7 +2080,7 @@ Namespace Agents
 
             If System.String.IsNullOrWhiteSpace(options.BrowserChannel) OrElse options.FallbackToBundledChromium Then
                 Try
-                    Return Await playwright.Chromium.LaunchAsync(New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
+                    Return Await LaunchSandboxedAsync(playwright, New Microsoft.Playwright.BrowserTypeLaunchOptions() With {
                         .Headless = headless
                     }).ConfigureAwait(False)
                 Catch ex As System.Exception
@@ -2068,7 +2094,8 @@ Namespace Agents
         Private Shared Async Function PersistCurrentStorageStateBestEffortAsync(
             authProfileKey As System.String
         ) As System.Threading.Tasks.Task
-            If System.String.IsNullOrWhiteSpace(authProfileKey) OrElse BrowserContext Is Nothing Then
+            If System.String.IsNullOrWhiteSpace(authProfileKey) OrElse BrowserContext Is Nothing OrElse CurrentPage Is Nothing OrElse
+                Not BoundPageAllowed(CurrentPage.Url) OrElse Not System.String.Equals(LoadedAuthProfileKey, authProfileKey, System.StringComparison.Ordinal) Then
                 Return
             End If
 

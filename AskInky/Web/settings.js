@@ -111,7 +111,8 @@
     }
     function licenseText() {
         if (probe && !probe.authorized && notSignedIn()) return ui.t('settings.notSignedIn');
-        return probe && probe.licenseKey ? ui.t(probe.licenseKey).replace('{product}', probe.licenseProduct || '') : ui.t('desktop.licenseUnknown');
+        // 2.1.16 (W914, BUG-13970): refusals of /config name the HTTP status.
+        return probe && probe.licenseKey ? ui.t(probe.licenseKey).replace('{product}', probe.licenseProduct || '').replace('{status}', String(probe.httpStatus || '?')) : ui.t('desktop.licenseUnknown');
     }
     function connectionStatus() {
         $('connection-state').removeAttribute('data-text');
@@ -284,7 +285,8 @@
             }
             case 'probe': {
                 probe = message; connectionStatus();
-                const needSignIn = !message.authorized && notSignedIn();
+                // 2.1.16 (W914): a rejected or limited device sign-in offers 'Jetzt anmelden' as well.
+                const needSignIn = !message.authorized && (notSignedIn() || message.licenseKey === 'desktop.deviceRejected' || message.licenseKey === 'desktop.signInLimited');
                 $('btn-signin-now').hidden = !needSignIn;
                 ui.status(message.authorized ? ui.t('desktop.connected') : licenseText(), !message.authorized && !needSignIn);
                 if (needSignIn) $('btn-signin-now').focus();
@@ -459,6 +461,39 @@
     $('company-website').addEventListener('click', event => { event.preventDefault(); ui.post('openWebsite'); });
     $('third-party-licenses').addEventListener('click', event => { event.preventDefault(); ui.post('openLicenses'); });
     $('cancel-settings').addEventListener('click', () => { if (!busy) ui.post('cancel'); });
+    // 2.1.18 W925 (DARO UID 2258, BUG-14480): the welcome / sign-in window takes exactly the height its content needs
+    // (message "fit", CSS px + devicePixelRatio; the host caps it at 85 % of the screen), so nothing scrolls at any
+    // display scaling. Every change of a shown part (offer, server field, wait/success box, status line) measures again.
+    let lastFit = 0, fitQueued = false;
+    function measureFit() {
+        fitQueued = false;
+        if (!welcome) return;
+        const scroll = document.querySelector('.settings-scroll');
+        const footer = document.querySelector('.settings-actions');
+        if (!scroll || !footer) return;
+        const shown = [...scroll.children].filter(el => el.getClientRects().length > 0);
+        if (!shown.length) return;
+        const first = shown[0], last = shown[shown.length - 1];
+        const cs = getComputedStyle(scroll);
+        const top = first.getBoundingClientRect().top - parseFloat(getComputedStyle(first).marginTop || '0');
+        const bottom = last.getBoundingClientRect().bottom + parseFloat(getComputedStyle(last).marginBottom || '0');
+        const height = Math.ceil(bottom - top + parseFloat(cs.paddingTop || '0') + parseFloat(cs.paddingBottom || '0') +
+            parseFloat(cs.borderTopWidth || '0') + parseFloat(cs.borderBottomWidth || '0') + footer.getBoundingClientRect().height);
+        if (!(height > 0) || Math.abs(height - lastFit) < 2) return;
+        lastFit = height;
+        ui.post('fit', { height, dpr: window.devicePixelRatio || 1 });
+    }
+    // setTimeout, not requestAnimationFrame: the window is invisible until the first fit (no animation frames then).
+    function queueFit() { if (!fitQueued) { fitQueued = true; setTimeout(measureFit, 0); } }
+    if (typeof ResizeObserver === 'function') {
+        const watch = new ResizeObserver(queueFit);
+        for (const el of document.querySelectorAll('.settings-scroll > *, .settings-actions')) watch.observe(el);
+    }
+    ui.on(message => {
+        if (message.type === 'measure') { lastFit = 0; setTimeout(measureFit, 30); setTimeout(measureFit, 250); return; }
+        if (message.type === 'settings') { lastFit = 0; queueFit(); setTimeout(measureFit, 200); }
+    });
+    window.addEventListener('resize', queueFit);
     state();
     if (ui.connected) ui.post('ready');
     else ui.status('This page is hosted by the Windows desktop application.', true);

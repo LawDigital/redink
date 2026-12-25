@@ -823,7 +823,7 @@ Partial Public Class ThisAddIn
 
             ' Build request
             Dim url As String = TTS_GoogleEndpoint & "voices?languageCode=" & languageCode
-            Using httpClient As New HttpClient()
+            Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 httpClient.DefaultRequestHeaders.Authorization = New Net.Http.Headers.AuthenticationHeaderValue("Bearer", AccessToken)
 
                 Dim response As HttpResponseMessage = Await httpClient.GetAsync(url)

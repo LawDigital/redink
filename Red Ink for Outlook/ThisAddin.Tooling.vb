@@ -2025,12 +2025,21 @@ Partial Public Class ThisAddIn
 
                 If String.IsNullOrWhiteSpace(currentResponse) Then
                     SharedLibrary.Agents.ToolResultStore.RequestContextRecovery(context.WorkflowId)
+                    If Global.SharedLibrary.Agents.ToolCallSequencing.RetryInitialEmptyTurn(
+                            iteration, context.MaxIterations, subAgentMode, resumeWorkflowFromCheckpoint,
+                            context.AllToolResponses.Count, context.IsCancelled OrElse cancellationToken.IsCancellationRequested) Then
+                        context.Log("Empty initial response. Retrying planning once before any tool execution.", "diag")
+                        Continue While
+                    End If
                     Dim lastSuccess = GetLastSuccessfulToolResponse(context)
 
                     If Not subAgentMode AndAlso
                        lastSuccess IsNot Nothing AndAlso
                        context.SequencingState IsNot Nothing AndAlso
                        context.SequencingState.RequestRequiresCreatedDeliverable AndAlso
+                       Not Global.SharedLibrary.Agents.ToolCallSequencing.HasBlockingUnresolvedToolFailure(context.SequencingState) AndAlso
+                       Global.SharedLibrary.Agents.ToolCallSequencing.GetMissingExpectedDeliverableSlotKeys(context.SequencingState).Count = 0 AndAlso
+                       context.SequencingState.GetMissingRequiredSuccessfulTools().Count = 0 AndAlso
                        SharedLibrary.Agents.ToolCallSequencing.HasProducedUserDeliverable(context.SequencingState) AndAlso
                        SharedLibrary.Agents.ToolCallSequencing.IsSuccessfulDeliverableResult(
                            If(lastSuccess.Response, "")) Then
@@ -5271,6 +5280,10 @@ Partial Public Class ThisAddIn
         Catch ex As System.Exception
             context.FinalizationBlocked = True
             context.FinalizationBlockedReason = "tooling_exception"
+            Dim endpointFailure = TryCast(ex, Global.SharedLibrary.SharedLibrary.SharedMethods.SafeApiFailure)
+            If endpointFailure IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
+                context.SequencingState.FinalHttpStatus = endpointFailure.StatusCode
+            End If
             context.LogError($"Error in tooling loop: {ex.Message}", ex:=ex)
             If subAgentMode Then
                 Return SharedLibrary.Agents.ToolCallSequencing.BuildBlockedResultPayload(
@@ -5310,6 +5323,11 @@ Partial Public Class ThisAddIn
             If context IsNot Nothing AndAlso
                (context.FinalizationBlocked OrElse context.EmptyMainModelResponse OrElse abortDueToToolError OrElse
                 System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase)) Then
+                If context.SequencingState IsNot Nothing Then
+                    context.SequencingState.CaptureFinalOutcome(context.FinalizationBlockedReason, context.EmptyMainModelResponse,
+                        System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase), abortDueToToolError)
+                    context.Log("Finalization stopped. Reason=" & context.SequencingState.FinalOutcomeCode, "diag")
+                End If
                 Try
                     If Not subAgentMode Then
                         PreserveSuccessfulToolResults(context)

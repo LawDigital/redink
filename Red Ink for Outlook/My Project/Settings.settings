@@ -203,6 +203,18 @@
     <Setting Name="AP_SenderToolPolicyPath" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
     </Setting>
+    <Setting Name="AP_RequireAuthenticatedMail" Type="System.Boolean" Scope="User">
+      <Value Profile="(Default)">False</Value>
+    </Setting>
+    <Setting Name="AP_LogMailAuthentication" Type="System.Boolean" Scope="User">
+      <Value Profile="(Default)">False</Value>
+    </Setting>
+    <Setting Name="AP_MailAuthVerifier" Type="System.String" Scope="User">
+      <Value Profile="(Default)">Exchange</Value>
+    </Setting>
+    <Setting Name="AP_MailAuthMailbox" Type="System.String" Scope="User">
+      <Value Profile="(Default)" />
+    </Setting>
     <Setting Name="AP_DashboardWindowX" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">0</Value>
     </Setting>

@@ -1102,7 +1102,10 @@ Partial Public Class ThisAddIn
             Dim applySenderPolicy As System.Boolean =
                 _apActive AndAlso task IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(task.CreatedBy)
 
-            If applySenderPolicy AndAlso _apConfig IsNot Nothing Then LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
+            If applySenderPolicy AndAlso _apConfig IsNot Nothing Then
+                    LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
+                    RequireUsableSenderPolicy(task.CreatedBy)
+                End If
             Dim senderDesignAccess As AutoPilotSenderDesignAccess =
                 If(applySenderPolicy,
                    ResolveDesignAccessForSender(task.CreatedBy),

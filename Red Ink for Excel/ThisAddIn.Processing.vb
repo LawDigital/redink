@@ -194,10 +194,12 @@ Partial Public Class ThisAddIn
                                         End If
                                     End If
 
+                                    If Not ApproveFormula(cell, LLMResult) Then Continue For
                                     Dim state As New CellState With {
                                                                     .WorksheetName = cell.Worksheet.Name,
                                                                     .CellAddress = cell.Address,
-                                                                    .OldValue = cell.Value,
+                                                                    .OldValue = cell.Value2,
+                                                                    .OldNumberFormat = CStr(cell.NumberFormat),
                                                                     .HadFormula = CBool(cell.HasFormula),
                                                                     .OldFormula = If(CBool(cell.HasFormula), CStr(cell.Formula), "")
                                                                 }
@@ -281,18 +283,20 @@ Partial Public Class ThisAddIn
                                     Dim state As New CellState With {
                                                                     .WorksheetName = cell.Worksheet.Name,
                                                                     .CellAddress = cell.Address,
-                                                                    .OldValue = cell.Value,
+                                                                    .OldValue = cell.Value2,
+                                                                    .OldNumberFormat = CStr(cell.NumberFormat),
                                                                     .HadFormula = CBool(cell.HasFormula),
                                                                     .OldFormula = If(CBool(cell.HasFormula), CStr(cell.Formula), "")
                                                                 }
-                                    cell.Value = LLMResult
                                     undoStates.Add(state)
+                                    WriteLiteralCell(cell, LLMResult)
                                 End If
                             End If
                         End If
 
                     Catch ex As Exception
-                        Debug.WriteLine($"ProcessSelectedRange Error processing cell {cell.Address}: {ex.Message}")
+                        System.Diagnostics.Trace.TraceWarning("Excel could not process a cell. HRESULT {0}", ex.HResult)
+                        ShowCustomMessageBox("Excel could not apply the requested cell change. Check the text or formula and use Undo if needed.")
                     End Try
                 Next
             Finally

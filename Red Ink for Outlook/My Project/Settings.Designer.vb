@@ -849,6 +849,50 @@ Namespace My
                 Me("AP_SenderToolPolicyPath") = value
             End Set
         End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("False")>  _
+        Public Property AP_RequireAuthenticatedMail() As Boolean
+            Get
+                Return CType(Me("AP_RequireAuthenticatedMail"),Boolean)
+            End Get
+            Set
+                Me("AP_RequireAuthenticatedMail") = value
+            End Set
+        End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("False")>  _
+        Public Property AP_LogMailAuthentication() As Boolean
+            Get
+                Return CType(Me("AP_LogMailAuthentication"),Boolean)
+            End Get
+            Set
+                Me("AP_LogMailAuthentication") = value
+            End Set
+        End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("Exchange")>  _
+        Public Property AP_MailAuthVerifier() As String
+            Get
+                Return CType(Me("AP_MailAuthVerifier"),String)
+            End Get
+            Set
+                Me("AP_MailAuthVerifier") = value
+            End Set
+        End Property
+        <Global.System.Configuration.UserScopedSettingAttribute(),  _
+         Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _
+         Global.System.Configuration.DefaultSettingValueAttribute("")>  _
+        Public Property AP_MailAuthMailbox() As String
+            Get
+                Return CType(Me("AP_MailAuthMailbox"),String)
+            End Get
+            Set
+                Me("AP_MailAuthMailbox") = value
+            End Set
+        End Property
         
         <Global.System.Configuration.UserScopedSettingAttribute(),  _
          Global.System.Diagnostics.DebuggerNonUserCodeAttribute(),  _

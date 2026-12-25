@@ -265,7 +265,7 @@ Namespace SharedLibrary
             If String.IsNullOrEmpty(messageId) Then Throw New ArgumentException("messageId required", NameOf(messageId))
             If String.IsNullOrEmpty(attachmentId) Then Throw New ArgumentException("attachmentId required", NameOf(attachmentId))
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim url = $"{GraphV1}/me/messages/{Uri.EscapeDataString(messageId)}/attachments/{Uri.EscapeDataString(attachmentId)}?$expand=microsoft.graph.itemAttachment/item"
             Dim j = Await GraphGetAsync(token, url, ct).ConfigureAwait(False)
             Dim inner = TryCast(j("item"), JObject)

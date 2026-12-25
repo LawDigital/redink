@@ -1496,7 +1496,7 @@ Namespace SharedLibrary
                     System.Net.SecurityProtocolType.Tls12 Or
                     CType(12288, System.Net.SecurityProtocolType) ' Tls13 = 12288 (not defined in older .NET FW)
 
-                Using client As New System.Net.Http.HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromSeconds(15)
 
                     ' Use GetAsync to inspect status code and content type before parsing

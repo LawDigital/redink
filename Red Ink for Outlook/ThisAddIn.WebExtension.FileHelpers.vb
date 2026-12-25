@@ -152,18 +152,10 @@ Partial Public Class ThisAddIn
         End If
         Dim app As Microsoft.Office.Interop.Word.Application = Nothing
         Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-        Dim weOwnApp As System.Boolean = False
+        Dim worker As OfficeWorkerGuard = Nothing
         Try
-            ' Try to reuse an existing Word instance
-            Try
-                app = CType(System.Runtime.InteropServices.Marshal.GetActiveObject("Word.Application"),
-                            Microsoft.Office.Interop.Word.Application)
-            Catch ex As System.Runtime.InteropServices.COMException
-                app = New Microsoft.Office.Interop.Word.Application()
-                weOwnApp = True
-            End Try
-
-            app.Visible = False
+            worker = OfficeWorkerGuard.StartWord(app)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(app, path, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".rtf")
             doc = app.Documents.Open(FileName:=path, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
 
             ' Full document text - simple & robust
@@ -177,7 +169,8 @@ Partial Public Class ThisAddIn
         Catch ex As System.Exception
             Throw
         Finally
-            SafeCloseWord(doc, app, weOwnApp)
+            SafeCloseWord(doc, app, True)
+            If worker IsNot Nothing Then worker.Dispose()
         End Try
     End Function
 

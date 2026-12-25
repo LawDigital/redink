@@ -1691,7 +1691,7 @@ Namespace SharedLibrary
                 If isRemote Then
                     ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol Or SecurityProtocolType.Tls12
 
-                    Using client As New System.Net.Http.HttpClient()
+                    Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                         client.Timeout = System.TimeSpan.FromSeconds(30)
 
                         ' Download the update source. Connectivity/HTTP failures are source-access
@@ -4821,7 +4821,7 @@ Namespace SharedLibrary
             System.Net.ServicePointManager.SecurityProtocol =
                 System.Net.ServicePointManager.SecurityProtocol Or System.Net.SecurityProtocolType.Tls12
 
-            Using client As New System.Net.Http.HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.Timeout = System.TimeSpan.FromSeconds(60)
 
                 Using response As System.Net.Http.HttpResponseMessage =

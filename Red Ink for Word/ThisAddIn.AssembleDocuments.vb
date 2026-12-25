@@ -1496,15 +1496,10 @@ Partial Public Class ThisAddIn
     Private Sub AssembleCleanupViaWord(docxPath As String)
         Dim wordApp As Word.Application = Nothing
         Dim doc As Word.Document = Nothing
-        Dim prevScreenUpdating As Boolean = True
-        Dim prevAlerts As Word.WdAlertLevel = Word.WdAlertLevel.wdAlertsNone
 
         Try
-            wordApp = Globals.ThisAddIn.Application
-            prevScreenUpdating = wordApp.ScreenUpdating
-            prevAlerts = wordApp.DisplayAlerts
-            wordApp.ScreenUpdating = False
-            wordApp.DisplayAlerts = Word.WdAlertLevel.wdAlertsNone
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, docxPath, ThisAddIn.INI_AllowLegacyDocFiles, ".docx")
 
             doc = wordApp.Documents.Open(
                 docxPath, ReadOnly:=False, Visible:=False, AddToRecentFiles:=False)
@@ -1579,13 +1574,7 @@ Partial Public Class ThisAddIn
             If doc IsNot Nothing Then
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
-            If wordApp IsNot Nothing Then
-                Try
-                    wordApp.DisplayAlerts = prevAlerts
-                    wordApp.ScreenUpdating = prevScreenUpdating
-                Catch
-                End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Sub
 
@@ -1609,12 +1598,12 @@ Partial Public Class ThisAddIn
         Dim compareDoc As Word.Document = Nothing
 
         Try
-            wordApp = Globals.ThisAddIn.Application
-            Dim wasScreenUpdating As Boolean = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
 
             ' Open both documents
             originalDoc = wordApp.Documents.Open(originalPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, revisedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             revisedDoc = wordApp.Documents.Open(revisedPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
 
             ' Create comparison document using Word's built-in compare feature
@@ -1649,7 +1638,6 @@ Partial Public Class ThisAddIn
             originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
             originalDoc = Nothing
 
-            wordApp.ScreenUpdating = wasScreenUpdating
             Return True
 
         Catch ex As Exception
@@ -1665,9 +1653,7 @@ Partial Public Class ThisAddIn
             If originalDoc IsNot Nothing Then
                 Try : originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = True : Catch : End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Function
 

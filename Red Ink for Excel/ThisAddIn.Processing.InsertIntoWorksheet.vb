@@ -59,6 +59,121 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
 
+    Private Enum CellInstructionKind
+        Missing
+        Literal
+        Calculation
+        Annotation
+    End Enum
+
+    ' Keep the model's explicit instruction kind through decoding and all locale fallbacks.
+    Private Function ParseCellDirective(instruction As System.String, ByRef kind As CellInstructionKind) As System.String
+        kind = CellInstructionKind.Missing
+        If System.String.IsNullOrWhiteSpace(instruction) Then Return System.String.Empty
+        Dim offset As System.Int32 = 0
+        While offset < instruction.Length
+            Dim opening = instruction.IndexOf("["c, offset)
+            If opening < 0 Then Exit While
+            Dim closing = FindMatchingBracket(instruction, opening)
+            If closing < 0 Then Exit While
+            Dim marker As System.String = instruction.Substring(opening + 1, closing - opening - 1)
+            Dim sep As System.Int32 = marker.IndexOf(":"c)
+            If sep >= 0 Then
+                Select Case marker.Substring(0, sep).Trim().ToLowerInvariant()
+                    Case "formula"
+                        kind = CellInstructionKind.Calculation
+                    Case "value"
+                        kind = CellInstructionKind.Literal
+                    Case "comment"
+                        kind = CellInstructionKind.Annotation
+                End Select
+                If kind <> CellInstructionKind.Missing Then
+                    Dim value As System.String = marker.Substring(sep + 1).Trim()
+                    If kind = CellInstructionKind.Annotation Then Return AN5 & ": " & value
+                    Return value
+                End If
+            End If
+            offset = closing + 1
+        End While
+        Return System.String.Empty
+    End Function
+
+    Private Shared Function UnwrapDirective(text As System.String, ByRef quoted As System.Boolean) As System.String
+        quoted = False
+        If text Is Nothing OrElse text.Length < 2 Then Return If(text, "")
+        Dim first As System.Char = text(0)
+        If (first <> "'"c AndAlso first <> """"c) OrElse first <> text(text.Length - 1) Then Return text
+        quoted = True
+        Dim inner As System.String = text.Substring(1, text.Length - 2)
+        If first = "'"c Then Return inner.Replace("''", "'")
+        Return inner
+    End Function
+
+    ' Only local arithmetic, cell references and known local functions run without a second decision.
+    ' Unknown names may refer to external workbooks, custom code or data functions in any language.
+    Private Shared ReadOnly LocalFormulaFunctions As New System.Collections.Generic.HashSet(Of System.String)(
+        ("SUM SUMME SOMME SOMMA SUMIF SUMIFS SUMMEWENN SUMMEWENNS AVERAGE MITTELWERT MOYENNE MEDIA COUNT COUNTA COUNTIF COUNTIFS ANZAHL ANZAHL2 ZÄHLENWENN ZÄHLENWENNS " &
+         "MIN MAX MEDIAN STDEV VAR ABS SIGN SQRT WURZEL ROUND ROUNDUP ROUNDDOWN RUNDEN AUFRUNDEN ABRUNDEN INT MOD REST POWER POTENZ EXP LOG LN PI SIN COS TAN " &
+         "IF WENN SI SE IFS WENNS IFERROR WENNFEHLER SIERREUR IFNA AND UND ET OR ODER OU NOT NICHT NON ISBLANK ISTLEER ISNUMBER ISTZAHL ISERROR ISTFEHLER " &
+         "DATE DATUM TODAY HEUTE NOW JETZT YEAR JAHR MONTH MONAT DAY TAG TIME ZEIT WEEKDAY WOCHENTAG EOMONTH " &
+         "TEXT VALUE WERT CONCAT CONCATENATE TEXTJOIN VERKETTEN TEXTVERKETTEN LEFT LINKS RIGHT RECHTS MID TEIL LEN LÄNGE TRIM GLÄTTEN UPPER LOWER SUBSTITUTE WECHSELN FIND SEARCH " &
+         "INDEX MATCH VERGLEICH VLOOKUP SVERWEIS HLOOKUP WVERWEIS XLOOKUP XVERWEIS LOOKUP FILTER SORT SORTIEREN UNIQUE EINDEUTIG ROW ROWS ZEILE ZEILEN COLUMN COLUMNS SPALTE SPALTEN " &
+         "SUMPRODUCT SUMMENPRODUKT SUBTOTAL TEILERGEBNIS TRANSPOSE MTRANS SEQUENCE SEQUENZ RAND ZUFALLSZAHL TRUE FALSE WAHR FALSCH").Split(" "c),
+        System.StringComparer.OrdinalIgnoreCase)
+
+    Private Shared Function IsLocalCellAddress(value As System.String) As System.Boolean
+        Dim address = System.Text.RegularExpressions.Regex.Match(value.ToUpperInvariant(), "^([A-Z]{1,3})([1-9][0-9]{0,6})$")
+        If Not address.Success Then Return False
+        Dim column As System.Int32 = 0
+        For Each letter As System.Char In address.Groups(1).Value
+            column = column * 26 + Microsoft.VisualBasic.AscW(letter) - Microsoft.VisualBasic.AscW("A"c) + 1
+        Next
+        Return column <= 16384 AndAlso System.Int32.Parse(address.Groups(2).Value, System.Globalization.CultureInfo.InvariantCulture) <= 1048576
+    End Function
+
+    Private Shared Function FormulaNeedsApproval(formula As System.String) As System.Boolean
+        If System.String.IsNullOrWhiteSpace(formula) OrElse Not formula.StartsWith("=", System.StringComparison.Ordinal) Then Return True
+        If formula.Length > 8192 OrElse System.Text.RegularExpressions.Regex.IsMatch(formula, "[\[\]|\\!']|://") Then Return True
+        Dim tokens As System.String = System.Text.RegularExpressions.Regex.Replace(formula, """(?:[^""]|"""")*""", " ").Replace("$", "")
+        If tokens.Contains("""") OrElse System.Text.RegularExpressions.Regex.IsMatch(tokens, "[^\p{L}0-9_.,;:$=+*/^%()<>&\s{}@-]") Then Return True
+        For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(tokens, "[\p{L}_][\p{L}0-9_.]*")
+            Dim name As System.String = token.Value
+            Dim invocation = tokens.Substring(token.Index + token.Length).TrimStart().StartsWith("(", System.StringComparison.Ordinal)
+            If invocation Then
+                If Not LocalFormulaFunctions.Contains(name) Then Return True
+            ElseIf Not IsLocalCellAddress(name) AndAlso Not System.Text.RegularExpressions.Regex.IsMatch(name, "^(?:TRUE|FALSE|WAHR|FALSCH)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant) Then
+                Return True
+            End If
+        Next
+        Return False
+    End Function
+
+    Private Shared Function ApproveFormula(cell As Microsoft.Office.Interop.Excel.Range, formula As System.String) As System.Boolean
+        If System.String.IsNullOrWhiteSpace(formula) OrElse Not formula.StartsWith("=", System.StringComparison.Ordinal) OrElse
+            formula.Length > 8192 OrElse formula.IndexOf(ChrW(0)) >= 0 Then Throw New System.FormatException("Use [Formula: =expression] for a valid Excel formula.")
+        If Not FormulaNeedsApproval(formula) Then Return True
+        If Global.SharedLibrary.SharedLibrary.SharedMethods.IsHeadlessExecution Then Return False
+        Dim question As System.String = "This formula may access external data, a defined name or an unverified function. Excel may send data when it calculates." &
+            System.Environment.NewLine & cell.Worksheet.Name & "!" & cell.Address & System.Environment.NewLine & formula
+        Dim approved As System.Boolean = ShowCustomYesNoBox(question, "Skip this cell", "Allow this formula once", "Red Ink — Excel formula") = 2
+        System.Diagnostics.Trace.TraceInformation("Red Ink formula approval for one cell. Allowed={0}", approved)
+        Return approved
+    End Function
+
+    Private Shared Sub WriteLiteralCell(cell As Microsoft.Office.Interop.Excel.Range, text As System.String)
+        Dim literal As System.String = If(text, System.String.Empty).Replace(vbCrLf, vbLf).Replace(vbCr, vbLf)
+        If literal.Length > 32767 OrElse literal.IndexOf(ChrW(0)) >= 0 Then Throw New System.FormatException("Excel cannot preserve the cell text. Shorten it or remove invalid characters.")
+        cell.NumberFormat = "@"
+        If Not System.String.Equals(CStr(cell.NumberFormat), "@", System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Excel did not accept text format.")
+        cell.Value2 = If(literal.StartsWith("'", System.StringComparison.Ordinal), "'" & literal, literal)
+        Dim stored As System.Object = cell.Value2
+        If CBool(cell.HasFormula) OrElse (stored IsNot Nothing AndAlso Not TypeOf stored Is System.String) OrElse
+            Not System.String.Equals(If(TryCast(stored, System.String), ""), literal, System.StringComparison.Ordinal) Then
+            cell.ClearContents()
+            Throw New System.InvalidOperationException("Excel changed the literal text. Undo the edit and check the source.")
+        End If
+    End Sub
+
     ''' <summary>
     ''' Parses an LLM response string and extracts instruction blocks beginning with "[Cell:".
     ''' Retains blocks containing a top-level formula, value, or comment directive.
@@ -140,7 +255,7 @@ Partial Public Class ThisAddIn
         Dim instruction As String
         Dim cellAddress As String
         Dim formulaOrValue As String
-        Dim cleanedValue As String
+        Dim actionKind As CellInstructionKind
         Dim ii As Integer
 
         ' Get the active Excel application and sheet
@@ -163,7 +278,6 @@ Partial Public Class ThisAddIn
         splash.Show()
         splash.Refresh()
 
-        Debug.WriteLine("Instructions: " & String.Join(Environment.NewLine, instructions))
 
         Dim prevAutoFillFormulasInLists As Boolean = excelApp.AutoCorrect.AutoFillFormulasInLists
         Dim prevAutoExpandListRange As Boolean = excelApp.AutoCorrect.AutoExpandListRange
@@ -183,52 +297,39 @@ Partial Public Class ThisAddIn
                 If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And 1) <> 0 Then Exit For
 
                 cellAddress = GetCellFromInstruction(instruction)
-                formulaOrValue = GetFormulaOrValueFromInstruction(instruction)
+                formulaOrValue = ParseCellDirective(instruction, actionKind)
+                If actionKind = CellInstructionKind.Missing OrElse System.String.IsNullOrWhiteSpace(formulaOrValue) Then Continue For
 
                 'If Not String.IsNullOrWhiteSpace(cellAddress) AndAlso Not String.IsNullOrWhiteSpace(formulaOrValue) Then
                 If Not String.IsNullOrWhiteSpace(cellAddress) Then
                     ii += 1
-                    Debug.WriteLine($"Processing: Cell='{cellAddress}', Value='{formulaOrValue}'")
 
                     Try
-                        If activeSheet IsNot Nothing AndAlso activeSheet.Range(cellAddress) IsNot Nothing Then
+                        If activeSheet IsNot Nothing AndAlso IsLocalCellAddress(cellAddress) Then
                             Dim targetRange As Range
                             Try
                                 ' Ensure the address is valid before accessing it
                                 If Regex.IsMatch(cellAddress, "^[A-Z]+\d+$") Then
                                     targetRange = activeSheet.Range(cellAddress)
 
-                                    ' Store the state BEFORE any changes
-                                    Dim state As New CellState With {
-                                        .WorksheetName = targetRange.Worksheet.Name,
-                                        .CellAddress = targetRange.Address,
-                                        .OldValue = targetRange.Value,
-                                        .HadFormula = CBool(targetRange.HasFormula),
-                                        .OldFormula = If(CBool(targetRange.HasFormula), CStr(targetRange.Formula), "")
-                                    }
-
-                                    ' Handle merged cells properly
-                                    If targetRange.MergeArea IsNot Nothing Then
-                                        targetRange = CType(targetRange.MergeArea.Cells(1, 1), Range)
-                                    End If
-
-                                    ' Add the state to undoStates - do this BEFORE making changes
-                                    undoStates.Add(state)
-
-                                    ' Strip wrapping quotes around formulas that LLMs sometimes produce
-                                    ' e.g. '=SUM(A1:A10)' or "=SUM(A1:A10)"
-                                    If formulaOrValue.Length >= 3 Then
-                                        If (formulaOrValue.StartsWith("'") AndAlso formulaOrValue.EndsWith("'")) OrElse
-                                           (formulaOrValue.StartsWith("""") AndAlso formulaOrValue.EndsWith("""")) Then
-                                            Dim inner As String = formulaOrValue.Substring(1, formulaOrValue.Length - 2)
-                                            If inner.StartsWith("=") Then
-                                                formulaOrValue = inner
-                                            End If
+                                    If targetRange.MergeCells Then targetRange = CType(targetRange.MergeArea.Cells(1, 1), Microsoft.Office.Interop.Excel.Range)
+                                    Dim quoted As System.Boolean = False
+                                    If actionKind <> CellInstructionKind.Annotation Then
+                                        formulaOrValue = UnwrapDirective(formulaOrValue, quoted)
+                                        If actionKind = CellInstructionKind.Calculation Then
+                                            formulaOrValue = CleanExcelFormulaStrings(formulaOrValue)
+                                            If Not ApproveFormula(targetRange, formulaOrValue) Then Continue For
                                         End If
+                                        undoStates.Add(New CellState With {
+                                            .WorksheetName = targetRange.Worksheet.Name,
+                                            .CellAddress = targetRange.Address,
+                                            .OldValue = targetRange.Value2,
+                                            .OldNumberFormat = CStr(targetRange.NumberFormat),
+                                            .HadFormula = CBool(targetRange.HasFormula),
+                                            .OldFormula = If(CBool(targetRange.HasFormula), CStr(targetRange.Formula), "")})
                                     End If
 
-                                    If formulaOrValue.StartsWith($"{AN5}: ") Then
-                                        'If DoAlsoBubbles And formulaOrValue.StartsWith($"{AN5}: ") Then
+                                    If actionKind = CellInstructionKind.Annotation Then
 
                                         ' Add a comment to the cell
                                         Dim commentText As String = formulaOrValue.Trim()
@@ -241,31 +342,16 @@ Partial Public Class ThisAddIn
                                             End If
                                         End If
 
-                                    ElseIf formulaOrValue.StartsWith("=") Then
-
-                                        ' Fix cell format issues
-                                        targetRange.Value = ""
+                                    ElseIf actionKind = CellInstructionKind.Calculation Then
                                         targetRange.NumberFormat = "General"
-
-                                        formulaOrValue = CleanExcelFormulaStrings(formulaOrValue)
-
-                                        SetFormulaSafe(targetRange, formulaOrValue, excelApp)
-
+                                        AssignApprovedFormula(targetRange, formulaOrValue, excelApp)
                                     Else
-
-                                        ' Assign values properly
-                                        If IsNumeric(formulaOrValue) Then
-                                            targetRange.Value = formulaOrValue
+                                        Dim number As System.Double
+                                        If Not quoted AndAlso System.Double.TryParse(formulaOrValue, System.Globalization.NumberStyles.Float Or System.Globalization.NumberStyles.AllowThousands,
+                                            System.Globalization.CultureInfo.CurrentCulture, number) AndAlso Not System.Double.IsNaN(number) AndAlso Not System.Double.IsInfinity(number) Then
+                                            targetRange.Value2 = number
                                         Else
-                                            ' Remove unwanted apostrophes
-                                            cleanedValue = CStr(formulaOrValue).Trim("'"c)
-                                            ' Unescape doubled single quotes produced by LLMs when inside '...'
-                                            cleanedValue = cleanedValue.Replace("''", "'")
-
-                                            cleanedValue = DecodeTextLiterals(cleanedValue)
-                                            targetRange.NumberFormat = "@"
-                                            Debug.WriteLine($"Set cleaned text value in {cellAddress}: '{cleanedValue}'")
-                                            targetRange.Value = cleanedValue
+                                            WriteLiteralCell(targetRange, DecodeTextLiterals(formulaOrValue))
                                         End If
 
                                     End If
@@ -349,6 +435,10 @@ Partial Public Class ThisAddIn
     ''' <param name="formulaOrValue">English formula string.</param>
     ''' <param name="excelApp">Excel application for locale info.</param>
     Public Sub SetFormulaSafe(cell As Excel.Range, formulaOrValue As String, excelApp As Excel.Application)
+        If ApproveFormula(cell, formulaOrValue) Then AssignApprovedFormula(cell, formulaOrValue, excelApp)
+    End Sub
+
+    Private Sub AssignApprovedFormula(cell As Microsoft.Office.Interop.Excel.Range, formulaOrValue As System.String, excelApp As Microsoft.Office.Interop.Excel.Application)
         ' 0. Get the list separator (in DE it is ";")
         Dim localSep As String = CStr(excelApp.International(XlApplicationInternational.xlListSeparator))
 
@@ -356,14 +446,16 @@ Partial Public Class ThisAddIn
         Dim englishFormula As String = formulaOrValue
 
         Try
-            ' 2. First attempt: dynamic-array formula in English
+                    Dim assigned As System.Boolean = False
             Try
                 cell.Formula2 = englishFormula
+                assigned = True
             Catch ex1 As System.Runtime.InteropServices.COMException When ex1.ErrorCode = &H800A03EC
                 ' 0x800A03EC = locale error
                 ' → attempt Formula2Local
                 Try
                     cell.Formula2Local = englishFormula
+                    assigned = True
                 Catch ex2 As System.Runtime.InteropServices.COMException
                     ' ignore, handled below
                 End Try
@@ -372,14 +464,15 @@ Partial Public Class ThisAddIn
             ' 2b. If the formula was not accepted at all (no formula in cell),
             '     the LLM may have sent a localized formula (e.g. =SUMME on English Excel).
             '     Try FormulaLocal directly with the raw string before further fallbacks.
-            If Not CBool(cell.HasFormula) Then
+            If Not assigned OrElse Not CBool(cell.HasFormula) Then
                 Try
                     cell.FormulaLocal = englishFormula
+                    assigned = True
                 Catch ex2b As System.Runtime.InteropServices.COMException
                     ' ignore, handled below
                 End Try
             End If
-
+            If Not assigned OrElse Not CBool(cell.HasFormula) Then Throw New System.FormatException("Excel rejected the formula. Check its syntax.")
             ' 3. If #NAME? appears, retry with FormulaLocal and localized separator
             If CBool(cell.HasFormula) AndAlso Trim(cell.Text.ToString()) = "#NAME?" Then
                 Try
@@ -425,7 +518,7 @@ Partial Public Class ThisAddIn
     ''' <param name="englishFormula">English formula text.</param>
     ''' <param name="excelApp">Excel application instance.</param>
     ''' <returns>Localized formula or the original English on failure.</returns>
-    Public Function ConvertFormulaToLocale(ByVal englishFormula As String, ByVal excelApp As Excel.Application) As String
+    Private Function ConvertFormulaToLocale(ByVal englishFormula As String, ByVal excelApp As Excel.Application) As String
         Dim wb As Workbook = Nothing
         Dim ws As Worksheet = Nothing
         Dim localizedFormula As String = englishFormula   ' default fallback
@@ -516,12 +609,10 @@ Partial Public Class ThisAddIn
     ''' <param name="instruction">Instruction block.</param>
     ''' <returns>Cell address string or empty string.</returns>
     Function GetCellFromInstruction(ByVal instruction As String) As String
-        Dim startPos As Integer = instruction.IndexOf("[Cell: ") + 7
-        Dim endPos As Integer = instruction.IndexOf("]", startPos)
-        If startPos > 6 AndAlso endPos > startPos Then
-            Return instruction.Substring(startPos, endPos - startPos).Trim()
-        End If
-        Return String.Empty
+        Dim address = System.Text.RegularExpressions.Regex.Match(If(instruction, ""), "(?i)^\s*\[Cell:\s*\$?([a-z]{1,3})\$?([1-9]\d{0,6})\s*\]")
+        If Not address.Success Then Return System.String.Empty
+        Dim target As System.String = address.Groups(1).Value.ToUpperInvariant() & address.Groups(2).Value
+        Return If(IsLocalCellAddress(target), target, System.String.Empty)
     End Function
 
     ''' <summary>
@@ -531,36 +622,8 @@ Partial Public Class ThisAddIn
     ''' <param name="instruction">Instruction block string.</param>
     ''' <returns>Extracted formula/value/comment text or empty string.</returns>
     Public Function GetFormulaOrValueFromInstruction(ByVal instruction As String) As String
-        If String.IsNullOrEmpty(instruction) Then Return String.Empty
-
-        Dim i As Integer = 0
-        While i < instruction.Length
-            If instruction(i) = "["c Then
-                ' Only consider directives that start at top-level
-                If StartsWithAt(instruction, "[Formula: ", i) Then
-                    Dim content As String = ExtractBracketContent(instruction, i, "[Formula: ".Length)
-                    Return content
-                ElseIf StartsWithAt(instruction, "[Value: ", i) Then
-                    Dim content As String = ExtractBracketContent(instruction, i, "[Value: ".Length)
-                    Return content
-                ElseIf StartsWithAt(instruction, "[Comment: ", i) Then
-                    Dim content As String = ExtractBracketContent(instruction, i, "[Comment: ".Length)
-                    If content IsNot Nothing Then
-                        Return $"{AN5}: " & content
-                    End If
-                    Return String.Empty
-                Else
-                    ' Some other bracketed segment at top-level: skip it entirely (including nested), then continue
-                    Dim closing As Integer = FindMatchingBracket(instruction, i)
-                    If closing = -1 Then Exit While
-                    i = closing + 1
-                    Continue While
-                End If
-            End If
-            i += 1
-        End While
-
-        Return String.Empty
+        Dim kind As CellInstructionKind
+        Return ParseCellDirective(instruction, kind)
     End Function
 
     ' Helpers used by GetFormulaOrValueFromInstruction

@@ -1110,12 +1110,13 @@ Namespace Agents
                     End If
                 End Sub
                 Dim detail = Await PdfFileTranslation.TranslateWithModelAsync(source, destination, instruction, context, selectedSecondApi, guard, report, token, preferWording:=System.String.Equals(GetStr(args, "translation_style"), "close", System.StringComparison.OrdinalIgnoreCase), targetLanguage:=language)
-                Dim response = Newtonsoft.Json.JsonConvert.SerializeObject(New With {.path = destination, .detail = detail})
+                Dim response = Newtonsoft.Json.JsonConvert.SerializeObject(New With {.path = destination, .detail = PdfFileTranslation.PublicTranslationNotes(detail)})
                 Return ArtifactDelivery.AttachOptionalSingleFileArtifactToResult(response, metadata, destination)
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As System.Exception
-                Return Err_("pdf_translation_failed", ex.Message)
+                Dim issue = PdfFileTranslation.DescribeIssue(ex)
+                Return Err_("pdf_translation_failed", issue.Explanation & " No final PDF is available for this file.")
             End Try
         End Function
 

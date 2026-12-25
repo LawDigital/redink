@@ -794,6 +794,11 @@ Partial Public Class ThisAddIn
         StartAutoPilotWithConfig(config)
     End Sub
 
+    Private Shared Function NeedsSenderApproval(enabled As System.Boolean, whitelisted As System.Boolean,
+                                                existing As System.Boolean, approved As System.Boolean) As System.Boolean
+        Return enabled AndAlso Not (whitelisted OrElse existing OrElse approved)
+    End Function
+
     ''' <summary>Starts AutoPilot with an explicit configuration instance.</summary>
     Private Sub StartAutoPilotWithConfig(config As AutoPilotConfig)
         If System.Threading.Volatile.Read(_batchAgentRunning) <> 0 Then
@@ -868,8 +873,6 @@ Partial Public Class ThisAddIn
             _apSelectedTools = Nothing
         End If
 
-        ' Load the optional per-sender tool policy for this session (additive layer).
-        LoadSenderToolPolicy(config.SenderToolPolicyPath)
 
         Dim initializeDashboard As System.Action =
             Sub()
@@ -969,6 +972,8 @@ Partial Public Class ThisAddIn
         End If
 
         ApDashboardLog($"AutoPilot started.", "info")
+        If APAuthenticationActive() Then ApDashboardLog(APAuthenticationSummary(config), "info")
+        LoadSenderToolPolicy(config.SenderToolPolicyPath)
         ApDashboardLog($"Model: {modelLabel}", "info")
 
         If Not modelCanCallTools Then
@@ -2756,6 +2761,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Function ClassifyMailCategory(mi As MailItem) As String
         Try
+            If _apConfig IsNot Nothing AndAlso _apConfig.RequireAuthenticatedMail AndAlso Not APCheckOriginal(mi) Then Return AP_Cat_TextOnly
             If mi.Attachments.Count = 0 Then Return AP_Cat_TextOnly
 
             Dim hasHeavyDoc As Boolean = False
@@ -3116,6 +3122,7 @@ Partial Public Class ThisAddIn
 
             Try
                 Dim mailInfo = Await SwitchToUi(Function() ExtractMailInfo(mi))
+                If mailInfo Is Nothing AndAlso APAuthenticationActive() Then Return
                 If _apConfig.EnableScanProcessing AndAlso Await SwitchToUi(Function() MatchScanRule(mi, mailInfo)) IsNot Nothing Then Return
                 Dim senderLabel = If(mailInfo IsNot Nothing, mailInfo.SenderEmail, "unknown")
 
@@ -3214,6 +3221,9 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
+            ' Check the original on every admission, including re-queues and approvals, before routing.
+            If APAuthenticationActive() AndAlso Not Await SwitchToUi(Function() APCheckOriginal(mi, True)) Then Return
+
             ' Registered scanner intake is host-routed before legacy envelope/subject filters.
             ' An invalid/missing enabled register fails closed; scanner content is never a command.
             If _apConfig.EnableScanProcessing Then
@@ -3296,6 +3306,10 @@ Partial Public Class ThisAddIn
             If Not isScanThreadParticipant AndAlso Not isScanSettingsSender AndAlso Not MatchesFilterRules(mailInfo) Then : ApDashboardLog("SKIP (no filter match): " & mailInfo.SenderEmail & " — " & mailInfo.Subject, "step") : Return : End If
             If MatchesNegativeFilters(mailInfo) Then : ApDashboardLog("SKIP (negative filter): " & mailInfo.SenderEmail & " — " & mailInfo.Subject, "step") : Return : End If
 
+            ' Resolve a complete policy before reading checkpoints, consuming approval or accessing mail files.
+            LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
+            RequireUsableSenderPolicy(mailInfo.SenderEmail)
+
             ' Cross-mail continuation is opt-in and bound to the configured sender address plus
             ' Outlook ConversationID. A plain follow-up never silently resumes old state.
             workflowContinuationKey = BuildAutoPilotWorkflowContinuationKey(mailInfo)
@@ -3364,19 +3378,6 @@ Partial Public Class ThisAddIn
 
             If mailInfo.ThreadAIReplyCount >= AP_MaxThreadDepth Then : ApDashboardLog("SKIP (thread depth " & mailInfo.ThreadAIReplyCount.ToString() & " >= " & AP_MaxThreadDepth.ToString() & "): " & mailInfo.Subject, "warn") : Return : End If
 
-            If Not scanSettingsOnly AndAlso continuationRetryRequested AndAlso Not resumeBlockedWorkflow Then
-                Dim unavailableNotice As System.String =
-                    SharedLibrary.Agents.WorkflowContinuity.BuildContinuationUnavailableNotice(continuationInstructionLanguage)
-                Await SwitchToUi(Sub() SendReplyToSender(mi, unavailableNotice, Nothing, tagAsAutoReply:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
-                outcomeHandoffEstablished = True
-                Dim continuationSourceFinalized As System.Boolean = Await SwitchToUi(Function() TryTagOriginalMailAsProcessed(mi))
-                System.Threading.Interlocked.Increment(_apSessionReplyCount)
-                RecordSenderCooldown(mailInfo.SenderEmail, mailSentUtc)
-                RecordLastProcessedTime()
-                TrackAutoPilotConversation(mi)
-                ApDashboardLog("CONTINUATION: sent unavailable-checkpoint notice; no fresh tooling run was started.", "warn")
-                Return
-            End If
 
             ' ── Reply-To mismatch: potential spoofing or reflection attack ──
             ' If the mail has a Reply-To that differs from the sender, log a warning
@@ -3402,12 +3403,8 @@ Partial Public Class ThisAddIn
 
             Dim isWhitelisted As Boolean = IsSenderWhitelisted(mailInfo.SenderEmail) OrElse isScanThreadParticipant OrElse scanSettingsOnly
             ' Existing conversations: skip approval only (sender already passed domain/sender filter above)
-            Dim requiresApproval As Boolean = (_apConfig.RequireApprovalForNonWhitelisted AndAlso Not isWhitelisted AndAlso Not isExistingConversation)
+            Dim requiresApproval As System.Boolean = NeedsSenderApproval(_apConfig.RequireApprovalForNonWhitelisted, isWhitelisted, isExistingConversation, False)
 
-            ' From this point onward the sender has passed the configured trust/policy gates.
-            ' Any unexpected processing/delivery failure must produce a sender-visible failure
-            ' notice unless a primary reply or an explicit handoff has already been submitted.
-            failureReplyAllowed = True
 
             ' ── Pre-processing approval gate ──
             ' If this mail was previously held and the operator has since approved it, consume the
@@ -3417,7 +3414,7 @@ Partial Public Class ThisAddIn
             Dim consumedApproval As Boolean
             If _apApprovedEntryIds.TryRemove(entryId, consumedApproval) Then
                 isOperatorApproved = True
-                requiresApproval = False
+                requiresApproval = NeedsSenderApproval(_apConfig.RequireApprovalForNonWhitelisted, isWhitelisted, isExistingConversation, isOperatorApproved)
             End If
 
             ApDashboardLog("━━━ PROCESSING ━━━", "info")
@@ -3426,11 +3423,11 @@ Partial Public Class ThisAddIn
             ApDashboardLog($"Subject: {mailInfo.Subject}", "info")
             ApDashboardLog($"Attachments: {mailInfo.AttachmentCount}" & If(isOperatorApproved, " [operator-approved]", If(requiresApproval, " [approval required]", " [auto-send]")), "info")
 
-            ' Hold non-whitelisted senders for MANUAL approval before processing (attended mode only).
+            ' Both timer and manual starts hold new non-whitelisted requests in the same dashboard queue.
             ' We send a manual-approval notice, register the mail in the dashboard approval queue, and
             ' return WITHOUT tagging it as processed — so a restart's catch-up scan re-discovers it.
             ' The pump is never blocked: we return immediately and continue with the next mail.
-            If requiresApproval AndAlso Not _apConfig.IsUnattended Then
+            If requiresApproval Then
                 If _apPendingApprovals.TryAdd(entryId, New AutoPilotPendingApproval() With {
                         .EntryID = entryId,
                         .SenderName = mailInfo.SenderName,
@@ -3438,13 +3435,13 @@ Partial Public Class ThisAddIn
                         .Subject = mailInfo.Subject,
                         .ReceivedTime = mailInfo.ReceivedTime,
                         .BodyPreview = BuildApprovalBodyPreview(mailInfo.Body)}) Then
-                    Dim approvalNotice As String = BuildManualApprovalNotice()
-                    Await SwitchToUi(Sub() SendReplyToSender(mi, approvalNotice, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
-                    outcomeHandoffEstablished = True
-                    _apHoldingOnlyEntryIds.TryAdd(entryId, True)
                     _apQueueStates(entryId) = AP_QueueStateApprovalPending
                     PersistAutoPilotQueueJournal()
                     UpdateApprovalsDashboardButton()
+                    Dim approvalNotice As System.String = BuildManualApprovalNotice()
+                    Await SwitchToUi(Sub() SendReplyToSender(mi, approvalNotice, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
+                    outcomeHandoffEstablished = True
+                    _apHoldingOnlyEntryIds.TryAdd(entryId, True)
                     ApDashboardLog($"⏸ Held for manual approval (see Approvals in dashboard): {mailInfo.SenderEmail} — {mailInfo.Subject}", "step")
                 Else
                     ApDashboardLog($"⏸ Already awaiting approval: {mailInfo.SenderEmail}", "step")
@@ -3452,6 +3449,20 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
+                failureReplyAllowed = True
+            If Not scanSettingsOnly AndAlso continuationRetryRequested AndAlso Not resumeBlockedWorkflow Then
+                Dim unavailableNotice As System.String =
+                    SharedLibrary.Agents.WorkflowContinuity.BuildContinuationUnavailableNotice(continuationInstructionLanguage)
+                Await SwitchToUi(Sub() SendReplyToSender(mi, unavailableNotice, Nothing, tagAsAutoReply:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
+                outcomeHandoffEstablished = True
+                Dim continuationSourceFinalized As System.Boolean = Await SwitchToUi(Function() TryTagOriginalMailAsProcessed(mi))
+                System.Threading.Interlocked.Increment(_apSessionReplyCount)
+                RecordSenderCooldown(mailInfo.SenderEmail, mailSentUtc)
+                RecordLastProcessedTime()
+                TrackAutoPilotConversation(mi)
+                ApDashboardLog("CONTINUATION: sent unavailable-checkpoint notice; no fresh tooling run was started.", "warn")
+                Return
+            End If
             If Not scanSettingsOnly AndAlso resultAccessRequested Then
                 Await SendAutoPilotRetainedOutcomeAsync(mi, mailInfo, resultRecoveryWorkflowId, workflowContinuationKey, ct,
                     Sub() primaryReplySubmitted = True)
@@ -3650,7 +3661,6 @@ Partial Public Class ThisAddIn
                         mandatoryHostNotices.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & " validated notice(s).", "info")
                     failureNoticeLanguage = hostNoticeLanguage
                 End If
-                LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
                 Dim senderDesignAccess As AutoPilotSenderDesignAccess = ResolveDesignAccessForSender(mailInfo.SenderEmail)
                 Dim systemPrompt As System.String
                 Using promptDesignScope As System.IDisposable =
@@ -3698,6 +3708,7 @@ Partial Public Class ThisAddIn
                 _apCurrentTempDir = tempDir
                 _apCurrentAttachments = attachmentPaths
                 _apCurrentMailInfo = mailInfo
+                Global.SharedLibrary.Agents.PdfFileTranslation.DeliveryNoticeSink.Value = AddressOf mailInfo.RememberPdfNotice
                 _scanSettingsSender = If(isScanSettingsSender, mailInfo.SenderEmail, "")
 
                 Dim previousChatAgentWorkspace As ChatAgentWorkspaceState = _chatAgentWorkspace
@@ -3848,6 +3859,7 @@ Partial Public Class ThisAddIn
                     _apCurrentTempDir = Nothing
                     _apCurrentAttachments = Nothing
                     _apCurrentMailInfo = Nothing
+                    Global.SharedLibrary.Agents.PdfFileTranslation.DeliveryNoticeSink.Value = Nothing
                     _scanSettingsSender = ""
                     _chatAgentWorkspace = previousChatAgentWorkspace
                     _chatAgentWorkspaceLoaded = previousChatAgentWorkspaceLoaded
@@ -3936,7 +3948,11 @@ Partial Public Class ThisAddIn
                     ApDashboardLog("No usable reply text was returned.", "warn")
                 End If
 
-                ApDashboardLog($"AI response received ({response.Length} chars).", "info")
+                If _lastCompletedToolingWasBlocked Then
+                    ApDashboardLog("The requested work is incomplete. Preparing a status report with the available results.", "warn")
+                Else
+                    ApDashboardLog($"AI response received ({response.Length} chars).", "info")
+                End If
 
                 ' ── Refined version of the memory processing block ──
 
@@ -4014,10 +4030,11 @@ Partial Public Class ThisAddIn
                 End If
 
                 ' Build "Sources used:" footer
+                response = mailInfo.WithPdfNotices(response, resultAttachments)
                 Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"), linksOnly:=incompleteOutcome)
 
                 ' ── Approval or auto-send ──
-                If requiresApproval AndAlso Not _apConfig.IsUnattended Then
+                If requiresApproval Then
                     Dim holdingResponse As String = SP_AutoPilot_HoldingResponse.Replace("{StatusMessage}", "")
                     Dim monitorLink As String = If(_context.INI_MonitorLink, "").Trim()
                     Dim validatedMonitorLink As System.String = System.String.Empty
@@ -4089,9 +4106,6 @@ Partial Public Class ThisAddIn
                         ApDashboardLog($"Reply for {mailInfo.SenderEmail} is awaiting operator approval — queue continues.", "info")
                         _apCurrentJobTimingCompleted = True
                     Else
-                        If requiresApproval AndAlso _apConfig.IsUnattended Then
-                            ApDashboardLog($"⚡ Unattended mode — auto-approving reply for non-whitelisted sender: {mailInfo.SenderEmail}", "info")
-                        End If
                         Await SwitchToUi(Sub() SendReplyToSender(mi, response, resultAttachments, tagAsAutoReply:=True, sourcesHtml:=sourcesHtml, onPrimarySubmitted:=Sub() primaryReplySubmitted = True, hostNotices:=mandatoryHostNotices, hostNoticeLanguage:=hostNoticeLanguage, diagnosticPath:=outcomeDiagnosticPath))
                         RecordAutoPilotPromptCoachingDeliveredOutcome(coachingArchivePathForOutcome, incompleteOutcome,
                             If(incompleteOutcome,
@@ -4132,7 +4146,11 @@ Partial Public Class ThisAddIn
                         TrackAutoPilotConversation(mi)
                         Dim dummyBool As Boolean
                         _apHoldingOnlyEntryIds.TryRemove(entryId, dummyBool)
-                        ApDashboardLog($"✓ SENT reply to: {mailInfo.SenderEmail} (session total: {_apSessionReplyCount})", "info")
+                        If incompleteOutcome Then
+                            ApDashboardLog("Sent status report. The requested work remains incomplete.", "warn")
+                        Else
+                            ApDashboardLog($"✓ SENT reply to: {mailInfo.SenderEmail} (session total: {_apSessionReplyCount})", "info")
+                        End If
                         _apCurrentJobTimingCompleted = True
                     End If
                 Finally
@@ -4491,7 +4509,11 @@ Partial Public Class ThisAddIn
                 RecordLastProcessedTime()
                 Dim dummyBool As Boolean
                 _apHoldingOnlyEntryIds.TryRemove(entryId, dummyBool)
-                ApDashboardLog($"✓ APPROVED & SENT reply to: {mailInfo.SenderEmail} (session total: {_apSessionReplyCount})", "info")
+                If outcomeIncomplete Then
+                    ApDashboardLog("Sent approved status report. The requested work remains incomplete.", "warn")
+                Else
+                    ApDashboardLog($"✓ APPROVED & SENT reply to: {mailInfo.SenderEmail} (session total: {_apSessionReplyCount})", "info")
+                End If
             Finally
                 If mi IsNot Nothing Then Try : Marshal.ReleaseComObject(mi) : Catch : End Try
             End Try
@@ -4580,6 +4602,11 @@ Partial Public Class ThisAddIn
     ''' <summary>Extracts the core data needed for AutoPilot processing.</summary>
     Private Function ExtractMailInfo(mi As MailItem) As AutoPilotMailInfo
         Try
+            ' Catch-up, scans, queue notices and restored jobs share this pre-body check.
+            Dim verifiedSender As System.String = Nothing
+            Dim verifiedHeaders As System.String = Nothing
+            Dim enforce As System.Boolean = _apConfig IsNot Nothing AndAlso _apConfig.RequireAuthenticatedMail
+            If enforce AndAlso Not AdmitAPMail(mi, verifiedSender, verifiedHeaders, False) Then Return Nothing
             Dim info As New AutoPilotMailInfo()
             info.EntryID = mi.EntryID
             info.Subject = If(mi.Subject, "")
@@ -4590,21 +4617,25 @@ Partial Public Class ThisAddIn
             Catch
                 info.SentOn = mi.ReceivedTime ' Fallback if SentOn is unavailable
             End Try
-            Try
-                If mi.SenderEmailType = "EX" Then
-                    Dim sender As AddressEntry = mi.Sender
-                    If sender IsNot Nothing Then
-                        Dim exUser = sender.GetExchangeUser()
-                        info.SenderEmail = If(exUser?.PrimarySmtpAddress, mi.SenderEmailAddress)
+            If enforce Then
+                info.SenderEmail = verifiedSender
+            Else
+                Try
+                    If mi.SenderEmailType = "EX" Then
+                        Dim sender As AddressEntry = mi.Sender
+                        If sender IsNot Nothing Then
+                            Dim exUser = sender.GetExchangeUser()
+                            info.SenderEmail = If(exUser?.PrimarySmtpAddress, mi.SenderEmailAddress)
+                        Else
+                            info.SenderEmail = mi.SenderEmailAddress
+                        End If
                     Else
-                        info.SenderEmail = mi.SenderEmailAddress
+                        info.SenderEmail = If(mi.SenderEmailAddress, "")
                     End If
-                Else
+                Catch
                     info.SenderEmail = If(mi.SenderEmailAddress, "")
-                End If
-            Catch
-                info.SenderEmail = If(mi.SenderEmailAddress, "")
-            End Try
+                End Try
+            End If
             info.Body = If(mi.Body, "")
             info.FormattingAwareBody = BuildFormattingAwareMailBody(mi, info.Body)
             info.ThreadAIReplyCount = 0
@@ -4638,7 +4669,7 @@ Partial Public Class ThisAddIn
                 info.FolderPath = ""
             End Try
             info.MessageClass = If(mi.MessageClass, "")
-            info.InternetHeaders = ReadAutoPilotTransportHeaders(mi)
+            info.InternetHeaders = If(enforce, verifiedHeaders, ReadAutoPilotTransportHeaders(mi))
             info.HasAutoReplyHeader = ReadAutoPilotReplyMarker(mi, info.InternetHeaders).Length > 0
             Try
                 info.ConversationID = If(mi.ConversationID, "")
@@ -6644,6 +6675,9 @@ Partial Public Class ThisAddIn
         Dim sendAccount As Microsoft.Office.Interop.Outlook.Account = Nothing
 
         Try
+            If _apConfig IsNot Nothing AndAlso _apConfig.RequireAuthenticatedMail AndAlso Not APCheckOriginal(originalMail) Then
+                Throw New System.InvalidOperationException("AutoPilot reply withheld because the original message lacks verified sender authentication.")
+            End If
             reply = originalMail.Reply()
 
             reply.CC = ""
@@ -7744,6 +7778,33 @@ Partial Public Class ThisAddIn
         Return False
     End Function
 
+    Private Shared Function AutoPilotBlockNotice(state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState) As System.String
+        Dim blocker = Global.SharedLibrary.Agents.ToolCallSequencing.ReportedOutcomeFailure(state)
+        If blocker Is Nothing Then Return ""
+        Dim code = If(blocker.IncidentCode, blocker.ErrorCode)
+        Select Case code
+            Case "word_worker_windows", "word_worker_window", "word_worker_identity", "word_worker_probe", "word_worker_create", "word_worker_hidden"
+                Return "I could not start a separate Word session for the document."
+            Case "pdf_translation_validation_failed"
+                Return "I could not verify the translated PDF. Please try a fresh PDF export or provide the editable source document."
+            Case "pdf_translation_timeout"
+                Return "The translation service did not respond in time. Please try again later."
+            Case "pdf_translation_io_failed"
+                Return "I could not read or save the PDF. Please check that the file opens and send a new copy if needed."
+            Case "word_field_refresh", "word_field_verify", "word_reference_insert", "word_reference_invalid"
+                Return "I could not finish the cross-references in the Word document."
+            Case "word_design_missing", "word_template_contract", "word_template_missing", "word_template_input", "word_template_render"
+                Return "I could not apply the requested Word template."
+            Case "word_openxml_render", "word_automation_render", "word_source_format", "word_content_invalid", "word_style_invalid",
+                 "word_visual_insert", "word_visual_verify", "word_visual_invalid", "word_visual_format",
+                 "word_table_invalid", "word_footnote_insert", "word_footnote_invalid", "word_registration"
+                Return "I could not finish creating the Word document."
+        End Select
+        Dim documentNotice = DocumentProcessingNotice(code)
+        If documentNotice.Length > 0 Then Return documentNotice
+        Return DescribeKnownAutoPilotToolReason(code, Nothing)
+    End Function
+
     Private Async Function BuildAutoPilotOutcomeReportAsync(
         state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState, answer As System.String,
         names As System.Collections.Generic.IEnumerable(Of System.String), available As System.Boolean,
@@ -7763,6 +7824,9 @@ Partial Public Class ThisAddIn
         End If
         If canRetrieve Then nextAction &= System.Environment.NewLine & System.Environment.NewLine &
             "To check which saved files I can send again, reply with `{{OUTCOME_RESULTS_COMMAND}}` on the first line."
+        If Not readOnlyRetrieval AndAlso System.String.IsNullOrWhiteSpace(additionalNotice) Then
+            additionalNotice = AutoPilotBlockNotice(state)
+        End If
         Dim report = Global.SharedLibrary.Agents.WorkflowContinuity.BuildOutcomeReport(state, answer, files, nextAction, additionalNotice, readOnlyRetrieval AndAlso available)
         If canRetrieve Then report.Literals.Add("{{OUTCOME_RESULTS_COMMAND}}", "results")
         If canRetry Then report.Literals.Add("{{OUTCOME_RETRY_COMMAND}}", "retry")
@@ -7844,30 +7908,43 @@ Partial Public Class ThisAddIn
                 End If
             End If
             report.AppendLine("Stage: " & stage)
+            Dim reason = If(state?.FinalOutcomeCode, "")
+            If Not System.Text.RegularExpressions.Regex.IsMatch(reason, "\A" & AP_DiagnosticToken & "\z") Then reason = stage
+            report.AppendLine("Finalization reason: " & reason)
+            If state IsNot Nothing AndAlso state.FinalHttpStatus >= 300 AndAlso state.FinalHttpStatus <= 599 Then
+                report.AppendLine("Model HTTP status: " & state.FinalHttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            End If
             report.AppendLine("Qualified result files: " & resultCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
             If failure IsNot Nothing Then report.AppendLine("Host failure" & Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(failure))
             If state IsNot Nothing Then
                 Dim trace As System.String
                 SyncLock state
-                    If state.OutcomeTraceTooLarge Then
-                        ApDashboardLog("Optional diagnostics exceeded the size limit.", "info")
-                        Return ""
-                    End If
-                    trace = If(state.OutcomeIncidentTrace, "")
+                    trace = If(state.OutcomeTraceTooLarge, "", If(state.OutcomeIncidentTrace, ""))
+                    If state.OutcomeTraceTooLarge Then report.AppendLine("Incident list omitted: size limit.")
                 End SyncLock
-                If trace.Length > limit Then Return ""
                 report.AppendLine("Expected result files: " & If(state.ExpectedDeliverableSlots?.Count, 0).ToString(System.Globalization.CultureInfo.InvariantCulture))
-                Dim blocking = Global.SharedLibrary.Agents.ToolCallSequencing.OutcomeBlockingFailure(state)
+                Dim blocking = Global.SharedLibrary.Agents.ToolCallSequencing.ReportedOutcomeFailure(state)
                 If blocking IsNot Nothing Then
-                    report.AppendLine("Blocking category: " & blocking.Category.ToString())
+                    Dim category = blocking.Category.ToString()
+                    If blocking.Category = Global.SharedLibrary.Agents.ToolCallSequencing.ToolFailureCategory.Unknown AndAlso
+                       If(blocking.IncidentCode, "").StartsWith("attachment_", System.StringComparison.Ordinal) Then category = "Attachment"
+                    report.AppendLine("Blocking category: " & category)
+                    If blocking.IncidentCode <> blocking.ErrorCode AndAlso System.Text.RegularExpressions.Regex.IsMatch(If(blocking.IncidentCode, ""), "\A" & AP_DiagnosticToken & "\z") Then
+                        report.AppendLine("Incident code: " & blocking.IncidentCode)
+                    End If
                     If System.Text.RegularExpressions.Regex.IsMatch(If(blocking.ToolName, ""), "\A" & AP_DiagnosticToken & "\z") Then report.AppendLine("Operation: " & blocking.ToolName)
                     If System.Text.RegularExpressions.Regex.IsMatch(If(blocking.ErrorCode, ""), "\A" & AP_DiagnosticToken & "\z") Then report.AppendLine("Error code: " & blocking.ErrorCode)
                     report.AppendLine("Attempts: " & blocking.AttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
                 End If
+                If trace.Length > limit OrElse System.Text.Encoding.UTF8.GetByteCount(report.ToString()) +
+                   System.Text.Encoding.UTF8.GetByteCount(trace) + System.Linq.Enumerable.Count(trace, Function(ch) ch = Microsoft.VisualBasic.ControlChars.Lf) > limit Then
+                    report.AppendLine("Incident list omitted: size limit.")
+                    trace = ""
+                End If
                 For Each line As System.String In trace.Split(Microsoft.VisualBasic.ControlChars.Lf)
                     If line = "" Then Continue For
                     ' Validate again on export, including restored checkpoints written by older hosts.
-                    If Not System.Text.RegularExpressions.Regex.IsMatch(line, "\A" & AP_IncidentLine & "\z") Then Return ""
+                    If Not System.Text.RegularExpressions.Regex.IsMatch(line, "\A" & AP_IncidentLine & "\z") Then Continue For
                     report.AppendLine(line)
                 Next
             End If
@@ -8910,7 +8987,7 @@ Partial Public Class ThisAddIn
                 Catch : End Try
 
                 Dim handler As New System.Net.Http.HttpClientHandler()
-                handler.AllowAutoRedirect = True
+                handler.AllowAutoRedirect = False
                 handler.AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
 
                 Using client As New System.Net.Http.HttpClient(handler)
@@ -9289,6 +9366,7 @@ Partial Public Class ThisAddIn
             _apCurrentTempDir = tempDir
             _apCurrentAttachments = New List(Of AutoPilotAttachmentInfo)()
             _apCurrentMailInfo = voicemailMailInfo
+            Global.SharedLibrary.Agents.PdfFileTranslation.DeliveryNoticeSink.Value = AddressOf voicemailMailInfo.RememberPdfNotice
 
             ' Voicemail is a full AutoPilot tooling run and therefore requires the same
             ' per-mail workspace isolation as a normal incoming message. Never inherit a
@@ -9304,6 +9382,7 @@ Partial Public Class ThisAddIn
             INI_ToolingMaximumIterations = AP_MaxToolIterations
 
             If _apConfig IsNot Nothing Then LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
+            RequireUsableSenderPolicy(recipientEmail)
             Dim senderDesignAccess As AutoPilotSenderDesignAccess = ResolveDesignAccessForSender(recipientEmail)
             Dim senderDesignScope As System.IDisposable = Nothing
 
@@ -9418,6 +9497,7 @@ Partial Public Class ThisAddIn
                 _apCurrentTempDir = Nothing
                 _apCurrentAttachments = Nothing
                 _apCurrentMailInfo = Nothing
+                Global.SharedLibrary.Agents.PdfFileTranslation.DeliveryNoticeSink.Value = Nothing
                 _chatAgentWorkspace = previousChatAgentWorkspace
                 _chatAgentWorkspaceLoaded = previousChatAgentWorkspaceLoaded
                 SharedLibrary.Agents.PathPolicy.RestrictToWorkspaceRootOnly = previousWorkspaceOnlyMode
@@ -9431,7 +9511,11 @@ Partial Public Class ThisAddIn
             ct.ThrowIfCancellationRequested()
             Dim emptyAnswer As System.Boolean = System.String.IsNullOrWhiteSpace(response)
             If emptyAnswer Then response = System.String.Empty
-            ApDashboardLog($"AI response received ({response.Length} chars).", "info")
+            If _lastCompletedToolingWasBlocked Then
+                ApDashboardLog("The requested work is incomplete. Preparing a status report with the available results.", "warn")
+            Else
+                ApDashboardLog($"AI response received ({response.Length} chars).", "info")
+            End If
 
             ' ── Process automatic memory learning from LLM response (keyed on recipientEmail) ──
             If _apConfig.EnableUserMemory AndAlso IsUserMemoryEnabled(recipientEmail) Then
@@ -9484,6 +9568,7 @@ Partial Public Class ThisAddIn
                 voicemailDiagnostic = TryWriteAutoPilotDiagnostics(voicemailDiagnosticDirectory, state, voicemailWorkflowId,
                     stage, resultAttachments.Count, validationFailure)
             End If
+            response = voicemailMailInfo.WithPdfNotices(response, resultAttachments)
             Dim sourcesHtml = BuildSourcesUsedHtml(_apCurrentToolCallLog, If(_apConfig?.SourcesFooterMode, "external"), linksOnly:=incomplete)
 
             ' ── Build voicemail footer note ──
@@ -9515,7 +9600,11 @@ Partial Public Class ThisAddIn
             End If
             Interlocked.Increment(_apSessionReplyCount)
             RecordLastProcessedTime()
-            ApDashboardLog($"✓ SENT voicemail reply to: {recipientEmail} (caller: {rawCallerId})", "info")
+            If incomplete Then
+                ApDashboardLog("Sent voicemail status report. The requested work remains incomplete.", "warn")
+            Else
+                ApDashboardLog($"✓ SENT voicemail reply to: {recipientEmail} (caller: {rawCallerId})", "info")
+            End If
 
         Finally
             If voicemailDiagnosticDirectory <> "" Then
@@ -9759,6 +9848,34 @@ Partial Public Class ThisAddIn
 
     ''' <summary>Represents extracted mail metadata used by AutoPilot.</summary>
     Private Class AutoPilotMailInfo
+        ' Keep the notice with the run. Compare actual files after output selection, including renamed copies.
+        Private ReadOnly PdfNotices As New System.Collections.Concurrent.ConcurrentDictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
+
+        Private Shared Function PdfNoticeKey(path As System.String) As System.String
+            Dim fingerprint = ComputeAutoPilotOutputFingerprint(path)
+            Return If(fingerprint.StartsWith("sha256:", System.StringComparison.Ordinal), fingerprint, "path:" & path)
+        End Function
+
+        Public Sub RememberPdfNotice(path As System.String, notice As System.String)
+            If System.String.IsNullOrWhiteSpace(path) OrElse System.String.IsNullOrWhiteSpace(notice) Then Return
+            PdfNotices(PdfNoticeKey(path)) = notice
+        End Sub
+
+        Public Function WithPdfNotices(answer As System.String, paths As System.Collections.Generic.IEnumerable(Of System.String)) As System.String
+            If PdfNotices.IsEmpty OrElse paths Is Nothing Then Return answer
+            Dim notes As New System.Collections.Generic.List(Of System.String)()
+            For Each path As System.String In paths
+                If Not System.String.Equals(System.IO.Path.GetExtension(path), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                Dim notice As System.String = Nothing
+                If Not PdfNotices.TryGetValue(PdfNoticeKey(path), notice) Then Continue For
+                Dim display = System.Text.RegularExpressions.Regex.Replace(System.IO.Path.GetFileName(path), "[^\p{L}\p{M}\p{N} ._()-]", " ")
+                notes.Add("PDF translation notes for " & display & System.Environment.NewLine & System.Environment.NewLine & notice)
+            Next
+            If notes.Count = 0 Then Return answer
+            Dim gap = System.Environment.NewLine & System.Environment.NewLine
+            Return System.String.Join(gap, notes) & gap & answer
+        End Function
+
         Public Property EntryID As String
         Public Property Subject As String
         Public Property SenderName As String

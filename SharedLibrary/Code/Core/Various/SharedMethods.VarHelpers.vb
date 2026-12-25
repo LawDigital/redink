@@ -148,8 +148,8 @@ Namespace SharedLibrary
                 ' URL (http/https)
                 If path.StartsWith("http://", StringComparison.OrdinalIgnoreCase) OrElse
            path.StartsWith("https://", StringComparison.OrdinalIgnoreCase) Then
-                    Using client As New System.Net.WebClient()
-                        Dim bytes = client.DownloadData(path)
+                    Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
+                        Dim bytes = client.GetByteArrayAsync(path).GetAwaiter().GetResult()
                         Using ms As New System.IO.MemoryStream(bytes)
                             Return New System.Drawing.Bitmap(ms)
                         End Using

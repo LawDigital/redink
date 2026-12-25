@@ -470,7 +470,7 @@ Partial Public Class ThisAddIn
 
             Dim results As New JArray()
 
-            Using handler As New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = True}
+            Using handler As New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False}
                 Using client As New System.Net.Http.HttpClient(handler)
                     client.Timeout = TimeSpan.FromSeconds(90)
                     client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -836,7 +836,7 @@ Partial Public Class ThisAddIn
                     End Try
                 Next
             Else
-                Using httpClient As New HttpClient()
+                Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                     httpClient.Timeout = TimeSpan.FromSeconds(30)
 
@@ -1010,7 +1010,7 @@ Partial Public Class ThisAddIn
             context.Log($"  Search URL: {searchUrl}")
 
             Dim searchResponse As String = ""
-            Using httpClient As New HttpClient()
+            Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36")
                 httpClient.Timeout = TimeSpan.FromSeconds(30)
@@ -1075,7 +1075,7 @@ Partial Public Class ThisAddIn
                     If UseWebView2 Then
                         content = Await RetrieveWebsiteContent_WebView2(url, ISearch_MaxChars)
                     Else
-                        Using httpClient As New HttpClient()
+                        Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
                                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                             httpClient.Timeout = TimeSpan.FromSeconds(30)

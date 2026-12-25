@@ -344,7 +344,7 @@ Namespace SharedLibrary
         Private Shared Async Function TryDownloadUrlDocumentToTempFileAsync(url As String,
                                                                             allowedExtensions As HashSet(Of String)) As Task(Of String)
             Try
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                     client.Timeout = TimeSpan.FromSeconds(60)
 

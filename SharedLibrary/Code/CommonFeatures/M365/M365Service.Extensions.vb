@@ -187,7 +187,7 @@ Namespace SharedLibrary
 
             Directory.CreateDirectory(targetFolder)
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Return Await ExpandAttachmentsRecursive(context, token, "/me/messages/" & Uri.EscapeDataString(normalizedMessageId),
                                                     targetFolder, options, depth:=0, ct:=ct).ConfigureAwait(False)
         End Function
@@ -302,7 +302,8 @@ Namespace SharedLibrary
                         If options.FollowReferenceAttachments AndAlso Not String.IsNullOrEmpty(refUrl) Then
                             Try
                                 Dim localPath = UniquePath(System.IO.Path.Combine(targetFolder, MakeSafeFileName(node.Name, "reference.bin")))
-                                If Await TryDownloadSharedUrlAsync(token, refUrl, localPath, ct).ConfigureAwait(False) Then
+                                Dim referenceToken = Await GetAccessTokenAsync(context, ct, "Files.Read.All").ConfigureAwait(False)
+                                If Await TryDownloadSharedUrlAsync(referenceToken, refUrl, localPath, ct).ConfigureAwait(False) Then
                                     node.LocalPath = localPath
                                 End If
                             Catch ex As Exception
@@ -421,8 +422,9 @@ Namespace SharedLibrary
                 Dim metaUrl = $"{GraphV1}/shares/{encoded}/driveItem"
                 Dim meta = Await GraphGetAsync(token, metaUrl, ct).ConfigureAwait(False)
                 Dim downloadUrl = SafeStr(meta, "@microsoft.graph.downloadUrl")
-                If String.IsNullOrEmpty(downloadUrl) Then Return False
-                Using req As New HttpRequestMessage(HttpMethod.Get, downloadUrl)
+                Dim destination As System.Uri = Nothing
+                If Not IsDirectDownloadLink(downloadUrl, destination) Then Return False
+                Using req As New System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, destination)
                     Using resp = Await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(False)
                         If Not resp.IsSuccessStatusCode Then Return False
                         Directory.CreateDirectory(Path.GetDirectoryName(targetPath))
@@ -506,7 +508,7 @@ Namespace SharedLibrary
                                                          Optional ct As CancellationToken = Nothing) As Task(Of M365DriveItem)
             If String.IsNullOrWhiteSpace(webUrl) Then Return Nothing
 
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Files.Read.All").ConfigureAwait(False)
             Dim encoded = "u!" & System.Convert.ToBase64String(Encoding.UTF8.GetBytes(webUrl.Trim())) _
                 .TrimEnd("="c).Replace("/"c, "_"c).Replace("+"c, "-"c)
 
@@ -746,7 +748,7 @@ Namespace SharedLibrary
                 If Not String.IsNullOrWhiteSpace(driveId) Then
                     Await DownloadFileAsync(context, meta.Id, path, driveId, ct).ConfigureAwait(False)
                 ElseIf Not String.IsNullOrWhiteSpace(webUrl) Then
-                    Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+                    Dim token = Await GetAccessTokenAsync(context, ct, "Files.Read.All").ConfigureAwait(False)
                     Dim ok = Await TryDownloadSharedUrlAsync(token, webUrl, path, ct).ConfigureAwait(False)
                     If Not ok Then
                         Await DownloadFileAsync(context, meta.Id, path, Nothing, ct).ConfigureAwait(False)
@@ -927,7 +929,7 @@ Namespace SharedLibrary
                                                  Optional options As M365ThreadOptions = Nothing,
                                                  Optional ct As CancellationToken = Nothing) As Task(Of List(Of M365Message))
             If options Is Nothing Then options = New M365ThreadOptions()
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
 
             Dim selectFields = New List(Of String) From {
                 "id", "subject", "from", "receivedDateTime", "sentDateTime", "importance",
@@ -978,7 +980,7 @@ Namespace SharedLibrary
                                                  Optional options As M365ThreadOptions = Nothing,
                                                  Optional ct As CancellationToken = Nothing) As Task(Of List(Of M365ChatMessage))
             If options Is Nothing Then options = New M365ThreadOptions()
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Chat.Read").ConfigureAwait(False)
             Dim url = $"{GraphV1}/chats/{Uri.EscapeDataString(chatId)}/messages?$top={Math.Min(options.MaxMessages, 50)}"
             Dim pages = Await GraphPageAsync(token, url, options.MaxMessages, ct).ConfigureAwait(False)
             Dim out = pages.Select(Function(j) ParseChatMessage(j, chatId, Nothing, Nothing)) _
@@ -1002,7 +1004,7 @@ Namespace SharedLibrary
                                                     Optional options As M365ThreadOptions = Nothing,
                                                     Optional ct As CancellationToken = Nothing) As Task(Of List(Of M365ChatMessage))
             If options Is Nothing Then options = New M365ThreadOptions()
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "ChannelMessage.Read.All").ConfigureAwait(False)
             Dim out As New List(Of M365ChatMessage)()
 
             ' Root message

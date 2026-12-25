@@ -3,14 +3,13 @@
 '
 ' =============================================================================
 ' File: WebView2JsSandbox.vb
-' Purpose: Runs untrusted JavaScript inside a hidden, pooled WebView2 instance.
-'          Pool size = 1 (reused across calls; per-call lifecycle is semaphore +
-'          script execution; underlying control is long-lived).
+' Purpose: Run each JavaScript job in a separate private WebView2 profile.
+'          Serialize access to the UI thread and revoke each job on completion.
 '
 ' Threading & Security:
 '  - WebView2 lives on host UI (STA) thread; Initialize(...) called once by host.
-'  - Network DISABLED by default (all WebResourceRequested => 403).
-'    Set allow_network=true on tool to permit fetch().
+'  - Require network controls before script execution. Deny network access by default.
+'    One interactive grant covers only one public HTTPS origin for the current job.
 '  - DevTools/context-menus/host-objects disabled.
 '  - User code wrapped: console.log captured, exceptions become error, timeouts
 '    return timeout error.
@@ -48,7 +47,6 @@ Namespace Agents
         Private Shared _userDataDir As String = Nothing
         Private Shared _hostForm As Form = Nothing
         Private Shared _wv As WebView2 = Nothing
-        Private Shared _initialized As Boolean = False
 
         ''' <summary>Host call (UI thread). syncContext must be a WindowsFormsSynchronizationContext.</summary>
         Public Shared Sub Initialize(syncContext As SynchronizationContext, Optional userDataDir As String = Nothing)
@@ -75,7 +73,8 @@ Namespace Agents
                                               Optional navigateUrl As String = "",
                                               Optional waitAfterLoadMs As Integer = 1500,
                                               Optional waitForSelector As String = "",
-                                              Optional cancellationToken As CancellationToken = Nothing) As Task(Of String)
+                                              Optional cancellationToken As CancellationToken = Nothing,
+                                              Optional networkOrigin As System.String = "") As System.Threading.Tasks.Task(Of System.String)
 
             Dim resultJson As String = ""
 
@@ -98,26 +97,28 @@ Namespace Agents
             navigateUrl = If(navigateUrl, "").Trim()
             waitForSelector = If(waitForSelector, "").Trim()
 
-            If navigateUrl <> "" Then
-                If Not allowNetwork Then
-                    Return JsonConvert.SerializeObject(New With {
-                        Key .error = "network_required",
-                        Key .message = "navigate_url requires allow_network=true."
-                    })
-                End If
-
-                If Not IsSafeNavigationUrl(navigateUrl) Then
-                    Return JsonConvert.SerializeObject(New With {
-                        Key .error = "unsafe_navigate_url",
-                        Key .message = "The requested navigate_url was blocked by sandbox policy."
-                    })
-                End If
+            Dim origin As System.Uri = Nothing
+            If navigateUrl <> "" AndAlso Not allowNetwork Then Return JsonConvert.SerializeObject(New With {.ok = False, .error = "network_required"})
+            If allowNetwork Then
+                If SharedLibrary.SharedMethods.IsHeadlessExecution Then Return JsonConvert.SerializeObject(New With {.ok = False, .error = "interactive_network_approval_required"})
+                Dim requested = If(navigateUrl <> "", navigateUrl, If(networkOrigin, "").Trim())
+                If Not TryNetworkOrigin(requested, origin) Then Return JsonConvert.SerializeObject(New With {.ok = False, .error = "explicit_public_https_target_required"})
+                cancellationToken.ThrowIfCancellationRequested()
+                Dim target As System.String = origin.GetLeftPart(System.UriPartial.Authority)
+                Dim answer = Await SharedLibrary.SharedMethods.PostToHostUiAsync(Of System.Int32)(
+                    Function() SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                        "Allow this JavaScript job to send and receive data at " & target & "?" & System.Environment.NewLine &
+                        "The script can send input data to this origin. This choice applies to this run only.",
+                        "Deny", "Allow once", "Red Ink — JavaScript network access")).ConfigureAwait(False)
+                If answer <> 2 Then Return JsonConvert.SerializeObject(New With {.ok = False, .error = "network_denied"})
+                If Not IsSafeNavigationUrl(requested) Then Return JsonConvert.SerializeObject(New With {.ok = False, .error = "unsafe_navigate_url"})
             End If
 
+            Dim grant As New NetworkGrant(origin, cancellationToken)
             Await _gate.WaitAsync(cancellationToken).ConfigureAwait(False)
 
             Try
-                Await EnsureInitialized(allowNetwork).ConfigureAwait(False)
+                Await EnsureInitialized(grant).ConfigureAwait(False)
 
                 Dim prepareError As String = Await RunOnUiAsync(Of String)(
                     Function() PrepareDocumentAsync(
@@ -133,13 +134,21 @@ Namespace Agents
                         Key .message = prepareError
                     })
                 Else
+                    cancellationToken.ThrowIfCancellationRequested()
+                    If Not grant.Ready OrElse grant.Revoked Then Throw New System.InvalidOperationException("Script network controls unavailable.")
                     Dim wrapped = BuildWrappedScript(code)
 
-                    Dim execTask = RunOnUiAsync(Of String)(Function() ExecuteScriptAwaitPromiseAsync(wrapped))
+                    Dim execTask = RunOnUiAsync(Of System.String)(Function()
+                        cancellationToken.ThrowIfCancellationRequested()
+                        If Not grant.Ready OrElse grant.Revoked Then Throw New System.InvalidOperationException("Script network controls unavailable.")
+                        Return ExecuteScriptAwaitPromiseAsync(wrapped)
+                    End Function)
                     Dim delay = Task.Delay(timeoutMs, cancellationToken)
                     Dim winner = Await Task.WhenAny(execTask, delay).ConfigureAwait(False)
 
                     If winner Is delay Then
+                        grant.Revoked = True
+                        cancellationToken.ThrowIfCancellationRequested()
                         resultJson = JsonConvert.SerializeObject(New With {
                             Key .error = "timeout",
                             Key .timeout_ms = timeoutMs
@@ -154,22 +163,26 @@ Namespace Agents
                             })
                         End If
 
+                        If grant.Revoked Then Throw New System.InvalidOperationException("Script network controls failed.")
                         resultJson = inner
                     End If
                 End If
 
             Catch oce As OperationCanceledException
                 resultJson = JsonConvert.SerializeObject(New With {Key .error = "cancelled"})
-            Catch ex As Exception
-                resultJson = JsonConvert.SerializeObject(New With {Key .error = "js_run_failed", Key .message = ex.Message})
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("WebView2 script stopped. Failure type {0}", ex.GetType().Name)
+                resultJson = JsonConvert.SerializeObject(New With {.ok = False, .error = If(grant.Ready, "js_run_failed", "network_policy_unavailable")})
             End Try
-
+            grant.Revoked = True
             Try
-                Await RunOnUiAsync(Function() ResetDocumentAsync()).ConfigureAwait(False)
-            Catch
+                Await RunOnUiAsync(Sub() DisposeJob(grant)).ConfigureAwait(False)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("WebView2 script profile cleanup failed.")
+                resultJson = JsonConvert.SerializeObject(New With {.ok = False, .error = "sandbox_cleanup_failed"})
+            Finally
+                _gate.Release()
             End Try
-
-            _gate.Release()
             Return resultJson
         End Function
 
@@ -210,11 +223,11 @@ Namespace Agents
                     Catch
                     End Try
 
-                    tcs.TrySetResult(True)
+                    tcs.TrySetResult(e.IsSuccess)
                 End Sub
 
             AddHandler _wv.CoreWebView2.NavigationCompleted, handler
-            _wv.CoreWebView2.NavigateToString("<!doctype html><html><head><meta charset=""utf-8""></head><body></body></html>")
+            _wv.CoreWebView2.Navigate("about:blank")
 
             Dim completed = Await Task.WhenAny(tcs.Task, Task.Delay(2000)).ConfigureAwait(True)
 
@@ -223,7 +236,9 @@ Namespace Agents
                     RemoveHandler _wv.CoreWebView2.NavigationCompleted, handler
                 Catch
                 End Try
+                Throw New System.TimeoutException("WebView2 did not initialize the offline page.")
             End If
+            If Not Await tcs.Task.ConfigureAwait(True) Then Throw New System.InvalidOperationException("WebView2 rejected the offline page.")
         End Function
 
         Private Shared Async Function NavigateAndWaitAsync(url As String,
@@ -352,54 +367,48 @@ Namespace Agents
             Return False
         End Function
 
-        Private Shared Function IsSafeNavigationUrl(url As String) As Boolean
+        Private Shared Function TryNetworkOrigin(url As System.String, ByRef origin As System.Uri) As System.Boolean
+            If Not System.Uri.TryCreate(url, System.UriKind.Absolute, origin) OrElse
+                origin.Scheme <> System.Uri.UriSchemeHttps OrElse origin.UserInfo.Length > 0 OrElse origin.IsLoopback Then Return False
+            Dim host = origin.IdnHost.TrimEnd("."c).ToLowerInvariant()
+            Return (host.Contains(".") OrElse origin.HostNameType = System.UriHostNameType.IPv6) AndAlso
+                Not (host.EndsWith(".localhost", System.StringComparison.Ordinal) OrElse host.EndsWith(".local", System.StringComparison.Ordinal) OrElse
+                     host.EndsWith(".internal", System.StringComparison.Ordinal) OrElse host.EndsWith(".home", System.StringComparison.Ordinal))
+        End Function
+
+        Private NotInheritable Class NetworkGrant
+            Public ReadOnly Origin As System.Uri
+            Public ReadOnly Cancel As System.Threading.CancellationToken
+            Private revokedValue As System.Int32
+            Public Property Revoked As System.Boolean
+                Get
+                    Return System.Threading.Volatile.Read(revokedValue) <> 0
+                End Get
+                Set(value As System.Boolean)
+                    If value Then System.Threading.Interlocked.Exchange(revokedValue, 1)
+                End Set
+            End Property
+            Public Ready As System.Boolean
+            Public Receiver As Microsoft.Web.WebView2.Core.CoreWebView2DevToolsProtocolEventReceiver
+            Public Sub New(destination As System.Uri, cancellation As System.Threading.CancellationToken)
+                Origin = destination
+                Cancel = cancellation
+            End Sub
+            Public Function Permits(url As System.String) As System.Boolean
+                If Origin Is Nothing OrElse Not Ready OrElse Revoked OrElse Cancel.IsCancellationRequested Then Return False
+                Dim target As System.Uri = Nothing
+                Return TryNetworkOrigin(url, target) AndAlso Origin.Port = target.Port AndAlso
+                    System.String.Equals(target.IdnHost, Origin.IdnHost, System.StringComparison.OrdinalIgnoreCase) AndAlso IsSafeNavigationUrl(url)
+            End Function
+        End Class
+
+        Private Shared Function IsSafeNavigationUrl(url As System.String) As System.Boolean
             Try
-                Dim uriResult As Uri = Nothing
-                If Not Uri.TryCreate(url, UriKind.Absolute, uriResult) Then
-                    Return False
-                End If
-
-                If uriResult.Scheme <> Uri.UriSchemeHttp AndAlso uriResult.Scheme <> Uri.UriSchemeHttps Then
-                    Return False
-                End If
-
-                If uriResult.IsLoopback Then
-                    Return False
-                End If
-
-                If Not String.IsNullOrWhiteSpace(uriResult.UserInfo) Then
-                    Return False
-                End If
-
-                Dim host As String = If(uriResult.Host, "").Trim().ToLowerInvariant()
-                If host = "" Then
-                    Return False
-                End If
-
-                If host = "localhost" OrElse
-                   host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) OrElse
-                   host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) OrElse
-                   host.EndsWith(".home", StringComparison.OrdinalIgnoreCase) Then
-                    Return False
-                End If
-
-                Dim literalIp As IPAddress = Nothing
-                If IPAddress.TryParse(host, literalIp) Then
-                    Return Not IsPrivateIpAddress(literalIp)
-                End If
-
-                Try
-                    For Each resolvedAddress In Dns.GetHostAddresses(uriResult.DnsSafeHost)
-                        If IsPrivateIpAddress(resolvedAddress) Then
-                            Return False
-                        End If
-                    Next
-                Catch
-                    ' If DNS resolution fails here, allow the normal navigation attempt to decide reachability.
-                End Try
-
-                Return True
-            Catch
+                Dim uriResult As System.Uri = Nothing
+                If Not TryNetworkOrigin(url, uriResult) Then Return False
+                Dim addresses = System.Net.Dns.GetHostAddresses(uriResult.DnsSafeHost)
+                Return addresses.Length > 0 AndAlso addresses.All(Function(item) Not IsPrivateIpAddress(item))
+            Catch ex As System.Exception
                 Return False
             End Try
         End Function
@@ -409,7 +418,8 @@ Namespace Agents
                 Return True
             End If
 
-            If IPAddress.IsLoopback(address) Then
+            If address.IsIPv4MappedToIPv6 Then Return IsPrivateIpAddress(address.MapToIPv4())
+            If IPAddress.IsLoopback(address) OrElse address.Equals(IPAddress.IPv6Any) OrElse address.Equals(IPAddress.IPv6None) Then
                 Return True
             End If
 
@@ -420,6 +430,7 @@ Namespace Agents
                     Return True
                 End If
 
+                If bytes(0) >= 224 OrElse (bytes(0) = 198 AndAlso (bytes(1) = 18 OrElse bytes(1) = 19)) Then Return True
                 If bytes(0) = 10 Then Return True
                 If bytes(0) = 127 Then Return True
                 If bytes(0) = 169 AndAlso bytes(1) = 254 Then Return True
@@ -432,7 +443,7 @@ Namespace Agents
             End If
 
             If address.AddressFamily = AddressFamily.InterNetworkV6 Then
-                If address.IsIPv6LinkLocal OrElse address.IsIPv6SiteLocal Then
+                If address.IsIPv6LinkLocal OrElse address.IsIPv6SiteLocal OrElse address.IsIPv6Multicast OrElse (bytes(0) And &HE0) <> &H20 Then
                     Return True
                 End If
 
@@ -529,100 +540,129 @@ Namespace Agents
             End Try
         End Function
 
-        Private Shared Async Function EnsureInitialized(allowNetwork As Boolean) As Task
-            If _initialized Then
-                Await RunOnUiAsync(Sub() ConfigureNetworkPolicy(allowNetwork)).ConfigureAwait(False)
-                Return
-            End If
-            Await RunOnUiAsync(Async Function() As Task
-                                   If _hostForm Is Nothing Then
-                                       _hostForm = New Form() With {
-                                           .Text = "RedInk JS Sandbox",
-                                           .FormBorderStyle = FormBorderStyle.None,
-                                           .ShowInTaskbar = False,
-                                           .StartPosition = FormStartPosition.Manual,
-                                           .Location = New Point(-32000, -32000),
-                                           .Size = New Size(2, 2),
-                                           .Opacity = 0.0
-                                       }
-                                       AddHandler _hostForm.FormClosing, Sub(s, e) e.Cancel = True
-                                       _hostForm.Show()
-                                       _hostForm.Hide()
-                                   End If
-                                   If _wv Is Nothing Then
-                                       _wv = New WebView2() With {.Dock = DockStyle.Fill}
-                                       _hostForm.Controls.Add(_wv)
-                                       Dim env As CoreWebView2Environment = Nothing
-                                       Dim envOk As Boolean = True
-                                       Try
-                                           env = Await CoreWebView2Environment.CreateAsync(Nothing, _userDataDir).ConfigureAwait(True)
-                                       Catch
-                                           envOk = False
-                                       End Try
-                                       If Not envOk Then
-                                           env = Await CoreWebView2Environment.CreateAsync().ConfigureAwait(True)
-                                       End If
-                                       Await _wv.EnsureCoreWebView2Async(env).ConfigureAwait(True)
-                                       Await _wv.EnsureCoreWebView2Async(env).ConfigureAwait(True)
-                                       Dim s = _wv.CoreWebView2.Settings
-                                       s.AreDevToolsEnabled = False
-                                       s.AreDefaultContextMenusEnabled = False
-                                       s.IsStatusBarEnabled = False
-                                       s.IsZoomControlEnabled = False
-                                       s.IsBuiltInErrorPageEnabled = False
-                                       ConfigureNetworkPolicy(allowNetwork)
-                                       AddHandler _wv.CoreWebView2.ProcessFailed, AddressOf OnSandboxProcessFailed
-                                       _wv.CoreWebView2.NavigateToString("<!doctype html><html><head><meta charset=""utf-8""><title>sandbox</title></head><body></body></html>")
-                                   End If
-                                   _initialized = True
-                               End Function).ConfigureAwait(False)
+        Private Shared Async Function EnsureInitialized(grant As NetworkGrant) As System.Threading.Tasks.Task
+            Await RunOnUiAsync(Async Function() As System.Threading.Tasks.Task
+                If _wv IsNot Nothing OrElse _hostForm IsNot Nothing Then Throw New System.InvalidOperationException("Previous script cleanup incomplete.")
+                ' Reject invalid profile locations before the browser can display its own setup dialog.
+                If System.String.IsNullOrWhiteSpace(_userDataDir) OrElse Not System.IO.Path.IsPathRooted(_userDataDir) OrElse System.IO.File.Exists(_userDataDir) Then
+                    Throw New System.IO.IOException("WebView2 requires an absolute profile directory.")
+                End If
+                Dim sandboxFolder As System.String = System.IO.Path.Combine(_userDataDir, "RedInkScripts")
+                System.IO.Directory.CreateDirectory(sandboxFolder)
+                _hostForm = New System.Windows.Forms.Form() With {
+                    .Text = "Red Ink JS Sandbox", .FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                    .ShowInTaskbar = False, .StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    .Location = New System.Drawing.Point(-32000, -32000), .Size = New System.Drawing.Size(2, 2), .Opacity = 0.0}
+                _hostForm.Show()
+                _hostForm.Hide()
+                _wv = New Microsoft.Web.WebView2.WinForms.WebView2() With {.Dock = System.Windows.Forms.DockStyle.Fill}
+                _hostForm.Controls.Add(_wv)
+                Dim options As New Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions()
+                options.AdditionalBrowserArguments = "--disable-background-networking --disable-quic --dns-prefetch-disable --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+                Dim env = Await CoreWebView2Environment.CreateAsync(Nothing, sandboxFolder, options).ConfigureAwait(True)
+                Dim controller = env.CreateCoreWebView2ControllerOptions()
+                controller.ProfileName = "script" & System.Guid.NewGuid().ToString("N")
+                controller.IsInPrivateModeEnabled = True
+                Await _wv.EnsureCoreWebView2Async(env, controller).ConfigureAwait(True)
+                Dim core = _wv.CoreWebView2
+                If Not core.Profile.IsInPrivateModeEnabled OrElse core.Profile.ProfileName <> controller.ProfileName Then
+                    Throw New System.InvalidOperationException("WebView2 could not isolate the script profile.")
+                End If
+                Dim settings = core.Settings
+                settings.AreDevToolsEnabled = False
+                settings.AreHostObjectsAllowed = False
+                settings.IsWebMessageEnabled = False
+                settings.AreDefaultScriptDialogsEnabled = False
+                settings.AreDefaultContextMenusEnabled = False
+                settings.IsStatusBarEnabled = False
+                settings.IsZoomControlEnabled = False
+                settings.IsBuiltInErrorPageEnabled = False
+                settings.IsPasswordAutosaveEnabled = False
+                settings.IsGeneralAutofillEnabled = False
+                AddHandler core.ProcessFailed, Sub(sender, e)
+                    grant.Revoked = True
+                    SharedLibrary.SharedMethods.LogWebView2ProcessFailed("JsSandbox", e.ProcessFailedKind.ToString(), e.ExitCode.ToString())
+                End Sub
+                AddHandler core.NewWindowRequested, Sub(sender, e) e.Handled = True
+                AddHandler core.PermissionRequested, Sub(sender, e) e.State = CoreWebView2PermissionState.Deny
+                AddHandler core.DownloadStarting, Sub(sender, e) e.Cancel = True
+                AddHandler core.LaunchingExternalUriScheme, Sub(sender, e) e.Cancel = True
+                AddHandler core.NavigationStarting, Sub(sender, e)
+                    e.Cancel = True
+                    If (e.Uri = "about:blank" AndAlso Not e.IsRedirected) OrElse (Not e.IsRedirected AndAlso grant.Permits(e.Uri)) Then e.Cancel = False
+                End Sub
+                AddHandler core.FrameNavigationStarting, Sub(sender, e)
+                    e.Cancel = True
+                    If Not e.IsRedirected AndAlso grant.Permits(e.Uri) Then e.Cancel = False
+                End Sub
+                ' Prebuild a denial response for filter errors.
+                Dim denied = env.CreateWebResourceResponse(Nothing, 403, "Forbidden", "Content-Type: text/plain")
+                If denied Is Nothing OrElse denied.StatusCode <> 403 Then Throw New System.InvalidOperationException("WebView2 cannot construct a denial response.")
+                AddHandler core.WebResourceRequested, Sub(sender, e)
+                    Try
+                        If Not grant.Permits(e.Request.Uri) Then
+                            e.Response = env.CreateWebResourceResponse(Nothing, 403, "Forbidden", "Content-Type: text/plain")
+                            If e.Response Is Nothing Then Throw New System.InvalidOperationException()
+                        End If
+                    Catch ex As System.Exception
+                        grant.Revoked = True
+                        e.Response = denied
+                        core.Stop()
+                    End Try
+                End Sub
+                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All)
+                Await core.CallDevToolsProtocolMethodAsync("Network.enable", "{}").ConfigureAwait(True)
+                Await core.CallDevToolsProtocolMethodAsync("Network.setBypassServiceWorker", "{""bypass"":true}").ConfigureAwait(True)
+                If grant.Origin Is Nothing Then
+                    Await core.CallDevToolsProtocolMethodAsync("Network.emulateNetworkConditions",
+                        "{""offline"":true,""latency"":0,""downloadThroughput"":0,""uploadThroughput"":0}").ConfigureAwait(True)
+                Else
+                    ' Pause each browser request, including redirects, before any bytes leave.
+                    grant.Receiver = core.GetDevToolsProtocolEventReceiver("Fetch.requestPaused")
+                    AddHandler grant.Receiver.DevToolsProtocolEventReceived, Async Sub(sender, e)
+                        Try
+                            Dim detail = Newtonsoft.Json.Linq.JObject.Parse(e.ParameterObjectAsJson)
+                            Dim requestId As System.String = CStr(detail("requestId"))
+                            Dim url As System.String = CStr(detail.SelectToken("request.url"))
+                            Dim permit = detail("redirectedRequestId") Is Nothing AndAlso grant.Permits(url)
+                            Dim action = If(permit, "Fetch.continueRequest", "Fetch.failRequest")
+                            Dim parameters As New Newtonsoft.Json.Linq.JObject(New Newtonsoft.Json.Linq.JProperty("requestId", requestId))
+                            If Not permit Then parameters("errorReason") = "BlockedByClient"
+                            Await core.CallDevToolsProtocolMethodAsync(action, parameters.ToString(Newtonsoft.Json.Formatting.None)).ConfigureAwait(True)
+                        Catch ex As System.Exception
+                            grant.Revoked = True
+                            System.Diagnostics.Trace.TraceWarning("WebView2 denied a request after a policy error.")
+                        End Try
+                    End Sub
+                    Await core.CallDevToolsProtocolMethodAsync("Fetch.enable", "{}").ConfigureAwait(True)
+                End If
+                grant.Cancel.ThrowIfCancellationRequested()
+                If grant.Revoked Then Throw New System.InvalidOperationException("WebView2 failed to initialize its network policy.")
+                grant.Ready = True
+            End Function).ConfigureAwait(False)
         End Function
 
-        ''' <summary>
-        ''' Handles a WebView2 render/browser process crash. Tears down the pooled control so the
-        ''' next RunAsync call re-initializes cleanly instead of blocking forever on a dead instance.
-        ''' </summary>
-        Private Shared Sub OnSandboxProcessFailed(sender As Object, e As CoreWebView2ProcessFailedEventArgs)
-            SharedLibrary.SharedMethods.LogWebView2ProcessFailed("JsSandbox", e.ProcessFailedKind.ToString(), e.ExitCode.ToString())
+        Private Shared Sub DisposeJob(grant As NetworkGrant)
+            grant.Revoked = True
+            Dim browser = _wv
+            Dim host = _hostForm
             Try
-                If _wv IsNot Nothing Then
-                    If _hostForm IsNot Nothing AndAlso _hostForm.Controls.Contains(_wv) Then
-                        _hostForm.Controls.Remove(_wv)
-                    End If
-                    _wv.Dispose()
+                If browser IsNot Nothing AndAlso browser.CoreWebView2 IsNot Nothing Then
+                    Dim core = browser.CoreWebView2
+                    core.Stop()
+                    If core.Profile.IsInPrivateModeEnabled AndAlso core.Profile.ProfileName.StartsWith("script", System.StringComparison.Ordinal) Then core.Profile.Delete()
                 End If
-            Catch
-            End Try
-            _wv = Nothing
-            _initialized = False
-        End Sub
-
-        Private Shared Sub ConfigureNetworkPolicy(allow As Boolean)
-            Try
-                RemoveHandler _wv.CoreWebView2.WebResourceRequested, AddressOf BlockAll
-            Catch
-            End Try
-            Try
-                _wv.CoreWebView2.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
-            Catch
-            End Try
-            If Not allow Then
+            Finally
                 Try
-                    _wv.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
-                    AddHandler _wv.CoreWebView2.WebResourceRequested, AddressOf BlockAll
-                Catch
+                    If browser IsNot Nothing Then browser.Dispose()
+                Finally
+                    If host IsNot Nothing Then host.Dispose()
+                    grant.Receiver = Nothing
+                    _wv = Nothing
+                    _hostForm = Nothing
                 End Try
-            End If
-        End Sub
-
-        Private Shared Sub BlockAll(sender As Object, e As CoreWebView2WebResourceRequestedEventArgs)
-            Try
-                Dim env = _wv.CoreWebView2.Environment
-                e.Response = env.CreateWebResourceResponse(Nothing, 403, "Forbidden", "Content-Type: text/plain")
-            Catch
             End Try
         End Sub
-
         ' --------------------------------------------------------------- UI marshalling
 
         Private Shared Function RunOnUiAsync(action As Action) As Task

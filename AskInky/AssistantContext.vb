@@ -38,6 +38,12 @@ Public NotInheritable Class AssistantContext
     Private pendingAutoRegistered As ClientConfig
 
     Private ReadOnly startedByAutostart As Boolean
+    ' 2.1.15 W911 (DARO UID 2225): dictation from the person's own Inky Prompter phone (off by default).
+    Private dictationItem As System.Windows.Forms.ToolStripMenuItem
+    Private dictationEnterItem As System.Windows.Forms.ToolStripMenuItem
+    Private dictation As DictationReceiver
+    Private dictationIndicator As DictationIndicator
+    Private dictationAccount As String = ""
 
     Public Sub New(Optional autostart As Boolean = False)
         startedByAutostart = autostart
@@ -49,10 +55,16 @@ Public NotInheritable Class AssistantContext
         host = New HotkeyWindow(Me)
         hotkeys = New HotkeyService(host.Handle)
         ocrHotkeys = New HotkeyService(host.Handle, 2)
-        menu = New System.Windows.Forms.ContextMenuStrip With {.ShowImageMargin = False}
+        ' 2.1.18 W925 (DARO UID 2258, BUG-14482): the check margin is shown, so a switched item shows its state (without
+        ' it a click on "Zeilenumbruch ..." changed the setting invisibly and looked like nothing happened).
+        menu = New System.Windows.Forms.ContextMenuStrip With {.ShowImageMargin = False, .ShowCheckMargin = True, .ShowItemToolTips = True}
         menu.Items.Add("", Nothing, Sub(sender As Object, e As System.EventArgs) ShowInky(False))
         menu.Items.Add("", Nothing, Sub(sender As Object, e As System.EventArgs) StartOcrCapture())
-        menu.Items.Add("", Nothing, Sub(sender As Object, e As System.EventArgs) ShowSettings())
+        dictationItem = New System.Windows.Forms.ToolStripMenuItem("", Nothing, Sub(sender As Object, e As System.EventArgs) ToggleDictation())
+        menu.Items.Add(dictationItem)
+        dictationEnterItem = New System.Windows.Forms.ToolStripMenuItem("", Nothing, Sub(sender As Object, e As System.EventArgs) ToggleDictationEnter())
+        menu.Items.Add(dictationEnterItem)
+        menu.Items.Add("", Nothing, Sub(sender As Object, e As System.EventArgs) ShowSettings(NeedsSignIn(), True))
         menu.Items.Add("", Nothing, Sub(sender As Object, e As System.EventArgs) ExitThread())
         tray = New System.Windows.Forms.NotifyIcon With {.Text = "Ask Inky", .ContextMenuStrip = menu, .Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath), .Visible = True}
         AddHandler tray.MouseClick, Sub(sender As Object, e As System.Windows.Forms.MouseEventArgs)
@@ -100,6 +112,7 @@ Public NotInheritable Class AssistantContext
         WatchExternalStarts()
         ' P18 W415: Lesedienst (released folders) starts with the saved sign-in.
         LesedienstHost.Apply(config)
+        ApplyDictation()
     End Sub
 
     Private Async Sub InitializeFirstRun(sender As Object, e As System.EventArgs)
@@ -236,13 +249,18 @@ Public NotInheritable Class AssistantContext
         DirectCast(menu.Items(0), System.Windows.Forms.ToolStripMenuItem).ShortcutKeyDisplayString = HotkeyService.Format(config.HotkeyModifiers, config.HotkeyKey)
         menu.Items(1).Text = UiStrings.GetText("desktop.ocrMenu", config.UiLanguage)
         DirectCast(menu.Items(1), System.Windows.Forms.ToolStripMenuItem).ShortcutKeyDisplayString = HotkeyService.Format(config.OcrHotkeyModifiers, config.OcrHotkeyKey)
-        menu.Items(2).Text = UiStrings.GetText("settings", config.UiLanguage)
-        menu.Items(3).Text = UiStrings.GetText("desktop.exit", config.UiLanguage)
+        dictationItem.Text = UiStrings.GetText("desktop.dictation.menu", config.UiLanguage)
+        dictationItem.Checked = config.DictationReceiver
+        dictationEnterItem.Text = UiStrings.GetText("desktop.dictation.enter", config.UiLanguage)
+        dictationEnterItem.ToolTipText = UiStrings.GetText("desktop.dictation.enterTip", config.UiLanguage)
+        dictationEnterItem.Checked = config.DictationEnter
+        menu.Items(4).Text = UiStrings.GetText("settings", config.UiLanguage)
+        menu.Items(5).Text = UiStrings.GetText("desktop.exit", config.UiLanguage)
     End Sub
 
     Friend Sub SetBusy(value As Boolean)
         busy = value
-        If Not exiting Then menu.Items(2).Enabled = Not value
+        If Not exiting Then menu.Items(4).Enabled = Not value
     End Sub
 
     Friend Async Sub ShowInky(captureSelection As Boolean)
@@ -261,8 +279,7 @@ Public NotInheritable Class AssistantContext
                 Return
             End If
             If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then
-                settingsForm.BringToFront()
-                settingsForm.Activate()
+                WindowFront.Bring(settingsForm, True)
                 Return
             End If
             capturing = True
@@ -278,20 +295,11 @@ Public NotInheritable Class AssistantContext
             If form.WindowState = System.Windows.Forms.FormWindowState.Minimized Then form.WindowState = System.Windows.Forms.FormWindowState.Normal
             WindowPlacement.EnsureVisible(form)
             form.Show()
-            ' VDI remote desktops may reject foreground activation after asynchronous
-            ' clipboard capture. SetForegroundWindow first; use a short topmost pulse
-            ' only if the form is still behind another application's window.
-            form.BringToFront()
-            Native.SetForegroundWindow(form.Handle)
-            form.Activate()
-            If Native.GetForegroundWindow() <> form.Handle Then
-                Dim wasTopMost As Boolean = form.TopMost
-                form.TopMost = True
-                form.BringToFront()
-                form.Activate()
-                form.TopMost = wasTopMost
-                ClientLog.Write("assistant.foreground.topmost-fallback")
-            End If
+            ' VDI remote desktops may reject foreground activation after asynchronous clipboard capture.
+            ' 2.1.16 (DARO UID 2237): shared rule (direct, input-queue join, TopMost pulse, taskbar flash last).
+            ' The question window is always opened by the person (hotkey, tray, start, after their sign-in).
+            Dim how As String = WindowFront.Bring(form, True)
+            If how <> "direct" Then ClientLog.Write("assistant.foreground." & how)
             form.FocusQuestion()
         Catch ex As System.Exception
             ClientLog.Write("assistant.open.failed", ex)
@@ -344,9 +352,7 @@ Public NotInheritable Class AssistantContext
             If form Is Nothing OrElse form.IsDisposed Then form = New AssistantForm(Me)
             form.LoadSelection(text)
             form.Show()
-            form.BringToFront()
-            Native.SetForegroundWindow(form.Handle)
-            form.Activate()
+            WindowFront.Bring(form, True)
             form.FocusQuestion()
             ClientLog.Write("ocr.capture.completed")
         Catch ex As System.Exception
@@ -378,7 +384,9 @@ Public NotInheritable Class AssistantContext
         ShowSettings(NeedsSignIn())
     End Sub
 
-    Friend Sub ShowSettings(welcome As Boolean)
+    ' 2.1.17 (check-2116 S4-6): personAction = the person chose "Einstellungen" in the tray menu (window comes to the front
+    ' also during dictation; typing pauses first, S3-1). Otherwise the window may open by itself and only flashes.
+    Friend Sub ShowSettings(welcome As Boolean, Optional personAction As Boolean = False)
         If exiting OrElse busy Then Return
         ' A tray or shortcut event can arrive before the first Application.Idle.
         ' Complete the very same startup attempt first, so a Settings save cannot
@@ -391,7 +399,7 @@ Public NotInheritable Class AssistantContext
         If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then
             ' 2.1.13 (BUG-11907): an already open sign-in window comes to the front, not only activated.
             If settingsForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then settingsForm.WindowState = System.Windows.Forms.FormWindowState.Normal
-            BringForward(settingsForm)
+            BringForward(settingsForm, personAction)
             Return
         End If
         settingsForm = New SettingsForm(Me, If(pendingAutoRegistered, config),
@@ -415,26 +423,16 @@ Public NotInheritable Class AssistantContext
             settingsForm.Show()
         End If
 
-        BringForward(settingsForm)
+        BringForward(settingsForm, personAction)
     End Sub
 
     ' Windows/VDI may deny foreground activation on the first request.
     ' A transient topmost transition helps bring the window forward;
     ' the window must never stay permanently topmost.
-    Private Shared Sub BringForward(target As System.Windows.Forms.Form)
-        If target Is Nothing OrElse target.IsDisposed Then Return
-        Try
-            target.BringToFront()
-            target.Activate()
-            If Not target.ContainsFocus Then
-                target.TopMost = True
-                target.BringToFront()
-                target.Activate()
-                target.TopMost = False
-            End If
-        Catch ex As System.Exception
-            ClientLog.Write("window.foreground.failed", ex)
-        End Try
+    ' 2.1.16 (DARO UID 2237): shared rule in WindowFront. Settings/sign-in may open by itself after a set-up step, so
+    ' it does not take the focus while dictation is typing (person actions pass through ShowInky/the tray anyway).
+    Private Shared Sub BringForward(target As System.Windows.Forms.Form, Optional personAction As Boolean = False)
+        WindowFront.Bring(target, personAction)
     End Sub
 
     ' 2.1.13 (BUG-11906/11907): after a set-up or connect step that did not sign Ask Inky in, the sign-in window opens
@@ -557,6 +555,7 @@ Public NotInheritable Class AssistantContext
         ApplyMenuLanguage()
         If form IsNot Nothing AndAlso Not form.IsDisposed Then form.ApplySettings()
         LesedienstHost.Apply(config)
+        ApplyDictation()
         Return True
     End Function
 
@@ -577,6 +576,7 @@ Public NotInheritable Class AssistantContext
         initialConfigurationNeeded = False
         pendingAutoRegistered = Nothing
         LesedienstHost.Apply(config)
+        ApplyDictation()
     End Sub
 
     Friend Function Settings() As ClientConfig
@@ -781,7 +781,29 @@ Public NotInheritable Class AssistantContext
                 If Not fromDownload Then OpenSignInIfNeeded()
                 Return False
             End If
+            ' 2.1.16 (W914, BUG-13972): 'already connected' only when the Helper still accepts the stored device;
+            ' a rejected or sign-in-limited device is replaced with this link instead of keeping it for ever.
+            Dim storedDeviceAccepted As Boolean = True
             If String.Equals(origin, config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               String.Equals(preview.Account, config.UserId, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
+                Try
+                    Dim current As ClientConfig = ConfigStore.Clone(config)
+                    current.HelperUrl = root
+                    Using check As New System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(20))
+                        storedDeviceAccepted = HelperClient.StoredDeviceAccepted(Await HelperClient.ProbeAsync(current, check.Token))
+                    End Using
+                Catch refused As HelperFailure When (refused.HttpStatus = 401 OrElse refused.HttpStatus = 403 OrElse refused.HttpStatus = 429) AndAlso
+                                                    refused.ResourceKey <> "desktop.sourceBlocked"
+                    ' /health itself refused (e.g. an outdated API key): the stored access data are not accepted either.
+                    storedDeviceAccepted = False
+                Catch ex As System.Exception
+                    ' Not reachable or no answer: keep the stored device, do not use up the link.
+                    ClientLog.Write("setup.device-check.failed", ex)
+                End Try
+                If Not storedDeviceAccepted Then ClientLog.Write("setup.stale-device")
+            End If
+            If storedDeviceAccepted AndAlso String.Equals(origin, config.CredentialOrigin, System.StringComparison.OrdinalIgnoreCase) AndAlso
                String.Equals(preview.Account, config.UserId, System.StringComparison.OrdinalIgnoreCase) AndAlso
                Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
                 ClientLog.Write("setup.already-connected")
@@ -892,6 +914,103 @@ Public NotInheritable Class AssistantContext
         End If
     End Sub
 
+    ' ---------------------------------------------------------------- 2.1.15 W911: dictation receiver
+    ' The person switches "Diktat empfangen" on in the tray menu. While on, a small top-most window shows the state
+    ' and has "Aus". Ask Inky then types the dictation of the person's own Prompter phone where the cursor is.
+    Private Sub ToggleDictation()
+        If exiting Then Return
+        Dim updated As ClientConfig = ConfigStore.Clone(config)
+        updated.DictationReceiver = Not config.DictationReceiver
+        Try
+            ConfigStore.Save(updated)
+            config = updated
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.switch.save.failed", ex)
+            Return
+        End Try
+        If config.DictationReceiver AndAlso NeedsSignIn() Then
+            tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.dictation.signIn", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+        End If
+        ApplyDictation()
+    End Sub
+
+    ' W911 round 2 (S2-1): "Zeilenumbruch als Eingabetaste senden", off by default; off = a line break is a space.
+    Private Sub ToggleDictationEnter()
+        If exiting Then Return
+        Dim updated As ClientConfig = ConfigStore.Clone(config)
+        updated.DictationEnter = Not config.DictationEnter
+        Try
+            ConfigStore.Save(updated)
+            config = updated
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.enter.save.failed", ex)
+            Return
+        End Try
+        If dictationEnterItem IsNot Nothing Then dictationEnterItem.Checked = config.DictationEnter
+        If dictationIndicator IsNot Nothing AndAlso Not dictationIndicator.IsDisposed Then dictationIndicator.SetEnter(config.DictationEnter)
+        ' 2.1.18 W925 (BUG-14482): say in plain words what is set now (the menu closes on the click).
+        tray.ShowBalloonTip(5000, "Ask Inky", UiStrings.GetText(If(config.DictationEnter, "desktop.dictation.enterNowOn", "desktop.dictation.enterNowOff"), config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+    End Sub
+
+    Private Sub ApplyDictation()
+        If exiting OrElse dictationItem Is Nothing Then Return
+        dictationItem.Checked = config.DictationReceiver
+        If dictationEnterItem IsNot Nothing Then dictationEnterItem.Checked = config.DictationEnter
+        Dim account As String = config.HelperUrl & "|" & config.UserId & "|" & config.DeviceTokenProtected
+        Dim wanted As Boolean = config.DictationReceiver AndAlso Not NeedsSignIn()
+        ' Another account or server: the old receiver stops first (it must never type for a previous sign-in).
+        If dictation IsNot Nothing AndAlso (Not wanted OrElse account <> dictationAccount) Then StopDictation()
+        If Not wanted Then Return
+        If dictation Is Nothing Then
+            dictationAccount = account
+            dictation = New DictationReceiver(Function() config)
+            AddHandler dictation.StateChanged, AddressOf DictationStateChanged
+            dictationIndicator = New DictationIndicator(config.UiLanguage, config.DarkMode)
+            AddHandler dictationIndicator.TurnOff, Sub()
+                                                       If config.DictationReceiver Then ToggleDictation()
+                                                   End Sub
+            AddHandler dictationIndicator.ToggleEnter, Sub() ToggleDictationEnter()   ' W925: the line is a switch too
+            dictationIndicator.SetEnter(config.DictationEnter)
+            dictationIndicator.Show()
+            tray.Text = UiStrings.GetText("desktop.dictation.trayActive", config.UiLanguage)
+            dictation.Start()
+        End If
+    End Sub
+
+    Private Sub StopDictation()
+        If dictation IsNot Nothing Then
+            RemoveHandler dictation.StateChanged, AddressOf DictationStateChanged
+            dictation.Stop()
+            dictation = Nothing
+        End If
+        If dictationIndicator IsNot Nothing Then
+            Try
+                dictationIndicator.Close()
+                dictationIndicator.Dispose()
+            Catch ex As System.Exception
+                ClientLog.Write("dictation.indicator.close.failed", ex)
+            End Try
+            dictationIndicator = Nothing
+        End If
+        dictationAccount = ""
+        WindowFront.DictationTyping = False
+        If Not exiting Then tray.Text = "Ask Inky"
+    End Sub
+
+    ' Raised on the receiver's background thread.
+    Private Sub DictationStateChanged(state As String)
+        WindowFront.DictationTyping = (state = "active")
+        Dim target As DictationIndicator = dictationIndicator
+        If target Is Nothing OrElse target.IsDisposed OrElse state = "off" Then Return
+        Try
+            target.BeginInvoke(Sub()
+                                   If Not target.IsDisposed Then target.SetState(state)
+                               End Sub)
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.indicator.update.failed", ex)
+        End Try
+    End Sub
+
     Protected Overrides Sub ExitThreadCore()
         If exiting Then Return
         exiting = True
@@ -904,6 +1023,7 @@ Public NotInheritable Class AssistantContext
             End Try
         End If
         LesedienstHost.Stop()
+        StopDictation()
         uiStallMonitor.Dispose()
         uiHeartbeatTimer.Stop()
         uiHeartbeatTimer.Dispose()

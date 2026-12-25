@@ -151,7 +151,7 @@ Partial Public Class ThisAddIn
         End If
         Dim results As New List(Of String)
 
-        Using httpClient As New HttpClient()
+        Using httpClient As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
             Try
                 ' Construct the search URL
                 Dim searchUrl As String = ISearch_URL & Uri.EscapeDataString(SGTerms)
@@ -1490,7 +1490,7 @@ Partial Public Class ThisAddIn
             ' Download the file to a temp location            
             Dim tempFile As String = IO.Path.Combine(IO.Path.GetTempPath(), $"RedInk_Download_{Guid.NewGuid()}{extension}")
 
-            Using client As New HttpClient()
+            Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 client.Timeout = TimeSpan.FromSeconds(60)
 

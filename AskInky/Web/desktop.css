@@ -241,3 +241,11 @@ body.welcome #registration-state, body.welcome #btn-unregister-device { display:
 .confirm-question { font-size: 1.12em; line-height: 1.55; margin: 10px 0 0; color: var(--text-primary); overflow-wrap: anywhere; }
 .confirm-main .settings-scroll { display: flex; align-items: center; }
 .confirm-main .welcome-intro { width: 100%; }
+
+/* 2.1.16 (DARO UID 2237, BUG-13926): confirmation window sized to its content; the brand row is never cut
+   (safe centering instead of align-items: center), words break only when they must, server names only after a dot. */
+.confirm-main .settings-scroll { align-items: flex-start; scrollbar-gutter: auto; }
+.confirm-main .welcome-intro { margin: auto 0; }
+.confirm-question { overflow-wrap: break-word; hyphens: manual; }
+.confirm-host-part { white-space: nowrap; }
+.confirm-main .settings-actions button { min-width: 88px; }

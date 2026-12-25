@@ -89,14 +89,56 @@ Friend NotInheritable Class OfficeWorkerGuard
         End Get
     End Property
 
+    ' Hidden documents can have no Word.Window. In that case challenge only this
+    ' private application's hidden native frame, without activating any window.
+    Private Shared Function HiddenWordFrame(marker As System.String) As System.IntPtr
+        Dim result As System.IntPtr = System.IntPtr.Zero
+        Dim multiple As System.Boolean = False
+        Dim complete = EnumWindows(
+            Function(candidate, unused)
+                If IsWindowVisible(candidate) Then Return True
+                Dim className As New System.Text.StringBuilder(64)
+                If GetClassName(candidate, className, className.Capacity) = 0 OrElse
+                   Not System.String.Equals(className.ToString(), "OpusApp", System.StringComparison.Ordinal) Then Return True
+                Dim title As New System.Text.StringBuilder(512)
+                If GetWindowText(candidate, title, title.Capacity) = 0 OrElse
+                   title.ToString().IndexOf(marker, System.StringComparison.Ordinal) < 0 Then Return True
+                If result <> System.IntPtr.Zero Then multiple = True
+                result = candidate
+                Return True
+            End Function, System.IntPtr.Zero)
+        Return If(complete AndAlso Not multiple, result, System.IntPtr.Zero)
+    End Function
+
+    Private Shared Function IdentifyHiddenWordFrame(app As Microsoft.Office.Interop.Word.Application) As System.IntPtr
+        If app.Visible Then Return System.IntPtr.Zero
+        Dim original As System.String = app.Caption
+        Dim confirmed As System.IntPtr = System.IntPtr.Zero
+        Try
+            For pass As System.Int32 = 1 To 2
+                Dim marker = System.Guid.NewGuid().ToString("N")
+                app.Caption = marker
+                Dim found As System.IntPtr = System.IntPtr.Zero
+                For Each delay As System.Int32 In New System.Int32() {0, 50, 100, 200}
+                    If delay > 0 Then System.Threading.Thread.Sleep(delay)
+                    found = HiddenWordFrame(marker)
+                    If found <> System.IntPtr.Zero Then Exit For
+                Next
+                If found = System.IntPtr.Zero OrElse (pass = 2 AndAlso found <> confirmed) Then Return System.IntPtr.Zero
+                confirmed = found
+            Next
+        Finally
+            app.Caption = original
+        End Try
+        Return If(IsWindowVisible(confirmed), System.IntPtr.Zero, confirmed)
+    End Function
+
     Public Shared Function StartWord(ByRef app As Microsoft.Office.Interop.Word.Application,
                                      Optional ByRef phase As System.String = Nothing) As OfficeWorkerGuard
         phase = "word_worker_create"
         Dim started = System.DateTime.UtcNow
         app = New Microsoft.Office.Interop.Word.Application()
-        app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-        app.Visible = False
-        app.ScreenUpdating = False
+        Global.SharedLibrary.SharedLibrary.SharedMethods.SecurePrivateWord(app)
         ' Word exposes HWND on Window. Obtain it before opening any task document.
         Dim probe As Microsoft.Office.Interop.Word.Document = Nothing
         Dim windows As Microsoft.Office.Interop.Word.Windows = Nothing
@@ -110,7 +152,10 @@ Friend NotInheritable Class OfficeWorkerGuard
         Dim probeError As System.String = ""
         Try
             phase = "word_worker_probe"
-            probe = app.Documents.Add(Visible:=False)
+            ' Some Word builds expose a document window only for a visible probe.
+            ' Keep the private application hidden while obtaining the window handle.
+            probe = app.Documents.Add(Visible:=True)
+            If app.Visible Then app.Visible = False
             ' Re-query the same probe on its owning STA. Never create a second application,
             ' borrow an active window or infer a process from a process-list difference.
             Dim hwnd As System.Int32 = 0
@@ -145,10 +190,17 @@ Friend NotInheritable Class OfficeWorkerGuard
                 ReleaseWordProbe(windows)
                 windows = Nothing
             Next
-            If windowCount < 1 Then Throw New System.InvalidOperationException("Word created no window for its private startup document.")
-            If hwnd = 0 Then Throw New System.InvalidOperationException("Word returned no usable startup window.")
-            guard = New OfficeWorkerGuard(New System.IntPtr(hwnd), "WINWORD", started)
-            probeState = "verified"
+            Dim workerWindow As New System.IntPtr(hwnd)
+            If workerWindow = System.IntPtr.Zero Then
+                phase = "word_worker_hidden"
+                probeState = "hidden_frame"
+                workerWindow = IdentifyHiddenWordFrame(app)
+                If workerWindow = System.IntPtr.Zero Then Throw New System.InvalidOperationException("Word returned no verifiable private startup window.")
+                System.Diagnostics.Trace.TraceInformation("Private Word worker identified through its hidden frame.")
+            End If
+            phase = "word_worker_identity"
+            guard = New OfficeWorkerGuard(workerWindow, "WINWORD", started)
+            probeState = If(hwnd = 0, "verified_hidden_frame", "verified")
             phase = "word_worker_close_probe"
             probe.Close(SaveChanges:=False)
             startupComplete = True

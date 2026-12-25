@@ -1,5 +1,7 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="..\packages\Whisper.net.Runtime.Cuda12.Windows.Part2.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part2.props" Condition="Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.Part2.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part2.props')" />
+  <Import Project="..\packages\Whisper.net.Runtime.Cuda12.Windows.Part1.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part1.props" Condition="Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.Part1.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part1.props')" />
   <Import Project="..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.props" Condition="Exists('..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.props')" />
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
@@ -89,7 +91,7 @@
     <RedInkWindowsMetadata Condition="'$(RedInkWindowsMetadata)' == '' and Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.17763.0\Windows.winmd')">$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.17763.0\Windows.winmd</RedInkWindowsMetadata>
   </PropertyGroup>
   <Target Name="ReportUnavailableWindowsOcrBuild" BeforeTargets="CoreCompile" Condition="!Exists('$(RedInkWindowsMetadata)')">
-    <Warning Text="Windows OCR is disabled in this build. Install the Windows SDK or set RedInkWindowsMetadata to the SDK Windows.winmd path to enable it." />
+    <Warning Text="Windows PDF rendering and Windows OCR are unavailable in this build. Install the Windows SDK or set RedInkWindowsMetadata to the SDK Windows.winmd path to enable it." />
   </Target>
   <PropertyGroup Condition="Exists('$(RedInkWindowsMetadata)')">
     <DefineConstants>$(DefineConstants),PDF_LAYOUT_WINRT</DefineConstants>
@@ -110,8 +112,11 @@
     <Reference Include="Google.Apis.Core, Version=1.80.0.0, Culture=neutral, PublicKeyToken=4b01fa6e34db77ab, processorArchitecture=MSIL">
       <HintPath>..\packages\Google.Apis.Core.1.80.0\lib\net462\Google.Apis.Core.dll</HintPath>
     </Reference>
-    <Reference Include="Google.Protobuf, Version=3.37.0.0, Culture=neutral, PublicKeyToken=a7d26565bac4d604, processorArchitecture=MSIL">
-      <HintPath>..\packages\Google.Protobuf.3.37.0\lib\netstandard2.0\Google.Protobuf.dll</HintPath>
+    <Reference Include="Google.Protobuf, Version=3.37.1.0, Culture=neutral, PublicKeyToken=a7d26565bac4d604, processorArchitecture=MSIL">
+      <HintPath>..\packages\Google.Protobuf.3.37.1\lib\netstandard2.0\Google.Protobuf.dll</HintPath>
+    </Reference>
+    <Reference Include="Markdig, Version=1.8.0.0, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\Markdig.1.8.0\lib\net462\Markdig.dll</HintPath>
     </Reference>
     <Reference Include="Microsoft.Bcl.AsyncInterfaces, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\Microsoft.Bcl.AsyncInterfaces.11.0.1\lib\net462\Microsoft.Bcl.AsyncInterfaces.dll</HintPath>
@@ -143,8 +148,8 @@
     <Reference Include="Microsoft.IdentityModel.Abstractions, Version=8.25.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35, processorArchitecture=MSIL">
       <HintPath>..\packages\Microsoft.IdentityModel.Abstractions.8.25.0\lib\net472\Microsoft.IdentityModel.Abstractions.dll</HintPath>
     </Reference>
-    <Reference Include="Microsoft.Playwright, Version=1.66.0.0, Culture=neutral, PublicKeyToken=db12f80f85d8ba23, processorArchitecture=MSIL">
-      <HintPath>..\packages\Microsoft.Playwright.1.66.0\lib\netstandard2.0\Microsoft.Playwright.dll</HintPath>
+    <Reference Include="Microsoft.Playwright, Version=1.66.1.0, Culture=neutral, PublicKeyToken=db12f80f85d8ba23, processorArchitecture=MSIL">
+      <HintPath>..\packages\Microsoft.Playwright.1.66.1\lib\netstandard2.0\Microsoft.Playwright.dll</HintPath>
     </Reference>
     <Reference Include="Microsoft.Web.WebView2.Core, Version=1.0.4402.50, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
       <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4402.50\lib\net462\Microsoft.Web.WebView2.Core.dll</HintPath>
@@ -202,6 +207,9 @@
     </Reference>
     <Reference Include="System.Text.Json, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Text.Json.11.0.1\lib\net462\System.Text.Json.dll</HintPath>
+    </Reference>
+    <Reference Include="Whisper.net, Version=1.9.6.0, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\Whisper.net.1.9.6\lib\netstandard2.0\Whisper.net.dll</HintPath>
     </Reference>
     <Reference Include="Windows" Condition="Exists('$(RedInkWindowsMetadata)')">
       <HintPath>$(RedInkWindowsMetadata)</HintPath>
@@ -261,9 +269,6 @@
     </Reference>
     <Reference Include="HtmlAgilityPack, Version=1.13.1.0, Culture=neutral, PublicKeyToken=bd319b19eaf3b43a, processorArchitecture=MSIL">
       <HintPath>..\packages\HtmlAgilityPack.1.13.1\lib\Net45\HtmlAgilityPack.dll</HintPath>
-    </Reference>
-    <Reference Include="Markdig, Version=1.6.0.0, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\Markdig.1.6.0\lib\net462\Markdig.dll</HintPath>
     </Reference>
     <Reference Include="Microsoft.Bcl.HashCode, Version=6.0.0.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\Microsoft.Bcl.HashCode.6.0.0\lib\net462\Microsoft.Bcl.HashCode.dll</HintPath>
@@ -461,9 +466,6 @@
     </Reference>
     <Reference Include="Vosk, Version=0.0.0.0, Culture=neutral, processorArchitecture=MSIL">
       <HintPath>..\packages\Vosk.0.3.38\lib\netstandard2.0\Vosk.dll</HintPath>
-    </Reference>
-    <Reference Include="Whisper.net, Version=1.9.1.0, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\Whisper.net.1.9.1\lib\netstandard2.0\Whisper.net.dll</HintPath>
     </Reference>
     <Reference Include="PresentationCore" />
     <Reference Include="WindowsBase" />
@@ -804,6 +806,7 @@
     <Compile Include="Code\PdfTranslation\PdfOperationSource.vb" />
     <Compile Include="Code\PdfTranslation\PdfParagraphLayout.vb" />
     <Compile Include="Code\PdfTranslation\PdfScanTypography.vb" />
+    <Compile Include="Code\PdfTranslation\PdfScanInk.vb" />
     <Compile Include="Code\PdfTranslation\PdfVisualCheck.vb" />
     <Compile Include="Code\Core\Various\SharedMethods.TranslationOptions.vb" />
     <Compile Include="Code\Core\Various\SharedMethods.TranslationFit.vb" />
@@ -968,24 +971,34 @@
     <Error Condition="!Exists('..\packages\Google.Api.CommonProtos.2.17.0\build\Google.Api.CommonProtos.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Google.Api.CommonProtos.2.17.0\build\Google.Api.CommonProtos.targets'))" />
     <Error Condition="!Exists('..\packages\Grpc.Core.2.46.6\build\net45\Grpc.Core.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Grpc.Core.2.46.6\build\net45\Grpc.Core.targets'))" />
     <Error Condition="!Exists('..\packages\Vosk.0.3.38\build\Vosk.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Vosk.0.3.38\build\Vosk.targets'))" />
-    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.1\build\Whisper.net.Runtime.Cuda.Windows.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.1\build\Whisper.net.Runtime.Cuda.Windows.targets'))" />
-    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Metal.1.9.1\build\Whisper.net.Runtime.Metal.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Metal.1.9.1\build\Whisper.net.Runtime.Metal.targets'))" />
-    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.1.9.1\build\Whisper.net.Runtime.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.1.9.1\build\Whisper.net.Runtime.targets'))" />
     <Error Condition="!Exists('..\packages\Microsoft.ML.OnnxRuntime.Managed.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.Managed.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.ML.OnnxRuntime.Managed.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.Managed.targets'))" />
     <Error Condition="!Exists('..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.props')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.props'))" />
     <Error Condition="!Exists('..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.targets'))" />
     <Error Condition="!Exists('..\packages\Microsoft.Web.WebView2.1.0.4402.50\build\Microsoft.Web.WebView2.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Web.WebView2.1.0.4402.50\build\Microsoft.Web.WebView2.targets'))" />
-    <Error Condition="!Exists('..\packages\Microsoft.Playwright.1.66.0\build\Microsoft.Playwright.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Playwright.1.66.0\build\Microsoft.Playwright.targets'))" />
+    <Error Condition="!Exists('..\packages\Microsoft.Playwright.1.66.1\build\Microsoft.Playwright.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Playwright.1.66.1\build\Microsoft.Playwright.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.6\build\Whisper.net.Runtime.Cuda.Windows.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.6\build\Whisper.net.Runtime.Cuda.Windows.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.Part1.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part1.props')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Cuda12.Windows.Part1.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part1.props'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.Part2.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part2.props')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Cuda12.Windows.Part2.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.Part2.props'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Cuda12.Windows.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Metal.1.9.6\build\Whisper.net.Runtime.Metal.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Metal.1.9.6\build\Whisper.net.Runtime.Metal.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.1.9.6\build\Whisper.net.Runtime.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.1.9.6\build\Whisper.net.Runtime.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.NoAvx.1.9.6\build\Whisper.net.Runtime.NoAvx.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.NoAvx.1.9.6\build\Whisper.net.Runtime.NoAvx.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.OpenVino.1.9.6\build\Whisper.net.Runtime.OpenVino.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.OpenVino.1.9.6\build\Whisper.net.Runtime.OpenVino.targets'))" />
+    <Error Condition="!Exists('..\packages\Whisper.net.Runtime.Vulkan.1.9.6\build\Whisper.net.Runtime.Vulkan.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Whisper.net.Runtime.Vulkan.1.9.6\build\Whisper.net.Runtime.Vulkan.targets'))" />
   </Target>
   <Import Project="..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets" Condition="Exists('..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets')" />
   <Import Project="..\packages\Google.Api.CommonProtos.2.17.0\build\Google.Api.CommonProtos.targets" Condition="Exists('..\packages\Google.Api.CommonProtos.2.17.0\build\Google.Api.CommonProtos.targets')" />
   <Import Project="..\packages\Grpc.Core.2.46.6\build\net45\Grpc.Core.targets" Condition="Exists('..\packages\Grpc.Core.2.46.6\build\net45\Grpc.Core.targets')" />
   <Import Project="..\packages\Vosk.0.3.38\build\Vosk.targets" Condition="Exists('..\packages\Vosk.0.3.38\build\Vosk.targets')" />
-  <Import Project="..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.1\build\Whisper.net.Runtime.Cuda.Windows.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.1\build\Whisper.net.Runtime.Cuda.Windows.targets')" />
-  <Import Project="..\packages\Whisper.net.Runtime.Metal.1.9.1\build\Whisper.net.Runtime.Metal.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Metal.1.9.1\build\Whisper.net.Runtime.Metal.targets')" />
-  <Import Project="..\packages\Whisper.net.Runtime.1.9.1\build\Whisper.net.Runtime.targets" Condition="Exists('..\packages\Whisper.net.Runtime.1.9.1\build\Whisper.net.Runtime.targets')" />
   <Import Project="..\packages\Microsoft.ML.OnnxRuntime.Managed.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.Managed.targets" Condition="Exists('..\packages\Microsoft.ML.OnnxRuntime.Managed.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.Managed.targets')" />
   <Import Project="..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.targets" Condition="Exists('..\packages\Microsoft.ML.OnnxRuntime.1.32.0\build\netstandard2.0\Microsoft.ML.OnnxRuntime.targets')" />
   <Import Project="..\packages\Microsoft.Web.WebView2.1.0.4402.50\build\Microsoft.Web.WebView2.targets" Condition="Exists('..\packages\Microsoft.Web.WebView2.1.0.4402.50\build\Microsoft.Web.WebView2.targets')" />
-  <Import Project="..\packages\Microsoft.Playwright.1.66.0\build\Microsoft.Playwright.targets" Condition="Exists('..\packages\Microsoft.Playwright.1.66.0\build\Microsoft.Playwright.targets')" />
+  <Import Project="..\packages\Microsoft.Playwright.1.66.1\build\Microsoft.Playwright.targets" Condition="Exists('..\packages\Microsoft.Playwright.1.66.1\build\Microsoft.Playwright.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.6\build\Whisper.net.Runtime.Cuda.Windows.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Cuda.Windows.1.9.6\build\Whisper.net.Runtime.Cuda.Windows.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.Cuda12.Windows.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Cuda12.Windows.1.9.6\build\Whisper.net.Runtime.Cuda12.Windows.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.Metal.1.9.6\build\Whisper.net.Runtime.Metal.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Metal.1.9.6\build\Whisper.net.Runtime.Metal.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.1.9.6\build\Whisper.net.Runtime.targets" Condition="Exists('..\packages\Whisper.net.Runtime.1.9.6\build\Whisper.net.Runtime.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.NoAvx.1.9.6\build\Whisper.net.Runtime.NoAvx.targets" Condition="Exists('..\packages\Whisper.net.Runtime.NoAvx.1.9.6\build\Whisper.net.Runtime.NoAvx.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.OpenVino.1.9.6\build\Whisper.net.Runtime.OpenVino.targets" Condition="Exists('..\packages\Whisper.net.Runtime.OpenVino.1.9.6\build\Whisper.net.Runtime.OpenVino.targets')" />
+  <Import Project="..\packages\Whisper.net.Runtime.Vulkan.1.9.6\build\Whisper.net.Runtime.Vulkan.targets" Condition="Exists('..\packages\Whisper.net.Runtime.Vulkan.1.9.6\build\Whisper.net.Runtime.Vulkan.targets')" />
 </Project>

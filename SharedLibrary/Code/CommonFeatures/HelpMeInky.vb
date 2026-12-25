@@ -1977,13 +1977,9 @@ Namespace SharedLibrary
             Dim app As Microsoft.Office.Interop.Word.Application = Nothing
             Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
             Try
-                Try
-                    app = CType(Runtime.InteropServices.Marshal.GetActiveObject("Word.Application"), Microsoft.Office.Interop.Word.Application)
-                Catch
-                    app = New Microsoft.Office.Interop.Word.Application() With {.Visible = False}
-                End Try
-                Dim fileName As Object = path
-                doc = app.Documents.Open(fileName, [ReadOnly]:=True, Visible:=False)
+                app = New Microsoft.Office.Interop.Word.Application()
+                SharedMethods.PreparePrivateWordInput(app, path, False, ".docx")
+                doc = app.Documents.Open(CObj(path), [ReadOnly]:=True, Visible:=False, AddToRecentFiles:=False)
                 Dim txt = doc.Content.Text
                 doc.Close(SaveChanges:=False)
                 Return If(txt, "")
@@ -1993,6 +1989,8 @@ Namespace SharedLibrary
                 Catch
                 End Try
                 Return ""
+            Finally
+                SharedMethods.ClosePrivateWord(app)
             End Try
         End Function
 

@@ -257,6 +257,7 @@ Partial Public Class ThisAddIn
             INI_ToolingMaximumIterations = AP_MaxToolIterations
             Dim allowed = New System.String() {AP_Tool_ProcessWordDoc, AP_Tool_ExtractPdfText, AP_Tool_ReadAttachment, AP_Tool_ListAttachments, AP_Tool_DescribeBinary, AP_Tool_ReadWordDocDetails, AP_Tool_CreatePdfFromText, AP_Tool_ExtractExcelData, AP_Tool_SearchInAttachments, AP_Tool_PdfToWord, AP_Tool_CreateWordDoc, AP_Tool_WordToPdf, AP_Tool_WebGrounding, "text_read", "text_write", "text_search", "file_list"}
             LoadSenderToolPolicy(_apConfig.SenderToolPolicyPath)
+            RequireUsableSenderPolicy(person.SmtpAddress)
             Dim selected = ResolveToolsForSender(person.SmtpAddress, _apSelectedTools).Where(Function(t) allowed.Contains(t.ToolName)).ToList()
             If Not person.WebResearch Then selected.RemoveAll(Function(t) t.ToolName = AP_Tool_WebGrounding)
             Dim steps As New System.Text.StringBuilder()

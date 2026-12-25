@@ -27,7 +27,7 @@ Namespace SharedLibrary
                                                          mailbox As System.String,
                                                          folderNames As System.Collections.Generic.IList(Of System.String),
                                                          ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Collections.Generic.List(Of ServerExportMail))
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim user = Await GraphGetAsync(token, GraphV1 & "/me?$select=mail,userPrincipalName", ct).ConfigureAwait(False)
             If Not System.String.Equals(SafeStr(user, "mail"), mailbox, System.StringComparison.OrdinalIgnoreCase) AndAlso
                Not System.String.Equals(SafeStr(user, "userPrincipalName"), mailbox, System.StringComparison.OrdinalIgnoreCase) Then Throw New System.UnauthorizedAccessException("Sign in to Microsoft 365 with the mailbox selected in Outlook: " & mailbox)
@@ -97,7 +97,7 @@ Namespace SharedLibrary
         End Function
 
         Public Async Function GetServerExportMailAsync(context As SharedContext.ISharedContext, mailbox As System.String, id As System.String, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of M365Message)
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim value = Await GraphGetAsync(token, GraphV1 & "/users/" & System.Uri.EscapeDataString(mailbox) & "/messages/" & System.Uri.EscapeDataString(id) & "?$select=id,subject,from,receivedDateTime,sentDateTime,hasAttachments,body,internetMessageId,toRecipients,ccRecipients,bccRecipients", ct).ConfigureAwait(False)
             Dim body = TryCast(value("body"), Newtonsoft.Json.Linq.JObject)
             If body Is Nothing OrElse body("content") Is Nothing OrElse body("content").Type <> Newtonsoft.Json.Linq.JTokenType.String Then Throw New System.IO.InvalidDataException("Server response did not include a valid mail body.")
@@ -105,7 +105,7 @@ Namespace SharedLibrary
         End Function
 
         Public Async Function ListServerExportAttachmentsAsync(context As SharedContext.ISharedContext, mailbox As System.String, id As System.String, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Collections.Generic.List(Of M365AttachmentInfo))
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim records = Await ExportCollectionAsync(token, GraphV1 & "/users/" & System.Uri.EscapeDataString(mailbox) & "/messages/" & System.Uri.EscapeDataString(id) & "/attachments?$select=id,name,contentType,size,isInline", ct).ConfigureAwait(False)
             Dim result As New System.Collections.Generic.List(Of M365AttachmentInfo)()
             For Each record In records
@@ -115,7 +115,7 @@ Namespace SharedLibrary
         End Function
 
         Public Async Function DownloadServerExportAttachmentAsync(context As SharedContext.ISharedContext, mailbox As System.String, id As System.String, attachmentId As System.String, path As System.String, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task
-            Dim token = Await GetAccessTokenAsync(context, ct).ConfigureAwait(False)
+            Dim token = Await GetAccessTokenAsync(context, ct, "Mail.Read").ConfigureAwait(False)
             Dim url = GraphV1 & "/users/" & System.Uri.EscapeDataString(mailbox) & "/messages/" & System.Uri.EscapeDataString(id) & "/attachments/" & System.Uri.EscapeDataString(attachmentId) & "/$value"
             Using request As New System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, url)
                 request.Headers.Authorization = New System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token)

@@ -11648,7 +11648,8 @@ Partial Public Class ThisAddIn
     Private Shared Function RefreshAutoPilotGeneratedWordFields(
             outputPath As System.String,
             ByRef updatedFieldCount As System.Int32,
-            ByRef refreshError As System.String) As System.Boolean
+            ByRef refreshError As System.String,
+            ByRef refreshPhase As System.String) As System.Boolean
 
         updatedFieldCount = 0
         refreshError = System.String.Empty
@@ -11665,11 +11666,12 @@ Partial Public Class ThisAddIn
             ' present, use one isolated hidden Word instance at the very end so Word itself
             ' resolves its native heading/list numbering and writes the field-result cache.
             ' Never reuse the user's interactive Word instance and never persist updateFields.
-            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, refreshPhase)
+            refreshPhase = "word_field_refresh"
             wordApp.Visible = False
             wordApp.ScreenUpdating = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch ex As System.Exception : End Try
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
 
             doc = wordApp.Documents.Open(
                 FileName:=outputPath,
@@ -11701,10 +11703,20 @@ Partial Public Class ThisAddIn
                         fields = currentStory.Fields
                         Dim count As System.Int32 = 0
                         Try : count = fields.Count : Catch ex As System.Exception : End Try
-                        If count > 0 Then
-                            fields.Update()
-                            updatedFieldCount += count
-                        End If
+                        For fieldIndex As System.Int32 = count To 1 Step -1
+                            Dim currentField As Microsoft.Office.Interop.Word.Field = fields.Item(fieldIndex)
+                            Try
+                                ' Do not refresh external data, attached objects or nested link fields.
+                                Dim code As System.String = If(currentField.Code.Text, System.String.Empty)
+                                If System.Text.RegularExpressions.Regex.IsMatch(code, "(?i)\b(?:DDEAUTO|DDE|LINK|DATABASE|INCLUDETEXT|INCLUDEPICTURE|IMPORT|RD|INCLUDE|AUTOTEXT|ADDIN)\b") Then
+                                    System.Diagnostics.Trace.TraceWarning("Word skipped a field with external dependencies.")
+                                    Continue For
+                                End If
+                                If currentField.Update() Then updatedFieldCount += 1
+                            Finally
+                                If currentField IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(currentField)
+                            End Try
+                        Next
                         Try : nextStory = currentStory.NextStoryRange : Catch ex As System.Exception : nextStory = Nothing : End Try
                     Finally
                         If fields IsNot Nothing Then Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(fields) : Catch ex As System.Exception : End Try
@@ -11733,6 +11745,28 @@ Partial Public Class ThisAddIn
         End Try
     End Function
 
+    ' Validate only the renderer input, after source integrity checks. Keep valid
+    ' surrogate pairs and XML whitespace intact, including Word line and tab controls.
+    Private Shared Function WordXmlText(value As System.String, ByRef replacements As System.Int32) As System.String
+        replacements = 0
+        If System.String.IsNullOrEmpty(value) Then Return value
+        Dim cleaned As System.Text.StringBuilder = Nothing
+        Dim offset As System.Int32 = 0
+        While offset < value.Length
+            If System.Char.IsSurrogatePair(value, offset) Then
+                offset += 2
+                Continue While
+            End If
+            If Not System.Xml.XmlConvert.IsXmlChar(value(offset)) Then
+                If cleaned Is Nothing Then cleaned = New System.Text.StringBuilder(value)
+                cleaned(offset) = Microsoft.VisualBasic.ChrW(&HFFFD)
+                replacements += 1
+            End If
+            offset += 1
+        End While
+        Return If(cleaned Is Nothing, value, cleaned.ToString())
+    End Function
+
     Private Async Function ExecuteCreateWordDocTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
 
@@ -11742,6 +11776,7 @@ Partial Public Class ThisAddIn
 
         Try
             ct.ThrowIfCancellationRequested()
+            response.DiagnosticCode = "word_content_invalid"
             Dim markdownContent As System.String = GetArgString(toolCall.Arguments, "markdown_content")
             Dim markdownPath As System.String = GetArgString(toolCall.Arguments, "markdown_path")
             Dim expectedSourceHash As System.String = GetArgString(toolCall.Arguments, "expected_source_sha256")
@@ -11777,9 +11812,19 @@ Partial Public Class ThisAddIn
             End If
             ct.ThrowIfCancellationRequested()
 
+            Dim xmlReplacements As System.Int32
+            markdownContent = WordXmlText(markdownContent, xmlReplacements)
+            Dim xmlNotice As System.String = ""
+            If xmlReplacements > 0 Then
+                xmlNotice = $"Replaced {xmlReplacements} invalid XML character(s) with U+FFFD in the Word document. Check the marked positions."
+                If context IsNot Nothing Then context.Log(xmlNotice, "warn")
+            End If
+
             Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Word", context)
             If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_source_format"
+                response.ErrorCode = response.DiagnosticCode
                 response.ErrorMessage = sourceFormatRoutingError
                 response.Response = sourceFormatRoutingError
                 If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
@@ -11801,6 +11846,7 @@ Partial Public Class ThisAddIn
                HasMeaningfulToolArgument(toolCall.Arguments, "document_type") AndAlso
                (design Is Nothing OrElse design.Descriptor Is Nothing) Then
                 response.Success = False
+                response.DiagnosticCode = "word_design_missing"
                 response.ErrorMessage = If(If(design Is Nothing, System.String.Empty, design.TemplateWarning), System.String.Empty)
                 If System.String.IsNullOrWhiteSpace(response.ErrorMessage) Then response.ErrorMessage = "No configured Word design matched the requested document type. The host will not silently substitute a generic/blank design."
                 response.Response = response.ErrorMessage
@@ -11818,6 +11864,7 @@ Partial Public Class ThisAddIn
                     wordTemplateContractError) Then
 
                     response.Success = False
+                    response.DiagnosticCode = "word_template_contract"
                     response.ErrorMessage = wordTemplateContractError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11828,6 +11875,7 @@ Partial Public Class ThisAddIn
             If wordTemplateContract IsNot Nothing AndAlso wordTemplateContract.HasSlots Then
                 If String.IsNullOrWhiteSpace(design.TemplatePath) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_template_missing"
                     response.ErrorMessage = "The selected Word design declares structured template slots, but no usable Word template carrier is available."
                     response.Response = response.ErrorMessage
                     Return response
@@ -11836,6 +11884,7 @@ Partial Public Class ThisAddIn
                 Dim templateInputError As String = String.Empty
                 If Not ValidateAutoPilotWordTemplateContractInputs(wordTemplateContract, templateFields, markdownContent, templateInputError) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_template_input"
                     response.ErrorMessage = templateInputError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11857,6 +11906,7 @@ Partial Public Class ThisAddIn
                 Dim markdownStyleError As String = System.String.Empty
                 If Not SharedMethods.ValidateMarkdownParagraphStyleMap(markdownContent, paragraphStyleMap, markdownStyleError) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_style_invalid"
                     response.ErrorMessage = markdownStyleError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11871,6 +11921,7 @@ Partial Public Class ThisAddIn
             Dim footnoteContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordFootnoteContract(markdownContent, footnotes, footnoteContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_footnote_invalid"
                 response.ErrorMessage = footnoteContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11880,6 +11931,7 @@ Partial Public Class ThisAddIn
             If Not ValidateAutoPilotWordTableOptions(toolCall.Arguments, tableOptionsError) Then
                 response.Success = False
                 response.ErrorCode = "invalid_table_options"
+                response.DiagnosticCode = "word_table_invalid"
                 response.ErrorMessage = tableOptionsError
                 response.Response = tableOptionsError
                 Return response
@@ -11889,6 +11941,7 @@ Partial Public Class ThisAddIn
             Dim crossReferenceContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordCrossReferenceContract(markdownContent, requestedCrossReferenceCount, crossReferenceContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_reference_invalid"
                 response.ErrorMessage = crossReferenceContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11898,6 +11951,7 @@ Partial Public Class ThisAddIn
             Dim visualContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordVisualContract(markdownContent, visuals, context, visualContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_visual_invalid"
                 response.ErrorMessage = visualContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11905,6 +11959,7 @@ Partial Public Class ThisAddIn
             Dim pseudoGraphicDiagnostic As System.String = System.String.Empty
             If ContainsLikelyWordPseudoGraphic(markdownContent, pseudoGraphicDiagnostic) Then
                 response.Success = False
+                response.DiagnosticCode = "word_visual_format"
                 response.ErrorMessage = pseudoGraphicDiagnostic & "Diagram-like ASCII/Unicode/Mermaid/block-character content is not allowed in create_word_document. Requested graphics must use native editable visuals with one exact [[visual:ID]] placeholder each. For an organization chart use type='org_chart' with nodes [{id,label,detail,parent_id}]; for quantitative graphics use bar_chart/column_chart/line_chart/area_chart/pie_chart/doughnut_chart."
                 response.Response = response.ErrorMessage
                 Return response
@@ -11948,6 +12003,7 @@ Partial Public Class ThisAddIn
                         context.Log("Structured Word template renderer selected: OOXML-only; Word/COM will not be started.")
                     End If
                 End If
+                response.DiagnosticCode = "word_template_render"
                 success = TryCreateAutoPilotStructuredWordDocumentOpenXml(
                     design.TemplatePath,
                     outputPath,
@@ -11965,6 +12021,7 @@ Partial Public Class ThisAddIn
                         context.Log("Generic Word renderer selected: OOXML-only; Word/COM will not be started.")
                     End If
                 End If
+                response.DiagnosticCode = "word_openxml_render"
                 success = TryCreateAutoPilotGenericWordDocumentOpenXml(
                     outputPath,
                     markdownContent,
@@ -11981,7 +12038,13 @@ Partial Public Class ThisAddIn
                                                Dim sel As Microsoft.Office.Interop.Word.Selection = Nothing
 
                                                Try
-                                                   wordGuard = OfficeWorkerGuard.StartWord(wordApp)
+                                                   Dim workerStage As System.String = "word_worker_create"
+                                                   Try
+                                                       wordGuard = OfficeWorkerGuard.StartWord(wordApp, workerStage)
+                                                   Finally
+                                                       response.DiagnosticCode = workerStage
+                                                   End Try
+                                                   response.DiagnosticCode = "word_automation_render"
 
                                                    wordApp.ScreenUpdating = False
                                                    If design IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(design.TemplatePath) Then
@@ -11998,14 +12061,18 @@ Partial Public Class ThisAddIn
                                                                Throw New System.Exception(carrierPreparationError)
                                                            End If
                                                            templateBindingSummary &= carrierPreparationSummary
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
                                                            doc = wordApp.Documents.Open(outputPath, ReadOnly:=False, AddToRecentFiles:=False, Visible:=False)
                                                        ElseIf designExt = ".dotx" OrElse designExt = ".dotm" Then
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, design.TemplatePath, False, ".dotx", ".dotm")
                                                            doc = wordApp.Documents.Add(Template:=design.TemplatePath, NewTemplate:=False)
                                                        Else
                                                            ' A .docx design source is cloned before use. Legacy style carriers keep
                                                            ' the established clear-body behavior. A slot-bound template is a native
                                                            ' document structure carrier, so its body must remain intact for binding.
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(design.TemplatePath, False, ".docx")
                                                            System.IO.File.Copy(design.TemplatePath, outputPath, overwrite:=False)
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
                                                            doc = wordApp.Documents.Open(outputPath, ReadOnly:=False, AddToRecentFiles:=False, Visible:=False)
                                                            If wordTemplateContract Is Nothing OrElse Not wordTemplateContract.HasSlots Then
                                                                Try
@@ -12110,6 +12177,7 @@ Partial Public Class ThisAddIn
                                                    Return True
 
                                                Catch ex As System.Exception
+                                                   response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
                                                    creationError = ex.Message
                                                    Debug.WriteLine($"CreateWordDoc error: {ex.Message}")
                                                    Return False
@@ -12149,6 +12217,7 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) AndAlso footnotes.Count > 0 Then
                 Dim footnoteInsertionError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_footnote_insert"
                 If Not InsertAutoPilotWordFootnotesOpenXml(outputPath, footnotes, insertedFootnoteCount, footnoteInsertionError) Then
                     success = False
                     creationError = footnoteInsertionError
@@ -12156,11 +12225,13 @@ Partial Public Class ThisAddIn
             End If
 
             If success AndAlso File.Exists(outputPath) AndAlso visuals.Count > 0 Then
+                response.DiagnosticCode = "word_visual_insert"
                 If Not InsertAutoPilotWordVisualsOpenXml(outputPath, visuals, fontName:=GetArgString(toolCall.Arguments, "base_font_name"), accentHexRaw:=GetArgString(toolCall.Arguments, "accent_color"), embeddedCount:=embeddedVisualCount, warnings:=visualWarnings) Then
                     success = False
                     creationError = "Native OOXML Word visual insertion failed: " & String.Join(" | ", visualWarnings)
                 Else
                     Dim persistenceError As String = String.Empty
+                    response.DiagnosticCode = "word_visual_verify"
                     If Not ValidateSavedAutoPilotWordVisualPersistenceOpenXml(outputPath, visuals, persistenceError) Then
                         success = False
                         creationError = persistenceError
@@ -12177,6 +12248,7 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) AndAlso crossReferenceSyntaxPresent Then
                 Dim crossReferenceInsertionError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_reference_insert"
                 If Not InsertAutoPilotWordCrossReferencesOpenXml(
                     outputPath,
                     insertedCrossReferenceAnchorCount,
@@ -12197,12 +12269,16 @@ Partial Public Class ThisAddIn
                 ct.ThrowIfCancellationRequested()
                 If context IsNot Nothing Then context.Log("Native Word cross-references detected; running one final hidden Word field-refresh pass.")
                 Dim fieldRefreshError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_field_refresh"
+                Dim refreshPhase As System.String = "word_field_refresh"
                 Dim fieldRefreshSucceeded As System.Boolean = Await SwitchToUi(
-                    Function() RefreshAutoPilotGeneratedWordFields(outputPath, refreshedFieldCount, fieldRefreshError))
+                    Function() RefreshAutoPilotGeneratedWordFields(outputPath, refreshedFieldCount, fieldRefreshError, refreshPhase))
                 If Not fieldRefreshSucceeded Then
+                    response.DiagnosticCode = refreshPhase
                     success = False
                     creationError = fieldRefreshError
                 Else
+                    response.DiagnosticCode = "word_field_verify"
                     Dim fieldStateError As System.String = System.String.Empty
                     If Not NormalizeAutoPilotWordOpenXmlFieldUpdateStateOnDisk(outputPath, fieldStateError) Then
                         success = False
@@ -12218,9 +12294,11 @@ Partial Public Class ThisAddIn
             End If
 
             If success AndAlso File.Exists(outputPath) Then
+                response.DiagnosticCode = "word_registration"
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
                 response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
 
+                response.DiagnosticCode = Nothing
                 response.Success = True
                 Dim designSummary As String = BuildDesignExecutionNote(design)
                 Dim footnoteSummary As System.String = System.String.Empty
@@ -12243,6 +12321,7 @@ Partial Public Class ThisAddIn
                                             " field(s) in one final Word pass."
                 End If
                 response.Response = $"Word document created: {fileName} ({New FileInfo(outputPath).Length / 1024:F0} KB). The file will be attached to the reply.{designSummary}{templateBindingSummary}{footnoteSummary}{visualSummary}{crossReferenceSummary}"
+                If xmlNotice.Length > 0 Then response.Response &= System.Environment.NewLine & xmlNotice
                 If sourceSnapshot IsNot Nothing Then
                     ' Additive compact metadata; legacy inline responses remain unchanged.
                     response.Response &= System.Environment.NewLine & Newtonsoft.Json.JsonConvert.SerializeObject(New With {
@@ -12274,6 +12353,7 @@ Partial Public Class ThisAddIn
             response.Response = response.ErrorMessage
         Catch ex As System.Exception
             response.Success = False
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.ErrorMessage = ex.Message
             response.Response = $"Error creating Word document: {ex.Message}"
         End Try
@@ -12467,6 +12547,7 @@ Partial Public Class ThisAddIn
                                                        
                                                        Try
                                                            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, comparePath, False, ".docx")
                                                            doc = wordApp.Documents.Open(comparePath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                                                            Dim revCount = doc.Revisions.Count
                                                            Dim sb As New StringBuilder()
@@ -12724,6 +12805,7 @@ Partial Public Class ThisAddIn
                 End If
                 Dim success As System.Boolean
                 Dim pdfDetail As System.String = System.String.Empty
+                Dim documentState As New DocumentProcessingState()
                 Try
                     If isPdf Then
                         If _apActive Then ApDashboardLog($"Translating {att.OriginalFileName} to {targetLanguage}", "step")
@@ -12731,10 +12813,11 @@ Partial Public Class ThisAddIn
                             "Translate to " & targetLanguage & ". " & processorInstruction, _context, _apUseSecondApi,
                             Sub() ct.ThrowIfCancellationRequested(), CreateAutoPilotPdfProgress(context, att.OriginalFileName), ct, preferWording:=System.String.Equals(GetArgString(toolCall.Arguments, "translation_style"), "close", System.StringComparison.OrdinalIgnoreCase), targetLanguage:=targetLanguage)
                         If Not System.IO.File.Exists(outputPath) Then Throw New System.IO.IOException("The translated PDF could not be found.")
+                        pdfDetail = Global.SharedLibrary.Agents.PdfFileTranslation.PublicTranslationNotes(pdfDetail)
                         If _apActive Then ApDashboardLog($"Saved {outputName}", "info")
                         success = True
                     Else
-                        success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs)
+                        success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs, documentState)
                     End If
                 Catch ex As System.Exception When isPdf AndAlso Not TypeOf ex Is System.OperationCanceledException
                     processingFailed = True
@@ -12748,16 +12831,26 @@ Partial Public Class ThisAddIn
                         code = "pdf_translation_io_failed"
                     End If
                     response.ErrorCode = If(System.String.IsNullOrEmpty(response.ErrorCode) OrElse response.ErrorCode = code, code, "pdf_translation_batch_failed")
+                    Dim issue = Global.SharedLibrary.Agents.PdfFileTranslation.DescribeIssue(ex)
                     response.DiagnosticCode = code
                     response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(cause)
                     context.Log("PDF translation code=" & code & response.DiagnosticException, "diag")
-                    context.Log("PDF translation: " & ex.Message)
-                    If _apActive Then ApDashboardLog($"PDF translation failed for {att.OriginalFileName}: {ex.Message}", "warn")
-                    resultMessages.Add($"✗ {att.OriginalFileName}: {ex.Message}")
+                    Dim notice = att.OriginalFileName & " — " & issue.Explanation & " No final PDF is available for this file."
+                    context.Log(notice)
+                    If _apActive Then ApDashboardLog(notice, "warn")
+                    resultMessages.Add(notice)
                     Continue For
                 End Try
 
-                success = success AndAlso System.IO.File.Exists(outputPath) AndAlso New System.IO.FileInfo(outputPath).Length > 0
+                If success Then
+                    If Not System.IO.File.Exists(outputPath) Then
+                        documentState.Code = "document_output_missing"
+                        success = False
+                    ElseIf New System.IO.FileInfo(outputPath).Length = 0 Then
+                        documentState.Code = "document_output_empty"
+                        success = False
+                    End If
+                End If
                 If success AndAlso translatePdf AndAlso Not isPdf AndAlso Not isXlsx AndAlso
                     System.String.Equals(GetArgString(toolCall.Arguments, "translation_length"), "fit", System.StringComparison.OrdinalIgnoreCase) Then
                     Dim fitDetail = Await Global.SharedLibrary.SharedLibrary.SharedMethods.CheckTranslationFit(outputPath, _context, processorInstruction, _apUseSecondApi, ct)
@@ -12812,7 +12905,14 @@ Partial Public Class ThisAddIn
                     End If
                 Else
                     processingFailed = True
-                    resultMessages.Add($"✗ {att.OriginalFileName}: Processing failed or the primary output file is missing or empty.")
+                    response.ErrorCode = If(System.String.IsNullOrEmpty(response.ErrorCode) OrElse response.ErrorCode = documentState.Code,
+                        documentState.Code, "document_batch_incomplete")
+                    response.DiagnosticCode = response.ErrorCode
+                    response.DiagnosticException = documentState.Diagnostics
+                    context.Log("Document processing code=" & documentState.Code & " " & documentState.Diagnostics, "diag")
+                    Dim problem = DocumentProcessingNotice(documentState.Code)
+                    resultMessages.Add(att.OriginalFileName & " — " & problem)
+                    If _apActive Then ApDashboardLog(problem, "warn")
                 End If
             Next
 
@@ -12866,9 +12966,11 @@ Partial Public Class ThisAddIn
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch : End Try
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(processedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
 
             phase = "word_compare_open_original"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             originalDoc = wordApp.Documents.Open(
                 FileName:=originalPath,
                 ReadOnly:=True,
@@ -12876,6 +12978,7 @@ Partial Public Class ThisAddIn
                 AddToRecentFiles:=False)
 
             phase = "word_compare_open_revised"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, processedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             processedDoc = wordApp.Documents.Open(
                 FileName:=processedPath,
                 ReadOnly:=True,
@@ -13649,7 +13752,7 @@ Partial Public Class ThisAddIn
             wordGuard = OfficeWorkerGuard.StartWord(app)
             app.Visible = False
             app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            app.AutomationSecurity = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(app, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             app.Options.ConfirmConversions = False
             app.ScreenUpdating = False
             Dim unavailablePassword As System.String = System.Guid.NewGuid().ToString("N")
@@ -13689,6 +13792,7 @@ Partial Public Class ThisAddIn
             If att Is Nothing Then Throw New System.IO.FileNotFoundException("Attachment not found: " & fileName)
             Dim extension As System.String = System.IO.Path.GetExtension(att.TempFilePath).ToLowerInvariant()
             If extension <> ".doc" AndAlso extension <> ".docx" Then Throw New System.ArgumentException("The attachment is not a Word document: " & fileName)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(att.TempFilePath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             ct.ThrowIfCancellationRequested()
             Dim outputName As System.String = System.IO.Path.GetFileNameWithoutExtension(att.OriginalFileName) & ".pdf"
             Dim outputPath As System.String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName, 37)
@@ -14112,7 +14216,7 @@ Partial Public Class ThisAddIn
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
-            wordApp.AutomationSecurity = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, False, ".pdf")
 
             Try
                 wordApp.Options.ConfirmConversions = False
