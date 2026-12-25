@@ -1,0 +1,17 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Compile the same review engine and controls against Outlook's own
+       WordEditor adapter. Keep local package and project references intact. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Red Ink for Outlook'">
+    <Reference Include="System.Configuration" />
+    <Compile Include="$(MSBuildThisFileDirectory)OutlookAutoHost.vb" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\Red Ink for Word\WordAutoReview.vb">
+      <Link>InkyAuto\WordAutoReview.vb</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)..\Red Ink for Word\WordAutoSession.vb">
+      <Link>InkyAuto\WordAutoSession.vb</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)..\Red Ink for Word\WordAutoPane.vb">
+      <Link>InkyAuto\WordAutoPane.vb</Link>
+    </Compile>
+  </ItemGroup>
+</Project>

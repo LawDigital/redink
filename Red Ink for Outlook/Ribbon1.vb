@@ -379,6 +379,11 @@ Public Class Ribbon1
         Return result.ToString()
     End Function
 
+    Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailReview(e.Control.Context)
+    End Sub
+
     Public Sub RI_Correct_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Correct.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Correct_Outlook invoked")
         Globals.ThisAddIn.MainMenu("Correct")
@@ -874,6 +879,11 @@ Public Class Ribbon2
 
         Return result.ToString()
     End Function
+
+    Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailReview(e.Control.Context)
+    End Sub
 
     Public Sub RI_Correct_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Correct.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Correct_Outlook invoked")

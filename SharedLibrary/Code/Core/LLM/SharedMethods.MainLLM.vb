@@ -805,24 +805,52 @@ Namespace SharedLibrary
             Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Timeout:=timeout, UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation, propagateFailure:=True)
         End Function
 
-        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+        ' An unattended review may use the isolated transport only. Never queue it
+        ' on the foreground gate or let presentation cleanup change quoted evidence.
+        Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
+                systemText As System.String, data As System.String, timeoutMs As System.Int32,
+                cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            cancellation.ThrowIfCancellationRequested()
+            Dim isolated As ISharedContext = CreateIsolatedModelCallContext(model.Context)
+            Dim endpoint As System.String = If(model.UsesSecondApi, isolated.INI_Endpoint_2, isolated.INI_Endpoint)
+            If System.Text.RegularExpressions.Regex.IsMatch(endpoint, "\{(?:promptuser|promptsystem|userinstruction)\}", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+                Throw New System.NotSupportedException("Review data requires a request body.")
+            End If
+            ' This request has its own original-text consent. Do not share diagnostics or entity maps.
+            isolated.INI_APIDebug = False
+            isolated.INI_DoubleS = False
+            isolated.INI_NoDash = False
+            isolated.INI_Clean = False
+            Return LlmWithFileMimeAsync(isolated, systemText, data, Timeout:=timeoutMs,
+                UseSecondAPI:=model.UsesSecondApi, Hidesplash:=True, cancellationToken:=cancellation,
+                transportRetryProfile:=LlmTransportRetryProfile.Unattended, propagateFailure:=True,
+                rejectPromptTruncation:=True, isolationRequired:=True, originalTextReview:=True)
+        End Function
+
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False, Optional isolationRequired As System.Boolean = False, Optional originalTextReview As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
+            If originalTextReview AndAlso Not isolationRequired Then Throw New System.InvalidOperationException("Original-text review requires isolated transport.")
             Dim isolatedGate As System.Threading.SemaphoreSlim = Nothing
             If propagateFailure AndAlso TypeOf context Is IsolatedModelCallContext AndAlso Not context.INI_APIDebug Then
                 Dim configuredModel = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
-                Dim anon = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
                 Dim template = If(UseSecondAPI, context.INI_APICall_2, context.INI_APICall)
                 Dim endpoint As System.Uri = Nothing
                 ' Interactive parameters, anonymization maps and diagnostic files use shared state.
-                If System.String.IsNullOrWhiteSpace(anon) AndAlso System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel)) AndAlso
+                Dim independent As System.Boolean = originalTextReview OrElse
+                    (System.String.IsNullOrWhiteSpace(If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)) AndAlso
+                     System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel, isolationRequired)))
+                If independent AndAlso
                     Not System.Text.RegularExpressions.Regex.IsMatch(If(configuredModel, "") & If(template, ""), "\{\s*parameter", System.Text.RegularExpressions.RegexOptions.IgnoreCase) AndAlso
                     System.Uri.TryCreate(If(UseSecondAPI, context.INI_Endpoint_2, context.INI_Endpoint), System.UriKind.Absolute, endpoint) Then
                     isolatedGate = reviewEndpoints.GetOrAdd(endpoint.Authority, Function(key) New System.Threading.SemaphoreSlim(4, 4))
                 End If
+            End If
+            If isolationRequired AndAlso isolatedGate Is Nothing Then
+                Throw New System.NotSupportedException("This configuration requires interactive or shared model state.")
             End If
             If isolatedGate Is Nothing Then
                 Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
@@ -845,10 +873,13 @@ Namespace SharedLibrary
                 ' Anonymization features
 
                 Dim ModelName As String = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
-                Dim AnonSetting As String = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
-                Dim OverrideAnonSetting As String = LoadAnonSettingsForModel(ModelName)
+                Dim AnonSetting As System.String = If(originalTextReview, System.String.Empty, If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon))
+                Dim OverrideAnonSetting As System.String = If(originalTextReview, System.String.Empty, LoadAnonSettingsForModel(ModelName, isolationRequired))
                 Dim AnonActive As Boolean = False
                 If Not String.IsNullOrWhiteSpace(OverrideAnonSetting) Then AnonSetting = OverrideAnonSetting
+                If isolationRequired AndAlso Not System.String.IsNullOrWhiteSpace(AnonSetting) Then
+                    Throw New System.NotSupportedException("Anonymization requires shared state.")
+                End If
                 If Not String.IsNullOrWhiteSpace(AnonSetting) Then
                     Dim AnonType As Integer = GetTypeFromSettings(AnonSetting)
                     If AnonType > 0 And Not String.IsNullOrWhiteSpace(promptUser) Then
@@ -1507,7 +1538,7 @@ Namespace SharedLibrary
 
                                         Select Case root.Type
                                             Case Newtonsoft.Json.Linq.JTokenType.Object
-                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                             Case Newtonsoft.Json.Linq.JTokenType.Array
                                                 Dim hasLoop = Regex.IsMatch(ResponseKey, "\{\%\s*for\s+", RegexOptions.Singleline)
                                                 If hasLoop Then
@@ -1515,7 +1546,7 @@ Namespace SharedLibrary
                                                 Else
                                                     For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                         If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
-                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                         End If
                                                     Next
                                                 End If
@@ -1833,7 +1864,7 @@ Namespace SharedLibrary
                                 Select Case root2.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim obj2 As Newtonsoft.Json.Linq.JObject = CType(root2, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1846,7 +1877,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                 End If
                                             Next
                                         End If
@@ -1891,7 +1922,7 @@ Namespace SharedLibrary
                                 Select Case root.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim jsonObject As Newtonsoft.Json.Linq.JObject = CType(root, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1904,7 +1935,7 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                 End If
                                             Next
                                         End If
@@ -2723,7 +2754,7 @@ PostProcess:
         ''' <param name="DetectToolCall">Regex pattern for tool call detection.</param>
         ''' <param name="binaryOutputDirectory">Optional directory where binary outputs (images) are saved instead of the Desktop.</param>
         ''' <returns>Extracted response text; empty string on handled error.</returns>
-        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False) As String
+        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False, Optional textOnly As System.Boolean = False) As String
 
             ' Extract the "error" segment
             Dim text As String = FindJsonProperty(jsonObject, "error")
@@ -2738,7 +2769,7 @@ PostProcess:
 
                 text = ""
 
-                Dim ImageFile As String = ImageDecoder.DecodeAndSaveImage(jsonObject, binaryOutputDirectory)
+                Dim ImageFile As System.String = If(textOnly, System.String.Empty, ImageDecoder.DecodeAndSaveImage(jsonObject, binaryOutputDirectory))
                 If Not String.IsNullOrWhiteSpace(ImageFile) Then
                     text = vbCrLf & "Image saved to: " & ImageFile & vbCrLf
                     text = text.Replace("\", "\\")

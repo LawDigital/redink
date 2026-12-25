@@ -1,0 +1,1417 @@
+﻿' Part of "Red Ink for Word"
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: WordAutoPane.vb
+' Purpose:
+'   Render review settings, cards and previews for Word and Outlook editors.
+' Architecture:
+'   Share the UI and result lifecycle. Each application supplies its editor adapter.
+' =============================================================================
+
+Option Strict On
+Option Explicit On
+Option Infer On
+
+Friend NotInheritable Class WordPaneButtons
+    ' Exact foreground colour of Red_Ink_Logo_Large.png.
+    Friend Shared ReadOnly Accent As System.Drawing.Color = System.Drawing.Color.FromArgb(185, 19, 18)
+
+    Friend Shared Sub Style(button As System.Windows.Forms.Button)
+        button.AutoSize = True
+        button.AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
+        button.Margin = New System.Windows.Forms.Padding(2)
+        button.Padding = New System.Windows.Forms.Padding(5, 1, 5, 1)
+        button.FlatStyle = System.Windows.Forms.FlatStyle.Standard
+        button.UseVisualStyleBackColor = True
+        button.ForeColor = If(System.Windows.Forms.SystemInformation.HighContrast,
+            System.Drawing.SystemColors.ControlText, System.Drawing.Color.Black)
+    End Sub
+End Class
+
+Namespace My
+    Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("0")>
+        Public Property InkyAutoWidth96 As System.Int32
+            Get
+                Return DirectCast(Me(NameOf(InkyAutoWidth96)), System.Int32)
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(InkyAutoWidth96)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute(WordAutoPane.IdleDefault)>
+        Public Property InkyAutoIdleSeconds As System.Int32
+            Get
+                Return CInt(Me(NameOf(InkyAutoIdleSeconds)))
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(InkyAutoIdleSeconds)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute(WordAutoPane.ProofDefault)>
+        Public Property InkyAutoProofSeconds As System.Int32
+            Get
+                Return CInt(Me(NameOf(InkyAutoProofSeconds)))
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(InkyAutoProofSeconds)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute(WordAutoPane.ContentDefault)>
+        Public Property InkyAutoContentSeconds As System.Int32
+            Get
+                Return CInt(Me(NameOf(InkyAutoContentSeconds)))
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(InkyAutoContentSeconds)) = value
+            End Set
+        End Property
+
+    End Class
+End Namespace
+
+' Use a separate native host so undocking or hiding Chat never disposes Auto.
+Public NotInheritable Class WordAutoHost
+    Inherits System.Windows.Forms.UserControl
+End Class
+
+Partial Friend NotInheritable Class WordAutoPane
+    Inherits System.Windows.Forms.UserControl
+
+    Friend ReadOnly Document As Microsoft.Office.Interop.Word.Document
+    Private _window As Microsoft.Office.Interop.Word.Window
+    Private _hwnd As System.IntPtr
+    Private _pane As Microsoft.Office.Tools.CustomTaskPane
+    Private _host As WordAutoHost
+    Private _closing As System.Boolean
+    Private _configuring As System.Boolean
+    Private _accepted As System.Boolean
+    Private _pauseUntil As System.DateTime
+    Private ReadOnly _viewClock As New System.Windows.Forms.Timer() With {.Interval = 120}
+    Private ReadOnly _clock As New System.Windows.Forms.Timer() With {.Interval = 350}
+    Private ReadOnly _layout As New System.Windows.Forms.TableLayoutPanel() With {.ColumnCount = 1, .RowCount = 3, .Dock = System.Windows.Forms.DockStyle.Fill}
+    Private _summaryTile As System.Windows.Forms.Panel
+    Private ReadOnly _cards As New HintList() With {.Dock = System.Windows.Forms.DockStyle.Fill,
+        .FlowDirection = System.Windows.Forms.FlowDirection.TopDown, .WrapContents = False, .AutoScroll = True}
+    Private ReadOnly _options As New HintList() With {.Dock = System.Windows.Forms.DockStyle.Fill,
+        .FlowDirection = System.Windows.Forms.FlowDirection.TopDown, .WrapContents = False, .AutoScroll = True, .Visible = False}
+    Private ReadOnly _on As System.Windows.Forms.CheckBox = Check("On", False)
+    Private ReadOnly _track As System.Windows.Forms.CheckBox = Check("Track changes", True)
+    Private ReadOnly _content As System.Windows.Forms.CheckBox = Check("Content review", True)
+    Private ReadOnly _rest As System.Windows.Forms.CheckBox = Check("Full document", True)
+    Private ReadOnly _idleDelay As New System.Windows.Forms.NumericUpDown With {
+        .Minimum = 1D, .Maximum = 300D, .Value = CInt(IdleDefault), .Increment = 1D, .Width = 84, .DecimalPlaces = 0}
+    Private Shared _idleSeconds As System.Int32 = CInt(IdleDefault)
+    Private _initialIdleDelay As System.Int32
+    Private ReadOnly _proofDelay As System.Windows.Forms.NumericUpDown = IntervalInput(CInt(ProofDefault))
+    Private ReadOnly _contentDelay As System.Windows.Forms.NumericUpDown = IntervalInput(CInt(ContentDefault))
+    Private Shared _proofSeconds As System.Int32 = CInt(ProofDefault)
+    Private Shared _contentSeconds As System.Int32 = CInt(ContentDefault)
+    Private Shared _loadedIntervals As System.Boolean
+    Private _initialProofDelay As System.Int32
+    Private _initialContentDelay As System.Int32
+    Private ReadOnly _types As New System.Collections.Generic.List(Of System.Windows.Forms.CheckBox)()
+    Private ReadOnly _goal As New System.Windows.Forms.TextBox With {.Multiline = True, .MaxLength = 800,
+        .Height = 64, .ScrollBars = System.Windows.Forms.ScrollBars.Vertical, .AccessibleName = "Writing goal for this session"}
+    Private _savedGoal As System.String
+    Private ReadOnly _guidance As New System.Windows.Forms.TextBox() With {.Multiline = True, .MaxLength = 1440,
+        .Height = 96, .ScrollBars = System.Windows.Forms.ScrollBars.Vertical, .AccessibleName = "Review questions, perspective and exclusions"}
+    Private ReadOnly _hintCount As System.Windows.Forms.Label = Caption("")
+    Private ReadOnly _status As System.Windows.Forms.Label = Caption("")
+    Private ReadOnly _models As System.Windows.Forms.Label = Caption("")
+    Private ReadOnly _all As System.Windows.Forms.Button = ActionButton("Apply all", AddressOf ApplyAll)
+    Private ReadOnly _pause As System.Windows.Forms.Button = ActionButton("Pause", AddressOf TogglePause)
+    Private ReadOnly _settings As System.Windows.Forms.Button = ActionButton("Settings", AddressOf QueueOptions)
+    Private ReadOnly _resetIgnored As System.Windows.Forms.Button = ActionButton("Reset ignored", AddressOf ResetIgnored)
+    Private _notice As System.String = ""
+    Private _renderNeeded As System.Boolean
+
+    Private Shared Function Check(title As System.String, value As System.Boolean) As System.Windows.Forms.CheckBox
+        Return New System.Windows.Forms.CheckBox With {.AutoSize = True, .Text = title, .Checked = value, .UseMnemonic = False,
+            .Margin = New System.Windows.Forms.Padding(4, 6, 4, 4)}
+    End Function
+
+    Private Shared Function Caption(value As System.String) As System.Windows.Forms.Label
+        Return New System.Windows.Forms.Label With {.AutoSize = True, .Text = value, .UseMnemonic = False,
+            .Margin = New System.Windows.Forms.Padding(5, 4, 5, 4)}
+    End Function
+
+    Private Shared Function ActionButton(title As System.String, handler As System.EventHandler) As System.Windows.Forms.Button
+        Dim button As New HintButton With {.Text = title}
+        WordPaneButtons.Style(button)
+        AddHandler button.Click, handler
+        Return button
+    End Function
+
+    Private Shared Function Row() As System.Windows.Forms.FlowLayoutPanel
+        Return New System.Windows.Forms.FlowLayoutPanel With {.AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            .Dock = System.Windows.Forms.DockStyle.Fill, .Margin = System.Windows.Forms.Padding.Empty, .WrapContents = True}
+    End Function
+
+    Private Shared Function IntervalInput(seconds As System.Int32) As System.Windows.Forms.NumericUpDown
+        Return New System.Windows.Forms.NumericUpDown With {.Minimum = 1D, .Maximum = 86400D, .Value = seconds,
+            .Increment = 5D, .Width = 84, .DecimalPlaces = 0}
+    End Function
+
+    Private Shared Function IntervalRow(title As System.String, field As System.Windows.Forms.NumericUpDown) As System.Windows.Forms.FlowLayoutPanel
+        Dim line = Row()
+        line.Dock = System.Windows.Forms.DockStyle.None
+        field.AccessibleName = title & " interval in seconds"
+        line.Controls.Add(field)
+        line.Controls.Add(Caption(title))
+        Return line
+    End Function
+
+    ' Store one logical width per application. Ignore automatic fitting, DPI
+    ' transitions and height-only layout changes. Coalesce splitter events.
+    Private WithEvents _widthTimer As New System.Windows.Forms.Timer With {.Interval = 500}
+    Private _lastWidth As System.Int32
+    Private _widthDpi As System.Int32
+    Private _pendingWidth As System.Int32
+    Private _adjustingWidth As System.Boolean
+
+    Private Sub SetReviewWidth(value As System.Int32)
+        _adjustingWidth = True
+        Try
+            _pane.Width = value
+            _lastWidth = _pane.Width
+            _widthDpi = Me.DeviceDpi
+        Finally
+            _adjustingWidth = False
+        End Try
+    End Sub
+
+    Private Sub RestoreReviewWidth()
+        Dim desired As System.Int32 = Me.Font.Height * 22
+        Try
+            Dim stored As System.Int32 = My.Settings.InkyAutoWidth96
+            If stored > 0 Then desired = CInt(System.Math.Min(8192, stored) * Me.DeviceDpi / 96.0R)
+            Dim screenWidth = System.Windows.Forms.Screen.FromControl(Me).WorkingArea.Width
+            SetReviewWidth(System.Math.Min(desired, screenWidth \ 2))
+        Catch ex As System.Exception
+            _lastWidth = Me.Width
+            _widthDpi = Me.DeviceDpi
+            System.Diagnostics.Trace.WriteLine("InkyAuto.RestoreWidth: " & ex.HResult.ToString("X8"))
+        End Try
+    End Sub
+
+    Private Sub ReviewSizeChanged(sender As System.Object, e As System.EventArgs)
+        If _lastWidth = 0 OrElse _adjustingWidth OrElse _closing OrElse _pane Is Nothing OrElse Not Me.Visible Then Return
+        Try
+            If Not _pane.Visible OrElse (_pane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight AndAlso
+                _pane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionLeft) Then Return
+            Dim pixels As System.Int32 = _pane.Width
+            Dim changed As System.Boolean = _lastWidth > 0 AndAlso _lastWidth <> pixels AndAlso _widthDpi = Me.DeviceDpi
+            _lastWidth = pixels
+            _widthDpi = Me.DeviceDpi
+            If Not changed OrElse pixels < 80 OrElse _widthDpi <= 0 Then Return
+            _pendingWidth = CInt(pixels * 96.0R / _widthDpi)
+            _widthTimer.Stop()
+            _widthTimer.Start()
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("InkyAuto.Width: " & ex.HResult.ToString("X8"))
+        End Try
+    End Sub
+
+    Private Sub SaveReviewWidth() Handles _widthTimer.Tick
+        _widthTimer.Stop()
+        If _pendingWidth <= 0 Then Return
+        Try
+            If My.Settings.InkyAutoWidth96 <> _pendingWidth Then
+                My.Settings.InkyAutoWidth96 = _pendingWidth
+                My.Settings.Save()
+            End If
+            _pendingWidth = 0
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("InkyAuto.SaveWidth: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Shared Sub LoadIntervals()
+        If _loadedIntervals Then Return
+        Try
+            _idleSeconds = System.Math.Max(1, System.Math.Min(300, My.Settings.InkyAutoIdleSeconds))
+            _proofSeconds = System.Math.Max(1, System.Math.Min(86400, My.Settings.InkyAutoProofSeconds))
+            _contentSeconds = System.Math.Max(1, System.Math.Min(86400, My.Settings.InkyAutoContentSeconds))
+            _loadedIntervals = True
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("InkyAuto.LoadIntervals: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Function SaveIntervals() As System.Boolean
+        Dim idle As System.Int32 = CInt(_idleDelay.Value)
+        Dim proof As System.Int32 = CInt(_proofDelay.Value)
+        Dim content As System.Int32 = CInt(_contentDelay.Value)
+        If idle = _initialIdleDelay AndAlso proof = _initialProofDelay AndAlso content = _initialContentDelay Then Return True
+        If idle = _initialIdleDelay Then idle = _idleSeconds
+        If proof = _initialProofDelay Then proof = _proofSeconds
+        If content = _initialContentDelay Then content = _contentSeconds
+        Try
+            My.Settings.InkyAutoIdleSeconds = idle
+            My.Settings.InkyAutoProofSeconds = proof
+            My.Settings.InkyAutoContentSeconds = content
+            My.Settings.Save()
+            _idleSeconds = idle
+            _proofSeconds = proof
+            _contentSeconds = content
+            _loadedIntervals = True
+            Return True
+        Catch ex As System.Exception
+            Try
+                My.Settings.InkyAutoIdleSeconds = _idleSeconds
+                My.Settings.InkyAutoProofSeconds = _proofSeconds
+                My.Settings.InkyAutoContentSeconds = _contentSeconds
+            Catch restoreError As System.Exception
+                System.Diagnostics.Trace.WriteLine("InkyAuto.RestoreIntervals: " & restoreError.GetType().Name)
+            End Try
+            System.Diagnostics.Trace.WriteLine("InkyAuto.SaveIntervals: " & ex.GetType().Name)
+            _status.Text = "Cannot save intervals. Check your user settings."
+            Return False
+        End Try
+    End Function
+
+    Friend Sub New(doc As Microsoft.Office.Interop.Word.Document)
+        LoadIntervals()
+        Document = doc
+        Me.Dock = System.Windows.Forms.DockStyle.Fill
+        Me.Font = New System.Drawing.Font("Segoe UI", 9.0F)
+        Me.Padding = New System.Windows.Forms.Padding(3)
+        Me.AccessibleName = "Inky Auto"
+        _layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100))
+        For i As System.Int32 = 0 To 2
+            _layout.RowStyles.Add(New System.Windows.Forms.RowStyle(If(i = 1, System.Windows.Forms.SizeType.Percent, System.Windows.Forms.SizeType.AutoSize), 100))
+        Next
+        Dim header = Row()
+        _all.Visible = False
+        _hintCount.Margin = New System.Windows.Forms.Padding(2, 7, 4, 2)
+        header.Controls.AddRange(New System.Windows.Forms.Control() {_on, _hintCount, _all, _status})
+        Dim footer = Row()
+        footer.Controls.AddRange(New System.Windows.Forms.Control() {_track, _rest, _pause, _settings})
+        _status.Margin = New System.Windows.Forms.Padding(2, 7, 2, 2)
+        _layout.Controls.Add(header, 0, 0)
+        Dim body As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill, .Margin = System.Windows.Forms.Padding.Empty}
+        body.Controls.Add(_cards)
+        body.Controls.Add(_options)
+        _layout.Controls.Add(body, 0, 1)
+        _layout.Controls.Add(footer, 0, 2)
+        Me.Controls.Add(_layout)
+        ConfigureHostOptions()
+        _options.Controls.Add(IntervalRow("Typing pause (seconds)", _idleDelay))
+        _options.Controls.Add(Caption("Minimum seconds between checks"))
+        _options.Controls.Add(IntervalRow("Spelling and grammar", _proofDelay))
+        _options.Controls.Add(IntervalRow("Content", _contentDelay))
+        _options.Controls.Add(_content)
+        _options.Controls.Add(Caption("Writing goal for this session (optional)"))
+        _options.Controls.Add(_goal)
+        For Each labelText As System.String In {"Contradictions", "Arguments and counterarguments", "Logic and missing steps", "Reading flow", "Clarity and tone", "Risks", "Improve sentence wording"}
+            Dim enabledCheck = Check(labelText, True)
+            _types.Add(enabledCheck)
+            _options.Controls.Add(enabledCheck)
+        Next
+        _options.Controls.Add(Caption("Questions, perspective or exclusions"))
+        _options.Controls.Add(_guidance)
+        _options.Controls.Add(_models)
+        _options.Controls.Add(_resetIgnored)
+        _pause.Enabled = False
+        AddHandler _clock.Tick, AddressOf Tick
+        AddHandler _viewClock.Tick, AddressOf ViewTick
+        AddHandler _on.CheckedChanged, AddressOf ToggleReview
+        AddHandler _rest.CheckedChanged, AddressOf ScopeChanged
+        AddHandler Me.SizeChanged, AddressOf ReviewSizeChanged
+        AddHandler Me.DpiChangedAfterParent, AddressOf FitCards
+        AddHandler _cards.ClientSizeChanged, AddressOf FitCards
+        AddHandler _options.ClientSizeChanged, AddressOf FitCards
+    End Sub
+
+    Private Sub ViewChanged(sender As System.Object, e As System.EventArgs)
+        If _closing OrElse _pane Is Nothing Then Return
+        Try
+            If Not _pane.Visible Then
+                StopReading()
+                Return
+            End If
+            If _accepted AndAlso Not _configuring Then
+                _viewRefresh = System.DateTime.MinValue
+                _clock.Start()
+                _viewClock.Start()
+            End If
+            FitCards(Me, System.EventArgs.Empty)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.View: " & ex.GetType().Name)
+            _status.Text = "Cannot update review layout."
+        End Try
+    End Sub
+
+    Private Sub DetachHost(shutdown As System.Boolean)
+        StopReading()
+        SaveReviewWidth()
+        Dim old = _pane
+        _pane = Nothing
+        If _host IsNot Nothing Then _host.Controls.Remove(Me)
+        Try
+            If old IsNot Nothing Then
+                RemoveHandler old.VisibleChanged, AddressOf ViewChanged
+                If Not shutdown Then Globals.ThisAddIn.CustomTaskPanes.Remove(old)
+            ElseIf _host IsNot Nothing Then
+                _host.Dispose()
+            End If
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.Detach: " & ex.GetType().Name)
+        Finally
+            _host = Nothing
+        End Try
+    End Sub
+
+    Friend Sub EndSession(Optional shutdown As System.Boolean = False)
+        If _closing OrElse Me.IsDisposed Then Return
+        _closing = True
+        DetachHost(shutdown)
+        Me.Dispose()
+    End Sub
+
+    Protected Overrides Sub Dispose(disposing As System.Boolean)
+        If disposing AndAlso Not Me.IsDisposed Then
+            _closing = True
+            SaveReviewWidth()
+            _widthTimer.Dispose()
+            ReleaseReviewHost()
+            _accepted = False
+            StopReading()
+            _viewClock.Dispose()
+            _clock.Dispose()
+            _views.Clear()
+            _ignored.Clear()
+            _uncertain.Clear()
+            ResetReview()
+            _window = Nothing
+        End If
+        MyBase.Dispose(disposing)
+    End Sub
+
+    Private Sub TogglePause(sender As System.Object, e As System.EventArgs)
+        StopReading()
+        If _pauseUntil > System.DateTime.UtcNow Then
+            _pauseUntil = System.DateTime.MinValue
+            _pause.Text = "Pause"
+            _status.Text = ""
+        Else
+            _pauseUntil = System.DateTime.UtcNow.AddMinutes(30)
+            _pause.Text = "Resume"
+            _status.Text = "Paused until " & _pauseUntil.ToLocalTime().ToShortTimeString()
+        End If
+        ViewChanged(Me, System.EventArgs.Empty)
+    End Sub
+
+    Private Function ContentChecks() As System.String
+        If Not _content.Checked Then Return ""
+        Dim names As System.String() = {"contradiction", "argument", "logic", "flow", "clarity", "risk", "wording"}
+        Dim selected As New System.Collections.Generic.List(Of System.String)()
+        For i As System.Int32 = 0 To names.Length - 1
+            If _types(i).Checked Then selected.Add(names(i))
+        Next
+        If _goal.Text.Trim().Length > 0 Then selected.Add("goal")
+        If _guidance.Text.Trim().Length > 0 Then selected.Add("question")
+        Return System.String.Join(",", selected)
+    End Function
+
+    Private Sub UpdateIgnoredButton()
+        _resetIgnored.Text = "Reset ignored (" & _ignored.Count.ToString() & ")"
+        _resetIgnored.Enabled = _ignored.Count > 0
+    End Sub
+
+    Private _optionsPending As System.Boolean
+
+    ' Finish the initiating mouse or keyboard event before changing the layout.
+    Private Sub QueueOptions(sender As System.Object, e As System.EventArgs)
+        If _closing OrElse _acting OrElse _optionsPending OrElse IsDisposed Then Return
+        _optionsPending = True
+        Dim wasOpen As System.Boolean = _configuring
+        Me.BeginInvoke(New System.Action(Sub() RunOptions(wasOpen)))
+    End Sub
+
+    Private Sub RunOptions(wasOpen As System.Boolean)
+        _optionsPending = False
+        If _closing OrElse _acting OrElse IsDisposed OrElse Not Me.Visible OrElse
+            Not _settings.Enabled OrElse wasOpen <> _configuring Then Return
+        ToggleOptions(_settings, System.EventArgs.Empty)
+    End Sub
+
+    Private Sub ToggleOptions(sender As System.Object, e As System.EventArgs)
+        If _closing OrElse _acting Then Return
+        If Not _configuring Then
+            ' Suspend the UI pump only. The workers own immutable snapshots.
+            _configuring = True
+            _viewClock.Stop()
+            _clock.Stop()
+            _initialIdleDelay = _idleSeconds
+            _idleDelay.Value = _initialIdleDelay
+            _initialProofDelay = _proofSeconds
+            _initialContentDelay = _contentSeconds
+            _proofDelay.Value = _initialProofDelay
+            _contentDelay.Value = _initialContentDelay
+            RefreshHostOptions()
+            _savedChecks = ContentChecks()
+            _savedGuide = _guidance.Text
+            _savedGoal = _goal.Text.Trim()
+            _rest.Enabled = False
+            _models.Text = If(_accepted, "InkyAutoLight · " & If(_proof.Model Is Nothing, "", _proof.Model.ModelName) &
+                System.Environment.NewLine & "InkyAuto · " & If(_deep.Model Is Nothing, "", _deep.Model.ModelName), "")
+            UpdateIgnoredButton()
+            _options.Visible = True
+            _options.BringToFront()
+            _cards.Visible = False
+            _settings.Text = "Done"
+            _all.Visible = False
+            _on.Enabled = False
+            _pause.Enabled = False
+            _status.Text = "Settings"
+        Else
+            If Not SaveIntervals() Then Return
+            _configuring = False
+            _options.Visible = False
+            _cards.Visible = True
+            _settings.Text = "Settings"
+            _on.Enabled = True
+            _pause.Enabled = _accepted
+            _rest.Enabled = True
+            If _savedChecks <> ContentChecks() OrElse _savedGuide <> _guidance.Text OrElse _savedGoal <> _goal.Text.Trim() Then
+                _criteriaPending = ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
+                _deep.ClearRequest()
+                _deep.InvalidSample = Nothing
+                _deep.Notice = ""
+                _deep.Failures = 0
+                _hints.RemoveAll(Function(h) h.Deep)
+                _suppressed.RemoveAll(Function(h) h.Deep)
+                TrimAnchors()
+                For Each block As Passage In _blocks.Values
+                    block.ContentDone = False
+                    block.ContentSkipped = False
+                    block.IgnoredContent = False
+                Next
+                _deep.NextRun = System.DateTime.MinValue
+            End If
+            ' Resume even if a response arrived while the cards were hidden.
+            ' Revalidate from the beginning after possible edits in Settings.
+            _proof.Validation = Nothing
+            _deep.Validation = Nothing
+            _probeAfter = System.DateTime.MinValue
+            _viewAfter = System.DateTime.MinValue
+            _freeze = System.DateTime.MinValue
+            _renderNeeded = True
+            If _accepted Then
+                If _pane IsNot Nothing AndAlso _pane.Visible Then _clock.Start()
+                Render()
+                If _pauseUntil > System.DateTime.UtcNow Then
+                    _status.Text = "Paused"
+                Else
+                    ReviewStatus(System.DateTime.UtcNow)
+                End If
+            Else
+                _status.Text = ""
+            End If
+            ViewChanged(Me, System.EventArgs.Empty)
+        End If
+        FitCards(Me, System.EventArgs.Empty)
+    End Sub
+
+    Private _fitting As System.Boolean
+
+    Private Sub FitCards(sender As System.Object, e As System.EventArgs)
+        If _fitting OrElse _closing OrElse IsDisposed Then Return
+        _fitting = True
+        Try
+            Dim unit As System.Int32 = System.Math.Max(1, CInt(Me.DeviceDpi / 96.0R * 2))
+            ' Each list owns its own viewport. Its sibling can be hidden or
+            ' have a different scrollbar state while switching panels.
+            _status.MaximumSize = New System.Drawing.Size(System.Math.Max(1, Me.ClientSize.Width - Me.Padding.Horizontal - _status.Margin.Horizontal - unit), 0)
+            If _configuring Then
+                Dim width As System.Int32 = _options.ColumnWidth()
+                _options.SuspendLayout()
+                Try
+                    For Each item As System.Windows.Forms.Control In _options.Controls
+                        Dim inner As System.Int32 = System.Math.Max(1, width - item.Margin.Horizontal - unit)
+                        item.MaximumSize = New System.Drawing.Size(inner, 0)
+                        If item Is _guidance OrElse item Is _goal Then item.Width = inner
+                        Dim rowPanel = TryCast(item, System.Windows.Forms.FlowLayoutPanel)
+                        If rowPanel Is Nothing Then Continue For
+                        For Each field As System.Windows.Forms.Control In rowPanel.Controls
+                            field.MaximumSize = New System.Drawing.Size(System.Math.Max(1, inner - rowPanel.Padding.Horizontal - field.Margin.Horizontal), 0)
+                        Next
+                    Next
+                Finally
+                    _options.ResumeLayout(True)
+                End Try
+                Return
+            End If
+            Dim available As System.Int32 = System.Math.Max(1, _cards.ColumnWidth() - 3 * unit)
+            _cards.SuspendLayout()
+            Try
+                For Each tile As System.Windows.Forms.Control In _cards.Controls
+                    FitTile(tile, available, unit)
+                Next
+            Finally
+                _cards.ResumeLayout(True)
+            End Try
+        Finally
+            _fitting = False
+        End Try
+    End Sub
+
+    ' Compute the height from the final wrapped text and button rows. The
+    ' scrolling parent must never infer a tile height from its previous bounds.
+    Private Sub FitTile(tile As System.Windows.Forms.Control, available As System.Int32, unit As System.Int32)
+        Dim stamp As System.String = available.ToString() & "/" & Me.DeviceDpi.ToString() & "/" & Me.Font.Height.ToString()
+        If System.String.Equals(TryCast(tile.Tag, System.String), stamp, System.StringComparison.Ordinal) Then Return
+        tile.SuspendLayout()
+        Try
+            Dim inset As System.Int32 = 2 * unit
+            Dim inner As System.Int32 = System.Math.Max(1, available - 2 * inset)
+            Dim y As System.Int32 = inset
+            tile.Margin = New System.Windows.Forms.Padding(unit, unit, unit, unit)
+            For Each child As System.Windows.Forms.Control In tile.Controls
+                If TypeOf child Is HintHeading Then
+                    DirectCast(child, HintHeading).FitWidth(inner)
+                ElseIf TypeOf child Is System.Windows.Forms.Label Then
+                    child.AutoSize = False
+                    child.MaximumSize = New System.Drawing.Size(inner, 0)
+                    child.Size = New System.Drawing.Size(inner, child.GetPreferredSize(New System.Drawing.Size(inner, 0)).Height + unit)
+                Else
+                    Dim rowTop As System.Int32 = 0
+                    Dim rowHeight As System.Int32 = 0
+                    Dim x As System.Int32 = 0
+                    For Each button As System.Windows.Forms.Control In child.Controls
+                        Dim preferred As System.Drawing.Size = button.GetPreferredSize(System.Drawing.Size.Empty)
+                        Dim buttonWidth As System.Int32 = System.Math.Min(inner, preferred.Width + unit)
+                        If x > 0 AndAlso x + buttonWidth > inner Then
+                            rowTop += rowHeight + unit
+                            rowHeight = 0
+                            x = 0
+                        End If
+                        button.SetBounds(x, rowTop, buttonWidth, preferred.Height)
+                        rowHeight = System.Math.Max(rowHeight, button.Height)
+                        x += button.Width + unit
+                    Next
+                    child.Size = New System.Drawing.Size(inner, rowTop + rowHeight)
+                End If
+                child.Location = New System.Drawing.Point(inset, y)
+                y = child.Bottom + unit
+            Next
+            tile.Size = New System.Drawing.Size(available, y + unit)
+            tile.Tag = stamp
+        Finally
+            tile.ResumeLayout(False)
+        End Try
+    End Sub
+
+    ' Both measurement and drawing use the native control's graphics context
+    ' and the same typographic format. No per-word GDI padding or justification.
+    Private NotInheritable Class HintHeading
+        Inherits System.Windows.Forms.Label
+
+        Private ReadOnly _runs As New System.Collections.Generic.List(Of (Value As System.String, Style As System.Drawing.FontStyle, Ink As System.Drawing.Color))()
+        Private ReadOnly _pieces As New System.Collections.Generic.List(Of (Value As System.String, Index As System.Int32, AtPoint As System.Drawing.PointF))()
+
+        Friend Sub Append(value As System.String, style As System.Drawing.FontStyle, ink As System.Drawing.Color)
+            _runs.Add((value, style, ink))
+            Me.Text &= value
+        End Sub
+
+        Private Shared Function RunFormat() As System.Drawing.StringFormat
+            Dim fmt As System.Drawing.StringFormat = System.Drawing.StringFormat.GenericTypographic
+            fmt.FormatFlags = fmt.FormatFlags Or System.Drawing.StringFormatFlags.MeasureTrailingSpaces Or System.Drawing.StringFormatFlags.NoWrap
+            Return fmt
+        End Function
+
+        Friend Sub FitWidth(available As System.Int32)
+            Me.Width = available
+            _pieces.Clear()
+            Try
+                Using surface As System.Drawing.Graphics = Me.CreateGraphics(), fmt As System.Drawing.StringFormat = RunFormat()
+                    Dim lineHeight As System.Single = CSng(System.Math.Ceiling(Me.Font.GetHeight(surface))) + 1.0F
+                    Dim x As System.Single = 0.0F
+                    Dim y As System.Single = 0.0F
+                    For i As System.Int32 = 0 To _runs.Count - 1
+                        Dim part = _runs(i)
+                        Using face As New System.Drawing.Font(Me.Font, part.Style)
+                            For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(part.Value, "\S+|\s+")
+                                Dim value As System.String = token.Value
+                                Dim advance As System.Single = surface.MeasureString(value, face, System.Drawing.PointF.Empty, fmt).Width
+                                If x > 0 AndAlso x + advance > available Then
+                                    x = 0.0F
+                                    y += lineHeight
+                                End If
+                                If x = 0 AndAlso System.String.IsNullOrWhiteSpace(value) Then Continue For
+                                If advance > available Then
+                                    Dim elements = System.Globalization.StringInfo.GetTextElementEnumerator(value)
+                                    While elements.MoveNext()
+                                        Dim glyph As System.String = elements.GetTextElement()
+                                        Dim stepWidth As System.Single = surface.MeasureString(glyph, face, System.Drawing.PointF.Empty, fmt).Width
+                                        If x > 0 AndAlso x + stepWidth > available Then
+                                            x = 0.0F
+                                            y += lineHeight
+                                        End If
+                                        _pieces.Add((glyph, i, New System.Drawing.PointF(x, y)))
+                                        x += stepWidth
+                                    End While
+                                Else
+                                    _pieces.Add((value, i, New System.Drawing.PointF(x, y)))
+                                    x += advance
+                                End If
+                            Next
+                        End Using
+                    Next
+                    Me.Height = CInt(System.Math.Ceiling(y + lineHeight + surface.DpiY / 48.0F))
+                End Using
+            Catch ex As System.Exception
+                _pieces.Clear()
+                System.Diagnostics.Trace.WriteLine("WordAuto.Measure: " & ex.GetType().Name)
+                Me.Height = Me.GetPreferredSize(New System.Drawing.Size(available, 0)).Height + 4
+            End Try
+            Me.Invalidate()
+        End Sub
+
+        Protected Overrides Sub OnPaint(e As System.Windows.Forms.PaintEventArgs)
+            If _pieces.Count = 0 Then
+                MyBase.OnPaint(e)
+                Return
+            End If
+            Using fmt As System.Drawing.StringFormat = RunFormat()
+                Dim j As System.Int32 = 0
+                For i As System.Int32 = 0 To _runs.Count - 1
+                    Dim part = _runs(i)
+                    Using face As New System.Drawing.Font(Me.Font, part.Style), brush As New System.Drawing.SolidBrush(part.Ink)
+                        While j < _pieces.Count AndAlso _pieces(j).Index = i
+                            Dim piece = _pieces(j)
+                            e.Graphics.DrawString(piece.Value, face, brush, piece.AtPoint, fmt)
+                            j += 1
+                        End While
+                    End Using
+                Next
+            End Using
+        End Sub
+    End Class
+
+    Private Shared Sub AddRun(box As HintHeading, value As System.String,
+            Optional style As System.Drawing.FontStyle = System.Drawing.FontStyle.Regular)
+        If value.Length = 0 Then Return
+        Dim ink As System.Drawing.Color = System.Drawing.Color.Black
+        If System.Windows.Forms.SystemInformation.HighContrast Then
+            ink = System.Drawing.SystemColors.WindowText
+        ElseIf style = System.Drawing.FontStyle.Strikeout Then
+            ink = WordPaneButtons.Accent
+        ElseIf style = System.Drawing.FontStyle.Underline Then
+            ink = System.Drawing.Color.Blue
+        End If
+        box.Append(value, style, ink)
+    End Sub
+
+    Private Function MarkupHeading(h As AutoSuggestion) As System.Windows.Forms.Control
+        Dim box As New HintHeading With {.Font = Me.Font, .AutoSize = False, .UseMnemonic = False,
+            .Margin = New System.Windows.Forms.Padding(3, 1, 3, 0),
+            .ForeColor = If(System.Windows.Forms.SystemInformation.HighContrast, System.Drawing.SystemColors.WindowText, System.Drawing.Color.Black)}
+        AddRun(box, h.Kind.ToUpperInvariant() & " · ", System.Drawing.FontStyle.Bold)
+        If h.Replacement.Length = 0 Then
+            AddRun(box, h.Message)
+        Else
+            Try
+                Dim cursor As System.Int32 = 0
+                For Each change In ThisAddIn.PlanExactChatDeltas(h.Quote, h.Replacement)
+                    AddRun(box, h.Quote.Substring(cursor, change.Offset - cursor))
+                    AddRun(box, change.OldText, System.Drawing.FontStyle.Strikeout)
+                    If change.OldText.Length > 0 AndAlso change.NewText.Length > 0 Then AddRun(box, " ")
+                    AddRun(box, change.NewText, System.Drawing.FontStyle.Underline)
+                    cursor = change.Offset + change.OldText.Length
+                Next
+                AddRun(box, h.Quote.Substring(cursor))
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("WordAuto.Markup: " & ex.GetType().Name)
+                box.Dispose()
+                Dim plain = Caption(h.Kind.ToUpperInvariant() & "  " & h.Quote & " → " & h.Replacement)
+                If Not System.Windows.Forms.SystemInformation.HighContrast Then plain.ForeColor = System.Drawing.Color.Black
+                Return plain
+            End Try
+        End If
+        Return box
+    End Function
+
+    Private NotInheritable Class HintList
+        Inherits System.Windows.Forms.FlowLayoutPanel
+
+        ' Leave room for the vertical scrollbar before WinForms adds it.
+        ' ClientSize already excludes a visible bar. Never subtract it twice.
+        Friend Function ColumnWidth() As System.Int32
+            Dim viewport As System.Int32 = Me.ClientSize.Width
+            If Not Me.VerticalScroll.Visible Then
+                viewport -= System.Windows.Forms.SystemInformation.VerticalScrollBarWidth
+            End If
+            Return System.Math.Max(1, viewport - Me.Padding.Horizontal)
+        End Function
+
+        ' A native relayout can temporarily use the old child widths during a
+        ' DPI change. Only a vertical scrollbar belongs to this one-column list.
+        Protected Overrides ReadOnly Property CreateParams As System.Windows.Forms.CreateParams
+            Get
+                Const horizontalBar As System.Int32 = &H100000
+                Dim parameters As System.Windows.Forms.CreateParams = MyBase.CreateParams
+                parameters.Style = parameters.Style And Not horizontalBar
+                Return parameters
+            End Get
+        End Property
+
+        Protected Overrides Function ScrollToControl(activeControl As System.Windows.Forms.Control) As System.Drawing.Point
+            If (System.Windows.Forms.Control.MouseButtons And System.Windows.Forms.MouseButtons.Left) <> System.Windows.Forms.MouseButtons.None Then
+                Return New System.Drawing.Point(0, Me.DisplayRectangle.Y)
+            End If
+            Dim target As System.Drawing.Point = MyBase.ScrollToControl(activeControl)
+            Return New System.Drawing.Point(0, target.Y)
+        End Function
+    End Class
+
+    Private Shared Sub KeepActivationClick(ByRef message As System.Windows.Forms.Message)
+        Const mouseActivate As System.Int32 = &H21
+        If message.Msg <> mouseActivate Then Return
+        If message.Result = New System.IntPtr(2) Then message.Result = New System.IntPtr(1)
+        If message.Result = New System.IntPtr(4) Then message.Result = New System.IntPtr(3)
+    End Sub
+
+    Private NotInheritable Class HintButton
+        Inherits System.Windows.Forms.Button
+
+        Protected Overrides Sub WndProc(ByRef message As System.Windows.Forms.Message)
+            MyBase.WndProc(message)
+            If Me.Enabled Then KeepActivationClick(message)
+        End Sub
+    End Class
+
+    Private _reviewChat As System.Action(Of AutoSuggestion)
+    Private _cardPending As System.Boolean
+
+    Private Function CardInteraction() As System.Boolean
+        Return _cardPending OrElse _optionsPending OrElse (System.Windows.Forms.Control.MouseButtons And System.Windows.Forms.MouseButtons.Left) <> System.Windows.Forms.MouseButtons.None AndAlso
+            Me.RectangleToScreen(Me.ClientRectangle).Contains(System.Windows.Forms.Cursor.Position)
+    End Function
+
+    Private Function CardButton(title As System.String, h As AutoSuggestion, command As System.Action) As System.Windows.Forms.Button
+        Dim button As New HintButton With {.Text = title}
+        WordPaneButtons.Style(button)
+        AddHandler button.Click, Sub() QueueCard(h, command)
+        Return button
+    End Function
+
+    Private Sub QueueCard(h As AutoSuggestion, command As System.Action)
+        If _closing OrElse _acting OrElse _cardPending OrElse IsDisposed Then Return
+        _cardPending = True
+        Me.BeginInvoke(New System.Action(Sub() RunCard(h, command)))
+    End Sub
+
+    Private Sub RunCard(h As AutoSuggestion, command As System.Action)
+        _cardPending = False
+        If _closing OrElse _acting OrElse _configuring OrElse Not _accepted OrElse IsDisposed OrElse Not Me.Visible Then Return
+        Try
+            If Not IsTarget() OrElse Not _hints.Contains(h) Then Return
+            command.Invoke()
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.Card: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            _status.Text = "Cannot run this action."
+        End Try
+    End Sub
+
+    Private Shared Function IsWordCorrection(h As AutoSuggestion) As System.Boolean
+        Return h.Kind = "spelling" AndAlso Not h.Deep AndAlso h.Other Is Nothing AndAlso h.Replacement.Length > 0 AndAlso
+            System.Text.RegularExpressions.Regex.IsMatch(h.Quote, "\A[\p{L}\p{M}]+\z")
+    End Function
+
+    Private Function MatchingCorrections(h As AutoSuggestion) As AutoSuggestion()
+        If Not IsWordCorrection(h) OrElse Not InReviewScope(h.Source) Then Return System.Array.Empty(Of AutoSuggestion)()
+        Return _hints.Where(Function(item) item.Quote = h.Quote AndAlso item.Replacement = h.Replacement AndAlso
+            IsWordCorrection(item) AndAlso Live(item.Source) AndAlso InReviewScope(item.Source)).
+            OrderBy(Function(item) item.Source.First).ThenBy(Function(item) item.Offset).ToArray()
+    End Function
+
+    Private Function OccurrenceText(h As AutoSuggestion, group As AutoSuggestion()) As System.String
+        If group.Length < 2 Then Return ""
+        Dim first As System.Int32 = System.Math.Max(0, h.Offset - 21)
+        Dim last As System.Int32 = System.Math.Min(h.Source.Text.Length, h.Offset + h.Quote.Length + 21)
+        Dim context As System.String = h.Source.Text.Substring(first, h.Offset - first) & "«" & h.Quote & "»" &
+            h.Source.Text.Substring(h.Offset + h.Quote.Length, last - h.Offset - h.Quote.Length)
+        Return (System.Array.IndexOf(group, h) + 1).ToString() & "/" & group.Length.ToString() & " · " &
+            System.Text.RegularExpressions.Regex.Replace(context, "[\s\p{Cc}]+", " ").Trim()
+    End Function
+
+    Private Sub ApplyMatching(h As AutoSuggestion, shown As AutoSuggestion())
+        Dim current = MatchingCorrections(h)
+        If Not current.SequenceEqual(shown) Then
+            _notice = "The list of matches changed. Review the updated count."
+            _renderNeeded = True
+            Return
+        End If
+        ApplyBatch(current.Reverse().ToArray(), True)
+    End Sub
+
+    Private Function Card(h As AutoSuggestion) As System.Windows.Forms.Control
+        Dim panel As New System.Windows.Forms.Panel With {.AutoSize = False, .Margin = New System.Windows.Forms.Padding(2)}
+        If Not System.Windows.Forms.SystemInformation.HighContrast Then panel.BackColor = System.Drawing.Color.White
+        panel.Controls.Add(MarkupHeading(h))
+        Dim buttons As New System.Windows.Forms.Panel With {.AutoSize = False}
+        If h.Replacement.Length > 0 Then
+            buttons.Controls.Add(CardButton("Apply", h, Sub() ApplyOne(h)))
+            Dim group = MatchingCorrections(h)
+            If group.Length > 1 Then
+                panel.AccessibleDescription = OccurrenceText(h, group)
+                Dim context = Caption(panel.AccessibleDescription)
+                If Not System.Windows.Forms.SystemInformation.HighContrast Then context.ForeColor = System.Drawing.Color.Black
+                panel.Controls.Add(context)
+                buttons.Controls.Add(CardButton("Apply same (" & group.Length.ToString() & ")", h, Sub() ApplyMatching(h, group)))
+            End If
+            If Not h.Direct Then buttons.Controls.Add(CardButton("Preview", h, Sub() PreviewOne(h)))
+        Else
+            Dim detail As System.String = If(h.Reason <> h.Message, h.Reason, "")
+            If h.Other IsNot Nothing OrElse detail.Length = 0 OrElse h.Message.IndexOf(h.Quote, System.StringComparison.OrdinalIgnoreCase) < 0 Then
+                If detail.Length > 0 Then detail &= System.Environment.NewLine
+                detail &= "«" & h.Quote & "»" & If(h.Other Is Nothing, "", " / «" & h.Evidence & "»")
+            End If
+            Dim body = Caption(detail.Trim())
+            body.Margin = New System.Windows.Forms.Padding(3, 0, 3, 1)
+            If Not System.Windows.Forms.SystemInformation.HighContrast Then body.ForeColor = System.Drawing.Color.Black
+            panel.Controls.Add(body)
+        End If
+        buttons.Controls.Add(CardButton(If(h.Other Is Nothing, "Show", "Show 1"), h, Sub() SelectEvidence(h, False)))
+        If h.Other IsNot Nothing Then buttons.Controls.Add(CardButton("Show 2", h, Sub() SelectEvidence(h, True)))
+        If _reviewChat IsNot Nothing Then buttons.Controls.Add(CardButton("Chat", h, Sub() _reviewChat.Invoke(h)))
+        buttons.Controls.Add(CardButton("Ignore", h, Sub() IgnoreHint(h)))
+        panel.Controls.Add(buttons)
+        For Each item As System.Windows.Forms.Control In buttons.Controls
+            Dim button = TryCast(item, System.Windows.Forms.Button)
+            If button Is Nothing Then Continue For
+            button.AutoSize = False
+            button.Padding = System.Windows.Forms.Padding.Empty
+            button.Margin = New System.Windows.Forms.Padding(1)
+        Next
+        Return panel
+    End Function
+
+    Private Sub UpdateHintCount()
+        _hintCount.Text = If(_accepted, _hints.Count.ToString() & If(_hints.Count = 1, " hint", " hints"), "")
+    End Sub
+
+    Private ReadOnly _views As New System.Collections.Generic.Dictionary(Of AutoSuggestion, System.Windows.Forms.Control)()
+
+    ' Reposition an existing card immediately. No allocation of new tiles,
+    ' clearing controls or full sorting during the normal wheel path.
+    Private Function AlignCachedHint() As System.Boolean
+        Dim targetHint As AutoSuggestion = Nothing
+        Dim best As System.Int64 = System.Int64.MaxValue
+        For Each item As AutoSuggestion In _hints
+            Dim distance As System.Int64 = ViewDistance(HintPosition(item))
+            If distance < best OrElse (distance = best AndAlso item.Kind = "contradiction" AndAlso
+                targetHint IsNot Nothing AndAlso targetHint.Kind <> "contradiction") Then
+                best = distance
+                targetHint = item
+            End If
+        Next
+        Dim targetTile As System.Windows.Forms.Control = Nothing
+        If targetHint Is Nothing OrElse Not _views.TryGetValue(targetHint, targetTile) Then Return False
+        Dim top As System.Int32 = System.Math.Max(0, targetTile.Top - _cards.AutoScrollPosition.Y - targetTile.Margin.Top)
+        ScrollCards(top, targetHint)
+        _viewHint = targetHint
+        _followView = False
+        Return True
+    End Function
+
+    Private Sub ScrollCards(top As System.Int32, targetHint As AutoSuggestion)
+        If _summaryTile IsNot Nothing AndAlso _summaryTile.Visible Then
+            ' Never push the overview out of view when a new hint arrives.
+            If _cards.AutoScrollMinSize.Height <> 0 Then _cards.AutoScrollMinSize = System.Drawing.Size.Empty
+            Return
+        End If
+        ' WinForms clamps the scroll offset to the content height. Leave
+        ' enough room to align even the last card with the viewport top.
+        Dim desiredHeight As System.Int32 = If(top > 0, top + _cards.ClientSize.Height, 0)
+        If _cards.AutoScrollMinSize.Height <> desiredHeight Then
+            _cards.AutoScrollMinSize = New System.Drawing.Size(0, desiredHeight)
+        End If
+        _cards.AutoScrollPosition = New System.Drawing.Point(0, top)
+        If targetHint IsNot Nothing AndAlso _views.ContainsKey(targetHint) AndAlso
+            System.Math.Abs(_cards.AutoScrollPosition.Y + top) > 2 Then
+            TraceView(System.DateTime.UtcNow, "card offset clamped, requested=" & top.ToString() &
+                " actual=" & (-_cards.AutoScrollPosition.Y).ToString())
+        End If
+    End Sub
+
+    ' Keep unchanged controls, scroll position and keyboard focus. Add only one
+    ' new card per idle slice instead of allocating a full list on Word's STA.
+    Private Sub Render()
+        If _closing OrElse _configuring Then Return
+        UpdateHintCount()
+        Dim top As System.Int32 = -_cards.AutoScrollPosition.Y
+        Dim previousTop As System.Int32 = 0
+        If _viewHint IsNot Nothing AndAlso _views.ContainsKey(_viewHint) Then previousTop = _views(_viewHint).Top
+        Dim nearest = OrderedHints().Take(24).ToArray()
+        Dim targetHint As AutoSuggestion = nearest.FirstOrDefault()
+        If targetHint IsNot _viewHint Then _followView = True
+        Dim added As System.Boolean = False
+        _cards.SuspendLayout()
+        Try
+            Dim active = nearest.OrderBy(Function(h) HintPosition(h)).ToArray()
+            For Each old As AutoSuggestion In _views.Keys.ToArray()
+                If active.Contains(old) Then
+                    If Not IsWordCorrection(old) OrElse If(_views(old).AccessibleDescription, "") = OccurrenceText(old, MatchingCorrections(old)) Then Continue For
+                End If
+                _views(old).Dispose()
+                _views.Remove(old)
+            Next
+            Dim count As System.Int32 = 0
+            Dim index As System.Int32 = If(_summaryTile Is Nothing, 0, 1)
+            ' Build in viewport priority order, then lay out in document order.
+            Dim missing = nearest.FirstOrDefault(Function(h) Not _views.ContainsKey(h))
+            If missing IsNot Nothing AndAlso Not WaitingInput() Then
+                Dim firstTile As System.Windows.Forms.Control = Card(missing)
+                _views.Add(missing, firstTile)
+                _cards.Controls.Add(firstTile)
+                added = True
+            End If
+            For Each h As AutoSuggestion In active
+                Dim tile As System.Windows.Forms.Control = Nothing
+                If Not _views.TryGetValue(h, tile) Then
+                    If added OrElse WaitingInput() Then Continue For
+                    tile = Card(h)
+                    _views.Add(h, tile)
+                    _cards.Controls.Add(tile)
+                    added = True
+                End If
+                If _cards.Controls.GetChildIndex(tile) <> index Then _cards.Controls.SetChildIndex(tile, index)
+                index += 1
+                If h.Direct AndAlso InReviewScope(h.Source) Then count += 1
+            Next
+            _all.Text = "Apply all (" & count.ToString() & ")"
+            _all.Visible = count >= 2
+            If added Then FitCards(Me, System.EventArgs.Empty)
+            _renderNeeded = _views.Count <> active.Length
+            _viewFill = _viewFill AndAlso _renderNeeded AndAlso nearest.Any(Function(h) Not _views.ContainsKey(h) AndAlso
+                HintPosition(h) >= _viewPosition AndAlso HintPosition(h) <= _viewEnd)
+        Finally
+            _cards.ResumeLayout(True)
+            If _followView AndAlso targetHint IsNot Nothing AndAlso _views.ContainsKey(targetHint) Then
+                Dim targetTile As System.Windows.Forms.Control = _views(targetHint)
+                top = System.Math.Max(0, targetTile.Top - _cards.AutoScrollPosition.Y - targetTile.Margin.Top)
+                _viewHint = targetHint
+                _followView = False
+            ElseIf targetHint IsNot Nothing AndAlso _views.ContainsKey(targetHint) AndAlso added Then
+                ' Preserve the visible item's offset as earlier cards arrive.
+                top = System.Math.Max(0, _views(targetHint).Top - _cards.AutoScrollPosition.Y - previousTop)
+            ElseIf targetHint Is Nothing Then
+                _viewHint = Nothing
+                _followView = False
+                top = 0
+            End If
+            ScrollCards(top, targetHint)
+        End Try
+    End Sub
+
+    Private Sub RefreshAfterChange(h As AutoSuggestion, verified As Microsoft.Office.Interop.Word.Range, expected As System.String)
+        Dim source As AutoSource = h.Source
+        Dim pos As System.Int32 = h.Offset
+        Dim updated As New AutoSource(source.First, source.First + verified.End - verified.Start, expected)
+        _changeRevision += 1
+        _blocks(source.First).Revision = _changeRevision
+        _blocks(source.First).Sample = updated
+        _blocks(source.First).ContentDone = False
+        _suppressed.RemoveAll(Function(item) item.Source Is source OrElse item.Other Is source)
+        _anchors.Remove(source)
+        _anchors(updated) = verified
+        _hints.Remove(h)
+        For Each pending As AutoSuggestion In _hints.ToArray()
+            If pending.Source Is source Then
+                Dim shifted As System.Int32 = pending.Offset
+                If shifted >= pos + h.Quote.Length Then
+                    shifted += h.Replacement.Length - h.Quote.Length
+                ElseIf shifted + pending.Quote.Length > pos Then
+                    _hints.Remove(pending)
+                    Continue For
+                End If
+                If shifted < 0 OrElse shifted + pending.Quote.Length > expected.Length OrElse
+                    System.String.CompareOrdinal(expected, shifted, pending.Quote, 0, pending.Quote.Length) <> 0 Then
+                    _hints.Remove(pending)
+                    Continue For
+                End If
+                pending.Offset = shifted
+                pending.Source = updated
+            End If
+            If pending.Other Is source Then
+                If WordAutoReview.Locate(expected, pending.Evidence) < 0 Then
+                    _hints.Remove(pending)
+                    Continue For
+                End If
+                pending.Other = updated
+            End If
+        Next
+        _probeAfter = System.DateTime.MinValue
+    End Sub
+
+    ' Only UI-thread code sees these live anchors. They are never captured by a
+    ' worker. Word moves them when preceding text changes. No document markers.
+    Private ReadOnly _anchors As New System.Collections.Generic.Dictionary(Of AutoSource, Microsoft.Office.Interop.Word.Range)()
+
+    Private Function SameSource(sample As AutoSource) As System.Boolean
+        Dim area = SourceBounds(sample)
+        If area Is Nothing OrElse area.Document IsNot Document OrElse area.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Return False
+        If ReviewText(area) <> sample.Text Then Return False
+        If Not _anchors.ContainsKey(sample) Then _anchors.Add(sample, area)
+        Return True
+    End Function
+
+    Private Sub TrimAnchors()
+        Dim cited As New System.Collections.Generic.HashSet(Of AutoSource)()
+        For Each item As AutoSuggestion In _hints.Concat(_suppressed)
+            cited.Add(item.Source)
+            If item.Other IsNot Nothing Then cited.Add(item.Other)
+        Next
+        ' Concurrent result validation can span several idle ticks. Keep its
+        ' live Word ranges until the last citation has been checked.
+        For Each runner As Lane In {_proof, _deep}
+            If runner.Samples IsNot Nothing Then cited.UnionWith(runner.Samples)
+        Next
+        For Each sample As AutoSource In _anchors.Keys.ToArray()
+            If Not cited.Contains(sample) Then _anchors.Remove(sample)
+        Next
+    End Sub
+
+    ' After typing, reuse a finding only inside its original live paragraph.
+    ' Equal prefixes preserve repeated offsets. Otherwise the surrounding text
+    ' must locate a single whole word in both versions.
+    Private Shared Function RelocatedOffset(item As AutoSuggestion, current As System.String) As System.Int32
+        If Not IsWordCorrection(item) OrElse item.Offset < 0 Then Return -1
+        Dim oldText As System.String = item.Source.Text
+        Dim wordEnd As System.Int32 = item.Offset + item.Quote.Length
+        If wordEnd > oldText.Length Then Return -1
+        Dim before As System.Int32 = System.Math.Min(16, item.Offset)
+        Dim after As System.Int32 = System.Math.Min(16, oldText.Substring(wordEnd).TrimEnd(Microsoft.VisualBasic.ChrW(13), Microsoft.VisualBasic.ChrW(7)).Length)
+        Dim offset As System.Int32 = item.Offset
+        If current.Length < wordEnd + after OrElse System.String.CompareOrdinal(current, 0, oldText, 0, wordEnd + after) <> 0 Then
+            Dim context As System.String = oldText.Substring(offset - before, before + item.Quote.Length + after)
+            Dim at As System.Int32 = current.IndexOf(context, System.StringComparison.Ordinal)
+            If at < 0 OrElse at <> current.LastIndexOf(context, System.StringComparison.Ordinal) OrElse
+                oldText.IndexOf(context, System.StringComparison.Ordinal) <> oldText.LastIndexOf(context, System.StringComparison.Ordinal) Then Return -1
+            offset = at + before
+        End If
+        If Not WordAutoReview.SpellingPositions(current, item.Quote).Contains(offset) Then Return -1
+        Return offset
+    End Function
+
+    Private Function RebindProof(h As AutoSuggestion) As System.Boolean
+        If Not IsWordCorrection(h) OrElse Not IsTarget() Then Return False
+        Dim prior = h.Source
+        Dim pin As Microsoft.Office.Interop.Word.Range = Nothing
+        If Not _anchors.TryGetValue(prior, pin) OrElse pin.Document IsNot Document OrElse pin.Start >= ReviewEnd() Then Return False
+        Dim area = pin.Paragraphs.First.Range.Duplicate
+        area.SetRange(area.Start, System.Math.Min(area.End, ReviewEnd()))
+        If area.Start <> pin.Start OrElse area.End - area.Start > 3000 + WordAutoReview.SentenceLimit Then Return False
+        Dim current As System.String = ReviewText(area)
+        If RelocatedOffset(h, current) < 0 Then Return False
+        Dim block = _blocks(prior.First)
+        Dim updated As New AutoSource(prior.First, prior.First + area.End - area.Start, current)
+        For Each item As AutoSuggestion In _hints.ToArray()
+            If item.Other Is prior Then
+                _hints.Remove(item)
+            ElseIf item.Source Is prior Then
+                Dim position As System.Int32 = RelocatedOffset(item, current)
+                If position < 0 Then
+                    _hints.Remove(item)
+                Else
+                    item.Offset = position
+                    item.Source = updated
+                End If
+            End If
+        Next
+        _suppressed.RemoveAll(Function(other) other.Source Is prior OrElse other.Other Is prior)
+        _anchors.Remove(prior)
+        _anchors(updated) = area
+        block.Sample = updated
+        block.ContentDone = False
+        block.ProofDone = False
+        _changeRevision += 1
+        block.Revision = _changeRevision
+        _renderNeeded = True
+        System.Diagnostics.Trace.WriteLine("InkyAuto.Rebind: verified spelling in the original paragraph")
+        Return h.Source Is updated AndAlso SameSource(updated)
+    End Function
+
+    Private Function CheckHint(h As AutoSuggestion) As System.Boolean
+        If Not IsTarget() OrElse Not _hints.Contains(h) OrElse Not Live(h.Source) Then Return False
+        If Not SameSource(h.Source) AndAlso Not RebindProof(h) Then Return False
+        Return h.Other Is Nothing OrElse (Live(h.Other) AndAlso SameSource(h.Other))
+    End Function
+
+    Private Sub ChangedNotice(h As AutoSuggestion)
+        _notice = "The passage changed or is no longer available. Review it again."
+        _status.Text = _notice
+        _nearby = h.Source.First
+        Forget(h.Source)
+        If h.Other IsNot Nothing Then Forget(h.Other)
+        TrimAnchors()
+        Render()
+    End Sub
+
+    Private Sub IgnoreHint(h As AutoSuggestion)
+        If _acting Then Return
+        Dim key As System.String = h.IgnoreKey()
+        _ignored.Add(key)
+        For Each item As AutoSuggestion In _hints.ToArray()
+            If item.IgnoreKey() <> key Then Continue For
+            MarkIgnored(item)
+            _hints.Remove(item)
+        Next
+        TrimAnchors()
+        _freeze = System.DateTime.UtcNow.AddSeconds(3)
+        Render()
+    End Sub
+
+    Private _editStep As System.String
+
+    Private Enum Outcome
+        Blocked
+        Unclear
+        Verified
+    End Enum
+
+    ' Keep the original selection independent of Preview and the ranges used
+    ' for correction. Tracked edits can change Word's positions by a different
+    ' amount than the difference between the two visible string lengths.
+    Private NotInheritable Class EditorPosition
+        Friend ReadOnly Anchor As Microsoft.Office.Interop.Word.Range
+        Private ReadOnly _mainStory As System.Boolean
+        Private _first As System.Int32
+        Private _last As System.Int32
+
+        Friend Sub New(original As Microsoft.Office.Interop.Word.Range)
+            Anchor = original.Duplicate
+            _mainStory = Anchor.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory
+            _first = Anchor.Start
+            _last = Anchor.End
+        End Sub
+
+        Private Shared Function Shift(position As System.Int32, editStart As System.Int32, editEnd As System.Int32, delta As System.Int32) As System.Int32
+            If position <= editStart Then Return position
+            If position >= editEnd Then Return position + delta
+            Return System.Math.Min(position, editEnd + delta)
+        End Function
+
+        Friend Sub Adjust(editStart As System.Int32, editEnd As System.Int32, delta As System.Int32)
+            If Not _mainStory Then Return
+            _first = Shift(_first, editStart, editEnd, delta)
+            _last = Shift(_last, editStart, editEnd, delta)
+        End Sub
+
+        Friend Sub Restore()
+            If _mainStory Then Anchor.SetRange(_first, _last)
+            Anchor.Select()
+        End Sub
+    End Class
+
+    Private Function CapturePosition() As EditorPosition
+        Try
+            If Not IsTarget() Then Return Nothing
+            Dim current = ReviewSelection()
+            If current IsNot Nothing AndAlso current.Document Is Document Then Return New EditorPosition(current.Range)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("InkyAuto.CapturePosition: " & ex.HResult.ToString("X8"))
+        End Try
+        Return Nothing
+    End Function
+
+    Private Sub RestorePosition(saved As EditorPosition)
+        If saved Is Nothing OrElse _closing OrElse IsDisposed OrElse Not Me.Visible OrElse KeyPending() Then Return
+        Try
+            Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
+            If root = System.IntPtr.Zero OrElse GetForegroundWindow() <> root OrElse Not IsTarget() OrElse
+                saved.Anchor.Document IsNot Document OrElse KeyPending() Then Return
+            saved.Restore()
+            ' An embedded editor can leave keyboard focus on the pane button.
+            If Me.ContainsFocus AndAlso IsWordSurface(_editorFocus) AndAlso GetAncestor(_editorFocus, 2UI) = root AndAlso
+                GetForegroundWindow() = root AndAlso Not KeyPending() AndAlso
+                Global.SharedLibrary.SharedLibrary.SharedMethods.IsWindowOnCurrentThread(_editorFocus) Then
+                SetFocus(_editorFocus)
+            End If
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("InkyAuto.RestorePosition: " & ex.HResult.ToString("X8"))
+            _status.Text &= " Could not restore the cursor."
+        End Try
+    End Sub
+
+    Private Sub ApplyOne(h As AutoSuggestion, Optional returnTo As EditorPosition = Nothing)
+        If _acting OrElse _closing OrElse Not _accepted OrElse h.Replacement.Length = 0 Then Return
+        ApplyBatch(New AutoSuggestion() {h}, returnTo:=returnTo)
+    End Sub
+
+    Private Sub PlacePreview(dialog As System.Windows.Forms.Form, mark As System.Drawing.Rectangle, work As System.Drawing.Rectangle)
+        ' Run on Load after the dialog's non-client area and DPI are known.
+        Dim gap As System.Int32 = System.Math.Max(4, dialog.Font.Height \ 2)
+        Dim above As System.Int32 = mark.Top - work.Top - gap
+        Dim below As System.Int32 = work.Bottom - mark.Bottom - gap
+        If Not mark.IsEmpty AndAlso System.Math.Max(above, below) >= dialog.Font.Height * 6 Then
+            Dim placeBelow As System.Boolean = below >= dialog.Height OrElse (above < dialog.Height AndAlso below >= above)
+            Dim space As System.Int32 = If(placeBelow, below, above)
+            Dim width As System.Int32 = System.Math.Min(work.Width, dialog.Width)
+            Dim height As System.Int32 = System.Math.Min(space, dialog.Height)
+            Dim x As System.Int32 = System.Math.Max(work.Left, System.Math.Min(work.Right - width, mark.Left + (mark.Width - width) \ 2))
+            Dim y As System.Int32 = If(placeBelow, mark.Bottom + gap, mark.Top - gap - height)
+            dialog.SetBounds(x, y, width, height)
+            Return
+        End If
+        ' A very tall selection or missing Word coordinates should not put a
+        ' centred modal window over the document. Use the Auto pane itself.
+        Dim area = Me.RectangleToScreen(Me.ClientRectangle)
+        area.Intersect(System.Windows.Forms.Screen.FromControl(Me).WorkingArea)
+        If area.Width <= 0 OrElse area.Height <= 0 Then Throw New System.InvalidOperationException("No visible pane for preview.")
+        System.Diagnostics.Trace.WriteLine("WordAuto.Preview: using task pane bounds")
+        dialog.SetBounds(area.Left, area.Top, System.Math.Min(area.Width, dialog.Width), System.Math.Min(area.Height, dialog.Height))
+    End Sub
+
+    Private Sub PreviewOne(h As AutoSuggestion)
+        If _acting OrElse Not _accepted OrElse _closing Then Return
+        _acting = True
+        Dim returnTo As EditorPosition = CapturePosition()
+        Try
+            Dim hit = SelectEvidence(h, False, True)
+            If hit Is Nothing OrElse Not IsTarget() Then Return
+            Dim mark = PreviewBounds(hit)
+            If Not IsTarget() OrElse _closing OrElse IsDisposed Then Return
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                Using dialog As New System.Windows.Forms.Form With {
+                    .Text = "Inky Auto · Preview", .Font = Me.Font, .ShowInTaskbar = False,
+                    .StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog,
+                    .MinimizeBox = False, .MaximizeBox = False, .AutoScroll = True,
+                    .BackColor = System.Drawing.SystemColors.Control, .ForeColor = System.Drawing.SystemColors.ControlText}
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(dialog)
+                    Dim screenArea = If(mark.IsEmpty, System.Windows.Forms.Screen.FromControl(Me), System.Windows.Forms.Screen.FromRectangle(mark)).WorkingArea
+                    dialog.Location = screenArea.Location
+                    AddHandler dialog.Load, Sub() PlacePreview(dialog, mark, screenArea)
+                    Dim gap As System.Int32 = Me.Font.Height
+                    Dim wide As System.Int32 = System.Math.Min(gap * 28, screenArea.Width * 3 \ 4)
+                    If mark.IsEmpty Then wide = System.Math.Max(gap * 8, System.Math.Min(wide, Me.ClientSize.Width - gap * 5))
+                    Dim topOffset As System.Int32 = gap
+                    Dim heading = MarkupHeading(h)
+                    heading.MaximumSize = New System.Drawing.Size(wide, 0)
+                    heading.Location = New System.Drawing.Point(gap, topOffset)
+                    dialog.Controls.Add(heading)
+                    If TypeOf heading Is HintHeading Then DirectCast(heading, HintHeading).FitWidth(wide)
+                    topOffset = heading.Bottom + gap
+                    Dim detail As System.String = h.Message
+                    If h.Reason.Length > 0 AndAlso h.Reason <> h.Message Then detail &= System.Environment.NewLine & h.Reason
+                    If detail.Trim().Length > 0 Then
+                        Dim explanation = Caption(detail.Trim())
+                        explanation.MaximumSize = New System.Drawing.Size(wide, 0)
+                        explanation.Location = New System.Drawing.Point(gap, topOffset)
+                        dialog.Controls.Add(explanation)
+                        topOffset = explanation.Bottom + gap
+                    End If
+                    Dim accept As New System.Windows.Forms.Button With {.Text = "Apply", .DialogResult = System.Windows.Forms.DialogResult.OK}
+                    Dim reject As New System.Windows.Forms.Button With {.Text = "Cancel", .DialogResult = System.Windows.Forms.DialogResult.Cancel}
+                    WordPaneButtons.Style(accept)
+                    WordPaneButtons.Style(reject)
+                    accept.Location = New System.Drawing.Point(gap, topOffset)
+                    dialog.Controls.Add(accept)
+                    reject.Location = New System.Drawing.Point(accept.Right + gap, topOffset)
+                    dialog.Controls.Add(reject)
+                    dialog.CancelButton = reject
+                    dialog.ClientSize = New System.Drawing.Size(wide + gap * 2, System.Math.Min(screenArea.Height * 3 \ 4, reject.Bottom + gap))
+                    Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
+                    dialog.TopMost = owner Is Nothing
+                    If If(owner Is Nothing, dialog.ShowDialog(), dialog.ShowDialog(owner)) <> System.Windows.Forms.DialogResult.OK Then Return
+                End Using
+            End Using
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.Preview: " & ex.GetType().Name)
+            _status.Text = "Preview unavailable."
+            Return
+        Finally
+            _acting = False
+        End Try
+        If Not _closing AndAlso Not IsDisposed Then Me.BeginInvoke(New System.Action(Sub() ApplyOne(h, returnTo)))
+    End Sub
+
+    Private Sub ApplyAll(sender As System.Object, e As System.EventArgs)
+        ApplyBatch(OrderedHints().Take(24).Where(Function(h) h.Direct AndAlso _views.ContainsKey(h) AndAlso InReviewScope(h.Source)).OrderByDescending(Function(h) h.Source.First).
+            ThenByDescending(Function(h) h.Offset).ToArray(), True)
+    End Sub
+
+    Private Async Sub ApplyBatch(items As AutoSuggestion(), Optional scoped As System.Boolean = False,
+                                 Optional returnTo As EditorPosition = Nothing)
+        If _acting OrElse _closing OrElse Not _accepted OrElse items.Length = 0 Then Return
+        _acting = True
+        _on.Enabled = False
+        _pause.Enabled = False
+        _settings.Enabled = False
+        _rest.Enabled = False
+        Dim done As System.Int32 = 0
+        Dim suffix As System.String = ""
+        Dim warning As System.Boolean = False
+        Dim stamp As System.UInt32
+        IdleMilliseconds(stamp)
+        Try
+            If returnTo Is Nothing Then returnTo = CapturePosition()
+            For Each h As AutoSuggestion In items
+                If _closing OrElse Not _accepted OrElse Not Me.Visible OrElse _configuring Then Exit For
+                Dim latest As System.UInt32
+                IdleMilliseconds(latest)
+                If (done > 0 AndAlso (latest <> stamp OrElse WaitingInput())) OrElse Globals.ThisAddIn.AutoForegroundBusy() Then
+                    returnTo = Nothing
+                    suffix = "Stopped for new input or another command."
+                    Exit For
+                End If
+                If scoped AndAlso Not _rest.Checked Then
+                    Dim selected = ReviewSelection()
+                    Dim bounds = SourceBounds(h.Source)
+                    If selected Is Nothing OrElse bounds Is Nothing OrElse selected.Document IsNot Document OrElse
+                        selected.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+                        bounds.Paragraphs.First.Range.Start <> selected.Range.Paragraphs.First.Range.Start Then
+                        suffix = "Stopped outside the current paragraph."
+                        Exit For
+                    End If
+                End If
+                Dim outcomeValue As Outcome = ReplaceOnce(h, warning, returnTo)
+                If outcomeValue = Outcome.Verified Then
+                    done += 1
+                Else
+                    If outcomeValue = Outcome.Unclear Then
+                        returnTo = Nothing
+                        _uncertain.Add(h.Identity())
+                        Forget(h.Source)
+                        suffix = "Result uncertain. Check the passage. No retry."
+                    Else
+                        suffix = _editStep & "."
+                        System.Diagnostics.Trace.WriteLine("WordAuto.Blocked: " & _editStep)
+                    End If
+                    Exit For
+                End If
+                If warning OrElse done = items.Length Then Exit For
+                Await System.Threading.Tasks.Task.Delay(35)
+                Await ThisAddIn.AutoUiThread()
+            Next
+        Catch ex As System.Exception
+            returnTo = Nothing
+            suffix = "Stopped. Check the last passage."
+        Finally
+            _acting = False
+            If Not _closing AndAlso Not IsDisposed AndAlso _accepted Then
+                _on.Enabled = True
+                _pause.Enabled = True
+                _settings.Enabled = True
+                _rest.Enabled = True
+                If warning Then suffix &= " Check Word's Track Changes setting."
+                _notice = "Applied: " & done.ToString() & ". " & suffix
+                _status.Text = _notice
+                _freeze = System.DateTime.UtcNow.AddSeconds(3)
+                TrimAnchors()
+                Render()
+                If done > 0 Then RestorePosition(returnTo)
+            End If
+        End Try
+    End Sub
+End Class

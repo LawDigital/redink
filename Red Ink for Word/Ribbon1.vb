@@ -753,6 +753,10 @@ Public Class Ribbon1
         ExecuteLoggedCommand("Anonymize_Word invoked", Sub() Globals.ThisAddIn.Anonymize())
     End Sub
 
+    Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
+        ExecuteLoggedCommand("Inky Auto invoked", Sub() Globals.ThisAddIn.ShowAutoReview())
+    End Sub
+
     Private Sub RunChatCommand()
         ExecuteLoggedCommand("Chat_Word invoked", Sub() Globals.ThisAddIn.ShowChatForm())
     End Sub

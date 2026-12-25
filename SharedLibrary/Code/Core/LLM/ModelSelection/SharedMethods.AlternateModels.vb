@@ -899,9 +899,11 @@ Namespace SharedLibrary
                 End If
                 Dim isolatedModel As ModelConfig = Nothing
                 Dim contextTokens As System.Int32
+                DirectCast(context, IsolatedModelCallContext).AssignmentContextTokens = 0
                 If Not TryResolveIsolatedTaskAssignment(context, iniFilePath, Task.Trim(), isolatedModel, contextTokens) Then Return False
                 ApplyModelConfig(context, isolatedModel)
                 ValidateIsolatedModelConfiguration(context, True)
+                DirectCast(context, IsolatedModelCallContext).AssignmentContextTokens = contextTokens
                 Return True
             End If
 
