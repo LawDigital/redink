@@ -690,6 +690,16 @@
     <Compile Include="Code\CommonFeatures\Embeddings\EmbeddingStore_BagofWords.vb" />
     <Compile Include="Code\CommonFeatures\Embeddings\MlNetTokenizer.vb" />
     <Compile Include="Code\CommonFeatures\Embeddings\OnnxAnonymizer.vb" />
+    <Compile Include="Code\Core\UI\InkyDisplay.vb" />
+    <Compile Include="Code\Core\UI\InkyConversationHost.vb" />
+    <Compile Include="Code\CommonFeatures\HelpMeInky.Surface.vb" />
+    <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
+      <Link>Code\Core\UI\WordInkySurface.vb</Link>
+    </Compile>
+    <EmbeddedResource Include="..\Red Ink for Word\WordInky.html">
+      <Link>Code\Core\UI\WordInky.html</Link>
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="Code\CommonFeatures\HelpMeInky.vb">
       <SubType>Form</SubType>
     </Compile>

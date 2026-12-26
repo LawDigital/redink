@@ -47,7 +47,7 @@
   </PropertyGroup>
   <!-- SharedLibrary owns the Windows SDK references for PDF rendering. -->
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.9.12.700</ApplicationVersion>
+    <ApplicationVersion>1.9.11.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\outlook\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/outlook/</InstallUrl>
     <ProductName>Red Ink for Outlook %28Develop%29</ProductName>
@@ -274,6 +274,7 @@
     <Reference Include="System.Collections.Immutable, Version=11.0.0.1, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Collections.Immutable.11.0.1\lib\net462\System.Collections.Immutable.dll</HintPath>
     </Reference>
+    <Reference Include="System.Configuration" />
     <Reference Include="System.Data" />
     <Reference Include="System.Diagnostics.DiagnosticSource, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Diagnostics.DiagnosticSource.11.0.1\lib\net462\System.Diagnostics.DiagnosticSource.dll</HintPath>
@@ -429,6 +430,27 @@
   -->
   <ItemGroup>
     <AppDesigner Include="My Project\" />
+    <!-- Inky Auto uses the Outlook host and shares the review engine and view with Word. -->
+    <Compile Include="OutlookAutoHost.vb" />
+    <Compile Include="..\Red Ink for Word\WordAutoReview.vb">
+      <Link>InkyAuto\WordAutoReview.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\WordAutoSession.vb">
+      <Link>InkyAuto\WordAutoSession.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\WordAutoPane.vb">
+      <Link>InkyAuto\WordAutoPane.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
+      <Link>InkyAuto\WordInkySurface.vb</Link>
+    </Compile>
+    <Compile Include="..\Red Ink for Word\WordInkyReview.vb">
+      <Link>InkyAuto\WordInkyReview.vb</Link>
+    </Compile>
+    <EmbeddedResource Include="..\Red Ink for Word\WordInky.html">
+      <Link>InkyAuto\WordInky.html</Link>
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="ThisAddIn.SemanticArchives.vb" />
     <Compile Include="DragDropForm.Designer.vb">
       <DependentUpon>DragDropForm.vb</DependentUpon>

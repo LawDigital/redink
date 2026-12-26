@@ -43,7 +43,7 @@ Partial Public Class frmAIChat
 
     Friend ReadOnly Property ChatHasFocus As System.Boolean
         Get
-            Return Me.ContainsFocus OrElse mainLayout.ContainsFocus
+            Return Me.ContainsFocus OrElse _chatFrame.ContainsFocus
         End Get
     End Property
 
@@ -90,7 +90,14 @@ Partial Public Class frmAIChat
         Next
         WordPaneButtons.Style(_more)
         SetCompactCaptions(False)
-        DockChat()
+        Global.SharedLibrary.SharedLibrary.InkyDisplay.TrackWindow(Me)
+        PrepareChatSurface()
+        If Global.SharedLibrary.SharedLibrary.InkyDisplay.PrefersWindow("Word.Chat") Then
+            ShowFloatingChat()
+        Else
+            DockChat()
+        End If
+        StartChatSurface()
     End Sub
 
     Friend Sub ShowDocumentChat(target As Microsoft.Office.Interop.Word.Window)
@@ -99,13 +106,14 @@ Partial Public Class frmAIChat
         If _taskPane IsNot Nothing AndAlso _targetWindow Is target Then
             Try
                 _taskPane.Visible = True
-                txtUserInput.Focus()
+                FocusChatInput()
                 Return
             Catch ex As System.Exception
                 TraceWordPlan("Cannot reactivate chat pane: " & ex.ToString())
             End Try
         End If
-        Dim movePane As System.Boolean = _taskPane IsNot Nothing OrElse Not Me.Visible
+        Dim movePane As System.Boolean = _taskPane IsNot Nothing OrElse
+            (Not Me.Visible AndAlso Not Global.SharedLibrary.SharedLibrary.InkyDisplay.PrefersWindow("Word.Chat"))
         If _taskPane IsNot Nothing Then ReleasePane()
         _targetWindow = target
         If movePane Then
@@ -149,7 +157,8 @@ Partial Public Class frmAIChat
 
     Private Sub ToggleChatHost(sender As System.Object, e As System.EventArgs)
         If _changingHost OrElse ChatLifetimeEnded Then Return
-        If _taskPane Is Nothing Then
+        Dim wasDocked As System.Boolean = _taskPane IsNot Nothing
+        If Not wasDocked Then
             DockChat()
         Else
             _changingHost = True
@@ -159,6 +168,9 @@ Partial Public Class frmAIChat
             Finally
                 _changingHost = False
             End Try
+        End If
+        If ChatVisible AndAlso wasDocked <> (_taskPane IsNot Nothing) Then
+            Global.SharedLibrary.SharedLibrary.InkyDisplay.RememberHost("Word.Chat", _taskPane Is Nothing)
         End If
     End Sub
 
@@ -174,14 +186,16 @@ Partial Public Class frmAIChat
             _taskPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
             _taskPane.DockPositionRestrict = Microsoft.Office.Core.MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoChange
             Try
-                _taskPane.Width = If(_paneWidth > 0, _paneWidth, Me.Font.Height * 25)
+                Dim desired = If(_paneWidth > 0, CInt(_paneWidth * Me.DeviceDpi / 96.0R), Me.Font.Height * 25)
+                _taskPane.Width = System.Math.Min(desired, System.Windows.Forms.Screen.FromHandle(New System.IntPtr(_targetWindow.Hwnd)).WorkingArea.Width \ 2)
             Catch widthError As System.Exception
                 TraceWordPlan("Using the Word pane width: " & widthError.ToString())
             End Try
             _taskPane.Visible = True
             If Not _taskPane.Visible Then Throw New System.InvalidOperationException("Word did not display the chat pane.")
             _windowInputHeight = splitChat.Panel2.Height
-            _paneHost.ChatBody.Controls.Add(mainLayout)
+            _paneHost.ChatBody.Controls.Add(_chatFrame)
+            Global.SharedLibrary.SharedLibrary.InkyDisplay.TrackPane(_paneHost, _taskPane)
             _paneHost.AutoButton.AccessibleDescription = "Review original document text during writing pauses."
             _contextToolTip.SetToolTip(_paneHost.AutoButton, _paneHost.AutoButton.AccessibleDescription)
             SetPaneLayout(True)
@@ -189,12 +203,12 @@ Partial Public Class frmAIChat
             Globals.ThisAddIn.FitReviewPanes(_targetWindow, Me)
             Me.Hide()
             ReleaseChatOwner()
-            txtUserInput.Focus()
+            FocusChatInput()
         Catch ex As System.Exception
             TraceWordPlan("Docking failed, restoring the chat window: " & ex.ToString())
             ReleasePane()
             ShowFloatingChat()
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Word could not display the pane. Your chat is open in its own window.")
+            ChatMessage("Word could not display the pane. Your chat is open in its own window.")
         Finally
             _changingHost = False
         End Try
@@ -206,7 +220,7 @@ Partial Public Class frmAIChat
         Global.SharedLibrary.SharedLibrary.SharedMethods.EnsureVisibleOnScreen(Me)
         If Not Me.Visible Then Me.Show()
         Me.Activate()
-        txtUserInput.Focus()
+        FocusChatInput()
     End Sub
 
     Private Sub ReleasePane()
@@ -216,7 +230,7 @@ Partial Public Class frmAIChat
         RemoveHandler host.AutoButton.Click, AddressOf OpenChatReview
         RemoveHandler host.Releasing, AddressOf PaneHostReleasing
         RemoveHandler host.CloseRequested, AddressOf ClosePaneChat
-        If host.ClientSize.Width > 0 Then _paneWidth = host.ClientSize.Width
+        If host.ClientSize.Width > 0 Then _paneWidth = CInt(host.ClientSize.Width * 96.0R / System.Math.Max(1, host.DeviceDpi))
         RestoreWindowLayout()
         If pane Is Nothing Then
             host.Dispose()
@@ -244,12 +258,12 @@ Partial Public Class frmAIChat
         If _paneHost IsNot Nothing Then _contextToolTip.SetToolTip(_paneHost.AutoButton, Nothing)
         _taskPane = Nothing
         _paneHost = Nothing
-        If mainLayout.IsDisposed OrElse mainLayout.Parent Is Me Then Return
+        If _chatFrame.IsDisposed OrElse _chatFrame.Parent Is Me Then Return
         If Me.IsDisposed OrElse Me.Disposing Then
-            mainLayout.Dispose()
+            _chatFrame.Dispose()
             Return
         End If
-        Me.Controls.Add(mainLayout)
+        Me.Controls.Add(_chatFrame)
         SetPaneLayout(False)
     End Sub
 
@@ -335,6 +349,7 @@ Partial Public Class frmAIChat
         Finally
             mainLayout.ResumeLayout(True)
         End Try
+        SyncChatHost()
         Dim distance As System.Int32 = splitChat.Height - splitChat.SplitterWidth -
             System.Math.Max(splitChat.Panel2MinSize, If(compact, _paneInputHeight, _windowInputHeight))
         If distance >= splitChat.Panel1MinSize Then splitChat.SplitterDistance = distance
@@ -359,7 +374,7 @@ Partial Public Class frmAIChat
     Private Sub FitInput()
         _inputFitPending = False
         If _paneHost Is Nothing OrElse ChatLifetimeEnded OrElse Not txtUserInput.IsHandleCreated OrElse
-            mainLayout.Parent IsNot _paneHost.ChatBody OrElse txtUserInput.ClientSize.Width < 1 Then Return
+            _chatFrame.Parent IsNot _paneHost.ChatBody OrElse txtUserInput.ClientSize.Width < 1 Then Return
         Dim lines As System.Int32 = System.Math.Min(3, 1 + txtUserInput.GetLineFromCharIndex(txtUserInput.TextLength))
         Dim border As System.Int32 = System.Math.Max(0, txtUserInput.Height - txtUserInput.ClientSize.Height)
         Dim needed As System.Int32 = System.Math.Max(splitChat.Panel2MinSize, lines * txtUserInput.Font.Height + border + 4)
@@ -373,7 +388,8 @@ Partial Public Class frmAIChat
     End Sub
 
     Private Sub UpdatePaneScroll(sender As System.Object, e As System.Windows.Forms.LayoutEventArgs)
-        If _paneHost Is Nothing OrElse mainLayout.Parent IsNot _paneHost.ChatBody OrElse ChatLifetimeEnded Then Return
+        If _paneHost Is Nothing OrElse _chatFrame.Parent IsNot _paneHost.ChatBody OrElse ChatLifetimeEnded Then Return
+        If _chatView IsNot Nothing AndAlso _chatView.Active Then Return
         Dim width As System.Int32 = System.Math.Max(1, _paneHost.ChatBody.ClientSize.Width - mainLayout.Padding.Horizontal -
             System.Windows.Forms.SystemInformation.VerticalScrollBarWidth)
         Dim minHeight As System.Int32 = mainLayout.Padding.Vertical + splitChat.Margin.Vertical +

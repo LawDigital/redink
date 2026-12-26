@@ -230,7 +230,8 @@ Partial Friend NotInheritable Class WordAutoPane
     Friend Const ProofDefault As System.String = "180"
     Friend Const ContentDefault As System.String = "600"
     Friend Sub FitBesideChat(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, chatWidth As System.Int32, preferAuto As System.Boolean)
-        If _pane Is Nothing OrElse Not _pane.Visible OrElse target IsNot _window Then Return
+        If _reviewWindow IsNot Nothing OrElse _pane Is Nothing OrElse Not _pane.Visible OrElse target IsNot _window Then Return
+        If _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then Return
         ' Measure the whole Word client area, including both docked panes, in pixels.
         Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
         Dim client As New AutoClientRect()
@@ -270,10 +271,16 @@ Partial Friend NotInheritable Class WordAutoPane
             _pane = Globals.ThisAddIn.CustomTaskPanes.Add(_host, "Inky Auto", target)
             _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
             AddHandler _pane.VisibleChanged, AddressOf ViewChanged
+            AddHandler _pane.DockPositionChanged, AddressOf ReviewDockChanged
         End If
-        _pane.Visible = True
-        If _lastWidth = 0 Then RestoreReviewWidth()
+        If _reviewWindow IsNot Nothing Then
+            ShowReviewWindow()
+        Else
+            _pane.Visible = True
+            If _lastWidth = 0 Then RestoreReviewWidth()
+        End If
         ViewChanged(Me, System.EventArgs.Empty)
+        StartReviewSurface()
     End Sub
 
     Private Function IsTarget() As System.Boolean
@@ -403,16 +410,71 @@ Partial Friend NotInheritable Class WordAutoPane
         End Try
     End Sub
 
-    Private Function Editable(hit As Microsoft.Office.Interop.Word.Range) As System.Boolean
+    ' The quote is evidence. A content control in the unchanged context
+    ' must not turn into a write target, even with tracking disabled.
+    Private Function NarrowControlEdit(quote As Microsoft.Office.Interop.Word.Range, ByRef original As System.String,
+                                       ByRef replacement As System.String) As Microsoft.Office.Interop.Word.Range
+        _editStep = "Cannot isolate this change from a content control. Use Show and edit the text manually in Word"
+        Dim edits = ThisAddIn.PlanExactChatDeltas(original, replacement)
+        If edits.Count <> 1 Then Return Nothing
+        Dim change = edits(0)
+        Dim projection = ThisAddIn.ReadChatNoteProjection(quote)
+        If Not System.String.Equals(projection.Text, original, System.StringComparison.Ordinal) OrElse
+           projection.Starts.Count <> original.Length OrElse projection.Finishes.Count <> original.Length Then Return Nothing
+        Dim at As System.Int32 = change.Offset
+        Dim finish As System.Int32 = at + change.OldText.Length
+        If at < 0 OrElse finish > original.Length OrElse
+           Not System.String.Equals(original.Remove(at, change.OldText.Length).Insert(at, change.NewText), replacement, System.StringComparison.Ordinal) Then Return Nothing
+
+        ' Never split a Word atom, insert across an invisible run, or include
+        ' a deleted revision between the first and last changed characters.
+        For boundary As System.Int32 = at To finish
+            If boundary = 0 OrElse boundary = original.Length Then Continue For
+            Dim previous As System.Int32 = projection.Finishes(boundary - 1)
+            Dim following As System.Int32 = projection.Starts(boundary)
+            If previous > following OrElse (previous <> following AndAlso
+                (at = finish OrElse (boundary > at AndAlso boundary < finish))) Then Return Nothing
+        Next
+        Dim first As System.Int32 = If(at < original.Length, projection.Starts(at), quote.End)
+        Dim last As System.Int32 = If(finish = at, first, projection.Finishes(finish - 1))
+        If first < quote.Start OrElse last > quote.End OrElse last < first Then Return Nothing
+        Dim target = Document.Range((first), (last))
+        If target.Start <> first OrElse target.End <> last OrElse
+           Not System.String.Equals(ThisAddIn.GetChatVisibleText(target), change.OldText, System.StringComparison.Ordinal) Then Return Nothing
+        If first = last Then
+            ' Some Word versions report no parent at the opening or closing
+            ' position of a content control. Do not guess which side will grow.
+            _editStep = "The insertion point borders a Word content control. Use Show and insert the text outside the control in Word"
+            Dim side = target.Duplicate
+            If first > 0 Then
+                side.SetRange(first - 1, first)
+                If side.ParentContentControl IsNot Nothing OrElse side.ContentControls.Count > 0 Then Return Nothing
+            End If
+            If last < Document.Content.End Then
+                side.SetRange(last, last + 1)
+                If side.ParentContentControl IsNot Nothing OrElse side.ContentControls.Count > 0 Then Return Nothing
+            End If
+        End If
+        original = change.OldText
+        replacement = change.NewText
+        Return target
+    End Function
+
+    Private Function Editable(hit As Microsoft.Office.Interop.Word.Range, ByRef touchesControl As System.Boolean) As System.Boolean
+        touchesControl = False
         _editStep = "Document is protected or read-only"
         If hit Is Nothing OrElse hit.Document IsNot Document OrElse Document.ReadOnly OrElse Document.Final OrElse
             Document.ProtectionType <> Microsoft.Office.Interop.Word.WdProtectionType.wdNoProtection Then Return False
+        _editStep = "Cannot verify the content control boundary. Use Show to check the change in Word"
+        Dim hasControls As System.Boolean = Document.ContentControls.Count > 0
+        If hasControls AndAlso (hit.ContentControls.Count > 0 OrElse hit.ParentContentControl IsNot Nothing) Then
+            touchesControl = True
+            _editStep = "This change touches a Word content control. Use Show and edit it manually in Word"
+            Return False
+        End If
         _editStep = "Word field, link, object or note at this location"
         If hit.Fields.Count > 0 OrElse hit.Hyperlinks.Count > 0 OrElse hit.InlineShapes.Count > 0 OrElse
             hit.Footnotes.Count > 0 OrElse hit.Endnotes.Count > 0 Then Return False
-        _editStep = "Content control"
-        Dim hasControls As System.Boolean = Document.ContentControls.Count > 0
-        If hasControls AndAlso (hit.ContentControls.Count > 0 OrElse hit.ParentContentControl IsNot Nothing) Then Return False
         _editStep = "Cannot check co-authoring"
         Dim sharedEditing As System.Boolean = False
         Try
@@ -429,12 +491,16 @@ Partial Friend NotInheritable Class WordAutoPane
             ' No co-authoring API for this document. Do not alter Word's own locks.
             System.Diagnostics.Trace.WriteLine("WordAuto.Edit: co-authoring unavailable (800A188E), using native Word write protection.")
         End Try
-        _editStep = "Field or content control at boundary"
         Dim probe = hit.Duplicate
-        For Each pos As System.Int32 In {hit.Start, hit.End - 1}
+        For Each pos As System.Int32 In {hit.Start, System.Math.Max(hit.Start, hit.End - 1)}
             probe.SetRange(pos, pos)
-            If (hasControls AndAlso probe.ParentContentControl IsNot Nothing) OrElse
-                CBool(probe.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldCode)) OrElse
+            _editStep = "Word places this change at a content control boundary. Use Show and edit it manually in Word"
+            If hasControls AndAlso probe.ParentContentControl IsNot Nothing Then
+                touchesControl = True
+                Return False
+            End If
+            _editStep = "This change touches a Word field. Use Show and check the field in Word"
+            If CBool(probe.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldCode)) OrElse
                 CBool(probe.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldResult)) Then Return False
         Next
         Return True
@@ -450,7 +516,14 @@ Partial Friend NotInheritable Class WordAutoPane
             _editStep = "Cannot locate the exact quote"
             Dim hit = ExactRange(source, h.Quote, h.Offset)
             If hit Is Nothing Then Return state
-            If Not Editable(hit) Then Return state
+            Dim original As System.String = h.Quote
+            Dim replacement As System.String = h.Replacement
+            Dim touchesControl As System.Boolean = False
+            If Not Editable(hit, touchesControl) Then
+                If Not touchesControl Then Return state
+                hit = NarrowControlEdit(hit, original, replacement)
+                If hit Is Nothing OrElse Not Editable(hit, touchesControl) Then Return state
+            End If
             _editStep = "Preparing revision tracking"
             Dim pos As System.Int32 = h.Offset
             Dim expected As System.String = source.Text.Remove(pos, h.Quote.Length).Insert(pos, h.Replacement)
@@ -467,7 +540,9 @@ Partial Friend NotInheritable Class WordAutoPane
                     If changeTracking Then Document.TrackRevisions = True
                     If (_track.Checked OrElse keep) AndAlso Not Document.TrackRevisions Then Return state
                     _editStep = "Passage changed before editing"
-                    If Not IsTarget() OrElse Not SameSource(source) OrElse ThisAddIn.GetChatVisibleText(hit) <> h.Quote Then Return state
+                    If Not IsTarget() OrElse Not SameSource(source) OrElse hit.Start <> editStart OrElse hit.End <> editEnd OrElse
+                       ThisAddIn.GetChatVisibleText(hit) <> original Then Return state
+                    If Not Editable(hit, touchesControl) Then Return state
                     _editStep = "New keyboard input"
                     If (GetQueueStatus(1UI) And &HFFFF0000UI) <> 0UI Then Return state
                     _editStep = "Replacing text"
@@ -477,7 +552,7 @@ Partial Friend NotInheritable Class WordAutoPane
                         Dim failure As System.String = ""
                         Dim trace As New System.Text.StringBuilder()
                         state = Outcome.Unclear
-                        If Not ThisAddIn.TryApplyExactWordBlock(hit, h.Quote, h.Replacement, trace, attempted, verifiedEnd, failure) Then
+                        If Not ThisAddIn.TryApplyExactWordBlock(hit, original, replacement, trace, attempted, verifiedEnd, failure) Then
                             If Not attempted Then state = Outcome.Blocked
                             _editStep = "Word could not verify the tracked replacement"
                             System.Diagnostics.Trace.WriteLine("WordAuto.Edit: " & trace.ToString())
@@ -485,9 +560,9 @@ Partial Friend NotInheritable Class WordAutoPane
                         End If
                     Else
                         _editStep = "Hidden text or revisions intersect the quote"
-                        If hit.Text <> h.Quote OrElse hit.End - hit.Start <> h.Quote.Length Then Return state
+                        If If(hit.Text, System.String.Empty) <> original OrElse hit.End - hit.Start <> original.Length Then Return state
                         state = Outcome.Unclear
-                        hit.Text = h.Replacement
+                        hit.Text = replacement
                     End If
                     _editStep = "Verifying result"
                     Dim delta As System.Int32 = Document.Content.End - oldLength
@@ -574,7 +649,33 @@ Partial Friend NotInheritable Class WordAutoPane
         Globals.ThisAddIn.ScheduleAutoOpen()
     End Sub
 
+    Private Sub PresentReviewWindow()
+        Globals.ThisAddIn.ShowHostModelessForm(_reviewWindow)
+    End Sub
+
+    Private Const ReviewHostCaption As System.String = "Word"
+
+    Private Function ReviewItemName() As System.String
+        Return Document.Name
+    End Function
+
+    Private Sub BindReviewHost(view As WordInkySurface)
+        view.Bind("on", _on, AddressOf RememberReviewOff)
+        view.Bind("track", _track)
+        view.Bind("always", _alwaysOpen, AddressOf ChangeAlwaysOpen)
+    End Sub
+
+    Private Function ReviewHostState() As System.Object
+        Return Nothing
+    End Function
+
+    Private Sub ReviewHostAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
+        If key = "talk" AndAlso IsTarget() Then Globals.ThisAddIn.ShowChatForm()
+    End Sub
+
     Private Sub ConfigureHostOptions()
+        ' Full document includes existing text, even before the first edit.
+        _completeProofScope = True
         _reviewChat = AddressOf SendToChat
         RefreshHostOptions()
         _options.Controls.Add(_alwaysOpen)

@@ -1107,7 +1107,9 @@ Partial Public Class ThisAddIn
             _win = New HelpMeInky(_context, RDV, Globals.ThisAddIn.GetWordDefaultInterfaceLanguage())
         End If
         ' Track this Red Ink window across the Word host lifetime.
-        _win.ShowRaised(RegisterHostModelessForm(_win))
+        WordInkySurface.LoadUserScale()
+        _win.ShowInHost(RegisterHostModelessForm(_win), Me.CustomTaskPanes,
+                        Function() CObj(Globals.ThisAddIn.Application.ActiveWindow), Function() IsHostModelessClosing, "Word")
     End Sub
 
     Private _win2 As DiscussInky = Nothing

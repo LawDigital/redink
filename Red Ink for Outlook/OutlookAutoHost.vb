@@ -324,6 +324,89 @@ Partial Friend NotInheritable Class WordAutoPane
         End Try
     End Sub
 
+    Private Sub PresentReviewWindow()
+        ' The registry tracks lifetime. The original task pane identifies the exact
+        ' Inspector or inline Explorer, even after Me has moved to the floating form.
+        If _host Is Nothing OrElse Not _host.IsHandleCreated OrElse MailOwner Is Nothing Then
+            Throw New System.InvalidOperationException("Outlook draft window unavailable.")
+        End If
+        Dim root As System.IntPtr = GetAncestor(_host.Handle, 2UI)
+        If root = System.IntPtr.Zero OrElse root <> _hwnd Then
+            Throw New System.InvalidOperationException("Outlook draft window changed.")
+        End If
+        Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.IfOwnerOnCurrentThread(
+            New Global.SharedLibrary.SharedLibrary.WindowWrapper(root))
+        If owner Is Nothing Then Throw New System.InvalidOperationException("No valid Outlook draft owner.")
+        Globals.ThisAddIn.RegisterHostModelessForm(_reviewWindow)
+        If _reviewWindow.Visible Then
+            _reviewWindow.BringToFront()
+        Else
+            _reviewWindow.Show(owner)
+        End If
+    End Sub
+
+    Private Const ReviewHostCaption As System.String = "Outlook"
+
+    Private Function ReviewItemName() As System.String
+        Try
+            Dim subject As System.String = MailDraft.Subject
+            If Not System.String.IsNullOrWhiteSpace(subject) Then Return subject
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_AUTO_SUBJECT", ex.ToString())
+        End Try
+        Return "Outlook draft"
+    End Function
+
+    Private Sub BindReviewHost(view As WordInkySurface)
+        view.Bind("on", _on)
+        view.Bind("always", _openReplies, AddressOf SaveMailOptions)
+        view.Bind("answers", _answerCheck, AddressOf SaveMailOptions)
+        view.Watch(_reconnect, _summaryTile, _chooseText, _scopeNote)
+        view.Watch(_textOptions.ToArray())
+    End Sub
+
+    Private Function ReviewHostState() As System.Object
+        Dim options As New System.Collections.Generic.List(Of System.Object)()
+        If _configuring AndAlso _choosingText Then
+            For i As System.Int32 = 0 To _textOptions.Count - 1
+                Dim item = _textOptions(i)
+                If item.Visible Then options.Add(New With {
+                    .id = i, .caption = item.Text, .enabled = item.Enabled, .button = TypeOf item Is System.Windows.Forms.Button})
+            Next
+        End If
+        Dim points As New System.Collections.Generic.List(Of System.Object)()
+        If _summaryTile.Visible AndAlso _pointStatus = _coverageText Then
+            For Each point In _openPoints
+                points.Add(New With {.quote = point.Quote, .partialAnswer = point.PartialAnswer})
+            Next
+        End If
+        Return New With {
+            .retry = _reconnect.Visible, .canRetry = _reconnect.Enabled,
+            .scopeNote = If(_scopeNote.Visible, _scopeNote.Text, ""),
+            .choose = _chooseText.Text, .canChoose = _chooseText.Enabled, .options = options,
+            .scopeTip = _scopeHelp.GetToolTip(_rest), .answersTip = _scopeHelp.GetToolTip(_answerCheck),
+            .coverage = If(_summaryTile.Visible, _pointStatus, ""), .points = points}
+    End Function
+
+    Private Sub ReviewHostAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
+        If _acting Then Return
+        Select Case key
+            Case "retry"
+                If _reconnect.Visible AndAlso _reconnect.Enabled Then _reconnect.PerformClick()
+            Case "chooseText"
+                If _configuring AndAlso _chooseText.Visible AndAlso _chooseText.Enabled Then _chooseText.PerformClick()
+            Case "textOption"
+                If Not _configuring OrElse Not _choosingText OrElse Not IsTarget() Then Return
+                Dim index As System.Int32 = CInt(data("id"))
+                If index < 0 OrElse index >= _textOptions.Count Then Return
+                Dim button = TryCast(_textOptions(index), System.Windows.Forms.Button)
+                If button IsNot Nothing AndAlso button.Visible AndAlso button.Enabled Then button.PerformClick()
+            Case "point"
+                ' ShowPoint verifies the original message, quote and current draft again.
+                If _summaryTile.Visible Then QueuePoint(CStr(data("quote")))
+        End Select
+    End Sub
+
     Private Sub ConfigureHostOptions()
         _hostIdleStatus = AddressOf MailIdleStatus
         _hostReadFailure = AddressOf MailReadFailed
@@ -551,11 +634,17 @@ Partial Friend NotInheritable Class WordAutoPane
             _pane = Globals.ThisAddIn.CustomTaskPanes.Add(_host, "Inky Auto", owner)
             _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
             AddHandler _pane.VisibleChanged, AddressOf ViewChanged
+            AddHandler _pane.DockPositionChanged, AddressOf ReviewDockChanged
         End If
-        _pane.Visible = True
-        If _lastWidth = 0 Then RestoreReviewWidth()
-        _hwnd = GetAncestor(Me.Handle, 2UI)
-        If _hwnd = System.IntPtr.Zero Then Throw New System.InvalidOperationException("No Outlook host window.")
+        If _reviewWindow IsNot Nothing Then
+            ShowReviewWindow()
+        Else
+            _pane.Visible = True
+            If _lastWidth = 0 Then RestoreReviewWidth()
+            _hwnd = GetAncestor(_host.Handle, 2UI)
+            If _hwnd = System.IntPtr.Zero Then Throw New System.InvalidOperationException("No Outlook host window.")
+        End If
+        StartReviewSurface()
         If failure <> "" Then
             DisconnectMail(failure)
             Return
@@ -800,6 +889,7 @@ Partial Friend NotInheritable Class WordAutoPane
             FitCards(Me, System.EventArgs.Empty)
         Finally
             _cards.ResumeLayout(True)
+            _reviewView?.RefreshView()
         End Try
     End Sub
 

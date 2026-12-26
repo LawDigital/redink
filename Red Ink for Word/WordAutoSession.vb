@@ -69,6 +69,7 @@ Partial Friend NotInheritable Class WordAutoPane
     Private NotInheritable Class Passage
         Friend Sample As AutoSource
         Friend ProofDone As System.Boolean
+        Friend ProofBatchLimit As System.Int32 = 20
         Friend ContentDone As System.Boolean
         Friend ProofSkipped As System.Boolean
         Friend ContentSkipped As System.Boolean
@@ -174,7 +175,13 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _retryAt As System.DateTime
     Private _failures As System.Int32
     Private _limited As System.Boolean
+    Private _completeProofScope As System.Boolean
+    Private _gatherUntil As System.DateTime
     Private _freeze As System.DateTime
+
+    Private Function FullProof() As System.Boolean
+        Return _completeProofScope AndAlso _rest.Checked
+    End Function
 
     Private Shared Function ModelStamp() As System.String
         Dim context = ThisAddIn._context
@@ -235,7 +242,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _deep.Model = models(1)
             Try
                 ' Capture only the active passage and the story length on entry.
-                ' Later cursor motion or an unchanged scan does not spend tokens.
+                ' Remaining passages are captured incrementally during typing pauses.
                 If PrepareReviewSlice() Then Probe(_inputStamp, System.DateTime.UtcNow)
             Catch ex As System.Exception
                 System.Diagnostics.Trace.WriteLine("InkyAuto.Baseline: " & ex.GetType().Name)
@@ -289,6 +296,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _followView = False
         _nearby = -1
         _restAt = 0
+        _gatherUntil = System.DateTime.MinValue
         _length = 0
         _sequence = 0
         _changeRevision = 0
@@ -332,29 +340,167 @@ Partial Friend NotInheritable Class WordAutoPane
         End If
     End Sub
 
+    ' Use the actual validated finding, never transfer an edit permission from
+    ' one lane to another. Prefer proof so changing content settings cannot
+    ' remove the only remaining card. Preserve spelling groups and Apply all.
+    Private Shared Function PreferCorrection(candidate As AutoSuggestion, current As AutoSuggestion) As System.Boolean
+        If candidate.Deep <> current.Deep Then Return Not candidate.Deep
+        If candidate.Direct <> current.Direct Then Return candidate.Direct
+        If IsWordCorrection(candidate) <> IsWordCorrection(current) Then Return IsWordCorrection(candidate)
+        If candidate.Quote.Length <> current.Quote.Length Then Return candidate.Quote.Length < current.Quote.Length
+        Return System.String.CompareOrdinal(candidate.Kind, current.Kind) < 0
+    End Function
+
+    Private Shared Function MergeCorrection(current As AutoSuggestion, candidate As AutoSuggestion) As AutoSuggestion
+        Dim replace As System.Boolean = PreferCorrection(candidate, current)
+        Dim primary As AutoSuggestion = If(replace, candidate, current)
+        Dim alternate As AutoSuggestion = If(replace, current, candidate)
+        ' Prefer the passage-specific explanation for the same verified punctuation
+        ' change. Keep the local edit, its anchor and all permissions untouched.
+        If primary.LocalMark AndAlso Not alternate.LocalMark AndAlso alternate.Kind = "punctuation" AndAlso
+           (alternate.Message.Length > 0 OrElse alternate.Reason.Length > 0) Then
+            Dim explained = primary.AtOffset(primary.Offset)
+            explained.Message = alternate.Message
+            explained.Reason = alternate.Reason
+            explained.LocalMark = False
+            Return explained
+        End If
+        Dim context As AutoSuggestion = If(alternate.Direct, alternate.PreviewContext, alternate)
+        If Not primary.Direct OrElse context Is Nothing OrElse primary.PreviewContext IsNot Nothing Then Return primary
+        ' Give the combined card a fresh identity so an already visible native
+        ' spelling card is rebuilt with the sentence preview, in either arrival order.
+        Dim combined As AutoSuggestion = primary.AtOffset(primary.Offset)
+        combined.PreviewContext = context
+        Return combined
+    End Function
+
+    ' A paragraph can be sampled at a new position after an earlier edit, and
+    ' long paragraphs deliberately overlap. Compare live ranges only on the UI
+    ' thread. A projected offset is not a Word position (revisions, notes, fields).
+    Private Function SameLiveCorrection(a As AutoSuggestion, b As AutoSuggestion) As System.Boolean
+        If a.Source Is b.Source Then Return WordAutoReview.SameCorrection(a, b)
+        If a.Other IsNot Nothing OrElse b.Other IsNot Nothing OrElse
+            System.String.IsNullOrEmpty(a.Replacement) OrElse System.String.IsNullOrEmpty(b.Replacement) OrElse
+            a.Replacement.Length - a.Quote.Length <> b.Replacement.Length - b.Quote.Length Then Return False
+        Dim leftPin As Microsoft.Office.Interop.Word.Range = Nothing
+        Dim rightPin As Microsoft.Office.Interop.Word.Range = Nothing
+        If Not _anchors.TryGetValue(a.Source, leftPin) OrElse Not _anchors.TryGetValue(b.Source, rightPin) Then Return False
+        ' Skip disjoint passages from the same layout before making COM calls.
+        If (a.Source.Finish <= b.Source.First OrElse b.Source.Finish <= a.Source.First) AndAlso
+            _blocks(a.Source.First).LayoutVersion = _layoutVersion AndAlso
+            _blocks(b.Source.First).LayoutVersion = _layoutVersion Then Return False
+        Try
+            If leftPin.End <= rightPin.Start OrElse rightPin.End <= leftPin.Start Then Return False
+            If leftPin.Start = rightPin.Start AndAlso leftPin.End = rightPin.End AndAlso
+                System.String.Equals(a.Source.Text, b.Source.Text, System.StringComparison.Ordinal) Then
+                ' Same projection and live boundaries. Compare offsets on a copy,
+                ' leaving the original suggestion and worker snapshot intact.
+                Dim aligned As AutoSuggestion = b.AtOffset(b.Offset)
+                aligned.Source = a.Source
+                Return WordAutoReview.SameCorrection(a, aligned)
+            End If
+            Dim leftHit = ExactRange(a.Source, a.Quote, a.Offset)
+            If leftHit Is Nothing Then Return False
+            Dim rightHit = ExactRange(b.Source, b.Quote, b.Offset)
+            If rightHit Is Nothing Then Return False
+            Dim aStart As System.Int32 = leftHit.Start
+            Dim aEnd As System.Int32 = leftHit.End
+            Dim bStart As System.Int32 = rightHit.Start
+            Dim bEnd As System.Int32 = rightHit.End
+            If aEnd <= bStart OrElse bEnd <= aStart Then Return False
+            Dim afterA As System.String = a.Replacement
+            Dim afterB As System.String = b.Replacement
+            If aStart < bStart Then
+                afterB = ReviewText(Document.Range((aStart), (bStart))) & afterB
+            ElseIf bStart < aStart Then
+                afterA = ReviewText(Document.Range((bStart), (aStart))) & afterA
+            End If
+            If aEnd < bEnd Then
+                afterA &= ReviewText(Document.Range((aEnd), (bEnd)))
+            ElseIf bEnd < aEnd Then
+                afterB &= ReviewText(Document.Range((bEnd), (aEnd)))
+            End If
+            Return System.String.Equals(afterA, afterB, System.StringComparison.Ordinal)
+        Catch ex As System.Exception
+            ' Unverified evidence must never hide a potentially distinct finding.
+            System.Diagnostics.Trace.WriteLine("InkyAuto.CompareRanges: " & ex.ToString())
+            Return False
+        End Try
+    End Function
+
     ' Local and model findings have the same lifecycle, including ignore,
     ' reset, duplicate suppression and exact-range checks at apply time.
     Private Sub OfferHint(h As AutoSuggestion)
         If Not Live(h.Source) OrElse (h.Other IsNot Nothing AndAlso Not Live(h.Other)) Then Return
         If _uncertain.Count > 0 AndAlso _uncertain.Contains(h.Identity()) Then Return
+        Dim equivalent As AutoSuggestion = Nothing
+        If h.Replacement.Length > 0 Then
+            equivalent = _hints.Find(Function(item) SameLiveCorrection(item, h))
+            Dim hidden As AutoSuggestion = _suppressed.Find(Function(item) SameLiveCorrection(item, h))
+            If hidden IsNot Nothing Then
+                Dim restored = MergeCorrection(hidden, h)
+                If restored IsNot hidden Then
+                    _suppressed.Remove(hidden)
+                    MarkIgnored(restored)
+                End If
+                Return
+            End If
+        End If
         If _ignored.Count > 0 AndAlso _ignored.Contains(h.IgnoreKey()) Then
+            If equivalent IsNot Nothing Then
+                _hints.Remove(equivalent)
+                _renderNeeded = True
+            End If
             MarkIgnored(h)
+            Return
+        End If
+        If equivalent IsNot Nothing Then
+            Dim merged = MergeCorrection(equivalent, h)
+            If merged IsNot equivalent Then
+                _hints(_hints.IndexOf(equivalent)) = merged
+                _renderNeeded = True
+            End If
             Return
         End If
         If _hints.Exists(Function(existing) existing.Kind = h.Kind AndAlso
             (existing.Source Is h.Source OrElse existing.Source Is h.Other) AndAlso
             (h.Other IsNot Nothing OrElse existing.Offset = h.Offset) AndAlso existing.Identity() = h.Identity()) Then Return
         If IsWordCorrection(h) AndAlso _hints.Exists(Function(existing) existing.Kind = h.Kind AndAlso
-            existing.Quote = h.Quote AndAlso existing.Source.First + existing.Offset = h.Source.First + h.Offset) Then Return
-        If h.Replacement.Length > 0 Then
-            If _hints.Any(Function(item) (item.Kind = "punctuation" OrElse h.Kind = "punctuation") AndAlso
-                WordAutoReview.SameCorrection(item, h)) Then Return
-            If _suppressed.Any(Function(item) (item.Kind = "punctuation" OrElse h.Kind = "punctuation") AndAlso
-                WordAutoReview.SameCorrection(item, h)) Then Return
-        End If
+            existing.Quote = h.Quote AndAlso existing.Source Is h.Source AndAlso existing.Offset = h.Offset) Then Return
         _hints.Add(h)
         _renderNeeded = True
     End Sub
+
+    ' Run after either lane publishes and after Reset ignored. Keep the smaller
+    ' original findings, their exact anchors, Apply same and Apply all. Ignored
+    ' edits must not return as part of a sentence-level rewrite.
+    Private Sub ConsolidateEdits(sample As AutoSource)
+        Dim parts = _hints.Concat(_suppressed).Where(Function(h) h.Source Is sample AndAlso
+            h.Other Is Nothing AndAlso Not System.String.IsNullOrEmpty(h.Replacement)).ToArray()
+        If parts.Length < 3 Then Return
+        For Each whole As AutoSuggestion In parts
+            If Not whole.Direct AndAlso WordAutoReview.CoveredByEdits(whole, parts) AndAlso _hints.Remove(whole) Then
+                _renderNeeded = True
+                System.Diagnostics.Trace.WriteLine("InkyAuto.Consolidate: sentence already covered by individual edits.")
+            End If
+        Next
+    End Sub
+
+    ' Only read the existing proofing tag, once on the Office thread for a
+    ' newly captured passage. Never run Word's language detection or reformat it.
+    Private Shared Function ReadProofingLanguage(area As Microsoft.Office.Interop.Word.Range) As System.String
+        Try
+            Dim code As System.Int32 = CInt(area.LanguageID)
+            If code <= 0 OrElse code >= 65536 OrElse code = 1024 Then Return System.String.Empty
+            Dim language = System.Globalization.CultureInfo.GetCultureInfo(code).TwoLetterISOLanguageName
+            If language <> "iv" Then Return language
+        Catch ex As System.Runtime.InteropServices.COMException
+            System.Diagnostics.Trace.WriteLine("InkyAuto.Language: unavailable proofing tag " & ex.HResult.ToString("X8"))
+        Catch ex As System.Globalization.CultureNotFoundException
+            System.Diagnostics.Trace.WriteLine("InkyAuto.Language: unknown proofing tag.")
+        End Try
+        Return System.String.Empty
+    End Function
 
     Private Sub CheckLocalMarks(sample As AutoSource, area As Microsoft.Office.Interop.Word.Range)
         Dim findings = WordAutoReview.LocalPunctuation(sample)
@@ -366,6 +512,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _anchors(sample) = area
             OfferHint(h)
         Next
+        ConsolidateEdits(sample)
     End Sub
 
     Private Sub MarkIgnored(h As AutoSuggestion)
@@ -382,10 +529,14 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Sub ResetIgnored(sender As System.Object, e As System.EventArgs)
         If _closing OrElse Not _configuring Then Return
         _ignored.Clear()
-        For Each h As AutoSuggestion In _suppressed
-            If Live(h.Source) AndAlso (h.Other Is Nothing OrElse Live(h.Other)) AndAlso Not _hints.Contains(h) Then _hints.Add(h)
-        Next
+        Dim restore As AutoSuggestion() = _suppressed.ToArray()
         _suppressed.Clear()
+        For Each h As AutoSuggestion In restore
+            OfferHint(h)
+        Next
+        For Each sample As AutoSource In restore.Select(Function(h) h.Source).Distinct()
+            ConsolidateEdits(sample)
+        Next
         _renderNeeded = True
         For Each block As Passage In _blocks.Values
             If block.IgnoredProof Then
@@ -409,6 +560,11 @@ Partial Friend NotInheritable Class WordAutoPane
         _localStart = -1
         _localEnd = 0
         _restAt = 0
+        _gatherUntil = System.DateTime.MinValue
+        If FullProof() Then
+            _limited = False
+            _proof.Failures = 0
+        End If
         _nearby = -1
         _viewportProbe = If(_rest.Checked AndAlso Not _viewApproximate, _viewPosition, -1)
         _sweepAfter = System.DateTime.MinValue
@@ -505,7 +661,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim origin As New System.Drawing.Point()
         If Not GetClientRect(target, bounds) OrElse Not ClientToScreen(target, origin) Then Return System.Drawing.Rectangle.Empty
         Dim area As New System.Drawing.Rectangle(origin.X, origin.Y, bounds.Right, bounds.Bottom)
-        If target = root AndAlso _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight Then
+        If target = root AndAlso _reviewWindow Is Nothing AndAlso _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight Then
             Dim edge As System.Drawing.Point = Me.PointToScreen(System.Drawing.Point.Empty)
             If edge.X > area.Left AndAlso edge.X < area.Right AndAlso edge.Y >= area.Top AndAlso edge.Y < area.Bottom Then
                 area = System.Drawing.Rectangle.FromLTRB(area.Left, edge.Y, edge.X, area.Bottom)
@@ -541,7 +697,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If Globals.ThisAddIn.AutoDocumentBusy() Then Return
         _inTick = True
         Try
-            If KeyPending() OrElse Not IsTarget() OrElse Not _pane.Visible Then Return
+            If KeyPending() OrElse Not IsTarget() OrElse Not ReviewHostVisible() Then Return
             If sampleDue Then
                 _viewInput = input.Stamp
                 _viewRefresh = now.AddMilliseconds(250)
@@ -632,6 +788,52 @@ Partial Friend NotInheritable Class WordAutoPane
             sample.First < _localEnd AndAlso sample.Finish <= _localEnd)
     End Function
 
+    ' Word moves the live anchor when an earlier paragraph changes length.
+    ' Reuse that passage instead of keeping two cache entries for one range.
+    ' Match the complete projected text AND the current physical boundaries.
+    Private Function ReuseMovedPassage(first As System.Int32, finish As System.Int32, text As System.String,
+                                       area As Microsoft.Office.Interop.Word.Range, priority As System.Boolean) As System.Boolean
+        Dim prior As AutoSource = Nothing
+        For Each pair In _anchors
+            Dim sample As AutoSource = pair.Key
+            If sample.First = first OrElse
+                Not System.String.Equals(sample.Text, text, System.StringComparison.Ordinal) OrElse Not Live(sample) Then Continue For
+            Dim pin As Microsoft.Office.Interop.Word.Range = pair.Value
+            Try
+                If pin.Start <> first OrElse pin.End <> finish OrElse pin.Document IsNot Document OrElse
+                    pin.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Continue For
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("InkyAuto.Reindex: " & ex.ToString())
+                Continue For
+            End Try
+            prior = sample
+            Exit For
+        Next
+        If prior Is Nothing Then Return False
+        Dim block As Passage = _blocks(prior.First)
+        ' An in-flight worker owns its immutable snapshot until validation.
+        ' Do not enqueue a second copy while the original is being processed.
+        For Each runner As Lane In {_proof, _deep}
+            If runner.Samples IsNot Nothing AndAlso runner.Samples.Contains(prior) Then Return True
+        Next
+        Dim updated As New AutoSource(first, finish, text, prior.ProofingLanguage)
+        _blocks.Remove(prior.First)
+        block.Sample = updated
+        block.LayoutVersion = _layoutVersion
+        If priority Then block.Priority = True
+        _blocks.Add(first, block)
+        _anchors.Remove(prior)
+        _anchors.Add(updated, area)
+        For Each item As AutoSuggestion In _hints.Concat(_suppressed)
+            If item.Source Is prior Then item.Source = updated
+            If item.Other Is prior Then item.Other = updated
+            If item.PreviewContext IsNot Nothing AndAlso item.PreviewContext.Source Is prior Then item.PreviewContext.Source = updated
+        Next
+        _renderNeeded = True
+        System.Diagnostics.Trace.WriteLine("InkyAuto.Reindex: retained verified passage at its current Word position.")
+        Return True
+    End Function
+
     ' At most one bounded slice per tick. Word positions are physical. Do not
     ' infer them from the length of text projected through fields or revisions.
     Private Function CapturePassage(position As System.Int32, priority As System.Boolean, Optional recent As System.Boolean = False) As System.Int32
@@ -684,10 +886,17 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim previousRevision As System.Int64 = _changeRevision
         Dim old As Passage = Nothing
         If _blocks.TryGetValue(first, old) Then
-            If old.Sample.Finish = finish AndAlso old.Sample.Text = text Then
+            ' Identical text at a former position may be a different occurrence.
+            Dim priorPin As Microsoft.Office.Interop.Word.Range = Nothing
+            Dim samePosition As System.Boolean = Not _anchors.TryGetValue(old.Sample, priorPin) OrElse
+                (priorPin.Start = first AndAlso priorPin.End = finish)
+            If samePosition AndAlso old.Sample.Finish = finish AndAlso old.Sample.Text = text Then
                 old.LayoutVersion = _layoutVersion
                 If priority Then old.Priority = True
                 Return nextPosition
+            End If
+            If Not samePosition AndAlso _rest.Checked AndAlso priorPin.Start <> first AndAlso priorPin.Start < _length Then
+                _nearby = priorPin.Start
             End If
             ' One insertion can shift all following offsets. Replacing cached
             ' slices at those offsets is part of the already observed edit.
@@ -695,7 +904,11 @@ Partial Friend NotInheritable Class WordAutoPane
             Forget(old.Sample)
         End If
         If System.String.IsNullOrWhiteSpace(text.TrimEnd(Microsoft.VisualBasic.ChrW(7))) Then Return nextPosition
-        If _blocks.Count >= 400 Then
+        If ReuseMovedPassage(first, finish, text, slice, priority OrElse recent) Then Return nextPosition
+        ' In a full spelling pass, keep the completion state for the current
+        ' document. Evicting queued passages here used to lose unchecked text
+        ' and evicting finished ones would resubmit it on the next idle scan.
+        If _blocks.Count >= 400 AndAlso Not FullProof() Then
             ' A background sweep must never evict a live result, an in-flight
             ' citation or the paragraph the user just edited. Unreviewed distant
             ' cache entries are cheaper to re-read than losing verified hints.
@@ -719,7 +932,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _sequence += 1
         ' A new revision must not bypass dispatch spacing or server backoff.
         If priority Then _notice = ""
-        _blocks(first) = New Passage With {.Sample = New AutoSource(first, finish, text), .Priority = priority OrElse recent, .Age = _sequence,
+        _blocks(first) = New Passage With {.Sample = New AutoSource(first, finish, text, ReadProofingLanguage(slice)), .Priority = priority OrElse recent, .Age = _sequence,
             .LayoutVersion = _layoutVersion, .Revision = If(_changeRevision <> previousRevision OrElse priority OrElse recent, _changeRevision, 0L)}
         CheckLocalMarks(_blocks(first).Sample, slice)
         Return nextPosition
@@ -763,6 +976,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If _baselineReady AndAlso _length <> newLength Then
             _layoutVersion += 1
             _changeRevision += 1
+            If FullProof() Then _restAt = 0
             For Each obsolete As Passage In _blocks.Values.Where(Function(item) item.Sample.First >= newLength AndAlso Not _anchors.ContainsKey(item.Sample)).ToArray()
                 Forget(obsolete.Sample)
             Next
@@ -795,6 +1009,13 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Function HasReviewTrigger(runner As Lane) As System.Boolean
         If runner.Unavailable Then Return False
+        If Not runner.Deep AndAlso FullProof() Then
+            ' SentRevision describes one request, never the coverage of the
+            ' document. New, cancelled and unprocessed passages remain eligible.
+            If runner.Failures >= 2 AndAlso runner.SentRevision = _changeRevision Then Return False
+            Return _blocks.Values.Any(Function(p) p.LayoutVersion = _layoutVersion AndAlso
+                Not p.ProofDone AndAlso Not p.ProofSkipped)
+        End If
         If runner.Deep AndAlso _criteriaPending Then Return True
         If runner.SentRevision <> _changeRevision Then Return True
         Return Not _rest.Checked AndAlso _localStart >= 0 AndAlso runner.SentVisit <> _localVisit
@@ -818,7 +1039,9 @@ Partial Friend NotInheritable Class WordAutoPane
         If runner.InvalidSample IsNot Nothing AndAlso (runner.SentRevision <> _changeRevision OrElse Not Live(runner.InvalidSample) OrElse Not InReviewScope(runner.InvalidSample)) Then runner.InvalidSample = Nothing
         Dim checks As System.String = If(runner.Deep, ContentChecks(), "spelling,grammar,punctuation,style")
         If checks = "" Then Return
+        Dim complete As System.Boolean = Not runner.Deep AndAlso FullProof()
         Dim size As System.Int32 = If(runner.Deep, 8000, 4000)
+        Dim maxPassages As System.Int32 = 20
         Dim batch As New System.Collections.Generic.List(Of AutoSource)()
         Dim eligible = _blocks.Values.Where(Function(p) InReviewScope(p.Sample))
         Dim candidates = eligible.Where(Function(p) p.LayoutVersion = _layoutVersion AndAlso
@@ -832,7 +1055,19 @@ Partial Friend NotInheritable Class WordAutoPane
             ThenBy(Function(p) If(_rest.Checked, p.Age, CLng(System.Math.Abs(p.Sample.First - _cursor)))).ToArray()
         For Each p As Passage In candidates
             If runner.InvalidSample IsNot Nothing AndAlso runner.InvalidSample IsNot p.Sample Then Continue For
-            If p.Sample.Text.Length > size OrElse batch.Count >= 20 Then Continue For
+            If complete Then
+                If p.Sample.Text.Length > 4000 Then
+                    ' An expanded projection (e.g. many note tokens) can exceed
+                    ' the request budget even for a bounded physical slice.
+                    p.ProofSkipped = True
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.Proof: projected passage exceeds the request limit.")
+                    Continue For
+                End If
+                If batch.Count >= p.ProofBatchLimit Then Continue For
+                If p.Sample.Text.Length <= size Then maxPassages = System.Math.Min(maxPassages, p.ProofBatchLimit)
+            End If
+            If batch.Count >= maxPassages Then Exit For
+            If p.Sample.Text.Length > size Then Continue For
             If runner.Deep AndAlso batch.Count > 0 AndAlso size - p.Sample.Text.Length < 3200 Then Exit For
             batch.Add(p.Sample)
             If runner.InvalidSample Is p.Sample Then
@@ -841,6 +1076,14 @@ Partial Friend NotInheritable Class WordAutoPane
             End If
             size -= p.Sample.Text.Length
         Next
+        ' Let the idle reader fill the first request instead of spending a
+        ' full check interval on just the cursor paragraph. Never wait on COM.
+        If complete AndAlso runner.InvalidSample Is Nothing AndAlso _restAt < _length AndAlso
+            batch.Count > 0 AndAlso batch.Count < maxPassages AndAlso batch.Count = candidates.Length AndAlso size > 0 Then
+            If _gatherUntil = System.DateTime.MinValue Then _gatherUntil = now.AddSeconds(8)
+            If now < _gatherUntil Then Return
+        End If
+        If complete Then _gatherUntil = System.DateTime.MinValue
         Dim extra As ReviewSupplement = Nothing
         If _rest.Checked AndAlso _prepareSupplement IsNot Nothing AndAlso _supplementLane IsNot Nothing AndAlso
             runner Is _supplementLane.Invoke() AndAlso _proof.Supplement Is Nothing AndAlso _deep.Supplement Is Nothing Then
@@ -868,6 +1111,9 @@ Partial Friend NotInheritable Class WordAutoPane
             Next
         End If
         Dim chosen = runner.Model
+        ' The model snapshot can outlive a settings change. Read the current Location
+        ' before dispatch and respect an explicitly cleared setting.
+        Dim reviewLocation As System.String = If(ThisAddIn.INI_Location, ThisAddIn.Location)
         Dim deep As System.Boolean = runner.Deep
         Dim guide As System.String = If(deep, _guidance.Text.Trim(), "")
         Dim goal As System.String = If(deep, _goal.Text.Trim(), "")
@@ -883,6 +1129,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _contentNext = Not runner.Deep
         If runner.Deep Then _criteriaPending = False
         runner.LastStart = now
+        If complete AndAlso runner.SentRevision <> _changeRevision Then runner.Failures = 0
         runner.SentRevision = _changeRevision
         If Not _rest.Checked Then runner.SentVisit = _localVisit
         runner.Notice = ""
@@ -891,7 +1138,7 @@ Partial Friend NotInheritable Class WordAutoPane
             " revision=" & _changeRevision.ToString() & " cursorFirst=" & (samples(0).First = _cursor).ToString() &
             " idleSeconds=" & _idleSeconds.ToString() & " intervalSeconds=" & If(deep, _contentSeconds, _proofSeconds).ToString())
         runner.Pending = System.Threading.Tasks.Task.Run(Of AutoResult)(
-            Function() WordAutoReview.RunAsync(chosen, samples, count, deep, checks, guide, goal, extra, token), token)
+            Function() WordAutoReview.RunAsync(chosen, samples, count, deep, checks, guide, goal, reviewLocation, extra, token), token)
     End Sub
 
     ' The timer only observes completed workers. It never waits for the model.
@@ -903,6 +1150,10 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.ClearRequest()
             runner.NextRun = now.AddMinutes(1)
             runner.Notice = "Review interrupted. Waiting for changes."
+            If Not runner.Deep AndAlso FullProof() Then
+                runner.Failures += 1
+                runner.Notice = "Spelling interrupted. Check the connection or model."
+            End If
             Return True
         End If
         Dim reply As AutoResult = work.GetAwaiter().GetResult()
@@ -925,7 +1176,7 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.Notice = reply.Notice
             If runner.InvalidSample IsNot failed Then
                 runner.InvalidSample = failed
-                runner.Notice &= " Next check after edits."
+                If runner.Deep OrElse Not FullProof() Then runner.Notice &= " Next check after edits."
                 If runner.NextRun < now.AddSeconds(4) Then runner.NextRun = now.AddSeconds(4)
                 runner.ClearRequest()
                 Return True
@@ -953,6 +1204,9 @@ Partial Friend NotInheritable Class WordAutoPane
         If reply.RetrySeconds > 0 Then
             runner.Notice = reply.Notice.Replace("Retrying…", "Waiting for changes.")
             runner.Failures += 1
+            If Not runner.Deep AndAlso FullProof() AndAlso runner.Failures >= 2 Then
+                runner.Notice = "Spelling incomplete. Check the connection or model. Retry after editing or switching review off and on."
+            End If
             Dim retry = now.AddSeconds(System.Math.Min(1800, reply.RetrySeconds * System.Math.Pow(2, System.Math.Min(5, runner.Failures - 1))))
             If runner.NextRun < retry Then runner.NextRun = retry
             runner.ClearRequest()
@@ -986,6 +1240,7 @@ Partial Friend NotInheritable Class WordAutoPane
                     ' A transient Word read error does not invalidate another
                     ' lane's already verified cards or the entire review.
                     reply.Rejected += 1
+                    If Not runner.Deep AndAlso FullProof() AndAlso Live(sample) Then _blocks(sample.First).ProofSkipped = True
                     System.Diagnostics.Trace.WriteLine("WordAuto.Citation: " & ex.HResult.ToString("X8"))
                 End Try
                 If runner.Verified.Contains(sample) Then
@@ -995,6 +1250,7 @@ Partial Friend NotInheritable Class WordAutoPane
                             (h.Other IsNot Nothing AndAlso Not runner.Verified.Contains(h.Other)) Then Continue For
                         OfferHint(h)
                     Next
+                    ConsolidateEdits(sample)
                 End If
             End If
             If runner.Validation.Count > 0 Then Return True
@@ -1004,6 +1260,18 @@ Partial Friend NotInheritable Class WordAutoPane
             If Not Live(sample) Then Continue For
             If runner.Deep Then
                 _blocks(sample.First).ContentDone = True
+            ElseIf FullProof() AndAlso _blocks(sample.First).ProofSkipped Then
+                Continue For
+            ElseIf FullProof() AndAlso reply.ProofAtLimit Then
+                ' A full response may have left the last focus passages unchecked.
+                ' Split it on the next pass, without ever retrying a single
+                ' saturated passage indefinitely or dropping verified findings.
+                Dim block As Passage = _blocks(sample.First)
+                If runner.FocusCount > 1 Then
+                    block.ProofBatchLimit = runner.FocusCount \ 2
+                Else
+                    block.ProofSkipped = True
+                End If
             Else
                 _blocks(sample.First).ProofDone = True
             End If
@@ -1047,11 +1315,13 @@ Partial Friend NotInheritable Class WordAutoPane
             state = "Verifying hints…"
         ElseIf _renderNeeded Then
             state = "Updating hints…"
-        ElseIf _notice <> "" Then
+        ElseIf _notice <> "" AndAlso Not (FullProof() AndAlso (_restAt < _length OrElse HasReviewTrigger(_proof) OrElse
+            _proof.Notice <> "" OrElse eligible.Any(Function(p) p.ProofSkipped))) Then
             state = _notice
         ElseIf _proof.Notice <> "" AndAlso Not HasReviewTrigger(_proof) Then
             state = _proof.Notice
-        ElseIf _deep.Notice <> "" AndAlso Not HasReviewTrigger(_deep) Then
+        ElseIf _deep.Notice <> "" AndAlso Not HasReviewTrigger(_deep) AndAlso
+            Not (FullProof() AndAlso (HasReviewTrigger(_proof) OrElse _restAt < _length)) Then
             state = _deep.Notice
         ElseIf (HasReviewTrigger(_proof) AndAlso
                 eligible.Any(Function(p) Not p.ProofDone AndAlso Not p.ProofSkipped)) OrElse
@@ -1069,6 +1339,10 @@ Partial Friend NotInheritable Class WordAutoPane
             Next
             If due > now AndAlso due <> System.DateTime.MaxValue Then _countdownDue = due
             state = If(due > now AndAlso due <> System.DateTime.MaxValue, "Next check in " & System.Math.Ceiling((due - now).TotalSeconds).ToString() & " s" & _countdownKind, "Queued…")
+        ElseIf FullProof() AndAlso _restAt < _length Then
+            state = "Reading document…"
+        ElseIf FullProof() AndAlso eligible.Any(Function(p) p.ProofSkipped) Then
+            state = "Spelling incomplete · some passages skipped or at the result limit"
         ElseIf eligible.Any(Function(p) p.ProofSkipped OrElse p.ContentSkipped) Then
             state = "Some passages skipped"
         ElseIf _hostIdleStatus IsNot Nothing Then
@@ -1077,6 +1351,13 @@ Partial Friend NotInheritable Class WordAutoPane
             state = "Waiting for changes"
         ElseIf _blocks.Count > 0 Then
             state = "Checked"
+        End If
+        If FullProof() AndAlso Not _proof.Unavailable AndAlso (_proof.Pending IsNot Nothing OrElse HasReviewTrigger(_proof) OrElse _restAt < _length) Then
+            Dim progress As System.String = " · " & eligible.Count(Function(p) p.ProofDone).ToString()
+            If _restAt >= _length Then progress &= "/" & eligible.Count().ToString()
+            progress &= " passages checked"
+            state &= progress
+            If _countdownDue <> System.DateTime.MinValue Then _countdownKind &= progress
         End If
         If _limited Then state &= " · Partial coverage"
         _countdownText = state
@@ -1103,7 +1384,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _inTick = True
         Dim watch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Try
-            If Not IsTarget() OrElse _pane Is Nothing OrElse Not _pane.Visible OrElse WaitingInput() Then Return
+            If Not IsTarget() OrElse _pane Is Nothing OrElse Not ReviewHostVisible() OrElse WaitingInput() Then Return
             If InputChanged(stamp) OrElse Not PrepareReviewSlice() Then Return
             Dim focused As System.IntPtr = GetFocus()
             If IsWordSurface(focused) AndAlso GetAncestor(focused, 2UI) = foreground Then _editorFocus = focused
@@ -1153,6 +1434,16 @@ Partial Friend NotInheritable Class WordAutoPane
                 If _restAt >= limit Then _restAt = If(_rest.Checked, 0, _localStart)
                 _restAt = CapturePassage(_restAt, False)
                 If _restAt >= limit Then
+                    If FullProof() Then
+                        ' Retire obsolete coordinates only after the full traversal.
+                        ' Keep live anchors and pending citations for validation.
+                        For Each obsolete As Passage In _blocks.Values.Where(Function(p) p.LayoutVersion <> _layoutVersion AndAlso
+                            Not _anchors.ContainsKey(p.Sample) AndAlso
+                            (_proof.Samples Is Nothing OrElse Not _proof.Samples.Contains(p.Sample)) AndAlso
+                            (_deep.Samples Is Nothing OrElse Not _deep.Samples.Contains(p.Sample))).ToArray()
+                            Forget(obsolete.Sample)
+                        Next
+                    End If
                     _lastSweepInput = stamp
                     _sweepAfter = now.AddMinutes(1)
                 End If

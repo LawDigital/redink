@@ -51,7 +51,8 @@ Partial Public Class ThisAddIn
                           finalRemark As String,
                           header As String,
                           Optional noRTF As Boolean = False,
-                          Optional insertMarkdown As Boolean = False
+                          Optional insertMarkdown As Boolean = False,
+                          <Global.System.Runtime.CompilerServices.CallerMemberNameAttribute()> Optional caller As System.String = ""
                         )
         Try
             Dim OriginalText As String = bodyText
@@ -59,7 +60,8 @@ Partial Public Class ThisAddIn
 
             Await EnsureUIThread()
 
-            result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, noRTF, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge))
+            WordInkySurface.LoadUserScale()
+            result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, noRTF, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), office:="Word", feature:=caller)
 
             If result <> "" Then
                 If result = "Markdown" Then

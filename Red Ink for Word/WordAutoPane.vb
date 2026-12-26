@@ -87,6 +87,10 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _hwnd As System.IntPtr
     Private _pane As Microsoft.Office.Tools.CustomTaskPane
     Private _host As WordAutoHost
+    ' A host may move this same control into a modeless window. Keep the
+    ' document binding and the review clocks independent of pane visibility.
+    Private _reviewWindow As System.Windows.Forms.Form
+    Private _movingReview As System.Boolean
     Private _closing As System.Boolean
     Private _configuring As System.Boolean
     Private _accepted As System.Boolean
@@ -123,7 +127,7 @@ Partial Friend NotInheritable Class WordAutoPane
     Private ReadOnly _hintCount As System.Windows.Forms.Label = Caption("")
     Private ReadOnly _status As System.Windows.Forms.Label = Caption("")
     Private ReadOnly _models As System.Windows.Forms.Label = Caption("")
-    Private ReadOnly _all As System.Windows.Forms.Button = ActionButton("Apply all", AddressOf ApplyAll)
+    Private ReadOnly _all As System.Windows.Forms.Button = ActionButton("Apply spelling", AddressOf ApplyAll)
     Private ReadOnly _pause As System.Windows.Forms.Button = ActionButton("Pause", AddressOf TogglePause)
     Private ReadOnly _settings As System.Windows.Forms.Button = ActionButton("Settings", AddressOf QueueOptions)
     Private ReadOnly _resetIgnored As System.Windows.Forms.Button = ActionButton("Reset ignored", AddressOf ResetIgnored)
@@ -200,7 +204,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub ReviewSizeChanged(sender As System.Object, e As System.EventArgs)
-        If _lastWidth = 0 OrElse _adjustingWidth OrElse _closing OrElse _pane Is Nothing OrElse Not Me.Visible Then Return
+        If _movingReview OrElse _reviewWindow IsNot Nothing OrElse _lastWidth = 0 OrElse _adjustingWidth OrElse _closing OrElse _pane Is Nothing OrElse Not Me.Visible Then Return
         Try
             If Not _pane.Visible OrElse (_pane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight AndAlso
                 _pane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionLeft) Then Return
@@ -326,12 +330,18 @@ Partial Friend NotInheritable Class WordAutoPane
         AddHandler Me.DpiChangedAfterParent, AddressOf FitCards
         AddHandler _cards.ClientSizeChanged, AddressOf FitCards
         AddHandler _options.ClientSizeChanged, AddressOf FitCards
+        PrepareReviewSurface()
     End Sub
 
+    Private Function ReviewHostVisible() As System.Boolean
+        If _reviewWindow IsNot Nothing Then Return Not _reviewWindow.IsDisposed AndAlso _reviewWindow.Visible
+        Return _pane IsNot Nothing AndAlso _pane.Visible
+    End Function
+
     Private Sub ViewChanged(sender As System.Object, e As System.EventArgs)
-        If _closing OrElse _pane Is Nothing Then Return
+        If _closing OrElse _movingReview OrElse _pane Is Nothing Then Return
         Try
-            If Not _pane.Visible Then
+            If Not ReviewHostVisible() Then
                 StopReading()
                 Return
             End If
@@ -347,6 +357,17 @@ Partial Friend NotInheritable Class WordAutoPane
         End Try
     End Sub
 
+    ' Outlook links this file into its own assembly. Optional host-specific
+    ' presentation hooks are omitted by VB when the host has no implementation.
+    Partial Private Sub DetachReviewSurface(pane As Microsoft.Office.Tools.CustomTaskPane)
+    End Sub
+
+    Partial Private Sub DisposeReviewSurface()
+    End Sub
+
+    Partial Private Sub SyncReviewSurface(target As AutoSuggestion)
+    End Sub
+
     Private Sub DetachHost(shutdown As System.Boolean)
         StopReading()
         SaveReviewWidth()
@@ -356,6 +377,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Try
             If old IsNot Nothing Then
                 RemoveHandler old.VisibleChanged, AddressOf ViewChanged
+                DetachReviewSurface(old)
                 If Not shutdown Then Globals.ThisAddIn.CustomTaskPanes.Remove(old)
             ElseIf _host IsNot Nothing Then
                 _host.Dispose()
@@ -385,6 +407,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _viewClock.Dispose()
             _clock.Dispose()
             _views.Clear()
+            DisposeReviewSurface()
             _ignored.Clear()
             _uncertain.Clear()
             ResetReview()
@@ -504,7 +527,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _freeze = System.DateTime.MinValue
             _renderNeeded = True
             If _accepted Then
-                If _pane IsNot Nothing AndAlso _pane.Visible Then _clock.Start()
+                If ReviewHostVisible() Then _clock.Start()
                 Render()
                 If _pauseUntil > System.DateTime.UtcNow Then
                     _status.Text = "Paused"
@@ -614,6 +637,11 @@ Partial Friend NotInheritable Class WordAutoPane
         Inherits System.Windows.Forms.Label
 
         Private ReadOnly _runs As New System.Collections.Generic.List(Of (Value As System.String, Style As System.Drawing.FontStyle, Ink As System.Drawing.Color))()
+        Friend Function DisplayRuns() As System.Object
+            Return _runs.Select(Function(part) New With {
+                .text = part.Value, .style = CInt(part.Style)}).ToArray()
+        End Function
+
         Private ReadOnly _pieces As New System.Collections.Generic.List(Of (Value As System.String, Index As System.Int32, AtPoint As System.Drawing.PointF))()
 
         Friend Sub Append(value As System.String, style As System.Drawing.FontStyle, ink As System.Drawing.Color)
@@ -868,7 +896,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 panel.Controls.Add(context)
                 buttons.Controls.Add(CardButton("Apply same (" & group.Length.ToString() & ")", h, Sub() ApplyMatching(h, group)))
             End If
-            If Not h.Direct Then buttons.Controls.Add(CardButton("Preview", h, Sub() PreviewOne(h)))
+            If Not h.Direct OrElse h.PreviewContext IsNot Nothing Then buttons.Controls.Add(CardButton("Preview", h, Sub() PreviewOne(h)))
         Else
             Dim detail As System.String = If(h.Reason <> h.Message, h.Reason, "")
             If h.Other IsNot Nothing OrElse detail.Length = 0 OrElse h.Message.IndexOf(h.Quote, System.StringComparison.OrdinalIgnoreCase) < 0 Then
@@ -924,6 +952,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub ScrollCards(top As System.Int32, targetHint As AutoSuggestion)
+        SyncReviewSurface(targetHint)
         If _summaryTile IsNot Nothing AndAlso _summaryTile.Visible Then
             ' Never push the overview out of view when a new hint arrives.
             If _cards.AutoScrollMinSize.Height <> 0 Then _cards.AutoScrollMinSize = System.Drawing.Size.Empty
@@ -988,7 +1017,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 index += 1
                 If h.Direct AndAlso InReviewScope(h.Source) Then count += 1
             Next
-            _all.Text = "Apply all (" & count.ToString() & ")"
+            _all.Text = "Apply spelling (" & count.ToString() & ")"
             _all.Visible = count >= 2
             If added Then FitCards(Me, System.EventArgs.Empty)
             _renderNeeded = _views.Count <> active.Length
@@ -1016,11 +1045,18 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Sub RefreshAfterChange(h As AutoSuggestion, verified As Microsoft.Office.Interop.Word.Range, expected As System.String)
         Dim source As AutoSource = h.Source
         Dim pos As System.Int32 = h.Offset
-        Dim updated As New AutoSource(source.First, source.First + verified.End - verified.Start, expected)
+        Dim updated As New AutoSource(source.First, source.First + verified.End - verified.Start, expected, source.ProofingLanguage)
         _changeRevision += 1
         _blocks(source.First).Revision = _changeRevision
         _blocks(source.First).Sample = updated
         _blocks(source.First).ContentDone = False
+        If FullProof() Then
+            ' The verified replacement is a new snapshot, even when Word kept
+            ' its physical length and the cursor did not move.
+            _blocks(source.First).ProofDone = False
+            _blocks(source.First).ProofSkipped = False
+            _blocks(source.First).ProofBatchLimit = 20
+        End If
         _suppressed.RemoveAll(Function(item) item.Source Is source OrElse item.Other Is source)
         _anchors.Remove(source)
         _anchors(updated) = verified
@@ -1114,7 +1150,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim current As System.String = ReviewText(area)
         If RelocatedOffset(h, current) < 0 Then Return False
         Dim block = _blocks(prior.First)
-        Dim updated As New AutoSource(prior.First, prior.First + area.End - area.Start, current)
+        Dim updated As New AutoSource(prior.First, prior.First + area.End - area.Start, current, prior.ProofingLanguage)
         For Each item As AutoSuggestion In _hints.ToArray()
             If item.Other Is prior Then
                 _hints.Remove(item)
@@ -1134,6 +1170,10 @@ Partial Friend NotInheritable Class WordAutoPane
         block.Sample = updated
         block.ContentDone = False
         block.ProofDone = False
+        If FullProof() Then
+            block.ProofSkipped = False
+            block.ProofBatchLimit = 20
+        End If
         _changeRevision += 1
         block.Revision = _changeRevision
         _renderNeeded = True
@@ -1296,14 +1336,15 @@ Partial Friend NotInheritable Class WordAutoPane
                     Dim wide As System.Int32 = System.Math.Min(gap * 28, screenArea.Width * 3 \ 4)
                     If mark.IsEmpty Then wide = System.Math.Max(gap * 8, System.Math.Min(wide, Me.ClientSize.Width - gap * 5))
                     Dim topOffset As System.Int32 = gap
-                    Dim heading = MarkupHeading(h)
+                    Dim displayHint As AutoSuggestion = If(h.PreviewContext, h)
+                    Dim heading = MarkupHeading(displayHint)
                     heading.MaximumSize = New System.Drawing.Size(wide, 0)
                     heading.Location = New System.Drawing.Point(gap, topOffset)
                     dialog.Controls.Add(heading)
                     If TypeOf heading Is HintHeading Then DirectCast(heading, HintHeading).FitWidth(wide)
                     topOffset = heading.Bottom + gap
-                    Dim detail As System.String = h.Message
-                    If h.Reason.Length > 0 AndAlso h.Reason <> h.Message Then detail &= System.Environment.NewLine & h.Reason
+                    Dim detail As System.String = displayHint.Message
+                    If displayHint.Reason.Length > 0 AndAlso displayHint.Reason <> displayHint.Message Then detail &= System.Environment.NewLine & displayHint.Reason
                     If detail.Trim().Length > 0 Then
                         Dim explanation = Caption(detail.Trim())
                         explanation.MaximumSize = New System.Drawing.Size(wide, 0)

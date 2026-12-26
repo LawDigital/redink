@@ -546,6 +546,8 @@ Namespace Agents
             Public StartsItem As System.Boolean
             Public BlockSize As System.Double
             Public ScanPointSize As System.Double
+            Public InkPointSize As System.Double
+            Public HasInkSample As System.Boolean
             Public BodyPitch As System.Double
             Public Strong As System.Boolean
         End Class
@@ -832,9 +834,22 @@ Namespace Agents
         End Function
 
         Private Shared Function NextScanBand(bitmap As System.Drawing.Bitmap, anchor As ScanPlacement, above As System.Boolean,
-                occupied As System.Collections.Generic.List(Of ScanPlacement), cancel As System.Action) As ScanPlacement
+                occupied As System.Collections.Generic.List(Of ScanPlacement), cancel As System.Action,
+                Optional usePitch As System.Boolean = True) As ScanPlacement
             Dim area = anchor.Area
             Dim gap = System.Math.Max(2, CInt(System.Math.Ceiling(area.Height * 0.16)))
+            ' Extra lines in a translated paragraph should follow the same baseline
+            ' rhythm as its original lines. The entire gap is checked for obstacles.
+            If usePitch AndAlso Not above AndAlso anchor.Passage > 0 Then
+                Dim prior = occupied.Where(Function(p) p.Passage = anchor.Passage AndAlso p.Area.Top < area.Top AndAlso
+                    Not p.FixedSlot AndAlso Not p.Centred AndAlso p.Leader Is Nothing).OrderByDescending(Function(p) p.Area.Top).FirstOrDefault()
+                If prior IsNot Nothing Then
+                    Dim distance = area.Bottom - prior.Area.Bottom
+                    If distance > area.Height + gap AndAlso distance <= 2.35 * System.Math.Max(area.Height, prior.Area.Height) Then
+                        gap = distance - area.Height
+                    End If
+                End If
+            End If
             Dim top = If(above, area.Top - gap - area.Height, area.Bottom + gap)
             If top < 0 OrElse top + area.Height > bitmap.Height Then Return Nothing
             ' Check the intervening gap too, so a rule or another paragraph cannot be crossed.
@@ -876,6 +891,9 @@ Namespace Agents
                 Do
                     cancel()
                     Dim extra = NextScanBand(bitmap, If(above, bands(0), bands.Last()), above, placements, cancel)
+                    If extra Is Nothing AndAlso Not above AndAlso bands.Last().Passage > 0 Then
+                        extra = NextScanBand(bitmap, bands.Last(), False, placements, cancel, usePitch:=False)
+                    End If
                     If extra Is Nothing Then Exit Do
                     If above Then
                         bands.Insert(0, extra)
@@ -1238,6 +1256,40 @@ Namespace Agents
                 End If
                 first = last + 1
             End While
+        End Sub
+
+        ' A first-line indent or loose leading can split a body run. Recover
+        ' the right margin from nearby full lines of the same column and size.
+        ' Never grant the usual extra 12 percent of page width past that edge.
+        Private Shared Sub BoundScanColumns(rows As System.Collections.Generic.List(Of ScanRow), bodies As System.Drawing.Rectangle(),
+                edges As System.Int32(), page As System.Int32, cancel As System.Action, trace As System.Action(Of System.String))
+            Dim count As System.Int32 = 0
+            For i As System.Int32 = 0 To rows.Count - 1
+                cancel()
+                Dim a = rows(i).Anchor
+                Dim box = bodies(i)
+                If box.IsEmpty OrElse a.InkPointSize <= 0 OrElse a.Leader IsNot Nothing OrElse a.Centre >= 0 OrElse
+                   a.Strong OrElse a.StartsItem OrElse a.RightEdge >= 0 OrElse box.Width < 15 * box.Height Then Continue For
+                Dim hits As System.Int32 = 0
+                Dim edge = box.Right
+                For j As System.Int32 = System.Math.Max(0, i - 5) To System.Math.Min(rows.Count - 1, i + 5)
+                    Dim peer = bodies(j)
+                    If i = j OrElse peer.IsEmpty OrElse peer.Width < 15 * peer.Height Then Continue For
+                    Dim b = rows(j).Anchor
+                    If b.InkPointSize <> a.InkPointSize OrElse b.Leader IsNot Nothing OrElse b.Centre >= 0 OrElse
+                       b.Strong OrElse b.StartsItem OrElse b.RightEdge >= 0 Then Continue For
+                    Dim h = System.Math.Max(peer.Height, box.Height)
+                    Dim dy = System.Math.Abs(peer.Top - box.Top)
+                    If dy < 0.7 * h OrElse dy > 8 * h OrElse System.Math.Abs(peer.Left - box.Left) > 4 * h OrElse
+                       System.Math.Abs(peer.Right - box.Right) > 0.6 * h Then Continue For
+                    edge = System.Math.Max(edge, peer.Right)
+                    hits += 1
+                Next
+                If hits < 2 Then Continue For
+                edges(i) = If(edges(i) > 0, System.Math.Min(edges(i), edge), edge)
+                count += 1
+            Next
+            If count > 0 Then trace($"scan column page={page} boundedRows={count}")
         End Sub
 
         ' Numbered labels survive as raster ink. Align that ink only once the final
@@ -1816,6 +1868,7 @@ Namespace Agents
             If conflicts.Count > 0 Then Return Nothing
             Dim sizes(rows.Count - 1), edges(rows.Count - 1), groups(rows.Count - 1) As System.Int32
             PlanBodyTypography(bitmap, rows, bodies, boxes, sizes, edges, groups, number, cancel, trace)
+            BoundScanColumns(rows, bodies, edges, number, cancel, trace)
             Dim pitchByGroup(rows.Count) As System.Double
             For k As System.Int32 = 1 To boxes.Length - 1
                 Dim group = groups(k)
@@ -2013,7 +2066,13 @@ Namespace Agents
                 OrderBy(Function(s) s, System.StringComparer.Ordinal)
         End Function
 
-        Private Shared Function ScanRowProblem(source As System.String, answer As System.String, separator As System.String, identifiers As System.String(), startsLabel As System.Boolean) As System.String
+        ' Only for an unexpected protected value. Keep dotted Roman labels and ambiguous
+        ' OCR stems verbatim. Never infer a numeric value from a letter or bar.
+        Private Const ScanRepairLabel As System.String = "(?<!\S)(?:[\u2160-\u217F]+[.)]?|(?:[|\u0131\u0130]|(?=[IVXLCDM]+[.)]|[ivxlcdm]+[.)])(?i:M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})))[.)])(?!\S)"
+
+        Private Shared Function ScanRowProblem(source As System.String, answer As System.String, separator As System.String,
+                identifiers As System.String(), startsLabel As System.Boolean, Optional ByRef unexpectedValue As System.Boolean = False) As System.String
+            unexpectedValue = False
             If System.String.IsNullOrWhiteSpace(answer) Then Return "empty_response"
             If (source.Contains(UnderlineOpen) OrElse answer.Contains(UnderlineOpen) OrElse answer.Contains(UnderlineClose)) AndAlso
                 Not ValidScanEmphasis(answer) Then Return "invalid_underline_span"
@@ -2023,10 +2082,14 @@ Namespace Agents
             If Not TokensPreserved(source, answer, separator) Then
                 Dim missing = ProtectedTokens(source).ToList()
                 Dim extra As System.Int32 = 0
+                Dim unexpectedNumber As System.Boolean = False
                 For Each value In ProtectedTokens(answer)
-                    If Not missing.Remove(value) Then extra += 1
+                    If missing.Remove(value) Then Continue For
+                    extra += 1
+                    If System.Text.RegularExpressions.Regex.IsMatch(value, "\A[-+]?\d") Then unexpectedNumber = True
                 Next
-                Return $"protected_value_mismatch missing={missing.Count} extra={extra}"
+                unexpectedValue = extra > 0
+                Return $"protected_value_mismatch missing={missing.Count} extra={extra}" & $" unexpectedNumber={unexpectedNumber}"
             End If
             If startsLabel Then
                 Dim text = answer.Trim()
@@ -2054,14 +2117,18 @@ Namespace Agents
                 cancel As System.Action, trace As System.Action(Of System.String)) As System.Threading.Tasks.Task(Of System.String)
             row.MissingWording = False
             Dim answer = WithoutScanMarker(row.Source, initial, row.Marker)
+            Dim extraInBatch As System.Boolean = False
             If initial IsNot Nothing Then
-                Dim problem = ScanRowProblem(row.Source, answer, separator, row.Identifiers, row.StartsLabel)
+                Dim problem = ScanRowProblem(row.Source, answer, separator, row.Identifiers, row.StartsLabel, extraInBatch)
                 If problem Is Nothing Then Return answer.Trim()
                 trace(location & " stage=batch reason=" & problem)
             End If
             cancel()
             Try
-                answer = Await complete(prompt, ScanRequest(row.Source, before, after))
+                Dim singlePrompt = prompt
+                If extraInBatch Then singlePrompt &= System.Environment.NewLine &
+                    "Do not add numbers, identifiers, currency signs, links or placeholders. Keep Roman numerals as written and translate spelled-out quantities and ordinals in words. Do not import values from the context."
+                answer = Await complete(singlePrompt, ScanRequest(row.Source, before, after))
             Catch ex As System.TimeoutException
                 cancel()
                 answer = Nothing
@@ -2080,7 +2147,8 @@ Namespace Agents
                     End If
                 End If
             End If
-            Dim reason = ScanRowProblem(row.Source, answer, separator, row.Identifiers, row.StartsLabel)
+            Dim extraInSingle As System.Boolean = False
+            Dim reason = ScanRowProblem(row.Source, answer, separator, row.Identifiers, row.StartsLabel, extraInSingle)
             If reason Is Nothing Then Return answer.Trim()
             trace(location & " stage=single reason=" & reason)
 
@@ -2098,6 +2166,12 @@ Namespace Agents
                 Dim names = System.String.Join("|", row.Identifiers.Select(Function(name) System.Text.RegularExpressions.Regex.Escape(name)))
                 protect = New System.Text.RegularExpressions.Regex(protect.ToString() & "|(?<!\w)(?:" & names & ")(?!\w)")
             End If
+            ' Keep the normal batch and single responses when they verify, including
+            ' translated number words. Only the final retry masks ambiguous labels.
+            Dim isolateValues As System.Boolean = extraInBatch OrElse extraInSingle
+            If isolateValues Then
+                protect = New System.Text.RegularExpressions.Regex(protect.ToString() & "|" & ScanRepairLabel, System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            End If
             Dim masked = protect.Replace(row.Source,
                 Function(m As System.Text.RegularExpressions.Match) As System.String
                     originals.Add(m.Value)
@@ -2109,6 +2183,16 @@ Namespace Agents
             End If
             If row.StartsLabel Then repair &= " Start this entry with its field label and colon, translated where appropriate. Keep that label attached to this entry."
             If originals.Count > 0 Then repair &= " Copy each value marker exactly once, in source order. Translate all surrounding words."
+            If isolateValues Then
+                ' At this point all permitted digits are inside opaque markers. A
+                ' neighbouring date, page number or passage ID is not a value here.
+                repair &= " Translate only the supplied text, including fragments. Do not expand markers or add numbering. Do not output digits, currency symbols, percent signs or links outside the supplied markers. Translate written quantities and ordinals using words."
+                Dim labels As System.Int32 = System.Linq.Enumerable.Count(originals,
+                    Function(value As System.String) System.Text.RegularExpressions.Regex.IsMatch(value, ScanRepairLabel, System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+                trace(location & $" stage=repair strategy=isolated_values labels={labels} protectedCount={originals.Count}")
+                before = System.String.Empty
+                after = System.String.Empty
+            End If
             cancel()
             answer = Await complete(repair, ScanRequest(masked, before, after))
             cancel()
@@ -2247,8 +2331,19 @@ Namespace Agents
                 Dim h = System.Math.Max(g.Height, prev.Geometry.Height)
                 Dim dy = g.Top - prev.Geometry.Top
                 Dim startX = If(prev.Marker.Length > 0 AndAlso prev.Geometry.FirstWord = prev.Marker, prev.Geometry.SecondWordLeft, prev.Geometry.Left)
+                ' A first-line indent is distinct from a new column. Require two full
+                ' rows ending at the same margin, matching measured type and a single
+                ' line step. Leave hanging labels, short lines and paragraph gaps alone.
+                Dim sameInk = prev.Anchor IsNot Nothing AndAlso row.Anchor IsNot Nothing AndAlso
+                    row.Anchor.InkPointSize > 0 AndAlso prev.Anchor.InkPointSize = row.Anchor.InkPointSize
+                Dim indented = sameInk AndAlso prev.Marker.Length = 0 AndAlso Not prev.StartsLabel AndAlso
+                    startX - g.Left > h AndAlso startX - g.Left <= 4 * h AndAlso
+                    prev.Geometry.WordBoxes.Count >= 5 AndAlso g.WordBoxes.Count >= 5 AndAlso
+                    prev.Geometry.WordBoxes.Last().Right - startX >= 18 * h AndAlso
+                    System.Math.Abs(prev.Geometry.WordBoxes.Last().Right - g.WordBoxes.Last().Right) <= 0.75 * h AndAlso
+                    Not System.Text.RegularExpressions.Regex.IsMatch(prev.Source.TrimEnd(), "[.!?:;]$")
                 If NeedsScanTranslation(prev.Source) AndAlso h > 0 AndAlso System.Math.Min(g.Height, prev.Geometry.Height) >= h * 0.7 AndAlso
-                    dy >= h * 0.65 AndAlso dy <= h * 1.85 AndAlso System.Math.Abs(startX - g.Left) <= h Then
+                    dy >= h * 0.65 AndAlso dy <= h * If(sameInk, 2.15, 1.85) AndAlso (System.Math.Abs(startX - g.Left) <= h OrElse indented) Then
                     eligible.Add(row.Number)
                     Dim previousWords = prev.Geometry.WordBoxes
                     If prev.Anchor IsNot Nothing AndAlso row.Anchor IsNot Nothing AndAlso prev.Anchor.ScanPointSize > 0 AndAlso
@@ -2888,13 +2983,14 @@ Namespace Agents
                     trace(detail)
                 End Sub
             Dim loadedLibrary = GetType(PdfFileTranslation).Assembly
-            trace($"visualVerification=advisory-v1 textVisibility=mode3-v1 scanRecovery=fragment-v3 listLayout=v1 scanPlacement=block-anchors-v1 scanBodyType=local-pitch-v3 scanLeader=tab-v1 scanCompare=original-grid-v1 scanPassage=deferred-v2 scanUnderline=word-spans-v1 modelTimeoutMs={modelTimeout} scanEndMark=inline-v1 scanProof=reference-v2 scanWordBounds=crop-v1 scanTail=seam-v3 scanMarker=baseline-v1 scanSourceNumbers=raised-marks-v1 scanRaster=shared-v1 scanInk=bounded-v2 scanInkRecovery=layers-v2 scanLayout=paragraphs-v3 scanFit=adjacent-v1 scanVision=v1 contentStreams=typed-v1 dll={loadedLibrary.Location} mvid={loadedLibrary.ManifestModule.ModuleVersionId}")
+            trace($"visualVerification=advisory-v1 textVisibility=mode3-v1 scanRecovery=fragment-v3 scanValueRepair=isolated-v1 listLayout=v1 scanPlacement=block-anchors-v1 scanBodyType=ink-consensus-v4 scanLeader=tab-v1 scanCompare=original-grid-v1 scanPassage=deferred-v2 scanUnderline=word-spans-v1 modelTimeoutMs={modelTimeout} scanEndMark=inline-v1 scanProof=reference-v2 scanWordBounds=crop-v1 scanTail=seam-v3 scanMarker=baseline-v1 scanSourceNumbers=raised-marks-v1 scanRaster=shared-v1 scanInk=bounded-v2 scanInkRecovery=layers-v2 scanLayout=paragraphs-v3 scanFit=adjacent-v1 scanColumns=ink-margins-v1 scanVision=v1 contentStreams=typed-v1 dll={loadedLibrary.Location} mvid={loadedLibrary.ManifestModule.ModuleVersionId}")
             trace("begin source=" & System.IO.Path.GetFileName(source) & " pdfpig=" & GetType(UglyToad.PdfPig.PdfDocument).Assembly.GetName().Version.ToString() &
                 " pdfsharp=" & GetType(PdfSharp.Pdf.PdfDocument).Assembly.GetName().Version.ToString())
             Try
                 Using original = UglyToad.PdfPig.PdfDocument.Open(source),
                       document = PdfSharp.Pdf.IO.PdfReader.Open(source, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Modify)
                     pageProgress?.Invoke(0, original.NumberOfPages)
+                    Dim scanSizes As New System.Collections.Generic.List(Of System.Double)()
                     Dim coveredScanPages = Await CoveredScanPagesAsync(source, original, document, cancel, trace)
                     For number As System.Int32 = 1 To original.NumberOfPages
                         cancel()
@@ -3004,7 +3100,7 @@ Namespace Agents
                                                 End If
                                             Next
                                             IdentifyScanAnchors(layout, bitmap)
-                                            MeasureScanTypography(layout, bitmap, page.Height / bitmap.Height, cancel, trace)
+                                            MeasureScanTypography(layout, bitmap, page.Height / bitmap.Height, cancel, trace, scanSizes, number)
                                             Dim unresolved As New System.Collections.Generic.List(Of System.Int32)()
                                             CaptureScanEndMarks(layout, bitmap, number, cancel, trace, page)
                                             MarkScanUnderlines(layout, bitmap, number, cancel, trace)
@@ -3015,6 +3111,7 @@ Namespace Agents
                                                 timedComplete, output.Pages(number - 1), cancel, trace)
                                             If unresolved.Count > 0 Then Throw TranslationProblem($"Page {number}: could not verify OCR lines " & System.String.Join(", ", unresolved) & ".",
                                                 $"Inky could not verify all the translated text on page {number}. Check that the scan is legible or use an editable source.")
+                                            CompletePassageType(layout, page.Height / bitmap.Height, number, trace)
                                             Dim requestedBold = layout.Sum(Function(item) System.Text.RegularExpressions.Regex.Matches(item.Source, "\{RI_B\}").Count)
                                             Dim returnedBold = answers.Sum(Function(value) System.Text.RegularExpressions.Regex.Matches(value, "\{RI_B\}").Count)
                                             If returnedBold < requestedBold Then checkBoldPages.Add(number)

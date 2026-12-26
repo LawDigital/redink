@@ -177,19 +177,22 @@ Partial Public Class frmAIChat
         pnlButtons.Controls.Add(importButton)
     End Sub
 
-    Private Shared Sub ChangeRetentionDays()
+    Private Sub ChangeRetentionDays()
         Dim current As System.Int32 = RetentionDays
-        Dim answer As System.String = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomInputBox(
-            "Keep inactive Word chats for how many days after the last change? This applies to all documents, including the previous shared chat. Default 3.",
-            "Word chat history", True, current.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        Dim answer As System.String
+        Using ownerScope As System.IDisposable = ChatDialogScope()
+            answer = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomInputBox(
+                "Keep inactive Word chats for how many days after the last change? This applies to all documents, including the previous shared chat. Default 3.",
+                "Word chat history", True, current.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        End Using
         If System.String.IsNullOrWhiteSpace(answer) Then Return
         Dim days As System.Int32
         If Not System.Int32.TryParse(answer.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, days) OrElse days < 1 Then
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Enter a positive whole number of days.")
+            ChatMessage("Enter a positive whole number of days.")
             Return
         End If
         If days = current Then Return
-        If days < current AndAlso Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+        If days < current AndAlso ChatConfirmation(
             "Delete inactive chats and their saved context copies that have not changed in " & days.ToString() & " days or more?",
             "Shorten and delete", "Cancel") <> 1 Then Return
         Try
@@ -206,7 +209,7 @@ Partial Public Class frmAIChat
             Dim sessions As frmAIChat() = Globals.ThisAddIn.DocumentChatSessions()
             Dim earlier As New System.Collections.Generic.List(Of ChatCopy)()
             If Not CollectChatHistory(sessions, earlier) Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Word could not read or maintain all chat history. Please try again.")
+                ChatMessage("Word could not read or maintain all chat history. Please try again.")
                 Return Nothing
             End If
             Dim copies As New System.Collections.Generic.List(Of ChatCopy)()
@@ -224,7 +227,7 @@ Partial Public Class frmAIChat
             If items.Count = 0 Then items.Add(New Global.SharedLibrary.SharedLibrary.SharedMethods.SelectionItem("No other chats available.", 0))
             Dim selected As System.Int32 = Global.SharedLibrary.SharedLibrary.SharedMethods.SelectValue(
                 items, 0, "Copy a conversation into " & _documentName & ". The original stays unchanged.", "Import chat ...",
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner(),
+                ChatDialogOwner(),
                 "Keep for " & RetentionDays.ToString() & If(RetentionDays = 1, " day…", " days…"), -1)
             If ChatLifetimeEnded Then Return Nothing
             If selected = -1 Then
@@ -280,29 +283,34 @@ Partial Public Class frmAIChat
 
     Private Async Sub ImportPreviousChat(sender As System.Object, e As System.EventArgs)
         If ChatLifetimeEnded OrElse Not btnSend.Enabled OrElse Not btnLoadContext.Enabled OrElse _changingContext Then Return
-        Dim wasTopMost As System.Boolean = Me.TopMost
         btnSend.Enabled = False
         btnClear.Enabled = False
         btnLoadContext.Enabled = False
         Try
-            Me.TopMost = False
-            Dim source As ChatCopy = ChooseChat()
+            Dim source As ChatCopy
+            Dim wasTopMost As System.Boolean = Me.TopMost
+            Try
+                Me.TopMost = False
+                source = ChooseChat()
+            Finally
+                If Not ChatLifetimeEnded Then Me.TopMost = wasTopMost
+            End Try
             If source Is Nothing OrElse ChatLifetimeEnded Then Return
             Dim action As System.String = If(_hasConversation, "Append", "Import")
-            If Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+            If ChatConfirmation(
                 action & " the conversation and its last prompt from " & source.Title & " into " & _documentName &
                 "? Future messages can use this history. Your draft, permissions and Word target stay unchanged.",
                 action, "Cancel") <> 1 Then Return
             Dim includeContext As System.Boolean = source.Legacy AndAlso CanImportLegacyContext() AndAlso
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(
+                ChatConfirmation(
                     "Also attach the previous shared chat's context to this document?", "Include context", "Chat only") = 1
             If ChatLifetimeEnded Then Return
             If Not source.IsOpen AndAlso IsExpired(source.Modified, System.DateTime.UtcNow, RetentionDays) Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("The selected chat has expired.")
+                ChatMessage("The selected chat has expired.")
                 Return
             End If
             If source.Transcript.Length = 0 AndAlso source.Html.Length = 0 AndAlso source.Prompt.Length = 0 AndAlso Not includeContext Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("This entry contains only context. No conversation was copied.")
+                ChatMessage("This entry contains only context. No conversation was copied.")
                 Return
             End If
             If source.Transcript.Length > 0 OrElse source.Html.Length > 0 Then
@@ -333,7 +341,6 @@ Partial Public Class frmAIChat
         Finally
             _isUpdatingPersistContextCheckbox = False
             If Not ChatLifetimeEnded Then
-                Me.TopMost = wasTopMost
                 btnSend.Enabled = True
                 btnClear.Enabled = True
                 btnLoadContext.Enabled = True

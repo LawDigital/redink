@@ -613,6 +613,13 @@
     <Compile Include="WordChatHistory.vb" />
     <Compile Include="WordAutoReview.vb" />
     <Compile Include="WordAutoPane.vb" />
+    <Compile Include="WordInkySurface.vb" />
+    <Compile Include="DiscussInky.Surface.vb" />
+    <Compile Include="WordInkyChat.vb" />
+    <Compile Include="WordInkyReview.vb" />
+    <EmbeddedResource Include="WordInky.html">
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="WordAutoSession.vb" />
     <Compile Include="WordAutoEdits.vb" />
     <Compile Include="Form1.ChatPane.vb">

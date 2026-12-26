@@ -3716,7 +3716,9 @@ SkipPromptWin:
                     Globals.ThisAddIn.Application.LanguageSettings.LanguageID(Microsoft.Office.Core.MsoAppLanguageID.msoLanguageIDUI)).DisplayName)
         End If
         ' Keep HelpMeInky tied to the Outlook process and close it on add-in exit.
-        _win.ShowRaised(RegisterHostModelessForm(_win))
+        WordInkySurface.LoadUserScale()
+        _win.ShowInHost(RegisterHostModelessForm(_win), Me.CustomTaskPanes,
+                        Function() CObj(Globals.ThisAddIn.Application.ActiveWindow()), Function() IsHostModelessClosing, "Outlook")
     End Sub
 
     ''' <summary>

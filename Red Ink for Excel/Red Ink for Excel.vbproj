@@ -363,6 +363,7 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="Form1.Designer.vb" />
+    <Compile Include="Form1.Surface.vb" />
     <Compile Include="Form1.vb">
       <SubType>Form</SubType>
     </Compile>
