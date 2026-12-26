@@ -113,17 +113,100 @@ Partial Public Class frmAIChat
         End Select
     End Sub
 
-    ' Legacy capped history can begin halfway through a message. Preserve that prefix.
-    ' The visual split never modifies the stored text or the actual prompt history.
-    Private Sub ReplayExcelHistory(value As System.String)
-        Dim start As System.Int32 = 0
-        Dim role As System.String = "system"
+    ' Preserve the plain transcript used for prompts and copying. Store only role
+    ' boundaries alongside it so quoted role markers remain ordinary message text.
+    Private ReadOnly _storedChat As New System.Text.StringBuilder()
+    Private ReadOnly _chatRoles As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)()
+    Private _storedThinkingOffset As System.Int32
+
+    Private Shared Function ExcelPrefix(role As System.String) As System.String
+        Select Case role
+            Case "system", "error"
+                Return "[System] "
+            Case "user"
+                Return "You: "
+            Case "assistant", "responseError"
+                Return AN5 & ": "
+            Case Else
+                Return ""
+        End Select
+    End Function
+
+    Private Shared Function ExcelDisplayText(text As System.String, role As System.String) As System.String
+        Select Case role
+            Case "system", "error", "responseError"
+                Return If(role = "system", "ⓘ ", "⚠ ") & text.Substring(ExcelPrefix(role).Length)
+            Case Else
+                Return text
+        End Select
+    End Function
+
+    Private Sub SaveExcelTranscript()
+        Dim cut As System.Int32 = System.Math.Max(0, _storedChat.Length - _context.INI_ChatCap)
+        Dim retained As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)()
+        For Each entry In _chatRoles
+            If entry.Key >= cut Then retained.Add(entry.Key - cut, entry.Value)
+        Next
+        My.Settings.LastChatHistory = _storedChat.ToString(cut, _storedChat.Length - cut)
+        My.Settings.ExcelChatRoles = Global.Newtonsoft.Json.JsonConvert.SerializeObject(retained)
+    End Sub
+
+    Private Sub ReadExcelRoles(value As System.String)
+        If Not System.String.IsNullOrEmpty(My.Settings.ExcelChatRoles) Then
+            Try
+                Dim saved = Global.Newtonsoft.Json.JsonConvert.DeserializeObject(Of System.Collections.Generic.SortedDictionary(Of System.Int32, System.String))(My.Settings.ExcelChatRoles)
+                Dim nextStart As System.Int32 = 0
+                For Each entry In saved
+                    Dim prefix As System.String = ExcelPrefix(entry.Value)
+                    If prefix.Length = 0 OrElse entry.Key < nextStart OrElse entry.Key > value.Length - prefix.Length OrElse
+                        System.String.CompareOrdinal(value, entry.Key, prefix, 0, prefix.Length) <> 0 Then
+                        Throw New System.FormatException("Invalid Excel chat role boundary.")
+                    End If
+                    _chatRoles.Add(entry.Key, entry.Value)
+                    nextStart = entry.Key + prefix.Length
+                Next
+                Return
+            Catch ex As System.Exception
+                _chatRoles.Clear()
+                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_LEGACY_REPLAY", ex.GetType().Name)
+            End Try
+        End If
+        ' Older settings contain only the original line-based role delimiters.
         For Each found As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(
             value, "(?m)^(You: |" & System.Text.RegularExpressions.Regex.Escape(AN5) & ": |\[System\] )")
-            If found.Index > start Then _conversation.AppendMessage(role, value.Substring(start, found.Index - start).TrimEnd(ChrW(10), ChrW(13)))
-            role = If(found.Value = "You: ", "user", If(found.Value = "[System] ", "system", "assistant"))
-            start = found.Index + found.Length
+            _chatRoles.Add(found.Index, If(found.Value = "You: ", "user", If(found.Value = "[System] ", "system", "assistant")))
         Next
-        If start < value.Length Then _conversation.AppendMessage(role, value.Substring(start).TrimEnd(ChrW(10), ChrW(13)))
+    End Sub
+
+    Private Sub ReplayExcelHistory(value As System.String)
+        ReadExcelRoles(value)
+        Dim start As System.Int32 = 0
+        Dim role As System.String = ""
+        Dim display As New System.Text.StringBuilder()
+        For Each boundary As System.Int32 In New System.Collections.Generic.List(Of System.Int32)(_chatRoles.Keys) From {value.Length}
+            If boundary > start Then
+                Dim part As System.String = value.Substring(start, boundary - start)
+                display.Append(ExcelDisplayText(part, role))
+                Dim body As System.String = part.Substring(ExcelPrefix(role).Length).TrimEnd(ChrW(10), ChrW(13))
+                If body.Length > 0 Then _conversation.AppendMessage(If(role = "responseError", "error", role), body)
+            End If
+            If boundary < value.Length Then role = _chatRoles(boundary)
+            start = boundary
+        Next
+        txtChatHistory.Text = display.ToString()
     End Sub
 End Class
+
+Namespace My
+    Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property ExcelChatRoles As System.String
+            Get
+                Return CStr(Me(NameOf(ExcelChatRoles)))
+            End Get
+            Set(value As System.String)
+                Me(NameOf(ExcelChatRoles)) = value
+            End Set
+        End Property
+    End Class
+End Namespace

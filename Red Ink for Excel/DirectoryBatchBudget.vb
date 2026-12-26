@@ -181,6 +181,14 @@ Friend NotInheritable Class DirectoryBatchBudget
         End While
     End Function
 
+    Friend Function ReportSummary(labels As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
+        If Not MeasuresSize Then Return ""
+        Dim heading = labels("maximum") & " " & labels("files") & " " & fileLimit.ToString()
+        If Adaptive Then heading &= " · " & labels("context") & " " & context.ToString() & " · " & labels("budget") & " " & budget.ToString()
+        Return heading & " · " & labels("batches") & " " & groups.ToString() & " · " &
+            labels("overBudget") & " " & singleAttempts.ToString() & " · " & labels("split") & " " & splitFiles.ToString()
+    End Function
+
     Public ReadOnly Property Summary As System.String
         Get
             If Not MeasuresSize Then Return ""

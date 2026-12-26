@@ -356,12 +356,12 @@ Partial Public Class frmAIChat
             Dim request As New Newtonsoft.Json.Linq.JObject From {
                 {"request", userPrompt}, {"comments", comments}, {"fragments", plan.Questions}}
             Dim reply As System.String = Await CallLlmWithSelectedModelAsync(WordFragmentPrompt,
-                request.ToString(Newtonsoft.Json.Formatting.None), _chatLifetimeCts.Token)
-            If ChatLifetimeEnded Then Return Nothing
+                request.ToString(Newtonsoft.Json.Formatting.None), _turn.Token)
+            If ChatLifetimeEnded OrElse _turn.Cancelling Then Return Nothing
             failure = "The model did not return a readable set of conflict resolutions."
             Return ReadWordPlanAnswers(plan, reply, comments)
         Catch ex As System.Exception
-            _chatLifetimeCts.Token.ThrowIfCancellationRequested()
+            _turn.Token.ThrowIfCancellationRequested()
             TraceWordPlan("Conflict response unavailable - " & ex.GetType().Name)
             For Each entry As Newtonsoft.Json.Linq.JProperty In plan.Questions.Properties()
                 plan.Failures(entry.Name) = failure

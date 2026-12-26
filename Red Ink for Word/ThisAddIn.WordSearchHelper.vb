@@ -77,7 +77,8 @@ Public Module WordSearchHelper
     ' Other helper clients can explicitly search the original revision view.
     Friend Function CreateChatSearch(scope As Microsoft.Office.Interop.Word.Range) As ChatTextSearch
         If scope.Revisions.Count = 0 AndAlso scope.InlineShapes.Count = 0 AndAlso
-           scope.Fields.Count = 0 AndAlso scope.Font.Hidden = 0 AndAlso scope.Document.Shapes.Count = 0 Then Return Nothing
+           scope.Fields.Count = 0 AndAlso scope.Font.Hidden = 0 AndAlso scope.Document.Shapes.Count = 0 AndAlso
+           scope.Document.ContentControls.Count = 0 Then Return Nothing
         Return New ChatTextSearch(ThisAddIn.ReadChatNoteProjection(scope))
     End Function
 

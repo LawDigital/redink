@@ -1272,7 +1272,7 @@ Partial Class Ribbon1
             Me.RI_EditRedact.Enabled = True
         End If
 
-        If Trim(ThisAddIn.INI_DocStylePath) = "" And Trim(ThisAddIn.INI_DocStylePath) = "" Then
+        If System.String.IsNullOrWhiteSpace(ThisAddIn.INI_DocStylePath) AndAlso System.String.IsNullOrWhiteSpace(ThisAddIn.INI_DocStylePathLocal) Then
             Me.RI_ApplyDocStyle.Enabled = False
             Me.RI_LearnDocStyle.Enabled = False
         Else

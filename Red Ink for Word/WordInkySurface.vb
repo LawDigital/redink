@@ -68,6 +68,16 @@ Friend NotInheritable Class WordInkySurface
         End Get
     End Property
 
+    ' WebView2 can own keyboard input in a child outside the host UI thread.
+    ' Reuse its editor focus notifications without querying or activating the page.
+    Friend ReadOnly Property HasEditorInput As System.Boolean
+        Get
+            Return Active AndAlso _web.IsHandleCreated AndAlso _web.Visible AndAlso
+                (_web.Focused OrElse _editorFocused) AndAlso
+                Global.SharedLibrary.SharedLibrary.NativeMethods.IsWindowVisible(_web.Handle)
+        End Get
+    End Property
+
     Friend ReadOnly Property Available As System.Boolean
         Get
             Return _ready AndAlso Not _failed AndAlso Not _web.IsDisposed

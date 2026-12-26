@@ -81,6 +81,7 @@ Partial Public Class frmAIChat
         mainLayout.Controls.Add(_paneBar, 0, 4)
         pnlButtons.Controls.Add(_switchHost)
         pnlButtons.Controls.SetChildIndex(_switchHost, 1)
+        pnlButtons.Controls.SetChildIndex(_turn.StopButton, 1)
         AddHandler _switchHost.Click, AddressOf ToggleChatHost
         AddHandler _more.Click, AddressOf ToggleMore
         AddHandler mainLayout.Layout, AddressOf UpdatePaneScroll
@@ -329,7 +330,7 @@ Partial Public Class frmAIChat
                 _paneBar.Controls.AddRange(New System.Windows.Forms.Control() {
                     chkIncludeselection, chkIncludeDocText, chkPermitCommands})
                 _clearWindowIndex = pnlButtons.Controls.GetChildIndex(btnClear)
-                _paneHost.SendButtons.Controls.AddRange(New System.Windows.Forms.Control() {btnSend, btnClear})
+                _paneHost.SendButtons.Controls.AddRange(New System.Windows.Forms.Control() {btnSend, _turn.StopButton, btnClear})
                 _paneHost.Actions.Controls.AddRange(New System.Windows.Forms.Control() {_paneHost.SendButtons, _more, _paneHost.HostButtons})
                 _paneHost.HostButtons.Controls.AddRange(New System.Windows.Forms.Control() {_switchHost, _paneHost.AutoButton})
             Else
@@ -343,6 +344,8 @@ Partial Public Class frmAIChat
                 pnlButtons.Controls.SetChildIndex(btnSend, 0)
                 pnlButtons.Controls.Add(_switchHost)
                 pnlButtons.Controls.SetChildIndex(_switchHost, 1)
+                pnlButtons.Controls.Add(_turn.StopButton)
+                pnlButtons.Controls.SetChildIndex(_turn.StopButton, 1)
                 pnlButtons.Controls.Add(btnClear)
                 pnlButtons.Controls.SetChildIndex(btnClear, _clearWindowIndex)
             End If

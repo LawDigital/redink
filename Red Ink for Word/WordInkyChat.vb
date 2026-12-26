@@ -4,7 +4,88 @@ Option Strict On
 Option Explicit On
 Option Infer On
 
+' One per chat window. Only the Office UI thread changes the active turn.
+' Keep Send disabled as the busy signal for Enter, import and queued reviews.
+Friend NotInheritable Class InkyChatTurn
+    Friend ReadOnly StopButton As New System.Windows.Forms.Button With {
+        .AutoSize = True, .Text = "Cancel", .Visible = False}
+    Private _source As System.Threading.CancellationTokenSource
+    Private _send As System.Windows.Forms.Button
+    Private _view As WordInkySurface
+    Private _id As System.String = System.String.Empty
+
+    Friend Sub New()
+        AddHandler StopButton.Click, Sub(sender As System.Object, e As System.EventArgs) Cancel(_id)
+    End Sub
+
+    Friend ReadOnly Property RequestId As System.String
+        Get
+            Return _id
+        End Get
+    End Property
+
+    Friend ReadOnly Property Token As System.Threading.CancellationToken
+        Get
+            Return _source.Token
+        End Get
+    End Property
+
+    Friend ReadOnly Property Cancelling As System.Boolean
+        Get
+            Return _source IsNot Nothing AndAlso _source.IsCancellationRequested
+        End Get
+    End Property
+
+    Friend Sub Start(lifetime As System.Threading.CancellationToken, send As System.Windows.Forms.Button, view As WordInkySurface)
+        _source = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(lifetime)
+        _send = send
+        _view = view
+        _id = System.Guid.NewGuid().ToString("N")
+        _send.Visible = False
+        StopButton.Text = "Cancel"
+        StopButton.Enabled = True
+        StopButton.Visible = True
+        _view?.RefreshView()
+    End Sub
+
+    Friend Sub Cancel(requestId As System.String)
+        ' A delayed WebView click from the previous turn must never stop the next one.
+        If _id.Length = 0 OrElse Not System.String.Equals(requestId, _id, System.StringComparison.Ordinal) OrElse Cancelling Then Return
+        StopButton.Enabled = False
+        StopButton.Text = "Cancelling…"
+        Try
+            _source.Cancel()
+        Catch ex As System.AggregateException
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("CHAT_CANCEL", ex.ToString())
+        End Try
+        _view?.RefreshView()
+    End Sub
+
+    ' Enter the synchronous commit on the UI thread. Never interrupt a Word batch mid-write.
+    Friend Sub BeginCommit()
+        Token.ThrowIfCancellationRequested()
+        _id = System.String.Empty
+        StopButton.Visible = False
+        _send.Visible = True
+        _view?.RefreshView()
+    End Sub
+
+    Friend Sub Finish(closing As System.Boolean)
+        _id = System.String.Empty
+        If _source IsNot Nothing Then _source.Dispose()
+        _source = Nothing
+        If Not closing AndAlso _send IsNot Nothing Then
+            StopButton.Visible = False
+            _send.Visible = True
+            _view?.RefreshView()
+        End If
+        _send = Nothing
+        _view = Nothing
+    End Sub
+End Class
+
 Partial Public Class frmAIChat
+    Private ReadOnly _turn As New InkyChatTurn()
     Private ReadOnly _chatFrame As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill}
     Private _modernTranscript As System.Boolean
     Private _chatView As WordInkySurface
@@ -140,6 +221,7 @@ Partial Public Class frmAIChat
             .mode = "chat", .name = _documentName, .floating = _taskPane Is Nothing,
             .model = _currentChatModel, .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
+            .requestId = _turn.RequestId, .cancelling = _turn.Cancelling,
             .canSend = btnSend.Enabled, .canClear = btnClear.Enabled,
             .loaded = Not System.String.IsNullOrWhiteSpace(_loadedContextContent) OrElse HasLoadedIndex(),
             .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
@@ -178,6 +260,8 @@ Partial Public Class frmAIChat
     Private Sub ChatAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
         If ChatLifetimeEnded OrElse _changingHost OrElse _endingDocumentChat Then Return
         Select Case key
+            Case "cancelRequest"
+                _turn.Cancel(CStr(data("requestId")))
             Case "draft", "send", "previous", "slash", "mic"
                 ReadDraft(data)
                 Select Case key

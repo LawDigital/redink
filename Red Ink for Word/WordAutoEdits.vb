@@ -42,13 +42,19 @@ Partial Public Class frmAIChat
     Private _pendingReview As System.String
     Private _pendingSummary As System.String
 
-    Friend Function DockedWidth(target As Microsoft.Office.Interop.Word.Window) As System.Int32
-        If _taskPane IsNot Nothing AndAlso _taskPane.Visible AndAlso _targetWindow Is target Then Return _taskPane.Width
-        Return 0
+    Friend ReadOnly Property BrowserHasChatInput As System.Boolean
+        Get
+            Return _chatView IsNot Nothing AndAlso _chatView.HasEditorInput
+        End Get
+    End Property
+
+    Friend Function IsChatDockedIn(target As Microsoft.Office.Interop.Word.Window) As System.Boolean
+        Return _targetWindow Is target AndAlso _taskPane IsNot Nothing AndAlso _taskPane.Visible AndAlso
+            _taskPane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating
     End Function
 
-    Friend Sub LimitDockedWidth(maximum As System.Int32)
-        If _taskPane IsNot Nothing AndAlso _taskPane.Visible AndAlso _taskPane.Width > maximum Then _taskPane.Width = maximum
+    Friend Sub HideForReview()
+        HideChatView()
     End Sub
 
     Friend Shared Function WritingDocument() As System.Boolean
@@ -88,19 +94,32 @@ Partial Public Class ThisAddIn
         Return EnsureUIThread()
     End Function
 
+    Friend Sub SelectReviewTab(target As Microsoft.Office.Interop.Word.Window, preferAuto As System.Boolean)
+        Dim chat = _wordChats.Find(Function(item) Not item.IsDisposed AndAlso item.ChatDocument Is target.Document)
+        If chat IsNot Nothing Then FitReviewPanes(target, chat, preferAuto)
+    End Sub
+
     Friend Sub FitReviewPanes(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, Optional preferAuto As System.Boolean = False)
         Try
             Dim review = _autoPanes.Find(Function(p) p.Document Is chat.ChatDocument AndAlso Not p.IsDisposed)
             If review Is Nothing Then Return
-            Dim chatWidth As System.Int32 = chat.DockedWidth(target)
-            If chatWidth > 0 Then review.FitBesideChat(target, chat, chatWidth, preferAuto)
+            If chat.IsChatDockedIn(target) Then review.SelectDockedTab(target, chat, preferAuto)
         Catch ex As System.Exception
-            System.Diagnostics.Trace.WriteLine("WordAuto.Width: " & ex.GetType().Name)
+            System.Diagnostics.Trace.WriteLine("WordAuto.Tab: " & ex.GetType().Name)
         End Try
     End Sub
 
-    ' Background reading only shares Word's edit surface. Chat controls and
-    ' network requests are independent of the isolated review workers.
+    ' The task pane and the document share a top-level HWND. A foreground
+    ' Word window is therefore not evidence that the document owns the keyboard.
+    Friend Function ChatOwnsReviewInput() As System.Boolean
+        If _wordChats.Count = 0 Then Return False
+        If HasFocusedWordChat() Then Return True
+        ' A native document caret takes precedence over a delayed WebView blur.
+        Return _wordChats.Exists(Function(chat) Not chat.IsDisposed AndAlso chat.BrowserHasChatInput) AndAlso
+            Not WordAutoPane.DocumentHasKeyboardFocus()
+    End Function
+
+    ' Chat requests and isolated review workers remain independent.
     Friend Function AutoDocumentBusy() As System.Boolean
         Return IsHostModelessClosing OrElse _wordHostShuttingDown OrElse frmAIChat.WritingDocument()
     End Function
@@ -141,6 +160,12 @@ Partial Public Class ThisAddIn
                 If _autoOpenAttempts < 120 Then _autoOpen.Start()
                 Return
             End If
+            ' Opening or restoring a floating review host may activate it. Defer
+            ' automatic opening only, without spending a startup retry.
+            If ChatOwnsReviewInput() Then
+                _autoOpen.Start()
+                Return
+            End If
             If Not Application.Visible OrElse (Application.ProtectedViewWindows.Count > 0 AndAlso Application.ActiveProtectedViewWindow IsNot Nothing) Then Return
             Dim win = GetActiveWordDocumentWindow(Application)
             If win Is Nothing OrElse Not win.Visible OrElse Not Application.ScreenUpdating Then Return
@@ -172,8 +197,7 @@ Partial Public Class ThisAddIn
                 AddHandler view.Disposed, AddressOf ForgetAutoPane
             End If
             view.ShowIn(target)
-            Dim chat = _wordChats.Find(Function(item) item.ChatDocument Is doc AndAlso Not item.IsDisposed)
-            If chat IsNot Nothing Then FitReviewPanes(target, chat, True)
+            SelectReviewTab(target, Not automatic)
             If chatWindow IsNot Nothing Then
                 view.EnableFromChat()
             ElseIf created Then
@@ -229,22 +253,27 @@ Partial Friend NotInheritable Class WordAutoPane
     Friend Const IdleDefault As System.String = "6"
     Friend Const ProofDefault As System.String = "180"
     Friend Const ContentDefault As System.String = "600"
-    Friend Sub FitBesideChat(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, chatWidth As System.Int32, preferAuto As System.Boolean)
+    Friend Shared Function DocumentHasKeyboardFocus() As System.Boolean
+        Return IsWordSurface(GetFocus())
+    End Function
+
+    Private Sub CheckChatInput(ByRef defer As System.Boolean)
+        defer = Globals.ThisAddIn.ChatOwnsReviewInput()
+    End Sub
+
+    Private Sub ReviewRedocked()
+        If _window IsNot Nothing Then Globals.ThisAddIn.SelectReviewTab(_window, True)
+    End Sub
+
+    Friend Sub SelectDockedTab(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, preferAuto As System.Boolean)
         If _reviewWindow IsNot Nothing OrElse _pane Is Nothing OrElse Not _pane.Visible OrElse target IsNot _window Then Return
         If _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then Return
-        ' Measure the whole Word client area, including both docked panes, in pixels.
-        Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
-        Dim client As New AutoClientRect()
-        If root = System.IntPtr.Zero OrElse Not GetClientRect(root, client) Then
-            System.Diagnostics.Trace.WriteLine("Inky Auto: unable to measure Word client width. Keeping both panes visible. Win32 error " & System.Runtime.InteropServices.Marshal.GetLastWin32Error().ToString())
-            Return
+        ' Hide only the inactive docked host. Keep both document sessions alive.
+        If preferAuto Then
+            chat.HideForReview()
+        Else
+            _pane.Visible = False
         End If
-        Dim pixels As System.Int32 = client.Right - client.Left
-        If pixels <= 0 OrElse pixels - chatWidth - _pane.Width >= Me.Font.Height * 32 Then Return
-        ' Never hide a pane as a side effect of opening the other one.
-        Dim available As System.Int32 = System.Math.Max(Me.Font.Height * 16, (pixels - Me.Font.Height * 28) \ 2)
-        If _pane.Width > available Then SetReviewWidth(available)
-        chat.LimitDockedWidth(available)
     End Sub
 
     Friend Sub EnableFromChat()
@@ -674,8 +703,8 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub ConfigureHostOptions()
-        ' Full document includes existing text, even before the first edit.
-        _completeProofScope = True
+        ' Both Word checks include existing text, even before the first edit.
+        _reviewExistingText = True
         _reviewChat = AddressOf SendToChat
         RefreshHostOptions()
         _options.Controls.Add(_alwaysOpen)

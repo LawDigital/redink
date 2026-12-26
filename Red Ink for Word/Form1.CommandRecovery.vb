@@ -75,7 +75,105 @@ Partial Public Class frmAIChat
         PersistChatHtml()
     End Sub
 
+    Private Const WordSearchCaption As System.String = "Text sought"
+    Private Const WordReplacementCaption As System.String = "Requested replacement"
+    Private Const WordAnchorCaption As System.String = "Anchor text"
+    Private Const WordBeforeCaption As System.String = "Text to insert before the anchor"
+    Private Const WordAfterCaption As System.String = "Text to insert after the anchor"
+    Private Const WordCopyCaption As System.String = "Copy text"
+
+    ' Capture the arguments before composing the plain transcript. Neither an arrow
+    ' nor a heading in a document is a delimiter. Never translate the two payloads.
+    Private NotInheritable Class ReplacementFailure
+        Friend Heading As System.String
+        Friend Sought As System.String
+        Friend ReadOnly InsertionCaption As System.String
+        Friend Requested As System.String
+        Friend Extra As System.String
+
+        Friend Sub New(title As System.String, pc As ParsedCommand)
+            Heading = title
+            Select Case pc.Command
+                Case "insertbefore"
+                    InsertionCaption = WordBeforeCaption
+                Case "insertafter"
+                    InsertionCaption = WordAfterCaption
+            End Select
+            Sought = If(pc.Argument1, System.String.Empty)
+            Requested = If(pc.Argument2, System.String.Empty)
+        End Sub
+
+        Private Shared Function EncodeText(value As System.String) As System.String
+            ' HTML normalizes literal CR and CRLF. Preserve Word paragraph marks
+            ' as character references so the copy button sees the original text.
+            Return HtmlEncode(value).Replace(Microsoft.VisualBasic.vbCr, "&#13;")
+        End Function
+
+        Friend Sub RenderValues(ByRef before As System.String, ByRef after As System.String)
+            ' The left block is always a literal search value. Only a replacement
+            ' has a diff. An insertion is independent of its anchor.
+            before = EncodeText(Sought)
+            If InsertionCaption IsNot Nothing OrElse Requested.Length = 0 Then
+                after = EncodeText(Requested)
+                Return
+            End If
+            Try
+                Dim right As New System.Text.StringBuilder()
+                Dim start As System.Int32 = 0
+                For Each change In ThisAddIn.PlanExactChatDeltas(Sought, Requested)
+                    Dim common As System.String = EncodeText(Sought.Substring(start, change.Offset - start))
+                    right.Append(common)
+                    If change.NewText.Length > 0 Then right.Append("<ins>").Append(EncodeText(change.NewText)).Append("</ins>")
+                    start = change.Offset + change.OldText.Length
+                Next
+                Dim tail As System.String = EncodeText(Sought.Substring(start))
+                after = right.Append(tail).ToString()
+            Catch ex As System.Exception
+                TraceWordPlan("Report diff unavailable. Showing both original values: " & ex.GetType().Name)
+                before = EncodeText(Sought)
+                after = EncodeText(Requested)
+            End Try
+        End Sub
+    End Class
+
     Private NotInheritable Class WordPlanReport
+        Private ReadOnly directEdits As New System.Collections.Generic.Dictionary(Of System.Int32, ReplacementFailure)()
+        Private ReadOnly skippedEdits As New System.Collections.Generic.Dictionary(Of System.Int32, ReplacementFailure)()
+
+        Friend Sub RecordFailedEdit(index As System.Int32, pc As ParsedCommand, reason As System.String)
+            directEdits(index) = New ReplacementFailure("#" & pc.PlanNumber & " · " & reason, pc)
+        End Sub
+
+        Private Function EditBlock(captionKey As System.String, valueHtml As System.String, styleName As System.String) As System.String
+            Return "<div class='" & styleName & "'><strong title='" & HtmlEncode(Caption(WordCopyCaption)).Replace("'", "&#39;") &
+                "'>" & HtmlEncode(Caption(captionKey)) & "</strong><div class='ri-value'>" & valueHtml & "</div></div>"
+        End Function
+
+        Friend Function FailureHtml(index As System.Int32, firstSkipped As System.Int32, plain As System.String) As System.String
+            Dim item As ReplacementFailure = Nothing
+            Dim reason As System.String = System.String.Empty
+            If index < firstSkipped Then
+                directEdits.TryGetValue(index, item)
+            ElseIf skippedEdits.TryGetValue(index - firstSkipped, item) Then
+                reason = " · " & Caption(Items(index - firstSkipped).Reason)
+            End If
+            If item Is Nothing Then Return HtmlEncode(plain)
+            Dim before As System.String = Nothing
+            Dim after As System.String = Nothing
+            item.RenderValues(before, after)
+            Dim result As System.String = HtmlEncode(item.Heading & reason) &
+                EditBlock(If(item.InsertionCaption Is Nothing, WordSearchCaption, WordAnchorCaption), before, "ri-sought")
+            If item.InsertionCaption IsNot Nothing Then
+                result &= EditBlock(item.InsertionCaption, after, "ri-requested")
+            ElseIf item.Requested.Length = 0 Then
+                result &= "<div class='ri-delete'><strong>" & HtmlEncode(Caption(WordRemovalCaption)) & "</strong></div>"
+            Else
+                result &= EditBlock(WordReplacementCaption, after, "ri-requested")
+            End If
+            If Not System.String.IsNullOrEmpty(item.Extra) Then result &= HtmlEncode(item.Extra)
+            Return result
+        End Function
+
         Friend ReadOnly Choices As New System.Collections.Generic.List(Of WordChoice)()
 
         Friend Sub Confirm(pc As ParsedCommand)
@@ -121,7 +219,7 @@ Partial Public Class frmAIChat
             Next
         End Sub
 
-        Friend Sub Skip(pc As ParsedCommand, reason As System.String, Optional first As System.Int32 = -1, Optional finish As System.Int32 = -1, Optional occurrence As System.Int32 = 0)
+        Friend Sub Skip(pc As ParsedCommand, reason As System.String, Optional first As System.Int32 = -1, Optional finish As System.Int32 = -1, Optional occurrence As System.Int32 = 0, Optional soughtText As System.String = Nothing)
             Dim op As System.String = If(pc.Argument2 = System.String.Empty AndAlso pc.Command = "replace", "delete", pc.Command)
             Dim detail As System.String = "#" & pc.PlanNumber & " · " & op
             If first >= 0 Then
@@ -131,10 +229,23 @@ Partial Public Class frmAIChat
                 detail &= " · occurrence " & pc.MatchSpec.GetStartOccurrence().ToString(System.Globalization.CultureInfo.InvariantCulture)
                 If pc.MatchSpec.MaxMatches.HasValue Then detail &= " · max_matches " & pc.MatchSpec.MaxMatches.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
             End If
+            Dim heading As System.String = detail
             detail &= System.Environment.NewLine & If(System.String.IsNullOrEmpty(pc.Target), pc.Argument1, pc.Target)
             If Not System.String.IsNullOrEmpty(pc.Argument2) Then detail &= System.Environment.NewLine & "→ " & pc.Argument2
-            If pc.FormatSpec IsNot Nothing Then detail &= System.Environment.NewLine & Newtonsoft.Json.JsonConvert.SerializeObject(pc.FormatSpec,
+            Dim extra As System.String = System.String.Empty
+            If pc.FormatSpec IsNot Nothing Then extra = System.Environment.NewLine & Newtonsoft.Json.JsonConvert.SerializeObject(pc.FormatSpec,
                 New Newtonsoft.Json.JsonSerializerSettings With {.NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore})
+            detail &= extra
+            If (pc.Command = "replace" OrElse pc.Command = "insertbefore" OrElse pc.Command = "insertafter") AndAlso System.String.IsNullOrEmpty(pc.Target) Then
+                Dim failed As New ReplacementFailure(heading, pc) With {.Extra = extra}
+                If soughtText IsNot Nothing Then
+                    ' A table-cell ID is useful metadata. A search variant is
+                    ' not a heading and may be different from Word's literal text.
+                    If HasChatCellToken(pc.Argument1) Then failed.Heading &= " · " & pc.Argument1
+                    failed.Sought = soughtText
+                End If
+                skippedEdits(Items.Count) = failed
+            End If
             TraceWordPlan($"Omitting command #{pc.PlanNumber} [{first}..{finish}).")
             Add(detail, reason)
         End Sub
@@ -160,7 +271,7 @@ Partial Public Class frmAIChat
         ' Translate each distinct host phrase once. The model never receives the
         ' document fields, ordinals or execution counts from the report.
         Friend Async Function LocalizeAsync(userPrompt As System.String, useSecondApi As System.Boolean, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
-            If Items.Count = 0 AndAlso Choices.Count = 0 Then Return
+            If Items.Count = 0 AndAlso Choices.Count = 0 AndAlso directEdits.Count = 0 Then Return
             Dim phrases As New System.Collections.Generic.List(Of System.String) From {WordSkippedCaption, WordCompletedCaption, WordEmptyCaption}
             For Each entry In Items
                 If Not phrases.Contains(entry.Reason) Then phrases.Add(entry.Reason)
@@ -168,22 +279,39 @@ Partial Public Class frmAIChat
             If Choices.Count > 0 Then
                 phrases.AddRange({WordChosenCaption, WordPendingCaption, WordAlternativeCaption, WordRemovalCaption, WordLaterCaption, WordDateCaption})
             End If
-            Dim lines As New System.Text.StringBuilder()
+            If directEdits.Count > 0 OrElse skippedEdits.Count > 0 Then
+                For Each captionKey As System.String In {WordSearchCaption, WordReplacementCaption, WordCopyCaption, WordRemovalCaption}
+                    If Not phrases.Contains(captionKey) Then phrases.Add(captionKey)
+                Next
+            End If
+            For Each edit As ReplacementFailure In skippedEdits.Values
+                If edit.InsertionCaption Is Nothing Then Continue For
+                If Not phrases.Contains(WordAnchorCaption) Then phrases.Add(WordAnchorCaption)
+                If Not phrases.Contains(edit.InsertionCaption) Then phrases.Add(edit.InsertionCaption)
+            Next
+            Dim entries As New Newtonsoft.Json.Linq.JObject()
             For i As System.Int32 = 0 To phrases.Count - 1
-                lines.AppendLine($"[[P{i}]] " & phrases(i))
+                entries.Add("P" & i.ToString(System.Globalization.CultureInfo.InvariantCulture), New Newtonsoft.Json.Linq.JValue(phrases(i)))
             Next
             Try
-                Dim translated As System.String = Await Globals.ThisAddIn.TranslateWordPlanReportAsync(userPrompt, lines.ToString().Trim(), useSecondApi, token)
+                Dim translated As System.String = Await Globals.ThisAddIn.TranslateWordPlanReportAsync(userPrompt,
+                    entries.ToString(Newtonsoft.Json.Formatting.None), useSecondApi, token)
                 token.ThrowIfCancellationRequested()
-                Dim rows As System.String() = NormalizeWordReplacementPlanText(translated).Trim().Split(Microsoft.VisualBasic.ControlChars.Cr)
-                If rows.Length <> phrases.Count Then Throw New System.IO.InvalidDataException()
-                For i As System.Int32 = 0 To phrases.Count - 1
-                    Dim key As System.String = $"[[P{i}]]"
-                    Dim row As System.String = rows(i).Trim()
-                    If Not row.StartsWith(key, System.StringComparison.Ordinal) Then Throw New System.IO.InvalidDataException()
-                    Dim value As System.String = row.Substring(key.Length).Trim()
-                    If value.Length = 0 OrElse value.Contains("[[") Then Throw New System.IO.InvalidDataException()
-                    labels.Add(phrases(i), value)
+                If System.String.IsNullOrWhiteSpace(translated) Then Throw New System.IO.InvalidDataException("No report translation.")
+                Dim payload As System.String = translated.Trim()
+                Dim fence = System.Text.RegularExpressions.Regex.Match(payload, "\A```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\z",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+                If fence.Success Then payload = fence.Groups(1).Value
+                Dim rows As Newtonsoft.Json.Linq.JObject = ReadWordCommandObject(payload)
+                If rows.Count <> entries.Count Then Throw New System.IO.InvalidDataException("Incomplete report translation.")
+                For Each entry As Newtonsoft.Json.Linq.JProperty In entries.Properties()
+                    Dim row As Newtonsoft.Json.Linq.JToken = rows(entry.Name)
+                    If row Is Nothing OrElse row.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Throw New System.IO.InvalidDataException("Missing report label.")
+                    Dim value As System.String = CStr(row).Trim()
+                    If value.Length = 0 OrElse value.IndexOfAny({Microsoft.VisualBasic.ControlChars.Cr, Microsoft.VisualBasic.ControlChars.Lf}) >= 0 Then
+                        Throw New System.IO.InvalidDataException("Invalid report label.")
+                    End If
+                    labels.Add(CStr(entry.Value), value)
                 Next
             Catch ex As System.Exception
                 token.ThrowIfCancellationRequested()
@@ -418,8 +546,8 @@ Partial Public Class frmAIChat
         Dim fixedText As System.String = Await CallLlmWithSelectedModelAsync(
             "Repair JSON punctuation only. Return one complete redInkWordCommands object without fences. " &
             "Keep all keys, literals, order, command boundaries and values exactly as given. Never infer omitted values or issue tools.",
-            damaged, _chatLifetimeCts.Token)
-        If ChatLifetimeEnded OrElse System.String.IsNullOrWhiteSpace(fixedText) Then Return Nothing
+            damaged, _turn.Token)
+        If ChatLifetimeEnded OrElse _turn.Cancelling OrElse System.String.IsNullOrWhiteSpace(fixedText) Then Return Nothing
         fixedText = fixedText.Trim()
         If Not System.String.Equals(WordTransportTokens(damaged), WordTransportTokens(fixedText), System.StringComparison.Ordinal) Then Return Nothing
         Dim repaired As Newtonsoft.Json.Linq.JObject = ReadWordCommandObject(fixedText)
@@ -435,9 +563,13 @@ Partial Public Class ThisAddIn
         Dim language As System.String = Await ResolveToolingUserLanguageAsync(userPrompt, System.String.Empty, System.String.Empty, useSecondApi, True)
         token.ThrowIfCancellationRequested()
         If System.String.IsNullOrWhiteSpace(language) Then Return Nothing
-        Dim result As System.String = Await LocalizeHostMessageIfNeededAsync(lines, language, useSecondApi, True, token)
-        If result = lines AndAlso Not System.String.Equals(language, "en", System.StringComparison.OrdinalIgnoreCase) AndAlso
-           Not language.StartsWith("en-", System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
-        Return result
+        If System.String.Equals(language, "en", System.StringComparison.OrdinalIgnoreCase) OrElse
+           language.StartsWith("en-", System.StringComparison.OrdinalIgnoreCase) Then Return lines
+        Dim instruction As System.String =
+            "Translate every string value of this Word editing report into the requested language. " &
+            "Return only a JSON object with exactly the same keys. Each value must be a nonempty single line of plain text. " &
+            "Preserve meaning, especially whether an action was attempted or verified. No Markdown or extra keys."
+        Return Await LLM(instruction, "Target language: " & language & System.Environment.NewLine & lines,
+            UseSecondAPI:=useSecondApi, Hidesplash:=True, cancellationToken:=token)
     End Function
 End Class

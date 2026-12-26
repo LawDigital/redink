@@ -4,7 +4,7 @@
 ' =============================================================================
 ' File: ThisAddIn.WordHelpers.Stamper.vb
 ' Purpose: Exhibit stamp overlay for PDF files. Places a user-provided image
-'          (exhibit stamp graphic) on the top-right area of every page and
+'          (exhibit stamp graphic) on the top-right area of the first page or all pages and
 '          renders an exhibit number text on top of it. The exhibit number is
 '          extracted from each filename using either regex or LLM-based parsing.
 '
@@ -12,7 +12,7 @@
 '  - UI Parameter Collection: Uses SharedMethods.InputParameter and
 '    ShowCustomVariableInputForm to collect stamp parameters (image path,
 '    offsets, text size, prefix/suffix, extraction mode, output paths).
-'    All parameters are persisted in My.Settings for reuse.
+'    Placement settings persist. Page selection and forced rasterization are per run.
 '  - Exhibit Number Extraction:
 '      - Regex mode: Extracts any number-like pattern (including dotted,
 '        hyphenated, alphanumeric identifiers) from the filename stem.
@@ -94,7 +94,8 @@ Partial Public Class ThisAddIn
             Dim p12 As SLib.InputParameter = New SLib.InputParameter("Output filename extension", defaultExtension)
             Dim p13 As SLib.InputParameter = New SLib.InputParameter("Force rasterize before stamping (use if stamp is invisible on some PDFs)", False)
 
-            Dim params() As SLib.InputParameter = {p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13}
+            Dim p14 As New SLib.InputParameter("Stamp every page (off: first page only)", False)
+            Dim params() As SLib.InputParameter = {p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13, p14}
 
             If ShowCustomVariableInputForm("Please set the exhibit stamp parameters (1 cm ≈ 28.35 pts, 1 in = 72 pts):",
                                            AN & " Exhibit Stamp", params) = False Then
@@ -181,6 +182,7 @@ Partial Public Class ThisAddIn
             config.OutputSubdir = If(outSubdir, "")
             config.OutputExtension = If(outExtension, "")
             config.ForceRasterize = forceRasterize
+            config.StampEveryPage = System.Convert.ToBoolean(params(14).Value)
 
             ' ── 7) Select PDF file or folder via unified drag & drop (FileOrDirectory) ──
             Dim selectedPath As System.String = Nothing
@@ -489,10 +491,11 @@ Partial Public Class ThisAddIn
             ''' <summary>Suffix appended to the filename before .pdf extension (optional).</summary>
             Public Property OutputExtension As System.String
             ''' <summary>
-            ''' If True, always rasterize the first page before stamping (guarantees visibility
+            ''' If True, always rasterize the selected pages before stamping (guarantees visibility
             ''' at the cost of losing text selectability). Not persisted — temporary per-run option.
             ''' </summary>
             Public Property ForceRasterize As System.Boolean
+            Public Property StampEveryPage As System.Boolean
         End Class
 
         ' ── Conversion constants ──
@@ -798,7 +801,7 @@ Partial Public Class ThisAddIn
         End Class
 
         ''' <summary>
-        ''' Applies the exhibit stamp image and exhibit number text to the first page of a PDF.
+        ''' Applies the exhibit stamp image and exhibit number text to the first or every page of a PDF.
         ''' When ForceRasterize is set, always uses the rasterize path for guaranteed visibility.
         ''' Otherwise tries direct PdfSharp stamping first, verifies output grew, and falls back
         ''' to rasterize-then-stamp on any failure.
@@ -850,7 +853,7 @@ Partial Public Class ThisAddIn
                 ' Rasterize mode — either user-requested or due to encryption detection
                 ApplyStampViaRasterize(inputPath, outputPath, labelText, canUseArial, imgBytes, config)
                 If forceRasterizeDueToEncryption Then
-                    result.RasterizeWarning = "Windows rendered the first page to stamp a restricted PDF. Text on rendered pages is no longer selectable."
+                    result.RasterizeWarning = "Windows rendered the selected pages to stamp a restricted PDF. Text on rendered pages is no longer selectable."
                 End If
                 ValidateOutput(inputPath, outputPath)
                 Return result
@@ -888,7 +891,7 @@ Partial Public Class ThisAddIn
                 ' Fallback: rasterize page 1 via Windows.Data.Pdf, then stamp the clean rasterized page
                 Try
                     ApplyStampViaRasterize(inputPath, outputPath, labelText, canUseArial, imgBytes, config)
-                    result.RasterizeWarning = "Windows rendered the first page for stamping. Text on rendered pages is no longer selectable."
+                    result.RasterizeWarning = "Windows rendered the selected pages for stamping. Text on rendered pages is no longer selectable."
                 Catch rasterEx As System.Exception
                     ' Both direct and rasterize failed — throw a clear error
                     Dim msg As System.String = rasterEx.Message
@@ -1016,34 +1019,35 @@ Partial Public Class ThisAddIn
             Try
                 If document.Pages.Count = 0 Then Return False
 
-                Dim page As PdfSharp.Pdf.PdfPage = document.Pages(0)
-                Dim rotation As System.Int32 = page.Rotate
+                For stampIndex As System.Int32 = 0 To If(config.StampEveryPage, document.PageCount - 1, 0)
+                    Dim page As PdfSharp.Pdf.PdfPage = document.Pages(stampIndex)
+                    Dim rotation As System.Int32 = page.Rotate
 
-                Dim pageW As System.Double
-                Dim pageH As System.Double
-                If rotation = 90 OrElse rotation = 270 Then
-                    pageW = page.Height.Point
-                    pageH = page.Width.Point
-                Else
-                    pageW = page.Width.Point
-                    pageH = page.Height.Point
-                End If
+                    Dim pageW As System.Double
+                    Dim pageH As System.Double
+                    If rotation = 90 OrElse rotation = 270 Then
+                        pageW = page.Height.Point
+                        pageH = page.Width.Point
+                    Else
+                        pageW = page.Width.Point
+                        pageH = page.Height.Point
+                    End If
 
-                ' Sanity: if dimensions look wrong, bail to rasterize fallback
-                If pageW <= 0 OrElse pageH <= 0 OrElse pageW > 20000 OrElse pageH > 20000 Then
-                    Return False
-                End If
+                    ' Sanity: if dimensions look wrong, bail to rasterize fallback
+                    If pageW <= 0 OrElse pageH <= 0 OrElse pageW > 20000 OrElse pageH > 20000 Then
+                        Return False
+                    End If
 
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                        PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                    Using gfx As PdfSharp.Drawing.XGraphics =
+                            PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
 
-                    Dim gfxState As PdfSharp.Drawing.XGraphicsState = gfx.Save()
+                        Dim gfxState As PdfSharp.Drawing.XGraphicsState = gfx.Save()
 
-                    DrawStampContent(gfx, pageW, labelText, canUseArial, imgBytes, config)
+                        DrawStampContent(gfx, pageW, labelText, canUseArial, imgBytes, config)
 
-                    gfx.Restore(gfxState)
-                End Using
-
+                        gfx.Restore(gfxState)
+                    End Using
+                Next
                 document.Save(outputPath)
                 Return True
 
@@ -1056,7 +1060,7 @@ Partial Public Class ThisAddIn
         End Function
 
         ''' <summary>
-        ''' Stamp a Windows-rendered first page. Preserve the other pages when import works.
+        ''' Stamp the selected rendered pages. Import any remaining original pages if possible.
         ''' If import fails partway through, discard that document before rendering all pages.
         ''' </summary>
         Private Shared Sub ApplyStampViaRasterize(inputPath As System.String,
@@ -1068,9 +1072,9 @@ Partial Public Class ThisAddIn
 
             Const renderDpi As System.Int32 = 200
             Dim count As System.Int32
-            Dim document = RenderWindowsPdfDocument(inputPath, renderDpi, System.Threading.CancellationToken.None, count, firstPageOnly:=True)
+            Dim document = RenderWindowsPdfDocument(inputPath, renderDpi, System.Threading.CancellationToken.None, count, firstPageOnly:=Not config.StampEveryPage)
             Try
-                If count > 1 Then
+                If count > 1 AndAlso Not config.StampEveryPage Then
                     Try
                         Using original = PdfSharp.Pdf.IO.PdfReader.Open(inputPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
                             If original.PageCount <> count Then Throw New System.IO.InvalidDataException("Page counts disagree.")
@@ -1088,10 +1092,12 @@ Partial Public Class ThisAddIn
                     End Try
                 End If
                 If document.PageCount <> count Then Throw New System.IO.InvalidDataException("Incomplete stamped PDF.")
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                        PdfSharp.Drawing.XGraphics.FromPdfPage(document.Pages(0), PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
-                    DrawStampContent(gfx, document.Pages(0).Width.Point, labelText, canUseArial, imgBytes, config)
-                End Using
+                For stampIndex As System.Int32 = 0 To If(config.StampEveryPage, document.PageCount - 1, 0)
+                    Using gfx As PdfSharp.Drawing.XGraphics =
+                            PdfSharp.Drawing.XGraphics.FromPdfPage(document.Pages(stampIndex), PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                        DrawStampContent(gfx, document.Pages(stampIndex).Width.Point, labelText, canUseArial, imgBytes, config)
+                    End Using
+                Next
                 SaveRenderedPdf(document, outputPath)
             Finally
                 document?.Dispose()

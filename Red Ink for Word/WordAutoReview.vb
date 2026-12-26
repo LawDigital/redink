@@ -212,18 +212,22 @@ Friend NotInheritable Class WordAutoReview
             If model.TimeoutMilliseconds > 0 Then ms = CInt(System.Math.Min(120000L, model.TimeoutMilliseconds))
             Using deadline As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 deadline.CancelAfter(ms)
+                Dim aliases As New Global.SharedLibrary.SharedLibrary.AnonymizationModule.RequestAliases()
                 Dim reply As System.String = Await Global.SharedLibrary.SharedLibrary.SharedMethods.RequestIsolatedReviewAsync(
-                    model, prompt, payload, ms, deadline.Token).ConfigureAwait(False)
+                    model, prompt, payload, ms, deadline.Token, aliases).ConfigureAwait(False)
                 deadline.Token.ThrowIfCancellationRequested()
                 parsing = True
                 length = If(reply, "").Length
-                Parse(reply, samples, focusCount, deep, checks, doubleS, result, If(extra Is Nothing, "", extra.ExtraKey))
+                Parse(reply, samples, focusCount, deep, checks, doubleS, result, If(extra Is Nothing, "", extra.ExtraKey), aliases)
             End Using
         Catch ex As System.OperationCanceledException When cancellation.IsCancellationRequested
             Throw
         Catch ex As System.OperationCanceledException
             result.Notice = "Review timed out. Retrying…"
             result.RetrySeconds = 15
+        Catch ex As Global.SharedLibrary.SharedLibrary.AnonymizationModule.AnonymizationUnavailableException
+            result.Disable = True
+            result.Notice = ex.Message
         Catch ex As System.NotSupportedException
             result.Disable = True
             result.Notice = "Review needs a text model with a valid endpoint, request body and fixed parameters."
@@ -701,8 +705,10 @@ Friend NotInheritable Class WordAutoReview
     End Function
 
     Private Shared Sub Parse(reply As System.String, samples As AutoSource(), count As System.Int32, deep As System.Boolean,
-                             checks As System.String, doubleS As System.Boolean, result As AutoResult, extraKey As System.String)
+                             checks As System.String, doubleS As System.Boolean, result As AutoResult, extraKey As System.String,
+                             aliases As Global.SharedLibrary.SharedLibrary.AnonymizationModule.RequestAliases)
         Dim root = ReadEnvelope(reply, extraKey)
+        aliases.RestoreResponse(root)
         Dim items = TryCast(root.GetValue("items", System.StringComparison.OrdinalIgnoreCase), Newtonsoft.Json.Linq.JArray)
         If items Is Nothing Then Throw New System.IO.InvalidDataException("Missing items array.")
         result.Extra = root

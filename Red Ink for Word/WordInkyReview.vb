@@ -76,6 +76,10 @@ Partial Friend NotInheritable Class WordAutoPane
         UpdateReviewCards(_viewHint)
     End Sub
 
+    ' Only Word has a second document tab. Omitted by the compiler in Outlook.
+    Partial Private Sub ReviewRedocked()
+    End Sub
+
     Private Sub ReviewDockChanged(sender As System.Object, e As System.EventArgs)
         If _closing OrElse _pane Is Nothing Then Return
         Try
@@ -83,6 +87,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating
             If sender Is _pane AndAlso _reviewHostReady AndAlso Not _movingReview AndAlso _reviewWindow Is Nothing AndAlso _pane.Visible Then
                 Global.SharedLibrary.SharedLibrary.InkyDisplay.RememberHost(ReviewHostCaption & ".Review", _floatingReview)
+                If Not _floatingReview Then ReviewRedocked()
             End If
             If _floatingReview Then _reviewName = ReviewItemName()
             If _reviewView IsNot Nothing Then
@@ -161,6 +166,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 ShowReviewWindow()
                 _pane.Visible = False
             End If
+            If remember AndAlso _reviewWindow Is Nothing Then ReviewRedocked()
             If remember AndAlso ReviewHostVisible() Then
                 Global.SharedLibrary.SharedLibrary.InkyDisplay.RememberHost(ReviewHostCaption & ".Review", _reviewWindow IsNot Nothing)
             End If

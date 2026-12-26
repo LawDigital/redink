@@ -992,18 +992,7 @@ Partial Class Ribbon2
             SetRibbonControlVisibleByAvailability(Me.RI_MailMover, True)
         End If
 
-        If String.IsNullOrWhiteSpace(ThisAddIn.INI_KnowledgeStorePath) And String.IsNullOrWhiteSpace(ThisAddIn.INI_KnowledgeStorePathLocal) Then
-            Me.RI_KnowledgeStores.Enabled = False
-        Else
-            Me.RI_KnowledgeStores.Enabled = True
-        End If
-
-        If String.IsNullOrWhiteSpace(ThisAddIn.INI_M365TenantID) OrElse String.IsNullOrWhiteSpace(ThisAddIn.INI_M365ClientID) Then
-            Me.RI_KnowledgeStores.Enabled = False
-        Else
-            Me.RI_KnowledgeStores.Enabled = True
-        End If
-
+        Me.RI_KnowledgeStores.Enabled = Global.SharedLibrary.SharedLibrary.KnowledgeStoreManager.IsConfigured(ThisAddIn._context)
 
         ApplyThemeAwareMenuIcon()
         ApplyRibbonVisibilityConfiguration()

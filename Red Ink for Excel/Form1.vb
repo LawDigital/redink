@@ -300,7 +300,7 @@ Public Class frmAIChat
         ' Restore saved chat text from My.Settings
         Dim previousChat As String = My.Settings.LastChatHistory
         If Not String.IsNullOrEmpty(previousChat) Then
-            txtChatHistory.Text = previousChat
+            _storedChat.Append(previousChat)
             ReplayExcelHistory(previousChat)
             OldChat = previousChat
             PreceedingNewline = Environment.NewLine
@@ -606,7 +606,7 @@ Public Class frmAIChat
             ' Update UI on the UI thread
             Await UpdateUIAsync(Sub()
                                     _conversation.AppendMessage("user", userPrompt.TrimEnd())
-                                    AppendToChatHistory(PreceedingNewline & "You: " & userPrompt.TrimEnd() & Environment.NewLine & Environment.NewLine)
+                                    AppendToChatHistory(PreceedingNewline & "You: " & userPrompt.TrimEnd() & Environment.NewLine & Environment.NewLine, "user", PreceedingNewline.Length)
                                     txtUserInput.Clear()
                                     PreceedingNewline = Environment.NewLine
                                 End Sub)
@@ -616,6 +616,7 @@ Public Class frmAIChat
             ' Add a placeholder for AI response while waiting
             Await UpdateUIAsync(Sub()
                                     _thinkingOffset = txtChatHistory.TextLength
+                                    _storedThinkingOffset = _storedChat.Length
                                     AppendToChatHistory($"{AN5}: Thinking...")
                                     _conversation.Mirror(New With {.progress = "Thinking…"})
                                 End Sub)
@@ -630,8 +631,8 @@ Public Class frmAIChat
             If String.IsNullOrWhiteSpace(aiResponseOriginal) Then
                 Await UpdateUIAsync(Sub()
                                         RemoveLastLineFromChatHistory()
-                                        AppendToChatHistory(Environment.NewLine & $"{AN5}: The model returned an empty response. Please try again." & Environment.NewLine)
-                                        _conversation.AppendMessage("system", "The model returned an empty response. Please try again.")
+                                        AppendToChatHistory(Environment.NewLine & $"{AN5}: The model returned an empty response. Please try again." & Environment.NewLine, "responseError", Environment.NewLine.Length)
+                                        _conversation.AppendMessage("error", "The model returned an empty response. Please try again.")
                                         If txtUserInput.Text.Length = 0 Then txtUserInput.Text = userPrompt
                                     End Sub)
 
@@ -663,13 +664,13 @@ Public Class frmAIChat
 
             Await UpdateUIAsync(Sub()
                                     RemoveLastLineFromChatHistory()
-                                    AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse.TrimEnd().Replace(vbCrLf, Environment.NewLine).Replace(vbLf, Environment.NewLine) & Environment.NewLine)
+                                    AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse.TrimEnd().Replace(vbCrLf, Environment.NewLine).Replace(vbLf, Environment.NewLine) & Environment.NewLine, "assistant", Environment.NewLine.Length)
                                     _conversation.AppendMessage("assistant", aiResponse, richReply)
                                     If writeAllowed AndAlso chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso Not System.String.IsNullOrWhiteSpace(CommandsString) Then
                                         If writeTarget IsNot Nothing AndAlso Globals.ThisAddIn.Application.ActiveSheet Is writeTarget Then
                                             ExecuteAnyCommands(CommandsString)
                                         Else
-                                            AppendSystemMessage("The active worksheet changed. No commands were applied.")
+                                            AppendSystemError("The active worksheet changed. No commands were applied.")
                                         End If
                                     End If
                                     If System.String.IsNullOrEmpty(txtUserInput.Text) Then _conversation.FocusInput()
@@ -711,7 +712,7 @@ Public Class frmAIChat
 
             ' Remove the "Thinking..." placeholder and update AI response on the UI thread
             Await UpdateUIAsync(Sub()
-                                    AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse)
+                                    AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse, "assistant", Environment.NewLine.Length)
                                     _conversation.AppendMessage("assistant", aiResponse)
                                 End Sub)
 
@@ -756,12 +757,14 @@ Public Class frmAIChat
     ''' <summary>
     ''' Appends text to the chat history textbox.
     ''' </summary>
-    Private Sub AppendToChatHistory(text As String)
+    Private Sub AppendToChatHistory(text As System.String, Optional role As System.String = "", Optional offset As System.Int32 = 0)
         If txtChatHistory.InvokeRequired Then
-            txtChatHistory.Invoke(Sub() txtChatHistory.AppendText(text))
-        Else
-            txtChatHistory.AppendText(text)
+            txtChatHistory.Invoke(Sub() AppendToChatHistory(text, role, offset))
+            Return
         End If
+        If role.Length > 0 Then _chatRoles.Add(_storedChat.Length + offset, role)
+        _storedChat.Append(text)
+        txtChatHistory.AppendText(text.Substring(0, offset) & ExcelDisplayText(text.Substring(offset), role))
     End Sub
 
     ''' <summary>
@@ -776,6 +779,13 @@ Public Class frmAIChat
             Dim marker As System.String = $"{AN5}: Thinking..."
             If offset < 0 OrElse offset + marker.Length > txtChatHistory.TextLength Then Return
             If System.String.CompareOrdinal(txtChatHistory.Text, offset, marker, 0, marker.Length) <> 0 Then Return
+            _storedChat.Remove(_storedThinkingOffset, marker.Length)
+            For Each position As System.Int32 In New System.Collections.Generic.List(Of System.Int32)(_chatRoles.Keys)
+                If position < _storedThinkingOffset + marker.Length Then Continue For
+                Dim role As System.String = _chatRoles(position)
+                _chatRoles.Remove(position)
+                _chatRoles.Add(position - marker.Length, role)
+            Next
             txtChatHistory.Select(offset, marker.Length)
             txtChatHistory.SelectedText = ""
         End If
@@ -875,7 +885,7 @@ Public Class frmAIChat
     ''' Copies entire chat history to clipboard.
     ''' </summary>
     Private Sub btnCopy_Click(sender As Object, e As EventArgs)
-        My.Computer.Clipboard.SetText(txtChatHistory.Text)
+        My.Computer.Clipboard.SetText(_storedChat.ToString())
     End Sub
 
     ''' <summary>
@@ -906,6 +916,10 @@ Public Class frmAIChat
 
         _chatHistory.Clear()
         txtUserInput.Text = ""
+        _storedChat.Clear()
+        _chatRoles.Clear()
+        My.Settings.ExcelChatRoles = ""
+        _thinkingOffset = -1
         txtChatHistory.Clear()
         _previousChatPrompt = ""
         _conversation.Mirror(New With {.clear = True}, reset:=True)
@@ -929,11 +943,7 @@ Public Class frmAIChat
             Catch
             End Try
 
-            Dim conversation As String = txtChatHistory.Text
-            If conversation.Length > _context.INI_ChatCap Then
-                conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
-            End If
-            My.Settings.LastChatHistory = conversation
+            SaveExcelTranscript()
             My.Settings.Save()
             Close()
         End If
@@ -949,11 +959,7 @@ Public Class frmAIChat
         Catch
         End Try
 
-        Dim conversation As String = txtChatHistory.Text
-        If conversation.Length > _context.INI_ChatCap Then
-            conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
-        End If
-        My.Settings.LastChatHistory = conversation
+        SaveExcelTranscript()
         My.Settings.Save()
         Close()
     End Sub
@@ -974,11 +980,7 @@ Public Class frmAIChat
         End Try
 
         ' Save the chat history before the form closes
-        Dim conversation As String = txtChatHistory.Text
-        If conversation.Length > _context.INI_ChatCap Then
-            conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
-        End If
-        My.Settings.LastChatHistory = conversation
+        SaveExcelTranscript()
 
         ' Save the form's location and size to My.Settings
         If Me.WindowState = FormWindowState.Normal Then
@@ -1471,10 +1473,15 @@ Public Class frmAIChat
         Next
     End Sub
 
-    Private Sub AppendSystemMessage(message As String)
+    Private Sub AppendSystemError(message As System.String)
+        AppendSystemMessage(message, isFailure:=True)
+    End Sub
+
+    Private Sub AppendSystemMessage(message As System.String, Optional isFailure As System.Boolean = False)
         Dim prefix As String = If(String.IsNullOrWhiteSpace(txtChatHistory.Text), "", Environment.NewLine)
-        AppendToChatHistory(prefix & "[System] " & message & Environment.NewLine)
-        _conversation.AppendMessage("system", message)
+        Dim role As System.String = If(isFailure, "error", "system")
+        AppendToChatHistory(prefix & "[System] " & message & Environment.NewLine, role, prefix.Length)
+        _conversation.AppendMessage(role, message)
     End Sub
 
     ''' <summary>
@@ -1532,7 +1539,7 @@ Public Class frmAIChat
             End If
         Catch ex As System.Exception
             If showMessage Then
-                AppendSystemMessage($"Failed to delete persisted context: {ex.Message}")
+                AppendSystemError($"Failed to delete persisted context: {ex.Message}")
             End If
         End Try
     End Sub
@@ -1746,7 +1753,7 @@ Public Class frmAIChat
                         $"Context restored from persisted storage ({_loadedContextContent.Length:N0} characters).")
                     Return
                 Catch ex As System.Exception
-                    AppendSystemMessage(
+                    AppendSystemError(
                         $"Failed to restore persisted context: {ex.Message}")
                 End Try
             End If
@@ -1896,7 +1903,7 @@ Public Class frmAIChat
             Try
                 PersistLoadedContextToTempFile()
             Catch ex As System.Exception
-                AppendSystemMessage($"Failed to update persisted context: {ex.Message}")
+                AppendSystemError($"Failed to update persisted context: {ex.Message}")
             End Try
         End If
 
@@ -1963,7 +1970,7 @@ Public Class frmAIChat
             End If
 
             If Not hasLoadedDocuments Then
-                AppendSystemMessage("Failed to load context or all files are empty.")
+                AppendSystemError("Failed to load context or all files are empty.")
                 Return
             End If
 
@@ -1981,7 +1988,7 @@ Public Class frmAIChat
                     PersistLoadedContextToTempFile()
                     AppendSystemMessage($"Context loaded and persisted ({_loadedContextContent.Length:N0} characters from {loaded.LoadedCount} file(s)).")
                 Catch ex As System.Exception
-                    AppendSystemMessage($"Context loaded ({_loadedContextContent.Length:N0} characters) but failed to persist: {ex.Message}")
+                    AppendSystemError($"Context loaded ({_loadedContextContent.Length:N0} characters) but failed to persist: {ex.Message}")
                 End Try
             Else
                 AppendSystemMessage($"Context loaded: {loaded.LoadedCount} file(s), {_loadedContextContent.Length:N0} characters total.")
@@ -1990,7 +1997,7 @@ Public Class frmAIChat
             SaveContextSourceManifest()
 
         Catch ex As System.Exception
-            AppendSystemMessage($"Error loading context: {ex.Message}")
+            AppendSystemError($"Error loading context: {ex.Message}")
         Finally
             Globals.ThisAddIn.DragDropFormLabel = ""
             Globals.ThisAddIn.DragDropFormFilter = ""
@@ -2015,7 +2022,7 @@ Public Class frmAIChat
 
                     AppendSystemMessage($"Context persisted to temporary storage ({_cachedLoadedContextContent.Length:N0} characters).")
                 Else
-                    AppendSystemMessage("No context loaded to persist. Load context first, then check this box.")
+                    AppendSystemError("No context loaded to persist. Load context first, then check this box.")
                 End If
             Else
                 If System.IO.File.Exists(persistPath) Then
@@ -2040,7 +2047,7 @@ Public Class frmAIChat
             UpdatePersistContextTooltip()
 
         Catch ex As System.Exception
-            AppendSystemMessage($"Error handling persist context setting: {ex.Message}")
+            AppendSystemError($"Error handling persist context setting: {ex.Message}")
         End Try
     End Sub
 

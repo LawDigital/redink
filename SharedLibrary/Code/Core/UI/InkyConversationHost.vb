@@ -410,6 +410,8 @@ Namespace SharedLibrary
                     End If
                 Case "user"
                     who = "<span class='who'>You:</span>"
+                Case "error"
+                    role = "system error"
                 Case Else
                     role = "system"
             End Select

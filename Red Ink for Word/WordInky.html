@@ -67,6 +67,9 @@ textarea::placeholder{color:#818087}
 #mic{margin-left:auto}
 #send,.primary{background:var(--red);color:#fff;font-weight:600}
 #send{height:33px;min-height:33px;width:34px;border-radius:10px;margin-left:4px}
+#cancelRequest{flex-shrink:0;min-height:33px;margin-left:4px;border-radius:10px;padding:0 9px}
+#cancelRequest::before{content:"";background:currentColor;width:9px;height:9px;border-radius:2px}
+#mic[hidden]~#cancelRequest{margin-left:auto}
 #send .icon{width:19px;height:19px;stroke-width:2.1}
 #send:hover,.primary:hover{background:#921620}
 #send:disabled{opacity:1;background:#b2232e}
@@ -136,7 +139,22 @@ textarea::placeholder{color:#818087}
 .text th{background:#f8f8f9}.text hr{border:none;border-top:1px solid var(--edge)}
 .text img{max-width:100%;height:auto}
 .answer.error{border-left:3px solid #cc7d18;background:#fff8ec}
+.ri-sought,.ri-requested,.ri-delete{margin:7px 0;padding:7px 10px;border:1px solid #e5c8c9;border-left:3px solid #bd333e;border-radius:7px;background:#fffafb;color:#88202b;white-space:normal}
+.ri-requested{background:#f6faff;color:#165689;border-color:#c6dbee;border-left-color:#2872ac}
+.ri-sought>strong,.ri-requested>strong,.ri-delete>strong{font-weight:700}
+.ri-value{clear:both;margin-top:4px;color:#20242a;white-space:pre-wrap;overflow-wrap:anywhere;word-wrap:break-word;tab-size:4}
+.ri-value del{color:#941828;background:#ffe1e3;text-decoration:line-through}
+.ri-value ins{color:#074980;background:#d9edff;text-decoration:underline}
+.answer .ri-sought>strong,.answer .ri-requested>strong,.answer .ri-delete>strong{font-weight:700}
+.ri-part-copy{float:right;min-height:24px;width:26px;height:24px;padding:0;margin:-2px -4px 0 5px;color:inherit}
+.ri-part-copy:hover{background:#fff;border-color:currentColor}
+.ri-part-copy .icon{width:15px;height:15px}
 .answer.system{color:#5d5d63}
+.answer.notice{display:flex;align-items:flex-start;gap:.65em;padding:.65em .85em;background:#f2f4f7;border:1px solid #dde2e8;border-radius:10px;box-shadow:none;color:#424f61;font-size:.96em;line-height:1.45}
+.answer.notice .text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.answer.notice::before{content:"i";flex:none;border:1.5px solid currentColor;border-radius:50%;text-align:center;font:bold .9em/1.15em "Segoe UI",sans-serif;width:1.15em;height:1.15em;margin-top:.1em}
+.answer.notice.error{background:#fff1f0;color:#90212c;border-color:#efc8c9}
+.answer.notice.error::before{content:"!"}
 .reviewRow,.buttons{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .reviewRow button,.buttons button{background:white;border:1px solid var(--edge);font-size:calc(12px * var(--text-scale,.95));padding:0 10px}
 .reviewRow button:hover,.buttons button:hover{color:var(--red);border-color:#d3949a}
@@ -252,7 +270,8 @@ textarea::placeholder{color:#818087}
 <div id="box"><div id="contextList" hidden></div><textarea id="input" rows="2" spellcheck="true" aria-label="Message" placeholder="Ask Inky…" title="Enter to send · Shift + Enter for a new line"></textarea>
 <div class="composebar"><button id="attach" title="Load context" class="iconbtn"><i data-icon="clip"></i></button><button id="model" title="Switch model"><span></span><i data-icon="down"></i></button>
 <button id="mic" class="iconbtn" title="Dictate"><i data-icon="mic"></i></button>
-<button id="send" class="iconbtn" title="Send" disabled><i data-icon="arrow"></i></button></div></div>
+<button id="send" class="iconbtn" title="Send" disabled><i data-icon="arrow"></i></button>
+<button id="cancelRequest" class="primary" type="button" hidden>Cancel</button></div></div>
 </div>
 <div id="reviewHead" hidden>
  <div class="reviewRow"><label class="switch"><input id="on" type="checkbox" role="switch"><span id="onLabel">On</span></label><span id="count"></span><button id="apply" title="Apply one-letter spelling corrections on the current cards. Review other suggestions individually."></button></div>
@@ -586,6 +605,18 @@ function renderDiscussion(s){
  visible('editmem',s.canEditMemory&&flags.memory.value)
  $('help').textContent='Enter to send · Shift+Enter for a new line · Ctrl+P for the last prompt · Ctrl+wheel to resize input text'
 }
+function renderRequest(s){
+ const active=!!s.requestId,stop=$('cancelRequest')
+ visible('send',!active)
+ visible('cancelRequest',active)
+ stop.disabled=!active||!!s.cancelling
+ stop.textContent=s.cancelling?'Cancelling…':'Cancel'
+}
+$('cancelRequest').onclick=()=>{
+ if(!state?.requestId||state.cancelling||$('cancelRequest').disabled)return
+ $('cancelRequest').disabled=true
+ post('cancelRequest',{requestId:state.requestId})
+}
 function render(s,f){
  const first=!state,opening=s.settings&&!options
  excel=s.mode==='excel';helpMode=s.mode==='help';resultMode=s.mode==='result'
@@ -624,6 +655,7 @@ function render(s,f){
  if(resultMode)renderResult(s,first)
  else if(discuss)renderDiscussion(s)
  else renderOffice(s,opening)
+ if(discuss||s.mode==='chat')renderRequest(s)
  if(!painted){
   painted=true
   // Keep the cover until the browser has had a frame to paint the actual content.
@@ -822,7 +854,7 @@ $('thread').onmouseup=$('thread').onkeyup=()=>{if(discuss)captureSelection()}
 $('insertDoc').onmousedown=e=>{captureSelection();e.preventDefault()}
 $('insertDoc').onclick=()=>{captureSelection();post('insertDoc',{selection:lastSelectedParts})}
 const validTags=new Set('a abbr b blockquote br caption code col colgroup dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strike strong sub summary sup table tbody td tfoot th thead tr u ul var wbr'.split(' '))
-function clean(node){
+function clean(node,editReport=false){
  if(node.nodeType===3)return document.createTextNode(node.data)
  const tag=node.localName
  if(!tag||['script','style','iframe','object','embed','svg','math','template'].includes(tag))return document.createDocumentFragment()
@@ -848,7 +880,10 @@ function clean(node){
  if(tag==='ol'&&node.hasAttribute('start'))out.start=node.start
  if(tag==='input'&&node.type==='checkbox')return document.createTextNode(node.checked?'☑ ':'☐ ')
  if(out.style&&node.style?.whiteSpace==='pre-wrap')out.style.whiteSpace='pre-wrap'
- for(const child of node.childNodes)out.append(clean(child))
+ // Copy only known structural classes. Never transfer actions or other attributes.
+ if(editReport&&tag==='div'&&['ri-sought','ri-requested','ri-delete','ri-value'].includes(node.className))out.className=node.className
+ if(editReport&&tag==='strong'&&node.title)out.title=node.title
+ for(const child of node.childNodes)out.append(clean(child,editReport))
  return out
 }
 function appendTranscript(html){
@@ -861,10 +896,29 @@ function appendTranscript(html){
   const who=msg.querySelector?.(':scope > .who')
   const entry=elem('div',null,user?'question':'answer'+(error?' error':!who?' system':''))
   const text=elem('div',null,'text')
+  if(!user&&!who&&msg.classList?.contains('msg')&&msg.classList.contains('system')&&!helpMode&&!resultMode&&!review){
+   entry.classList.add('notice','system')
+   entry.setAttribute('role','note')
+   // Only the legacy Word host emitted this exact span with a role prefix.
+   if(!discuss&&!excel&&msg.childNodes.length===1){
+    const legacy=msg.querySelector(':scope > span.content')
+    if(legacy?.childNodes.length===1&&legacy.firstChild.nodeType===3&&legacy.firstChild.data.startsWith('[System] '))legacy.firstChild.deleteData(0,9)
+   }
+  }
   if(discuss&&msg.classList?.contains('autoresponder'))entry.classList.add('autoresponder')
   if((discuss||helpMode)&&/^(thinking|working)-[a-f0-9]{32}$/i.test(msg.id))entry.dataset.indicator=msg.id
   if(msg.classList?.contains('msg')){
-   for(const child of msg.childNodes)if(child!==who)text.append(clean(child))
+   const editReport=error&&msg.classList.contains('ri-edit-report')&&!excel&&!discuss&&!review&&!helpMode&&!resultMode
+   for(const child of msg.childNodes)if(child!==who)text.append(clean(child,editReport))
+   if(editReport)for(const block of text.querySelectorAll('.ri-sought,.ri-requested')){
+    const value=block.querySelector(':scope > .ri-value'),heading=block.querySelector(':scope > strong')
+    if(!value?.textContent||!heading)continue
+    const copy=elem('button',null,'iconbtn ri-part-copy')
+    copy.innerHTML=icon('copy')
+    setTitle(copy,(heading.title||'Copy text')+' · '+heading.textContent)
+    copy.onclick=()=>post('copy',{text:value.textContent})
+    block.prepend(copy)
+   }
   }else text.append(clean(msg))
   if(!user&&who){
    const by=elem('div',null,'by'),copy=elem('button',null,'iconbtn copy')

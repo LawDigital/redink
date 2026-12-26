@@ -1093,9 +1093,9 @@ Partial Public Class ThisAddIn
     ''' <param name="endPos">Ignored when seeking, retained for signature parity.</param>
     ''' <param name="noticeText">Notice content inserted as plain text.</param>
     ''' <param name="Prefix">Optional prefix prepended to the notice.</param>
-    Private Sub LegacyAddNoticeBubbleAt(doc As Word.Document, endPos As Integer, noticeText As String, Optional Prefix As String = "")
+    Private Function LegacyAddNoticeBubbleAt(doc As Word.Document, endPos As Integer, noticeText As String, Optional Prefix As String = "") As System.Boolean
         Try
-            If doc Is Nothing OrElse String.IsNullOrWhiteSpace(noticeText) Then Return
+            If doc Is Nothing OrElse String.IsNullOrWhiteSpace(noticeText) Then Return False
 
             ' Ensure we operate in the MAIN story, ignore endPos (may be from another story)
             Dim win As Word.Window = doc.ActiveWindow
@@ -1107,16 +1107,17 @@ Partial Public Class ThisAddIn
                 Dim anchor As Word.Range = mainStory.Duplicate
                 anchor.Collapse(Word.WdCollapseDirection.wdCollapseEnd) ' zero-length in MAIN story
                 Using BeginMarkupAuthorScope(doc.Application)
-                    doc.Comments.Add(anchor, $"{AN5}{Prefix}: " & noticeText)
+                    Return doc.Comments.Add(anchor, $"{AN5}{Prefix}: " & noticeText) IsNot Nothing
                 End Using
             Finally
                 ' Restore previous seek view
                 win.View.SeekView = prevSeek
             End Try
-        Catch
-            ' Swallow – adding the notice must not break the main flow
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("WORD_NOTICE_COMMENT_FAILED", ex.GetType().Name)
+            Return False
         End Try
-    End Sub
+    End Function
 
     ''' <summary>
     ''' Shows DocCheck results through the configured UI surfaces (markdown pane, clipboard, or modal window).

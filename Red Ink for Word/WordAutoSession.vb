@@ -81,6 +81,11 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend Age As System.Int64
         Friend LastAudit As System.DateTime
         Friend AuditedInput As System.UInt32
+
+        Friend Function NeedsReview(deep As System.Boolean) As System.Boolean
+            If deep Then Return Not ContentDone AndAlso Not ContentSkipped
+            Return Not ProofDone AndAlso Not ProofSkipped
+        End Function
     End Class
 
     Private NotInheritable Class Lane
@@ -93,6 +98,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend Supplement As ReviewSupplement
         Friend SentRevision As System.Int64
         Friend SentVisit As System.Int64
+        Friend GatherUntil As System.DateTime
         Friend LastStart As System.DateTime
         Friend NextRun As System.DateTime
         Friend Validation As System.Collections.Generic.Queue(Of AutoSource)
@@ -102,8 +108,11 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend InvalidSample As AutoSource
         Friend Unavailable As System.Boolean
 
+        Friend ReadOnly Caption As System.String
+
         Friend Sub New(content As System.Boolean)
             Deep = content
+            Caption = If(content, "Content", "Spelling")
         End Sub
 
         Friend Sub ClearRequest()
@@ -175,12 +184,11 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _retryAt As System.DateTime
     Private _failures As System.Int32
     Private _limited As System.Boolean
-    Private _completeProofScope As System.Boolean
-    Private _gatherUntil As System.DateTime
+    Private _reviewExistingText As System.Boolean
     Private _freeze As System.DateTime
 
-    Private Function FullProof() As System.Boolean
-        Return _completeProofScope AndAlso _rest.Checked
+    Private Function FullDocumentReview() As System.Boolean
+        Return _reviewExistingText AndAlso _rest.Checked
     End Function
 
     Private Shared Function ModelStamp() As System.String
@@ -233,7 +241,10 @@ Partial Friend NotInheritable Class WordAutoPane
             Await ThisAddIn.AutoUiThread()
             If _closing OrElse IsDisposed OrElse Not Me.Visible Then Return
             Dim models = preparation.GetAwaiter().GetResult()
-            If Not _on.Checked OrElse Not IsTarget() OrElse ModelStamp() <> stamp Then
+            ' Preparation runs asynchronously. If the user has since moved to Chat,
+            ' leave the initial target check and baseline read to the regular timer.
+            Dim deferBaseline As System.Boolean = YieldToChat()
+            If Not _on.Checked OrElse (Not deferBaseline AndAlso Not IsTarget()) OrElse ModelStamp() <> stamp Then
                 failure = "Document or model changed. Turn on again."
                 Return
             End If
@@ -243,7 +254,7 @@ Partial Friend NotInheritable Class WordAutoPane
             Try
                 ' Capture only the active passage and the story length on entry.
                 ' Remaining passages are captured incrementally during typing pauses.
-                If PrepareReviewSlice() Then Probe(_inputStamp, System.DateTime.UtcNow)
+                If Not deferBaseline AndAlso Not YieldToChat() AndAlso PrepareReviewSlice() Then Probe(_inputStamp, System.DateTime.UtcNow)
             Catch ex As System.Exception
                 System.Diagnostics.Trace.WriteLine("InkyAuto.Baseline: " & ex.GetType().Name)
             End Try
@@ -296,7 +307,6 @@ Partial Friend NotInheritable Class WordAutoPane
         _followView = False
         _nearby = -1
         _restAt = 0
-        _gatherUntil = System.DateTime.MinValue
         _length = 0
         _sequence = 0
         _changeRevision = 0
@@ -317,6 +327,7 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.NextRun = System.DateTime.MinValue
             runner.Failures = 0
             runner.Notice = ""
+            runner.GatherUntil = System.DateTime.MinValue
             runner.InvalidSample = Nothing
         Next
     End Sub
@@ -560,10 +571,10 @@ Partial Friend NotInheritable Class WordAutoPane
         _localStart = -1
         _localEnd = 0
         _restAt = 0
-        _gatherUntil = System.DateTime.MinValue
-        If FullProof() Then
+        If FullDocumentReview() Then
             _limited = False
             _proof.Failures = 0
+            _deep.Failures = 0
         End If
         _nearby = -1
         _viewportProbe = If(_rest.Checked AndAlso Not _viewApproximate, _viewPosition, -1)
@@ -571,6 +582,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _retryAt = System.DateTime.MinValue
         _notice = ""
         For Each runner As Lane In {_proof, _deep}
+            runner.GatherUntil = System.DateTime.MinValue
             runner.InvalidSample = Nothing
             runner.Notice = ""
         Next
@@ -670,13 +682,29 @@ Partial Friend NotInheritable Class WordAutoPane
         Return area
     End Function
 
+    ' Implemented only by the Word host. The call is omitted in Outlook.
+    Partial Private Sub CheckChatInput(ByRef defer As System.Boolean)
+    End Sub
+
+    ' UI thread only. Do not stop the clocks, clear a pending worker or move
+    ' keyboard focus. Recheck the live document before using any waiting result.
+    Private Function YieldToChat() As System.Boolean
+        Dim defer As System.Boolean = False
+        CheckChatInput(defer)
+        If defer Then
+            _probeAfter = System.DateTime.MinValue
+            _viewRefresh = System.DateTime.MinValue
+        End If
+        Return defer
+    End Function
+
     ' UI-thread only. Never read document text, collect responses or start a
     ' request here. Word scrolling must not wait for a review pause or retry.
     Private Sub ViewTick(sender As System.Object, e As System.EventArgs)
         If _inTick OrElse _acting OrElse _configuring OrElse _closing OrElse Not _accepted OrElse
             Not Me.Visible OrElse _window Is Nothing OrElse _pane Is Nothing OrElse (Not _rest.Checked AndAlso _hints.Count = 0) Then Return
         Dim now = System.DateTime.UtcNow
-        If now < _viewAfter OrElse now < _pauseUntil OrElse KeyPending() OrElse CardInteraction() Then Return
+        If now < _viewAfter OrElse now < _pauseUntil OrElse KeyPending() OrElse YieldToChat() OrElse CardInteraction() Then Return
         Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
         If root = System.IntPtr.Zero OrElse GetForegroundWindow() <> root Then Return
         Dim input As New LastInput With {.Size = 8UI}
@@ -704,7 +732,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 FollowDocument(now, root)
                 If idle < 200 Then _viewRefresh = now.AddMilliseconds(200)
             End If
-            If KeyPending() OrElse _closing OrElse _configuring OrElse GetForegroundWindow() <> root Then Return
+            If KeyPending() OrElse _closing OrElse _configuring OrElse GetForegroundWindow() <> root OrElse YieldToChat() Then Return
             If _followView AndAlso now >= _freeze Then
                 If Not AlignCachedHint() AndAlso Not WaitingInput() Then Render()
             ElseIf fillDue AndAlso Not WaitingInput() Then
@@ -733,7 +761,7 @@ Partial Friend NotInheritable Class WordAutoPane
         For Each band As System.Int32 In {2, 97, 12, 86, 30, 70}
             Dim upper As System.Boolean = band < 50
             If (upper AndAlso startAt >= 0) OrElse (Not upper AndAlso endAt >= 0) Then Continue For
-            If KeyPending() Then Return
+            If KeyPending() OrElse YieldToChat() Then Return
             If watch.ElapsedMilliseconds >= 12 Then Exit For
             Dim column As System.Int32 = If(band = 2 OrElse band = 86, 34, 50)
             Dim x As System.Int32 = area.Left + area.Width * column \ 100
@@ -752,7 +780,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 Continue For
             End Try
         Next
-        If KeyPending() OrElse _closing OrElse _configuring OrElse GetForegroundWindow() <> root Then Return
+        If KeyPending() OrElse _closing OrElse _configuring OrElse GetForegroundWindow() <> root OrElse YieldToChat() Then Return
         Dim approximate As System.Boolean = startAt < 0 AndAlso endAt < 0
         If approximate Then
             _viewRefresh = now.AddMilliseconds(400)
@@ -905,10 +933,10 @@ Partial Friend NotInheritable Class WordAutoPane
         End If
         If System.String.IsNullOrWhiteSpace(text.TrimEnd(Microsoft.VisualBasic.ChrW(7))) Then Return nextPosition
         If ReuseMovedPassage(first, finish, text, slice, priority OrElse recent) Then Return nextPosition
-        ' In a full spelling pass, keep the completion state for the current
+        ' In a full review, keep the completion state for the current
         ' document. Evicting queued passages here used to lose unchecked text
         ' and evicting finished ones would resubmit it on the next idle scan.
-        If _blocks.Count >= 400 AndAlso Not FullProof() Then
+        If _blocks.Count >= 400 AndAlso Not FullDocumentReview() Then
             ' A background sweep must never evict a live result, an in-flight
             ' citation or the paragraph the user just edited. Unreviewed distant
             ' cache entries are cheaper to re-read than losing verified hints.
@@ -976,7 +1004,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If _baselineReady AndAlso _length <> newLength Then
             _layoutVersion += 1
             _changeRevision += 1
-            If FullProof() Then _restAt = 0
+            If FullDocumentReview() Then _restAt = 0
             For Each obsolete As Passage In _blocks.Values.Where(Function(item) item.Sample.First >= newLength AndAlso Not _anchors.ContainsKey(item.Sample)).ToArray()
                 Forget(obsolete.Sample)
             Next
@@ -1007,15 +1035,21 @@ Partial Friend NotInheritable Class WordAutoPane
         If _restAt >= _length AndAlso _sweepAfter = System.DateTime.MinValue Then _sweepAfter = now.AddMinutes(1)
     End Sub
 
+    Private Shared Function ReviewDue(runner As Lane) As System.DateTime
+        Dim intervalEnd As System.DateTime = runner.LastStart.AddSeconds(If(runner.Deep, _contentSeconds, _proofSeconds))
+        Return If(runner.NextRun > intervalEnd, runner.NextRun, intervalEnd)
+    End Function
+
     Private Function HasReviewTrigger(runner As Lane) As System.Boolean
         If runner.Unavailable Then Return False
-        If Not runner.Deep AndAlso FullProof() Then
-            ' SentRevision describes one request, never the coverage of the
-            ' document. New, cancelled and unprocessed passages remain eligible.
+        If FullDocumentReview() Then
+            ' Revision zero is a real document. A dispatched batch covers only
+            ' its focus passages, not all text captured in the same revision.
+            If runner.Deep AndAlso ContentChecks() = "" Then Return False
             If runner.Failures >= 2 AndAlso runner.SentRevision = _changeRevision Then Return False
-            Return _blocks.Values.Any(Function(p) p.LayoutVersion = _layoutVersion AndAlso
-                Not p.ProofDone AndAlso Not p.ProofSkipped)
+            Return _blocks.Values.Any(Function(p) p.LayoutVersion = _layoutVersion AndAlso p.NeedsReview(runner.Deep))
         End If
+        ' Keep the existing edit trigger for mail and visit trigger for a paragraph.
         If runner.Deep AndAlso _criteriaPending Then Return True
         If runner.SentRevision <> _changeRevision Then Return True
         Return Not _rest.Checked AndAlso _localStart >= 0 AndAlso runner.SentVisit <> _localVisit
@@ -1033,19 +1067,22 @@ Partial Friend NotInheritable Class WordAutoPane
         ' its revision or interval. Other documents have their own workers.
         If _proof.Pending IsNot Nothing OrElse _deep.Pending IsNot Nothing Then Return
         If _rest.Checked AndAlso (_nearby >= 0 OrElse _pendingReviewPosition >= 0 OrElse _inputStamp <> stamp) Then Return
-        If now < runner.NextRun OrElse InputChanged(stamp) Then Return
+        If now < ReviewDue(runner) OrElse InputChanged(stamp) Then Return
         If Not HasReviewTrigger(runner) Then Return
-        If now < runner.LastStart.AddSeconds(If(runner.Deep, _contentSeconds, _proofSeconds)) Then Return
         If runner.InvalidSample IsNot Nothing AndAlso (runner.SentRevision <> _changeRevision OrElse Not Live(runner.InvalidSample) OrElse Not InReviewScope(runner.InvalidSample)) Then runner.InvalidSample = Nothing
         Dim checks As System.String = If(runner.Deep, ContentChecks(), "spelling,grammar,punctuation,style")
         If checks = "" Then Return
-        Dim complete As System.Boolean = Not runner.Deep AndAlso FullProof()
-        Dim size As System.Int32 = If(runner.Deep, 8000, 4000)
+        Dim complete As System.Boolean = FullDocumentReview()
+        Dim capacity As System.Int32 = If(runner.Deep, 8000, 4000)
+        Dim size As System.Int32 = capacity
         Dim maxPassages As System.Int32 = 20
         Dim batch As New System.Collections.Generic.List(Of AutoSource)()
-        Dim eligible = _blocks.Values.Where(Function(p) InReviewScope(p.Sample))
-        Dim candidates = eligible.Where(Function(p) p.LayoutVersion = _layoutVersion AndAlso
-            Not If(runner.Deep, p.ContentDone OrElse p.ContentSkipped, p.ProofDone OrElse p.ProofSkipped)).
+        Dim eligible = _blocks.Values.Where(Function(p) InReviewScope(p.Sample) AndAlso (Not complete OrElse p.LayoutVersion = _layoutVersion))
+        If complete AndAlso runner.InvalidSample IsNot Nothing Then
+            Dim retryBlock As Passage = _blocks(runner.InvalidSample.First)
+            If retryBlock.LayoutVersion <> _layoutVersion OrElse Not retryBlock.NeedsReview(runner.Deep) Then runner.InvalidSample = Nothing
+        End If
+        Dim candidates = eligible.Where(Function(p) p.LayoutVersion = _layoutVersion AndAlso p.NeedsReview(runner.Deep)).
             OrderByDescending(Function(p) p.Sample Is runner.InvalidSample).
             ThenByDescending(Function(p) _rest.Checked AndAlso p.Revision > runner.SentRevision).
             ThenByDescending(Function(p) p.Revision).
@@ -1055,14 +1092,18 @@ Partial Friend NotInheritable Class WordAutoPane
             ThenBy(Function(p) If(_rest.Checked, p.Age, CLng(System.Math.Abs(p.Sample.First - _cursor)))).ToArray()
         For Each p As Passage In candidates
             If runner.InvalidSample IsNot Nothing AndAlso runner.InvalidSample IsNot p.Sample Then Continue For
-            If complete Then
-                If p.Sample.Text.Length > 4000 Then
-                    ' An expanded projection (e.g. many note tokens) can exceed
-                    ' the request budget even for a bounded physical slice.
+            If complete AndAlso p.Sample.Text.Length > capacity Then
+                ' A projected passage can exceed the limit even for a bounded
+                ' physical slice. Skip only this snapshot in this check.
+                If runner.Deep Then
+                    p.ContentSkipped = True
+                Else
                     p.ProofSkipped = True
-                    System.Diagnostics.Trace.WriteLine("InkyAuto.Proof: projected passage exceeds the request limit.")
-                    Continue For
                 End If
+                System.Diagnostics.Trace.WriteLine("InkyAuto." & runner.Caption & ": projected passage exceeds the request limit.")
+                Continue For
+            End If
+            If complete AndAlso Not runner.Deep Then
                 If batch.Count >= p.ProofBatchLimit Then Continue For
                 If p.Sample.Text.Length <= size Then maxPassages = System.Math.Min(maxPassages, p.ProofBatchLimit)
             End If
@@ -1076,14 +1117,14 @@ Partial Friend NotInheritable Class WordAutoPane
             End If
             size -= p.Sample.Text.Length
         Next
-        ' Let the idle reader fill the first request instead of spending a
-        ' full check interval on just the cursor paragraph. Never wait on COM.
+        ' Collect enough passages for comparison without blocking the UI.
+        ' Dispatching one check must not restart the other check's wait.
         If complete AndAlso runner.InvalidSample Is Nothing AndAlso _restAt < _length AndAlso
             batch.Count > 0 AndAlso batch.Count < maxPassages AndAlso batch.Count = candidates.Length AndAlso size > 0 Then
-            If _gatherUntil = System.DateTime.MinValue Then _gatherUntil = now.AddSeconds(8)
-            If now < _gatherUntil Then Return
+            If runner.GatherUntil = System.DateTime.MinValue Then runner.GatherUntil = now.AddSeconds(8)
+            If now < runner.GatherUntil Then Return
         End If
-        If complete Then _gatherUntil = System.DateTime.MinValue
+        If complete Then runner.GatherUntil = System.DateTime.MinValue
         Dim extra As ReviewSupplement = Nothing
         If _rest.Checked AndAlso _prepareSupplement IsNot Nothing AndAlso _supplementLane IsNot Nothing AndAlso
             runner Is _supplementLane.Invoke() AndAlso _proof.Supplement Is Nothing AndAlso _deep.Supplement Is Nothing Then
@@ -1150,9 +1191,9 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.ClearRequest()
             runner.NextRun = now.AddMinutes(1)
             runner.Notice = "Review interrupted. Waiting for changes."
-            If Not runner.Deep AndAlso FullProof() Then
+            If FullDocumentReview() Then
                 runner.Failures += 1
-                runner.Notice = "Spelling interrupted. Check the connection or model."
+                runner.Notice = runner.Caption & " interrupted. Check the connection or model."
             End If
             Return True
         End If
@@ -1176,7 +1217,7 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.Notice = reply.Notice
             If runner.InvalidSample IsNot failed Then
                 runner.InvalidSample = failed
-                If runner.Deep OrElse Not FullProof() Then runner.Notice &= " Next check after edits."
+                If Not FullDocumentReview() Then runner.Notice &= " Next check after edits."
                 If runner.NextRun < now.AddSeconds(4) Then runner.NextRun = now.AddSeconds(4)
                 runner.ClearRequest()
                 Return True
@@ -1204,8 +1245,8 @@ Partial Friend NotInheritable Class WordAutoPane
         If reply.RetrySeconds > 0 Then
             runner.Notice = reply.Notice.Replace("Retrying…", "Waiting for changes.")
             runner.Failures += 1
-            If Not runner.Deep AndAlso FullProof() AndAlso runner.Failures >= 2 Then
-                runner.Notice = "Spelling incomplete. Check the connection or model. Retry after editing or switching review off and on."
+            If FullDocumentReview() AndAlso runner.Failures >= 2 Then
+                runner.Notice = runner.Caption & " incomplete. Check the connection or model. Retry after editing or switching review off and on."
             End If
             Dim retry = now.AddSeconds(System.Math.Min(1800, reply.RetrySeconds * System.Math.Pow(2, System.Math.Min(5, runner.Failures - 1))))
             If runner.NextRun < retry Then runner.NextRun = retry
@@ -1240,7 +1281,13 @@ Partial Friend NotInheritable Class WordAutoPane
                     ' A transient Word read error does not invalidate another
                     ' lane's already verified cards or the entire review.
                     reply.Rejected += 1
-                    If Not runner.Deep AndAlso FullProof() AndAlso Live(sample) Then _blocks(sample.First).ProofSkipped = True
+                    If FullDocumentReview() AndAlso Live(sample) Then
+                        If Not runner.Deep Then
+                            _blocks(sample.First).ProofSkipped = True
+                        ElseIf runner.Samples.Take(runner.FocusCount).Contains(sample) Then
+                            _blocks(sample.First).ContentSkipped = True
+                        End If
+                    End If
                     System.Diagnostics.Trace.WriteLine("WordAuto.Citation: " & ex.HResult.ToString("X8"))
                 End Try
                 If runner.Verified.Contains(sample) Then
@@ -1259,10 +1306,10 @@ Partial Friend NotInheritable Class WordAutoPane
             Dim sample = runner.Samples(i)
             If Not Live(sample) Then Continue For
             If runner.Deep Then
-                _blocks(sample.First).ContentDone = True
-            ElseIf FullProof() AndAlso _blocks(sample.First).ProofSkipped Then
+                If Not _blocks(sample.First).ContentSkipped Then _blocks(sample.First).ContentDone = True
+            ElseIf FullDocumentReview() AndAlso _blocks(sample.First).ProofSkipped Then
                 Continue For
-            ElseIf FullProof() AndAlso reply.ProofAtLimit Then
+            ElseIf FullDocumentReview() AndAlso reply.ProofAtLimit Then
                 ' A full response may have left the last focus passages unchecked.
                 ' Split it on the next pass, without ever retrying a single
                 ' saturated passage indefinitely or dropping verified findings.
@@ -1297,7 +1344,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If _countdownDue = System.DateTime.MinValue OrElse _status.Text <> _countdownText Then Return
         Dim remaining As System.Int32 = CInt(System.Math.Max(0.0R, System.Math.Ceiling((_countdownDue - now).TotalSeconds)))
         Dim current As System.String = If(remaining = 0, "Check due · waiting for active editor and pause", "Next check in " & remaining.ToString() & " s")
-        If remaining > 0 Then current &= _countdownKind
+        If remaining > 0 OrElse FullDocumentReview() Then current &= _countdownKind
         If _limited Then current &= " · Partial coverage"
         If current = _countdownText Then Return
         _countdownText = current
@@ -1308,41 +1355,50 @@ Partial Friend NotInheritable Class WordAutoPane
         _countdownDue = System.DateTime.MinValue
         Dim state As System.String = ""
         Dim eligible = _blocks.Values.Where(Function(p) InReviewScope(p.Sample) AndAlso p.LayoutVersion = _layoutVersion)
+        Dim full As System.Boolean = FullDocumentReview()
+        Dim reading As System.Boolean = full AndAlso _restAt < _length
+        Dim includeContent As System.Boolean = ContentChecks() <> ""
+        Dim proofWaiting As System.Boolean = HasReviewTrigger(_proof) AndAlso (full OrElse eligible.Any(Function(p) p.NeedsReview(False)))
+        Dim contentWaiting As System.Boolean = includeContent AndAlso HasReviewTrigger(_deep) AndAlso (full OrElse eligible.Any(Function(p) p.NeedsReview(True)))
+        Dim reviewing As System.Boolean = full AndAlso (reading OrElse proofWaiting OrElse contentWaiting)
         If (_proof.Pending IsNot Nothing AndAlso Not _proof.Pending.IsCompleted) OrElse
             (_deep.Pending IsNot Nothing AndAlso Not _deep.Pending.IsCompleted) Then
             state = "Checking… · " & If(_proof.Pending IsNot Nothing, "Spelling", "Content")
         ElseIf _proof.Pending IsNot Nothing OrElse _deep.Pending IsNot Nothing Then
             state = "Verifying hints…"
+            If full Then state &= " · " & If(_proof.Pending IsNot Nothing, _proof.Caption, _deep.Caption)
         ElseIf _renderNeeded Then
             state = "Updating hints…"
-        ElseIf _notice <> "" AndAlso Not (FullProof() AndAlso (_restAt < _length OrElse HasReviewTrigger(_proof) OrElse
-            _proof.Notice <> "" OrElse eligible.Any(Function(p) p.ProofSkipped))) Then
+        ElseIf _notice <> "" AndAlso Not reviewing AndAlso Not (full AndAlso (_proof.Notice <> "" OrElse
+            (includeContent AndAlso _deep.Notice <> "") OrElse eligible.Any(Function(p) p.ProofSkipped OrElse p.ContentSkipped))) Then
             state = _notice
-        ElseIf _proof.Notice <> "" AndAlso Not HasReviewTrigger(_proof) Then
+        ElseIf Not reviewing AndAlso _proof.Notice <> "" AndAlso Not HasReviewTrigger(_proof) Then
             state = _proof.Notice
-        ElseIf _deep.Notice <> "" AndAlso Not HasReviewTrigger(_deep) AndAlso
-            Not (FullProof() AndAlso (HasReviewTrigger(_proof) OrElse _restAt < _length)) Then
+            If full AndAlso includeContent AndAlso _deep.Notice <> "" Then state &= System.Environment.NewLine & _deep.Notice
+        ElseIf Not reviewing AndAlso _deep.Notice <> "" AndAlso Not HasReviewTrigger(_deep) Then
             state = _deep.Notice
-        ElseIf (HasReviewTrigger(_proof) AndAlso
-                eligible.Any(Function(p) Not p.ProofDone AndAlso Not p.ProofSkipped)) OrElse
-                (HasReviewTrigger(_deep) AndAlso ContentChecks() <> "" AndAlso eligible.Any(Function(p) Not p.ContentDone AndAlso Not p.ContentSkipped)) Then
+        ElseIf proofWaiting OrElse contentWaiting Then
             Dim due As System.DateTime = System.DateTime.MaxValue
             For Each runner As Lane In {_proof, _deep}
-                If Not HasReviewTrigger(runner) OrElse (runner.Deep AndAlso ContentChecks() = "") Then Continue For
-                If Not eligible.Any(Function(block) Not If(runner.Deep, block.ContentDone OrElse block.ContentSkipped, block.ProofDone OrElse block.ProofSkipped)) Then Continue For
-                Dim target As System.DateTime = runner.LastStart.AddSeconds(If(runner.Deep, _contentSeconds, _proofSeconds))
-                If runner.NextRun > target Then target = runner.NextRun
+                If (runner.Deep AndAlso Not contentWaiting) OrElse (Not runner.Deep AndAlso Not proofWaiting) Then Continue For
+                Dim target As System.DateTime = ReviewDue(runner)
                 If due > target Then
                     due = target
-                    _countdownKind = If(runner.Deep, " · Content", " · Spelling")
+                    _countdownKind = " · " & runner.Caption
                 End If
             Next
-            If due > now AndAlso due <> System.DateTime.MaxValue Then _countdownDue = due
-            state = If(due > now AndAlso due <> System.DateTime.MaxValue, "Next check in " & System.Math.Ceiling((due - now).TotalSeconds).ToString() & " s" & _countdownKind, "Queued…")
-        ElseIf FullProof() AndAlso _restAt < _length Then
+            If due > now Then
+                _countdownDue = due
+                state = "Next check in " & System.Math.Ceiling((due - now).TotalSeconds).ToString() & " s" & _countdownKind
+            Else
+                state = If(reading, "Reading document…", "Queued…")
+            End If
+        ElseIf reading Then
             state = "Reading document…"
-        ElseIf FullProof() AndAlso eligible.Any(Function(p) p.ProofSkipped) Then
+        ElseIf full AndAlso eligible.Any(Function(p) p.ProofSkipped) Then
             state = "Spelling incomplete · some passages skipped or at the result limit"
+        ElseIf full AndAlso includeContent AndAlso eligible.Any(Function(p) p.ContentSkipped) Then
+            state = "Content incomplete · some passages skipped"
         ElseIf eligible.Any(Function(p) p.ProofSkipped OrElse p.ContentSkipped) Then
             state = "Some passages skipped"
         ElseIf _hostIdleStatus IsNot Nothing Then
@@ -1352,10 +1408,13 @@ Partial Friend NotInheritable Class WordAutoPane
         ElseIf _blocks.Count > 0 Then
             state = "Checked"
         End If
-        If FullProof() AndAlso Not _proof.Unavailable AndAlso (_proof.Pending IsNot Nothing OrElse HasReviewTrigger(_proof) OrElse _restAt < _length) Then
-            Dim progress As System.String = " · " & eligible.Count(Function(p) p.ProofDone).ToString()
-            If _restAt >= _length Then progress &= "/" & eligible.Count().ToString()
-            progress &= " passages checked"
+        If full AndAlso eligible.Any() Then
+            ' The final counts remain visible even when there were no hints.
+            ' While reading, the number of passages is not yet known.
+            Dim total As System.String = If(reading, "", "/" & eligible.Count().ToString())
+            Dim progress As System.String = System.Environment.NewLine & "Passages · " & _proof.Caption & " " &
+                eligible.Count(Function(p) p.ProofDone).ToString() & total
+            If includeContent Then progress &= " · " & _deep.Caption & " " & eligible.Count(Function(p) p.ContentDone).ToString() & total
             state &= progress
             If _countdownDue <> System.DateTime.MinValue Then _countdownKind &= progress
         End If
@@ -1365,7 +1424,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub Tick(sender As System.Object, e As System.EventArgs)
-        If _inTick OrElse _acting OrElse _configuring OrElse _closing OrElse Not _accepted OrElse CardInteraction() Then Return
+        If _inTick OrElse _acting OrElse _configuring OrElse _closing OrElse Not _accepted OrElse YieldToChat() OrElse CardInteraction() Then Return
         Dim now As System.DateTime = System.DateTime.UtcNow
         If now < _pauseUntil Then Return
         If Me.Visible Then AdvanceCountdown(now)
@@ -1385,7 +1444,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim watch As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Try
             If Not IsTarget() OrElse _pane Is Nothing OrElse Not ReviewHostVisible() OrElse WaitingInput() Then Return
-            If InputChanged(stamp) OrElse Not PrepareReviewSlice() Then Return
+            If InputChanged(stamp) OrElse YieldToChat() OrElse Not PrepareReviewSlice() Then Return
             Dim focused As System.IntPtr = GetFocus()
             If IsWordSurface(focused) AndAlso GetAncestor(focused, 2UI) = foreground Then _editorFocus = focused
             If ModelStamp() <> _modelStamp Then
@@ -1416,9 +1475,10 @@ Partial Friend NotInheritable Class WordAutoPane
             ' A costly Word read must not starve the worker queue. Dispatch
             ' captured text before spending the remaining slice on the sweep.
             If _configuring OrElse _closing OrElse Not _accepted OrElse InputChanged(stamp) Then Return
-            If GetForegroundWindow() <> foreground Then Return
+            ' Word COM calls may pump messages. Check again before changing controls.
+            If GetForegroundWindow() <> foreground OrElse YieldToChat() Then Return
             If _renderNeeded AndAlso now >= _freeze AndAlso Not WaitingInput() Then Render()
-            If _configuring OrElse _closing OrElse Not _accepted OrElse InputChanged(stamp) Then Return
+            If _configuring OrElse _closing OrElse Not _accepted OrElse InputChanged(stamp) OrElse YieldToChat() Then Return
             If Not _contentNext Then
                 StartReview(_proof, now, stamp)
                 StartReview(_deep, now, stamp)
@@ -1434,7 +1494,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 If _restAt >= limit Then _restAt = If(_rest.Checked, 0, _localStart)
                 _restAt = CapturePassage(_restAt, False)
                 If _restAt >= limit Then
-                    If FullProof() Then
+                    If FullDocumentReview() Then
                         ' Retire obsolete coordinates only after the full traversal.
                         ' Keep live anchors and pending citations for validation.
                         For Each obsolete As Passage In _blocks.Values.Where(Function(p) p.LayoutVersion <> _layoutVersion AndAlso

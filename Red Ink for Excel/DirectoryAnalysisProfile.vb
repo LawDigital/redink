@@ -47,6 +47,99 @@ Friend NotInheritable Class DirectoryAnalysisProfile
     Public Property Bands As Band() = {}
     Public Property Title As String = "Analyze TXT"
 
+    ' Keep presentation strings outside the analysis schema and checkpoint identity.
+    Friend Shared Function DirectoryDefaultLabels() As System.Collections.Generic.Dictionary(Of System.String, System.String)
+        Return New System.Collections.Generic.Dictionary(Of System.String, System.String) From {
+            {"running", "In progress"},
+            {"files", "Files"},
+            {"hits", "Matches"},
+            {"miss", "No match"},
+            {"errors", "Errors"},
+            {"reused", "Reused"},
+            {"lastError", "Last error"},
+            {"checkpoint", "Checkpoint"},
+            {"tail", "The last save was interrupted. Only complete records were recovered."},
+            {"draft", "Report incomplete"},
+            {"preview", "Preview. Do not edit cells or worksheets until processing is finished."},
+            {"pending", "Pending after cancellation"},
+            {"sorting", "Preparing sorted report"},
+            {"encoding", "Windows-1252 instead of UTF-8. Please check the encoding."},
+            {"filter", "Excel could not enable filtering. Select the data range and choose Data > Filter."},
+            {"total", "Total"},
+            {"matchingFiles", "Matching files"},
+            {"aborted", "Cancelled"},
+            {"partial", "Incomplete"},
+            {"done", "Completed"},
+            {"open", "Pending"},
+            {"restored", "Recovered"},
+            {"full", "Full text"},
+            {"noLink", "No link formula"},
+            {"noPdf", "PDF not yet matched"},
+            {"asOf", "As of"},
+            {"snapshot", "Snapshot. A file counts once per category and only once in the total."},
+            {"links", "Long paths or paths containing #. Double-click the blue file name with Red Ink active to open the file. Affected cells"},
+            {"resume", "Run Analyze TXT again with the same text folder and profile. If necessary, change the model. Choose Resume to process pending files."},
+            {"model", "Model for new analyses"},
+            {"selection", "Selection"},
+            {"chunk", "Chunk size"},
+            {"maximum", "Maximum"},
+            {"unabridged", "No truncation"},
+            {"instruction", "Instruction"},
+            {"checked", "Checked with"},
+            {"number", "No."},
+            {"name", "File name"},
+            {"note", "Note or error"},
+            {"unknownChoice", "Value outside the allowed choices"},
+            {"noEvidence", "Missing evidence"},
+            {"evidenceFormat", "Invalid evidence format"},
+            {"invalidQuote", "Empty, invalid or excessively long quotation"},
+            {"missingField", "Missing field"},
+            {"invalidDate", "Invalid date"},
+            {"invalidField", "Field is empty, contains invalid characters or exceeds the Excel cell limit"},
+            {"oversize", "The combined sections exceed the Excel cell limit of 32,767 characters"},
+            {"missingRetry", "The retry omitted the previously disputed evidence"},
+            {"different", "Sections disagree. Retained value"},
+            {"requestError", "Model request failed"},
+            {"noResult", "A match was reported without any result data"},
+            {"noRecord", "No complete, readable JSON record for this file"},
+            {"empty", "The model returned an empty response"},
+            {"duplicate", "Duplicate file ID or field name"},
+            {"noSection", "No model response for one section"},
+            {"conflict", "An initial match had no verified quote. No section subsequently reported a match. The file is pending review."},
+            {"unresolved", "Section responses lack evidence for a previously disputed field"},
+            {"conflictRetry", "An unconfirmed match was followed by no match. The file is pending review on Resume."},
+            {"earlier", "An earlier attempt included unverified quotations. The file is pending review on Resume."},
+            {"undecided", "The response does not state whether there is a match"},
+            {"inconsistent", "A negative result also contained result data"},
+            {"badFields", "Missing or duplicate result fields"},
+            {"extraField", "The response contains a field outside the report profile"},
+            {"initial", "First attempt with the entire file"},
+            {"partialResult", "Incomplete partial result"},
+            {"claimed", "Source location claimed by the model"},
+            {"unverified", "Unverified quotation"},
+            {"line", "Line"},
+            {"original", "Original wording from the text file"},
+            {"confirmed", "Verified against the source"},
+            {"tentative", "Provisional model output"},
+            {"ambiguous", "No unique source for the following number of quotations. The file remains pending and is not counted as a match."},
+            {"section", "Section"},
+            {"sectionFailures", "Sections that could not be evaluated"},
+            {"positiveSections", "Sections with matches"},
+            {"sections", "Sections evaluated"},
+            {"retry", "Choose Resume to analyze the file again."},
+            {"textRoot", "Text folder (editable)"},
+            {"pdfRoot", "PDF folder (editable)"},
+            {"noFormula", "Excel could not save the link. Open the displayed path in the text or PDF folder using File Explorer."},
+            {"context", "Context in tokens"},
+            {"budget", "Token budget including prompt and answer"},
+            {"batches", "Batches"},
+            {"overBudget", "Full attempts over budget"},
+            {"split", "Files split into sections"}
+        }
+    End Function
+
+    ' Rendering belongs to this run only. Never change the analysis schema or saved-result key.
+    <JsonIgnore> Friend Property ReportLabels As System.Collections.Generic.Dictionary(Of System.String, System.String) = DirectoryDefaultLabels()
     <JsonIgnore> Public Property Instruction As String
     <JsonIgnore> Public Property FileIndex As Integer
     <JsonIgnore> Public Property SortIndex As Integer
@@ -207,13 +300,13 @@ Friend NotInheritable Class DirectoryAnalysisProfile
         Return token.ToString().Trim()
     End Function
 
-    Private Shared Function Choice(f As Field, value As String) As String
+    Private Function Choice(f As Field, value As String) As String
         Dim canonical = f.Values.FirstOrDefault(Function(v) String.Equals(v, value, StringComparison.OrdinalIgnoreCase))
         If canonical Is Nothing Then
             ' Accept typographic dash variants only when normalization remains unambiguous.
             Dim normalized = Regex.Replace(value, "\s*[-–—]\s*", "-")
             Dim candidates = f.Values.Where(Function(v) String.Equals(Regex.Replace(v, "\s*[-–—]\s*", "-"), normalized, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray()
-            If candidates.Length <> 1 Then Throw New InvalidDataException("Das Modell lieferte einen nicht zugelassenen Wert für «" & f.Title & "».")
+            If candidates.Length <> 1 Then Throw New InvalidDataException(ReportLabels("unknownChoice") & " · " & f.Title)
             canonical = candidates(0)
         End If
         Return canonical
@@ -314,34 +407,34 @@ Friend NotInheritable Class DirectoryAnalysisProfile
         End Function
     End Class
 
-    Private Shared Function EvidenceText(token As Newtonsoft.Json.Linq.JToken, doc As Document, sourceMap As QuoteIndex,
+    Private Function EvidenceText(token As Newtonsoft.Json.Linq.JToken, doc As Document, sourceMap As QuoteIndex,
             issues As System.Collections.Generic.List(Of System.String), title As System.String, unconfirmed As System.Collections.Generic.List(Of System.String)) As System.String
         Dim lines As New System.Collections.Generic.List(Of System.String)()
         Dim parts = TryCast(token, Newtonsoft.Json.Linq.JArray)
         If parts Is Nothing Then parts = New Newtonsoft.Json.Linq.JArray(token)
-        If parts.Count = 0 Then Throw New System.IO.InvalidDataException("Das Modell lieferte keine Belege für " & title & ".")
+        If parts.Count = 0 Then Throw New System.IO.InvalidDataException(ReportLabels("noEvidence") & " · " & title)
         Dim number As System.Int32 = 0
         For Each part As Newtonsoft.Json.Linq.JToken In parts
             number += 1
             Dim pair = TryCast(part, Newtonsoft.Json.Linq.JObject)
-            If pair Is Nothing Then Throw New System.IO.InvalidDataException("Das Modell lieferte ein ungültiges Belegformat für " & title & ".")
+            If pair Is Nothing Then Throw New System.IO.InvalidDataException(ReportLabels("evidenceFormat") & " · " & title)
             Dim quote = Scalar(pair.GetValue("quote", System.StringComparison.OrdinalIgnoreCase))
             Dim location = Scalar(pair.GetValue("location", System.StringComparison.OrdinalIgnoreCase))
             If quote.Length = 0 OrElse quote.Length > 32767 OrElse quote.IndexOf(ChrW(0)) >= 0 Then
-                Throw New System.IO.InvalidDataException("Das Modell lieferte ein leeres, ungültiges oder zu langes Zitat für " & title & ".")
+                Throw New System.IO.InvalidDataException(ReportLabels("invalidQuote") & " · " & title)
             End If
             Dim adjusted As System.Boolean = False
             Dim offset = sourceMap.Locate(quote, adjusted)
             If offset < 0 Then
                 unconfirmed.Add(quote)
-                Dim claimed = If(location.Length > 0 AndAlso location.IndexOf(ChrW(0)) < 0, " · Fundstelle laut Modell " & location, "")
-                issues.Add($"Unbestätigtes Modellzitat {number} · {title}" & claimed & vbLf & quote)
+                Dim claimed = If(location.Length > 0 AndAlso location.IndexOf(ChrW(0)) < 0, " · " & ReportLabels("claimed") & " " & location, "")
+                issues.Add(ReportLabels("unverified") & $" {number} · {title}" & claimed & vbLf & quote)
                 Continue For
             End If
             If location.Length = 0 OrElse adjusted Then
                 Dim line = doc.FirstLine + System.Text.RegularExpressions.Regex.Matches(doc.Content.Substring(0, offset), "\r\n|\r|\n").Count
-                Dim reference = "Z. " & line.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                If adjusted Then reference &= " · Originalwortlaut aus der Textdatei"
+                Dim reference = ReportLabels("line") & " " & line.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                If adjusted Then reference &= " · " & ReportLabels("original")
                 location = If(location.Length = 0, reference, location & " · " & reference)
             End If
             lines.Add("«" & quote & "» — " & location)
@@ -352,7 +445,7 @@ Friend NotInheritable Class DirectoryAnalysisProfile
     Private Function Decode(doc As Document, record As JObject, outcomeItem As Outcome) As Finding
         Dim hit As Boolean
         If Not Boolean.TryParse(If(record.GetValue("hit", StringComparison.OrdinalIgnoreCase)?.ToString(), ""), hit) Then
-            Throw New InvalidDataException("Das Modell liess offen, ob die Datei einen Treffer enthält.")
+            Throw New InvalidDataException(ReportLabels("undecided"))
         End If
         Dim payload = record.GetValue("fields", StringComparison.OrdinalIgnoreCase)
         Dim fields = TryCast(payload, JObject)
@@ -360,15 +453,15 @@ Friend NotInheritable Class DirectoryAnalysisProfile
             Dim allowed As String() = {"id", "hit", "fields"}
             If (payload IsNot Nothing AndAlso payload.Type <> JTokenType.Null AndAlso (fields Is Nothing OrElse fields.Count > 0)) OrElse
                 record.Properties().Any(Function(p) Not allowed.Contains(p.Name, StringComparer.OrdinalIgnoreCase)) Then
-                Throw New InvalidDataException("Das Modell meldete gleichzeitig keinen Treffer und weitere Ergebnisdaten.")
+                Throw New InvalidDataException(ReportLabels("inconsistent"))
             End If
             Return Nothing
         End If
         If fields Is Nothing OrElse fields.Properties().Select(Function(p) p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() <> fields.Count Then
-            Throw New InvalidDataException("In der Modellantwort fehlen Ergebnisfelder oder Feldnamen kommen mehrfach vor.")
+            Throw New InvalidDataException(ReportLabels("badFields"))
         End If
         If fields.Properties().Any(Function(p) Not Columns.Any(Function(c) String.Equals(p.Name, c.Key, StringComparison.OrdinalIgnoreCase))) Then
-            Throw New InvalidDataException("Die Modellantwort enthält ein Feld ausserhalb des Berichtsprofils.")
+            Throw New InvalidDataException(ReportLabels("extraField"))
         End If
         Dim issues As New System.Collections.Generic.List(Of System.String)()
         Dim sourceMap As QuoteIndex = Nothing
@@ -380,13 +473,13 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                 Continue For
             End If
             Dim value = fields.GetValue(f.Key, StringComparison.OrdinalIgnoreCase)
-            If value Is Nothing Then Throw New InvalidDataException("Das Modell liess das Feld «" & f.Title & "» aus.")
+            If value Is Nothing Then Throw New InvalidDataException(ReportLabels("missingField") & " · " & f.Title)
             If Not f.Required AndAlso (value.Type = JTokenType.Null OrElse (value.Type = JTokenType.String AndAlso Scalar(value) = "")) Then Continue For
             Select Case f.Kind
                 Case "date"
                     Dim day As System.DateTime
                     If Not System.DateTime.TryParseExact(Scalar(value), {"yyyy-MM-dd", "d.M.yyyy", "dd.MM.yyyy"}, CultureInfo.InvariantCulture, DateTimeStyles.None, day) OrElse day.Year < 1900 Then
-                        Throw New InvalidDataException("Das Modell lieferte kein gültiges Datum für «" & f.Title & "».")
+                        Throw New InvalidDataException(ReportLabels("invalidDate") & " · " & f.Title)
                     End If
                     row.Cells(i) = day
                 Case "choice"
@@ -416,21 +509,20 @@ Friend NotInheritable Class DirectoryAnalysisProfile
             If TypeOf row.Cells(i) Is System.DateTime Then Continue For
             Dim rendered = TryCast(row.Cells(i), String)
             If String.IsNullOrWhiteSpace(rendered) OrElse rendered.Length > 32767 OrElse rendered.IndexOf(ChrW(0)) >= 0 Then
-                Throw New InvalidDataException("Das Feld «" & f.Title & "» ist leer, enthält ungültige Zeichen oder überschreitet die Excel-Zellgrenze.")
+                Throw New InvalidDataException(ReportLabels("invalidField") & " · " & f.Title)
             End If
         Next
         If issues.Count > 0 Then
             outcomeItem.Review.AddRange(issues)
             For index As System.Int32 = 0 To Columns.Length - 1
                 If index = FileIndex OrElse row.Cells(index) Is Nothing Then Continue For
-                Dim caption = If(Columns(index).Kind = "evidence", "Wortlaut im Text bestätigt", "Vorläufige Angabe des Modells")
+                Dim caption = If(Columns(index).Kind = "evidence", ReportLabels("confirmed"), ReportLabels("tentative"))
                 outcomeItem.Review.Add(caption & " · " & Columns(index).Title & vbLf & CStr(row.Cells(index)))
             Next
-            Dim quantity = If(issues.Count = 1, "ein Zitat", $"{issues.Count} Zitate")
-            Throw New System.IO.InvalidDataException($"Red Ink fand für {quantity} keine eindeutige Textstelle. Die Datei bleibt offen und zählt vorerst nicht als Treffer.")
+            Throw New System.IO.InvalidDataException(ReportLabels("ambiguous") & " · " & issues.Count.ToString())
         End If
         If Not row.Cells.Where(Function(cell, idx) idx <> FileIndex).Any(Function(cell) cell IsNot Nothing) Then
-            Throw New InvalidDataException("Das Modell meldete einen Treffer ohne Ergebnisdaten.")
+            Throw New InvalidDataException(ReportLabels("noResult"))
         End If
         Return row
     End Function
@@ -459,7 +551,7 @@ Friend NotInheritable Class DirectoryAnalysisProfile
 
     Private Async Function RequestAsync(batch As List(Of Document), send As Func(Of String, System.Threading.Tasks.Task(Of String)),
                                         log As Action(Of String)) As System.Threading.Tasks.Task(Of Dictionary(Of Integer, Outcome))
-        Dim answers = batch.ToDictionary(Function(d) d.Id, Function(d) New Outcome With {.Source = d, .Problem = "Das Modell lieferte für diese Datei keinen vollständigen, lesbaren JSON-Eintrag."})
+        Dim answers = batch.ToDictionary(Function(d) d.Id, Function(d) New Outcome With {.Source = d, .Problem = ReportLabels("noRecord")})
         Dim seen As New HashSet(Of Integer)()
         Dim body = batch.Select(Function(d) d.RequestFields())
         Dim response As String
@@ -467,13 +559,13 @@ Friend NotInheritable Class DirectoryAnalysisProfile
             response = Await send(JsonConvert.SerializeObject(body))
         Catch ex As System.Exception
             For Each answer In answers.Values
-                answer.Problem = "Der Modellaufruf scheiterte (" & ex.GetType().Name & ")."
+                answer.Problem = ReportLabels("requestError") & " · " & ex.GetType().Name
             Next
             Return answers
         End Try
         If String.IsNullOrWhiteSpace(response) Then
             For Each answer In answers.Values
-                answer.Problem = "Das Modell lieferte eine leere Antwort."
+                answer.Problem = ReportLabels("empty")
             Next
             Return answers
         End If
@@ -489,7 +581,7 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                 answer.Review.Clear()
                 answer.Unconfirmed.Clear()
                 answer.MissingEvidence.Clear()
-                answer.Problem = "Das Modell lieferte eine Datei-ID oder einen Feldnamen mehrfach."
+                answer.Problem = ReportLabels("duplicate")
                 Continue For
             End If
             Try
@@ -527,14 +619,14 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                     merged.Cells(index) = If(index = GroupIndex,
                         CObj(fieldDef.Values.First(Function(v) values.Contains(CObj(v)))), values(0))
                     If values.Length > 1 Then
-                        note($"Abweichende Angaben für {fieldDef.Title}. Übernommen wurde {merged.Cells(index)}.")
+                        note(ReportLabels("different") & " · " & fieldDef.Title & " · " & System.Convert.ToString(merged.Cells(index)))
                         For Each value In values
                             note($"{fieldDef.Title} · {value}")
                         Next
                     End If
             End Select
             If If(TryCast(merged.Cells(index), System.String), "").Length > 32767 Then
-                Throw New System.IO.InvalidDataException("Die Abschnitte liefern für «" & fieldDef.Title & "» zusammen mehr als 32’767 Zeichen. Excel kann sie nicht in einer Zelle speichern.")
+                Throw New System.IO.InvalidDataException(ReportLabels("oversize") & " · " & fieldDef.Title)
             End If
         Next
         Return merged
@@ -566,10 +658,10 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                 Await AnalyzeAsync(New System.Collections.Generic.List(Of Document) From {part}, attempts, send, cancelled,
                                    Sub(item) answer = item, log, repair)
                 If cancelled() Then Return Nothing
-                If answer Is Nothing Then Throw New System.IO.InvalidDataException("Für einen Abschnitt fehlt die Modellantwort.")
+                If answer Is Nothing Then Throw New System.IO.InvalidDataException(ReportLabels("noSection"))
                 If answer.Problem IsNot Nothing Then
                     failed += 1
-                    Dim detail = $"Abschnitt {count} ab Zeile {line} · {answer.Problem}"
+                    Dim detail = ReportLabels("section") & $" {count} · " & ReportLabels("line") & $" {line} · {answer.Problem}"
                     If firstCause Is Nothing Then
                         firstCause = detail
                     Else
@@ -584,32 +676,32 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                 line += System.Text.RegularExpressions.Regex.Matches(piece, "\r\n|\r|\n").Count
             Next
             log($"#{doc.Id} sections={count} failed={failed} matches={hits.Count}")
-            If failed > 0 Then Throw New System.IO.InvalidDataException($"Red Ink konnte {failed} von {count} Abschnitten nicht auswerten. {firstCause}")
+            If failed > 0 Then Throw New System.IO.InvalidDataException(ReportLabels("sectionFailures") & $" {failed}/{count} · {firstCause}")
             If fullReview.Count > 0 AndAlso hits.Count = 0 Then
-                Throw New System.IO.InvalidDataException("Das Modell meldete zuerst einen Treffer ohne bestätigtes Zitat, danach in allen Abschnitten keinen Treffer. Red Ink hält die Datei für eine erneute Auswertung offen.")
+                Throw New System.IO.InvalidDataException(ReportLabels("conflict"))
             End If
             Dim combined = MergeSections(hits, note)
             If combined IsNot Nothing AndAlso full(doc.Id).MissingEvidence.Any(Function(index) combined.Cells(index) Is Nothing) Then
-                Throw New System.IO.InvalidDataException("Die Abschnittsantworten enthalten keinen Beleg für ein zuvor strittiges Feld.")
+                Throw New System.IO.InvalidDataException(ReportLabels("unresolved"))
             End If
-            note($"Red Ink hat alle {count} Abschnitte ausgewertet. {hits.Count} Abschnitte enthalten Treffer.")
+            note(ReportLabels("sections") & $" {count} · " & ReportLabels("positiveSections") & " " & hits.Count.ToString())
             Return New Outcome With {.Source = doc, .Match = combined, .Recovered = True}
         Catch ex As System.IO.InvalidDataException
             problem = ex.Message
             If firstCause IsNot Nothing AndAlso Not problem.Contains(firstCause) Then note(firstCause)
         End Try
         For Each entry In fullReview
-            note("Erster Versuch mit der ganzen Datei · " & entry)
+            note(ReportLabels("initial") & " · " & entry)
         Next
         ' Preserve valid partial answers locally. Never classify incomplete coverage as a hit or negative.
         For Each hit In hits
             For i As System.Int32 = 0 To Columns.Length - 1
                 If i = FileIndex OrElse hit.Cells(i) Is Nothing Then Continue For
-                note("Unvollständiges Teilergebnis · " & Columns(i).Title)
+                note(ReportLabels("partialResult") & " · " & Columns(i).Title)
                 note(CStr(hit.Cells(i)))
             Next
         Next
-        Return New Outcome With {.Source = doc, .Problem = problem & " Mit «Resume» analysiert Red Ink die Datei erneut."}
+        Return New Outcome With {.Source = doc, .Problem = problem & " " & ReportLabels("retry")}
     End Function
 
     Public Async Function AnalyzeAsync(batch As List(Of Document), attempts As Integer, send As Func(Of String, System.Threading.Tasks.Task(Of String)),
@@ -643,13 +735,13 @@ Friend NotInheritable Class DirectoryAnalysisProfile
                 Dim candidate = retry(failed.Source.Id)
                 If candidate.Match IsNot Nothing AndAlso answer.MissingEvidence.Any(Function(index) candidate.Match.Cells(index) Is Nothing) Then
                     candidate.Match = Nothing
-                    candidate.Problem = "Beim erneuten Versuch fehlte der zuvor strittige Beleg."
+                    candidate.Problem = ReportLabels("missingRetry")
                 End If
                 If answer.Review.Count > 0 AndAlso candidate.Review.Count = 0 AndAlso candidate.Match Is Nothing Then
                     If candidate.Problem Is Nothing Then
-                        candidate.Problem = "Das Modell meldete zuerst einen Treffer ohne bestätigtes Zitat, danach keinen Treffer. Die Datei bleibt für «Resume» offen."
+                        candidate.Problem = ReportLabels("conflictRetry")
                     Else
-                        candidate.Problem &= " Ein früherer Versuch enthielt unbestätigte Zitate. Die Datei bleibt für «Resume» offen."
+                        candidate.Problem &= " " & ReportLabels("earlier")
                     End If
                     candidate.Review.AddRange(answer.Review)
                     candidate.MissingEvidence.UnionWith(answer.MissingEvidence)

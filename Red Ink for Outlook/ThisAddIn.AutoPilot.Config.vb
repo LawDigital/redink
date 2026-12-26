@@ -740,7 +740,7 @@ Partial Public Class ThisAddIn
             "SYSTEM-PROMPT ADDITION: append || followed by a hard per-sender instruction, e.g.:" & vbCrLf &
             "  person@example.com = ONLY skill_example || Always answer through this skill." & vbCrLf & vbCrLf &
             "Combined example:" & vbCrLf &
-            "  *@vischer.com = *, designs=block, design_sets=block, disclaimer=""Confidential.\nFor the intended recipient only.""" & vbCrLf & vbCrLf &
+            "  *@example.org = *, designs=block, design_sets=block, disclaimer=""Confidential.\nFor the intended recipient only.""" & vbCrLf & vbCrLf &
             "AutoPilot reads the file for each mail. After three failed reads it uses the last valid rules for that path or blocks protected work until the file loads. It does not change intake filters or the auto-send whitelist. AutoPilotLogTopics.txt is automatically created beside this file for diagnostics exclusions and WATCH topics. Leave empty to disable per-sender policy restrictions.",
             $"{AN6} AutoPilot — Per-Sender Rules", True, defaultPolicyPath)
         If policyInput Is Nothing Then Return Nothing
@@ -1097,7 +1097,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     Private Function ChooseAutoPilotStartupAsync(message As System.String) As System.Threading.Tasks.Task(Of System.Int32)
         Dim completion As New System.Threading.Tasks.TaskCompletionSource(Of System.Int32)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message, fitTextOnly:=True)
+        Dim form As New OfficeStartupNoticeForm(AN6 & " AutoPilot — Auto Start", message)
         Dim clock As New System.Windows.Forms.Timer With {.Interval = 250}
         Dim choice As System.Int32 = 0
         Try

@@ -503,8 +503,11 @@ Partial Friend NotInheritable Class WordAutoPane
             _pause.Enabled = _accepted
             _rest.Enabled = True
             If _savedChecks <> ContentChecks() OrElse _savedGuide <> _guidance.Text OrElse _savedGoal <> _goal.Text.Trim() Then
-                _criteriaPending = ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
+                ' Whole-document Word review is driven by the cleared passage
+                ' flags below. Only edit/visit-based scopes need a separate trigger.
+                _criteriaPending = Not FullDocumentReview() AndAlso ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
                 _deep.ClearRequest()
+                _deep.GatherUntil = System.DateTime.MinValue
                 _deep.InvalidSample = Nothing
                 _deep.Notice = ""
                 _deep.Failures = 0
@@ -1050,11 +1053,12 @@ Partial Friend NotInheritable Class WordAutoPane
         _blocks(source.First).Revision = _changeRevision
         _blocks(source.First).Sample = updated
         _blocks(source.First).ContentDone = False
-        If FullProof() Then
+        If FullDocumentReview() Then
             ' The verified replacement is a new snapshot, even when Word kept
             ' its physical length and the cursor did not move.
             _blocks(source.First).ProofDone = False
             _blocks(source.First).ProofSkipped = False
+            _blocks(source.First).ContentSkipped = False
             _blocks(source.First).ProofBatchLimit = 20
         End If
         _suppressed.RemoveAll(Function(item) item.Source Is source OrElse item.Other Is source)
@@ -1170,8 +1174,9 @@ Partial Friend NotInheritable Class WordAutoPane
         block.Sample = updated
         block.ContentDone = False
         block.ProofDone = False
-        If FullProof() Then
+        If FullDocumentReview() Then
             block.ProofSkipped = False
+            block.ContentSkipped = False
             block.ProofBatchLimit = 20
         End If
         _changeRevision += 1
@@ -1265,11 +1270,13 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub RestorePosition(saved As EditorPosition)
-        If saved Is Nothing OrElse _closing OrElse IsDisposed OrElse Not Me.Visible OrElse KeyPending() Then Return
+        ' Apply may have yielded to the message loop since capturing the selection.
+        ' Do not reselect the range if the user is now writing in Chat.
+        If saved Is Nothing OrElse _closing OrElse IsDisposed OrElse Not Me.Visible OrElse KeyPending() OrElse YieldToChat() Then Return
         Try
             Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
             If root = System.IntPtr.Zero OrElse GetForegroundWindow() <> root OrElse Not IsTarget() OrElse
-                saved.Anchor.Document IsNot Document OrElse KeyPending() Then Return
+                saved.Anchor.Document IsNot Document OrElse KeyPending() OrElse YieldToChat() Then Return
             saved.Restore()
             ' An embedded editor can leave keyboard focus on the pane button.
             If Me.ContainsFocus AndAlso IsWordSurface(_editorFocus) AndAlso GetAncestor(_editorFocus, 2UI) = root AndAlso

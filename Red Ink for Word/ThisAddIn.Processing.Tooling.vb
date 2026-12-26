@@ -1646,7 +1646,7 @@ Partial Public Class ThisAddIn
                         BuildTurnVisibleToolNameSet(context.SelectedTools)
 
                     For Each tc In toolCalls
-                        If context.IsCancelled Then Exit For
+                        If context.IsCancelled OrElse cancellationToken.IsCancellationRequested Then Exit For
 
                         Dim auditResponseStartIndex As System.Int32 =
                             If(context.AllToolResponses Is Nothing, 0, context.AllToolResponses.Count)
@@ -1713,7 +1713,7 @@ Partial Public Class ThisAddIn
 
                         context.ReportProgress(BuildFriendlyProgressText(tc, context))
 
-                        If context.IsCancelled Then
+                        If context.IsCancelled OrElse cancellationToken.IsCancellationRequested Then
                             auditAbortErrorCode = "cancelled"
                             Exit For
                         End If
@@ -4101,7 +4101,7 @@ Partial Public Class ThisAddIn
                 context.IsCancelled = True
                 If subAgentMode Then Throw New System.OperationCanceledException("The isolated tooling session was interrupted.", cancellationToken)
                 context.LogWarn("Session cancelled by user")
-                ShowCustomMessageBox("Tooling session was cancelled.")
+                If Not cancellationToken.IsCancellationRequested Then ShowCustomMessageBox("Tooling session was cancelled.")
                 ToolingFileLogger.EndSession(False, "Cancelled by user")
                 Return ""
             End If

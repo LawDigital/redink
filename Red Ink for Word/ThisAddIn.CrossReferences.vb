@@ -162,12 +162,11 @@ Partial Public Class ThisAddIn
             .Font = System.Drawing.SystemFonts.MessageBoxFont}
             Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(dialog)
             Dim layout As New System.Windows.Forms.TableLayoutPanel With {
-                .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 5,
+                .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 4,
                 .Padding = New System.Windows.Forms.Padding(14)}
             layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
-            layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
             dialog.Controls.Add(layout)
@@ -221,19 +220,46 @@ Partial Public Class ThisAddIn
             dialog.AcceptButton = apply
             dialog.CancelButton = cancel
             layout.Controls.Add(heading, 0, 0)
-            layout.Controls.Add(grid, 0, 1)
-            If notes.Count > 0 Then
-                layout.Controls.Add(New System.Windows.Forms.TextBox With {
-                    .Dock = System.Windows.Forms.DockStyle.Top, .Margin = New System.Windows.Forms.Padding(0, 8, 0, 0), .Height = 76, .Multiline = True, .ReadOnly = True,
-                    .ScrollBars = System.Windows.Forms.ScrollBars.Vertical,
-                    .Text = "For manual review:" & vbCrLf & System.String.Join(vbCrLf, notes)}, 0, 2)
+            If notes.Count = 0 Then
+                layout.Controls.Add(grid, 0, 1)
+            Else
+                Dim review As New System.Windows.Forms.TextBox With {
+                    .Dock = System.Windows.Forms.DockStyle.Fill, .Multiline = True, .ReadOnly = True, .WordWrap = True,
+                    .ScrollBars = System.Windows.Forms.ScrollBars.Vertical, .AccessibleName = "For manual review",
+                    .Text = "For manual review:" & System.Environment.NewLine & System.String.Join(System.Environment.NewLine, notes)}
+                Dim sections As New System.Windows.Forms.SplitContainer With {
+                    .Dock = System.Windows.Forms.DockStyle.Fill, .Margin = System.Windows.Forms.Padding.Empty,
+                    .Orientation = System.Windows.Forms.Orientation.Horizontal, .SplitterWidth = 10,
+                    .FixedPanel = System.Windows.Forms.FixedPanel.None, .IsSplitterFixed = False}
+                sections.Panel1.Controls.Add(grid)
+                sections.Panel2.Controls.Add(review)
+                layout.Controls.Add(sections, 0, 1)
+                ' Use the actual space left after DPI scaling, heading and buttons.
+                ' Seed the ratio once. Subsequent resizing respects the user's split.
+                AddHandler dialog.Load,
+                    Sub(sender As System.Object, e As System.EventArgs)
+                        Dim available As System.Int32 = sections.ClientSize.Height - sections.SplitterWidth
+                        If available < sections.Panel1MinSize + sections.Panel2MinSize Then Return
+                        sections.SplitterDistance = System.Math.Max(sections.Panel1MinSize,
+                            System.Math.Min(available - sections.Panel2MinSize, CInt(available * 2.0 / 3.0)))
+                    End Sub
+                AddHandler sections.Paint,
+                    Sub(sender As System.Object, e As System.Windows.Forms.PaintEventArgs)
+                        Dim bar As System.Drawing.Rectangle = sections.SplitterRectangle
+                        Dim x As System.Int32 = bar.Left + bar.Width \ 2
+                        Dim y As System.Int32 = bar.Top + bar.Height \ 2
+                        Dim half As System.Int32 = System.Math.Min(bar.Width \ 2, bar.Height * 2)
+                        e.Graphics.DrawLine(System.Drawing.SystemPens.ControlDark, x - half, y - 1, x + half, y - 1)
+                        e.Graphics.DrawLine(System.Drawing.SystemPens.ControlDark, x - half, y + 1, x + half, y + 1)
+                    End Sub
             End If
             Dim tracking As New System.Windows.Forms.CheckBox With {
                 .AutoSize = True, .Checked = alreadyTracking, .Enabled = Not alreadyTracking,
                 .Text = If(alreadyTracking, "Track Changes is on for this document", "Track these conversions in Word"),
                 .Margin = New System.Windows.Forms.Padding(0, 8, 0, 0)}
-            layout.Controls.Add(tracking, 0, 3)
-            layout.Controls.Add(buttons, 0, 4)
+            layout.Controls.Add(tracking, 0, 2)
+            layout.Controls.Add(buttons, 0, 3)
+            Global.SharedLibrary.SharedLibrary.InkyDisplay.TrackWindow(dialog)
             Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
             If dialog.ShowDialog(owner) <> System.Windows.Forms.DialogResult.OK Then Return False
             If Not grid.EndEdit() Then Throw New System.InvalidOperationException("Word could not read the reviewed choices.")

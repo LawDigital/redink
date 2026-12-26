@@ -191,6 +191,7 @@ Partial Public Class DiscussInky
         Next
         Return New With {
             .mode = "discuss", .floating = Not _discussionHost.Docked, .actions = buttons, .persona = _currentPersonaName, .mission = _currentMissionName,
+            .requestId = _turn.RequestId, .cancelling = _turn.Cancelling,
             .library = _context.INI_PromptLib, .canSend = _btnSend.Enabled AndAlso _txtInput.Enabled,
             .canClear = _btnClear.Enabled AndAlso _btnSend.Enabled, .inputEnabled = _txtInput.Enabled,
             .inputScale = _txtInput.Font.SizeInPoints / 10.0R,
@@ -241,6 +242,9 @@ Partial Public Class DiscussInky
 
     Private Sub DispatchDiscussion(key As System.String, data As Newtonsoft.Json.Linq.JObject)
         Select Case key
+            Case "cancelRequest"
+                _turn.Cancel(CStr(data("requestId")))
+                Return
             Case "draft", "send", "previous", "slash", "mic"
                 If Not ReadDiscussionInput(data) OrElse key = "draft" Then Return
             Case "clearNow"
