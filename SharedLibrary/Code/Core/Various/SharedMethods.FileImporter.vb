@@ -530,6 +530,95 @@ Namespace SharedLibrary
             app.ScreenUpdating = False
         End Sub
 
+        ' Create every OPC part with an explicit relative name independent of the ZIP settings of the host.
+        ' Word replaces its working copy. Unattended callers publish new files only.
+        Public Shared Sub RepackOfficeDocument(sourceDirectory As System.String, outputPath As System.String,
+                                               overwrite As System.Boolean,
+                                               Optional ct As System.Threading.CancellationToken = Nothing)
+            Dim extension As System.String = System.IO.Path.GetExtension(outputPath).ToLowerInvariant()
+            Dim mainPart As System.String
+            Dim compression As System.IO.Compression.CompressionLevel = System.IO.Compression.CompressionLevel.Optimal
+            Select Case extension
+                Case ".docx"
+                    mainPart = "word/document.xml"
+                Case ".pptx"
+                    mainPart = "ppt/presentation.xml"
+                Case ".xlsx"
+                    mainPart = "xl/workbook.xml"
+                    compression = System.IO.Compression.CompressionLevel.Fastest
+                Case Else
+                    Throw New System.NotSupportedException("Unsupported Office package format.")
+            End Select
+
+            Dim root As System.String = System.IO.Path.GetFullPath(sourceDirectory).TrimEnd("\"c, "/"c) & System.IO.Path.DirectorySeparatorChar
+            Dim staged As System.String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & extension)
+            Dim ownsPackage As System.Boolean = False
+            Try
+                ct.ThrowIfCancellationRequested()
+                Using archive As System.IO.Compression.ZipArchive = System.IO.Compression.ZipFile.Open(staged, System.IO.Compression.ZipArchiveMode.Create)
+                    ownsPackage = True
+                    For Each part As System.String In System.IO.Directory.EnumerateFiles(root, "*", System.IO.SearchOption.AllDirectories)
+                        ct.ThrowIfCancellationRequested()
+                        Dim partName As System.String = part.Substring(root.Length).Replace("\"c, "/"c)
+                        System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(archive, part, partName, compression)
+                    Next
+                End Using
+                If extension = ".docx" Then
+                    CheckWordInput(staged, False, ".docx")
+                Else
+                    Using package As System.IO.Compression.ZipArchive = System.IO.Compression.ZipFile.OpenRead(staged)
+                        If package.GetEntry("[Content_Types].xml") Is Nothing OrElse package.GetEntry(mainPart) Is Nothing OrElse
+                           package.Entries.Any(Function(entry) entry.FullName.EndsWith("/vbaProject.bin", System.StringComparison.OrdinalIgnoreCase)) Then
+                            Throw New System.IO.InvalidDataException("Cannot verify the macro-free Office package.")
+                        End If
+                    End Using
+                End If
+                ct.ThrowIfCancellationRequested()
+                If overwrite Then
+                    System.IO.File.Copy(staged, outputPath, overwrite:=True)
+                Else
+                    PublishVerifiedOfficePackage(staged, outputPath, ct)
+                End If
+            Finally
+                If ownsPackage Then
+                    Try
+                        System.IO.File.Delete(staged)
+                    Catch cleanup As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Office package cleanup HRESULT {0}.", cleanup.HResult)
+                    End Try
+                End If
+            End Try
+        End Sub
+
+        ' The final move is local to the destination directory. A cancelled write or a
+        ' collision cannot expose a partial Office package or replace a previously registered result.
+        Public Shared Sub PublishVerifiedOfficePackage(packagePath As System.String, outputPath As System.String,
+                                                        ct As System.Threading.CancellationToken)
+            ct.ThrowIfCancellationRequested()
+            Dim staged As System.String = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(outputPath), System.IO.Path.GetRandomFileName() & ".tmp")
+            Dim ownsStage As System.Boolean = False
+            Try
+                Using target As New System.IO.FileStream(staged, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                    ownsStage = True
+                    Using source As System.IO.FileStream = System.IO.File.OpenRead(packagePath)
+                        source.CopyTo(target)
+                        If target.Length <> source.Length Then Throw New System.IO.IOException("Incomplete Office output.")
+                    End Using
+                End Using
+                ct.ThrowIfCancellationRequested()
+                System.IO.File.Move(staged, outputPath)
+                ownsStage = False
+            Finally
+                If ownsStage Then
+                    Try
+                        System.IO.File.Delete(staged)
+                    Catch cleanup As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Office package staging cleanup: " & cleanup.GetType().Name)
+                    End Try
+                End If
+            End Try
+        End Sub
+
         Public Shared Sub CheckWordInput(path As System.String, allowLegacy As System.Boolean, ParamArray formats As System.String())
             Dim extension As System.String = System.IO.Path.GetExtension(path).ToLowerInvariant()
             If extension = ".doc" AndAlso Not allowLegacy Then Throw New System.NotSupportedException("AllowLegacyDocFiles blocks .doc. Convert the file to .docx first.")

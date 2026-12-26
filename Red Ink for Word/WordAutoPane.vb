@@ -1376,6 +1376,11 @@ Partial Friend NotInheritable Class WordAutoPane
                     End If
                 End If
                 ' Apply, Preview, Apply same and Apply all share this final guard.
+                If ModelStamp() <> _modelStamp Then
+                    suffix = "Review settings changed. Turn review off and on again."
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.Apply: review settings changed after validation.")
+                    Exit For
+                End If
                 Dim protectedText As System.String = WordAutoReview.PreserveQuotationMarks(h.Quote, h.Replacement)
                 If Not System.String.Equals(protectedText, h.Replacement, System.StringComparison.Ordinal) Then
                     suffix = "Skipped a change to quotation marks."

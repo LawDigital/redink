@@ -152,10 +152,11 @@ Friend NotInheritable Class WordAutoReview
                     New Newtonsoft.Json.Linq.JProperty("position", samples(i).First),
                     New Newtonsoft.Json.Linq.JProperty("text", samples(i).Text)))
             Next
+            Dim doubleS As System.Boolean = model.Context.INI_DoubleS
             Dim request = Newtonsoft.Json.Linq.JObject.FromObject(New With {
                 .passages = entries, .checks = checks, .preferences = If(deep, instructions, ""),
                 .houseStyle = If(model.Context.INI_PreCorrection, ""),
-                .swissSpelling = model.Context.INI_DoubleS, .avoidEmDash = model.Context.INI_NoDash})
+                .swissSpelling = doubleS, .avoidEmDash = model.Context.INI_NoDash})
             If deep AndAlso goal.Length > 0 Then request.Add("goal", New Newtonsoft.Json.Linq.JValue(goal))
             Dim prompt As System.String = Common & If(deep, Review, Proof)
             If extra IsNot Nothing Then
@@ -163,6 +164,11 @@ Friend NotInheritable Class WordAutoReview
                 prompt &= extra.Instructions
             Else
                 prompt &= " Populate the items array. Only if there are no findings return {""items"":[]}"
+            End If
+            If doubleS Then
+                prompt &= " Apply Swiss German spelling to German suggestions. Use ss and SS instead of ß and ẞ. " &
+                    "Never flag Swiss ss as an error or recommend replacing it with sharp S. " &
+                    "Copy quote and otherQuote verbatim, including any original ß or ẞ."
             End If
             Dim payload As System.String = request.ToString(Newtonsoft.Json.Formatting.None)
             Dim ms As System.Int32 = If(deep, 60000, 30000)
@@ -174,7 +180,7 @@ Friend NotInheritable Class WordAutoReview
                 deadline.Token.ThrowIfCancellationRequested()
                 parsing = True
                 length = If(reply, "").Length
-                Parse(reply, samples, focusCount, deep, checks, result, If(extra Is Nothing, "", extra.ExtraKey))
+                Parse(reply, samples, focusCount, deep, checks, doubleS, result, If(extra Is Nothing, "", extra.ExtraKey))
             End Using
         Catch ex As System.OperationCanceledException When cancellation.IsCancellationRequested
             Throw
@@ -346,8 +352,27 @@ Friend NotInheritable Class WordAutoReview
         Return New System.String(corrected)
     End Function
 
+    ' Work only on decoded replacement text. Never rewrite evidence, offsets or the JSON envelope.
+    Private Shared Function SwissReplacement(value As System.String) As System.String
+        If Not value.Contains("ß") AndAlso Not value.Contains("ẞ") Then Return value
+        ' Some models still emit a lowercase sharp S inside an all-caps word.
+        Return System.Text.RegularExpressions.Regex.Replace(value, "[\p{L}\p{M}]+",
+            Function(hit As System.Text.RegularExpressions.Match) As System.String
+                Dim word As System.String = hit.Value.Replace("ẞ", "SS")
+                Dim upper As System.Boolean = System.Text.RegularExpressions.Regex.IsMatch(word, "\p{Lu}") AndAlso
+                    Not System.Text.RegularExpressions.Regex.IsMatch(word.Replace("ß", ""), "\p{Ll}")
+                Return word.Replace("ß", If(upper, "SS", "ss"))
+            End Function)
+    End Function
+
+    Private Shared Function SameTextIgnoringPunctuation(before As System.String, after As System.String) As System.Boolean
+        Const marks As System.String = "[\p{P}\p{Zs}]"
+        Return System.String.Equals(System.Text.RegularExpressions.Regex.Replace(before, marks, ""),
+                                    System.Text.RegularExpressions.Regex.Replace(after, marks, ""), System.StringComparison.Ordinal)
+    End Function
+
     Private Shared Function Validate(item As Newtonsoft.Json.Linq.JObject, samples As AutoSource(), count As System.Int32,
-            deep As System.Boolean, checks As System.String, ByRef positions As System.Collections.Generic.List(Of System.Int32),
+            deep As System.Boolean, checks As System.String, doubleS As System.Boolean, ByRef positions As System.Collections.Generic.List(Of System.Int32),
             ByRef filteredTypography As System.Boolean) As AutoSuggestion
         Dim id As System.Int32 = Index(item, "id")
         Dim verbatim As System.String = Field(item, "quote")
@@ -405,9 +430,22 @@ Friend NotInheritable Class WordAutoReview
                 System.Diagnostics.Trace.WriteLine("InkyAuto.Typography: skipped an ambiguous quotation change.")
                 Return Nothing
             End If
+            If doubleS Then
+                ' Punctuation-only edits must also preserve the spelling already in the source.
+                ' The existing punctuation guard below rejects every change to letters.
+                If h.Kind <> "punctuation" OrElse Not SameTextIgnoringPunctuation(h.Quote, value) Then
+                    value = SwissReplacement(value)
+                End If
+                If value.Length > limit Then
+                    filteredTypography = True
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.DoubleS: normalized replacement exceeds the edit limit.")
+                    Return Nothing
+                End If
+            End If
             If Not System.String.Equals(value, h.Replacement, System.StringComparison.Ordinal) Then
                 If System.String.Equals(value, h.Quote, System.StringComparison.Ordinal) Then
                     filteredTypography = True
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.Typography: omitted a redundant suggestion.")
                     Return Nothing
                 End If
                 h.Replacement = value
@@ -417,8 +455,7 @@ Friend NotInheritable Class WordAutoReview
             If System.Text.RegularExpressions.Regex.Replace(value, "\D+", "|").Trim("|"c) <>
                 System.Text.RegularExpressions.Regex.Replace(h.Quote, "\D+", "|").Trim("|"c) Then Return Nothing
             If h.Kind = "punctuation" Then
-                If System.Text.RegularExpressions.Regex.Replace(value, "[\p{P}\p{Zs}]", "") <>
-                    System.Text.RegularExpressions.Regex.Replace(h.Quote, "[\p{P}\p{Zs}]", "") Then Return Nothing
+                If Not SameTextIgnoringPunctuation(h.Quote, value) Then Return Nothing
                 If h.Quote.Contains("...") AndAlso Not value.Contains("...") Then Return Nothing
             End If
             Dim finish As System.Int32 = pos + h.Quote.Length
@@ -537,7 +574,7 @@ Friend NotInheritable Class WordAutoReview
     End Function
 
     Private Shared Sub Parse(reply As System.String, samples As AutoSource(), count As System.Int32, deep As System.Boolean,
-                             checks As System.String, result As AutoResult, extraKey As System.String)
+                             checks As System.String, doubleS As System.Boolean, result As AutoResult, extraKey As System.String)
         Dim root = ReadEnvelope(reply, extraKey)
         Dim items = TryCast(root.GetValue("items", System.StringComparison.OrdinalIgnoreCase), Newtonsoft.Json.Linq.JArray)
         If items Is Nothing Then Throw New System.IO.InvalidDataException("Missing items array.")
@@ -554,7 +591,7 @@ Friend NotInheritable Class WordAutoReview
                 If item Is Nothing Then Throw New System.IO.InvalidDataException()
                 Dim positions As System.Collections.Generic.List(Of System.Int32) = Nothing
                 Dim filteredTypography As System.Boolean = False
-                Dim h As AutoSuggestion = Validate(item, samples, count, deep, checks, positions, filteredTypography)
+                Dim h As AutoSuggestion = Validate(item, samples, count, deep, checks, doubleS, positions, filteredTypography)
                 If filteredTypography Then Continue For
                 If h IsNot Nothing Then
                     If positions IsNot Nothing AndAlso h.Other Is Nothing Then

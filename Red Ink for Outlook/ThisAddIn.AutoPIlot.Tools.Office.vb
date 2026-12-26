@@ -12420,7 +12420,7 @@ Partial Public Class ThisAddIn
                 End If
 
                 Dim outputName = Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_commented.docx"
-                Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
+                Dim outputPath = GetUniqueFilePath(Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName))
                 outputName = System.IO.Path.GetFileName(outputPath)
 
                 Dim success = Await CommentDocxForAutoPilot(att.TempFilePath, outputPath, instruction, ct, author)
@@ -12514,7 +12514,7 @@ Partial Public Class ThisAddIn
             End If
 
             Dim compareName = $"Comparison_{Path.GetFileNameWithoutExtension(originalAtt.OriginalFileName)}_vs_{Path.GetFileNameWithoutExtension(revisedAtt.OriginalFileName)}.docx"
-            Dim comparePath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, compareName)
+            Dim comparePath = GetUniqueFilePath(Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, compareName))
             compareName = System.IO.Path.GetFileName(comparePath)
 
             context.Log($"Comparing: {originalFilename} (original) vs {revisedFilename} (revised)")
@@ -12523,8 +12523,8 @@ Partial Public Class ThisAddIn
             ' Saving the revised input does not perform an explicitly requested comparison.
             ' Constrain recovery at the actual comparison attempt, after preflight.
             response.RequireSameToolRecovery = True
-            Dim success As System.Boolean = Await SwitchToUi(Function() CreateWordCompareDocumentForAutoPilot(
-                originalAtt.TempFilePath, revisedAtt.TempFilePath, comparePath, response))
+            Dim success As System.Boolean = Await CreateWordCompareDocumentForAutoPilotAsync(
+                originalAtt.TempFilePath, revisedAtt.TempFilePath, comparePath, response, context, ct)
 
             If success AndAlso File.Exists(comparePath) Then
                 ' Register on a real attachment if possible; for transient objects the
@@ -12589,7 +12589,6 @@ Partial Public Class ThisAddIn
             Else
                 response.Success = False
                 If System.String.IsNullOrEmpty(response.ErrorCode) Then response.ErrorCode = "word_compare_output_missing"
-                context.Log("Word comparison code=" & response.ErrorCode & response.DiagnosticException, "diag")
                 response.ErrorMessage = "Word comparison could not be completed (" & response.ErrorCode & "). Verify both inputs. A saved copy of the revised file does not contain a verified comparison."
                 response.Response = response.ErrorMessage
                 ApDashboardLog($"⚠ Comparison failed for: {originalFilename} vs {revisedFilename}", "warn")
@@ -12886,7 +12885,9 @@ Partial Public Class ThisAddIn
                             cmpCounter += 1
                         End While
 
-                        Dim compareSuccess = Await SwitchToUi(Function() CreateWordCompareDocumentForAutoPilot(inputPath, outputPath, comparePath))
+                        Dim compareFailure As New ToolResponse()
+                        Dim compareSuccess As System.Boolean = Await CreateWordCompareDocumentForAutoPilotAsync(
+                            inputPath, outputPath, comparePath, compareFailure, context, ct)
                         If compareSuccess Then
                             registrationTarget.OutputFiles.Add(comparePath)
                             If metadata IsNot Nothing AndAlso metadata.ProducesUserDeliverable Then
@@ -12898,7 +12899,8 @@ Partial Public Class ThisAddIn
                             End If
                             resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Created files: {outputName}; {Path.GetFileName(comparePath)} (tracked-changes compare).")
                         Else
-                            resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName} (compare document creation failed).")
+                            resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName} (comparison failed: {compareFailure.ErrorCode}).")
+                            If _apActive Then ApDashboardLog("Word comparison failed: " & compareFailure.ErrorCode, "warn")
                         End If
                     Else
                         resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName}" & If(isPdf AndAlso Not System.String.IsNullOrWhiteSpace(pdfDetail), ". " & pdfDetail, ""))
@@ -12942,49 +12944,80 @@ Partial Public Class ThisAddIn
         Return response
     End Function
 
-    ''' <summary>
-    ''' Creates a Word tracked-changes comparison document from an original and revised file.
-    ''' </summary>
-    ''' <param name="originalPath">Path to the baseline/original Word file.</param>
-    ''' <param name="processedPath">Path to the revised/processed Word file.</param>
-    ''' <param name="comparePath">Destination path for the generated comparison document.</param>
-    ''' <returns><c>True</c> if comparison output is created successfully; otherwise <c>False</c>.</returns>
-    Private Function CreateWordCompareDocumentForAutoPilot(originalPath As String, processedPath As String, comparePath As String,
-            Optional failure As ToolResponse = Nothing) As System.Boolean
-        Dim phase As System.String = "word_compare_worker"
+    ' All comparison callers enter the same Outlook STA. A companion failure is
+    ' reported separately from the successful primary file and never registers a substitute.
+    Private Async Function CreateWordCompareDocumentForAutoPilotAsync(
+            originalPath As System.String, processedPath As System.String, comparePath As System.String,
+            failure As ToolResponse, context As ToolExecutionContext,
+            ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
+        Dim phase As System.String = "word_compare_dispatch"
+        Try
+            ct.ThrowIfCancellationRequested()
+            Await SwitchToUi(
+                Sub()
+                    CreateWordCompareDocumentForAutoPilot(originalPath, processedPath, comparePath, phase, ct)
+                End Sub)
+            Return True
+        Catch ex As System.OperationCanceledException When ct.IsCancellationRequested
+            Throw
+        Catch ex As System.Exception
+            failure.ErrorCode = phase & "_failed"
+            failure.DiagnosticCode = phase
+            failure.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+            context.Log("Word comparison code=" & failure.ErrorCode & failure.DiagnosticException, "diag")
+            Return False
+        End Try
+    End Function
+
+    Private Sub CreateWordCompareDocumentForAutoPilot(
+            originalPath As System.String, processedPath As System.String, comparePath As System.String,
+            ByRef phase As System.String, ct As System.Threading.CancellationToken)
         Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim originalDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim processedDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim compareDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim folder As System.String = Nothing
 
         Try
-            ' Always use a dedicated hidden Word instance for comparison. Never attach to an
-            ' existing user/host instance: the compare lifecycle is owned by this method and
-            ' must be closed deterministically when the comparison finishes.
-            wordGuard = OfficeWorkerGuard.StartWord(wordApp)
-            wordApp.Visible = False
-            wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            wordApp.ScreenUpdating = False
-            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
-            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(processedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            ct.ThrowIfCancellationRequested()
+            phase = "word_compare_stage"
+            ' Use short, distinct local names even for long attachment paths or matching file names.
+            folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "RI_compare_" & System.Guid.NewGuid().ToString("N"))
+            System.IO.Directory.CreateDirectory(folder)
+            Dim baseline As System.String = System.IO.Path.Combine(folder, "original" & System.IO.Path.GetExtension(originalPath))
+            Dim revised As System.String = System.IO.Path.Combine(folder, "revised" & System.IO.Path.GetExtension(processedPath))
+            Dim resultPath As System.String = System.IO.Path.Combine(folder, "comparison.docx")
+            System.IO.File.Copy(originalPath, baseline)
+            System.IO.File.SetAttributes(baseline, System.IO.FileAttributes.Normal)
+            System.IO.File.Copy(processedPath, revised)
+            System.IO.File.SetAttributes(revised, System.IO.FileAttributes.Normal)
 
+            phase = "word_compare_validate_original"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(baseline, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            phase = "word_compare_validate_revised"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(revised, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+
+            ct.ThrowIfCancellationRequested()
+            phase = "word_compare_worker"
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, phase)
             phase = "word_compare_open_original"
-            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, originalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, baseline, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             originalDoc = wordApp.Documents.Open(
-                FileName:=originalPath,
+                FileName:=baseline,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
             phase = "word_compare_open_revised"
-            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, processedPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, revised, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             processedDoc = wordApp.Documents.Open(
-                FileName:=processedPath,
+                FileName:=revised,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            ct.ThrowIfCancellationRequested()
             phase = "word_compare_execute"
             compareDoc = wordApp.CompareDocuments(
                 OriginalDocument:=originalDoc,
@@ -13003,34 +13036,20 @@ Partial Public Class ThisAddIn
                 RevisedAuthor:=AN6,
                 IgnoreAllComparisonWarnings:=True)
 
+            If compareDoc Is Nothing Then Throw New System.InvalidOperationException("Word returned no comparison document.")
             phase = "word_compare_save"
-            compareDoc.SaveAs2(comparePath, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument)
+            compareDoc.SaveAs2(FileName:=resultPath, FileFormat:=Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument,
+                               AddToRecentFiles:=False)
 
             phase = "word_compare_close"
             compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
             Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
             compareDoc = Nothing
 
-            processedDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(processedDoc) : Catch : End Try
-            processedDoc = Nothing
-
-            originalDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(originalDoc) : Catch : End Try
-            originalDoc = Nothing
-
             phase = "word_compare_verify"
-            Return System.IO.File.Exists(comparePath) AndAlso New System.IO.FileInfo(comparePath).Length > 0
-
-        Catch ex As System.Exception
-            Dim detail = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
-            If failure IsNot Nothing Then
-                failure.ErrorCode = phase & "_failed"
-                failure.DiagnosticCode = phase
-                failure.DiagnosticException = detail
-            End If
-            System.Diagnostics.Debug.WriteLine(phase & detail)
-            Return False
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(resultPath, False, ".docx")
+            phase = "word_compare_publish"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PublishVerifiedOfficePackage(resultPath, comparePath, ct)
         Finally
             If compareDoc IsNot Nothing Then
                 Try : compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
@@ -13048,9 +13067,22 @@ Partial Public Class ThisAddIn
                 Try : wordApp.Quit(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
             End If
-            If wordGuard IsNot Nothing Then wordGuard.Dispose()
+            If wordGuard IsNot Nothing Then
+                Try
+                    wordGuard.Dispose()
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("Word worker cleanup HRESULT {0}.", cleanup.HResult)
+                End Try
+            End If
+            If folder IsNot Nothing Then
+                Try
+                    System.IO.Directory.Delete(folder, recursive:=True)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("Word comparison cleanup HRESULT {0}.", cleanup.HResult)
+                End Try
+            End If
         End Try
-    End Function
+    End Sub
 
 
     ' ═══════════════════════════════════════════════════════════════════════════
