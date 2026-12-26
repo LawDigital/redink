@@ -4,6 +4,9 @@ Imports AskInky
 
 Module Program
     Private failed As Integer
+    ' W945: --no-keys leaves out the three checks that call the REAL DictationKeys.Send (they rely on a pause, focus
+    ' or stop guard to send nothing; on a shared desktop even that risk is not taken).
+    Private ReadOnly NoKeys As Boolean = System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--no-keys") >= 0
     Private passed As Integer
 
     Private Sub Check(name As String, ok As Boolean)
@@ -340,6 +343,7 @@ Module Program
         Check("S3-1/S4-5: own window in front -> nothing typed, newer segment queued, both typed in order after the pause",
               nothingTyped AndAlso kb9.Output.ToString() = "Erster Satz. Zweiter Satz." AndAlso Not r9.HasPending)
         ' 10. S3-1 real keyboard path: our window about to come to the front (PauseTyping) -> Send types nothing
+        If Not NoKeys Then
         WindowFront.PauseTyping(Integer.MaxValue)           ' hold never runs out inside the test: Send can never reach SendInput (no real key)
         Dim plan10 = New DictationTyper().Plan("s10", 1, "x", True, "1:2:0", True)
         Dim reason10 = DictationKeys.PauseReason()
@@ -348,6 +352,7 @@ Module Program
         Check("S3-1: pause before our window comes to the front -> Send stops (ownwindow), no key sent",
               (reason10 = "ownwindow" OrElse reason10 = "modifier") AndAlso Not res10.Complete AndAlso res10.UnitsDone = 0 AndAlso
               res10.BackspacesDone = 0 AndAlso Not WindowFront.TypingHeld())
+        End If
         ' 12. 2.1.17 S4-2: the foreground right goes only to the same program file, not to any process of that name
         Using me12 As System.Diagnostics.Process = System.Diagnostics.Process.GetCurrentProcess()
             Check("2.1.17 S4-2: foreground grant only for the same program file",
@@ -427,6 +432,827 @@ Module Program
         End SyncLock
         Check("13924: after a 410 the receiver registers again and polls with the OLD cursor",
               polls.Count >= 3 AndAlso polls(0).Contains("""cursor"":""""") AndAlso polls(2).Contains("""cursor"":""s0123456789abcdef:3"""))
+    End Sub
+
+    ' ---- 2.1.19 W945 (DARO UID 2309/2310, BUG-14680..14684): connection status truth, readable result, dictation
+    ' sign-in next steps, no loud notification for the Enter switch. No window is shown and no key is sent here.
+    Private Sub W945Checks()
+        Dim settingsJs As String = System.Text.Encoding.UTF8.GetString(WebAssets.ReadBytes("settings.js"))
+        Dim settingsHtml As String = System.Text.Encoding.UTF8.GetString(WebAssets.ReadBytes("settings.html"))
+        Dim css As String = System.Text.Encoding.UTF8.GetString(WebAssets.ReadBytes("desktop.css"))
+        Check("w945 status: 'Verbunden' only for an accepted sign-in (level ok), amber for sign-in needed, red for failure",
+              settingsJs.Contains("if (probe) return probe.authorized ? 'ok' : signInProblem() ? 'warn' : 'error';") AndAlso
+              settingsJs.Contains("if (level === 'ok') {") AndAlso settingsJs.Contains("ui.t('settings.reachableSignIn')") AndAlso
+              Not settingsJs.Contains("classList.add(probe.authorized ? 'connected' : 'failed')"))
+        Check("w945 status: failed test turns the dot red with the reason", settingsJs.Contains("if (lastAction === 'test') { probe = null; testFailed = true;"))
+        ' round 2 (check F1/F2): an unrelated later error never turns the status red; a new address/key or settings
+        ' message clears an old test failure.
+        Check("w945 r2: lastAction reset after probe and error", settingsJs.Contains("testFailedText = message.message || ''; connectionStatus(); } lastAction = '';") AndAlso
+              settingsJs.Contains("probe = message; testFailed = false; lastAction = ''; connectionStatus();"))
+        Check("w945 r2: test failure cleared on address, key, discovery and settings",
+              settingsJs.Contains("function clearTestFailure() { testFailed = false; testFailedText = ''; lastAction = ''; }") AndAlso
+              settingsJs.Contains("apiChanged = true; probe = null; clearTestFailure();") AndAlso
+              settingsJs.Contains("addEventListener('input', () => { probe = null; clearTestFailure(); connectionStatus(); registrationStatus(); });") AndAlso
+              settingsJs.Contains("probe = null; clearTestFailure(); connectionStatus(); ui.status(ui.t('desktop.helperFound')") AndAlso
+              settingsJs.Contains("apiChanged = false; recording = false; probe = null; clearTestFailure();") AndAlso
+              settingsJs.Contains("$('settings-helper-url').value = root;" & vbLf & "        probe = null; clearTestFailure(); connectionStatus(); registrationStatus();"))
+        ' round 3 (check R2): EVERY place that drops the probe also drops an old test failure (only the failed test itself
+        ' sets probe = null and testFailed = true).
+        Dim probeResets As Integer = System.Text.RegularExpressions.Regex.Matches(settingsJs, "probe = null;").Count
+        Dim clearedResets As Integer = System.Text.RegularExpressions.Regex.Matches(settingsJs, "probe = null; clearTestFailure\(\);").Count
+        Dim failedTestReset As Integer = System.Text.RegularExpressions.Regex.Matches(settingsJs, "probe = null; testFailed = true;").Count
+        Check("w945 r3: every probe reset clears an old test failure", failedTestReset = 1 AndAlso probeResets = clearedResets + failedTestReset)
+        Check("w945 status: readable note under the status line", settingsHtml.Contains("id=""connection-note""") AndAlso settingsHtml.Contains("role=""status""") AndAlso
+              css.Contains(".connection-note.level-warn") AndAlso css.Contains(".connection-note.level-ok") AndAlso css.Contains(".connection-dot.level-warn"))
+        Check("w945 status: footer error is a readable box", css.Contains(".settings-actions .desktop-status.error {") AndAlso css.Contains("font-size: .95em"))
+        For Each lang In {"de", "en", "fr", "it"}
+            Dim b = UiStrings.GetBundle(lang)
+            For Each key In {"settings.connectedReady", "settings.reachableSignIn", "settings.reachableRefused", "settings.notReachable",
+                             "desktop.dictation.signInButton", "desktop.dictation.signInTip", "desktop.dictation.getLink", "desktop.dictation.getLinkTip",
+                             "desktop.dictation.signIn"}
+                Dim value As String = Nothing : b.TryGetValue(key, value)
+                Check("w945 text " & lang & " " & key, Not String.IsNullOrWhiteSpace(value) AndAlso value <> key AndAlso Not value.Contains(ChrW(&HDF)))
+            Next
+            Check("w945 text " & lang & " 'Verbunden' differs from 'reachable, sign-in needed'", b("desktop.connected") <> b("settings.reachableSignIn"))
+        Next
+        ' BUG-14682: the dictation window shows "Anmelden" + "Neuen Link holen" only while not signed in (plain Labels:
+        ' a click never takes the keyboard from the target program). The window is created, never shown.
+        Dim flags As System.Reflection.BindingFlags = System.Reflection.BindingFlags.NonPublic Or System.Reflection.BindingFlags.Instance
+        For Each name In {"signInLabel", "linkLabel"}
+            Dim fi As System.Reflection.FieldInfo = GetType(DictationIndicator).GetField(name, flags)
+            Check("w945 indicator " & name & " is a plain Label", fi IsNot Nothing AndAlso fi.FieldType Is GetType(System.Windows.Forms.Label))
+        Next
+        ' A Form would install the WinForms SynchronizationContext on this thread; the later checks block on async
+        ' calls (GetAwaiter().GetResult()) and would then deadlock. So: no auto-install, and the old context back after.
+        Dim priorContext As System.Threading.SynchronizationContext = System.Threading.SynchronizationContext.Current
+        Dim priorAuto As Boolean = System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = False
+        Try
+            Using ind As New DictationIndicator("de", False)
+                ind.SetState("signIn")
+                Dim shownSignIn As Boolean = ind.SignInLinksShown
+                ind.SetState("ready")
+                Dim shownReady As Boolean = ind.SignInLinksShown
+                ind.SetState("active")
+                Check("w945 indicator: sign-in links only in the state signIn", shownSignIn AndAlso Not shownReady AndAlso Not ind.SignInLinksShown)
+            End Using
+        Finally
+            System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = priorAuto
+            System.Threading.SynchronizationContext.SetSynchronizationContext(priorContext)
+        End Try
+        Check("w945 link: https server -> its Ask Inky page", AssistantContext.DownloadPageUrl("https://inky.beispiel.test") = "https://inky.beispiel.test/inky/apps/askinky")
+        Check("w945 link: port kept, path of the server address not kept", AssistantContext.DownloadPageUrl("https://inky.beispiel.test:8443/x/y") = "https://inky.beispiel.test:8443/inky/apps/askinky")
+        Check("w945 link: invalid server address (query) -> no link", AssistantContext.DownloadPageUrl("https://inky.beispiel.test/?z=1") = "")
+        Check("w945 link: no link for http, loopback or an empty address",
+              AssistantContext.DownloadPageUrl("http://inky.beispiel.test") = "" AndAlso AssistantContext.DownloadPageUrl("https://127.0.0.1") = "" AndAlso
+              AssistantContext.DownloadPageUrl("") = "")
+    End Sub
+
+    ' ---- 2.1.20 W951 (P18V43 audit P43-P010 / P43-P013, BUG-16040..16046): fake keyboard behind the REAL SendCore
+    ' (batching, pause wait, focus checks, partial acceptance). Text lands in the field that has the focus at each key
+    ' event, so a rest typed into the wrong window is visible. No real key is sent, no window is shown (the indicator is
+    ' created, never shown).
+    Private NotInheritable Class FakeFields
+        Public ReadOnly Focus As String() = {"100:200:0"}
+        Public ReadOnly Typed As New System.Collections.Generic.Dictionary(Of String, System.Text.StringBuilder)()
+        Public Events As Integer
+        Public SwitchAfterEvents As Integer = -1        ' after this many accepted events the focus moves to SwitchTo
+        Public SwitchTo As String = ""
+        Public AcceptNext As Integer = -1               ' the next inject call accepts only this many events
+        Public Paused As String = ""                    ' pause reason while set
+        Public SleepsUntilSwitch As Integer = -1        ' during a pause: after this many sleeps focus -> SwitchTo, pause ends
+        Public Injects As Integer
+        Public Function Field(name As String) As String
+            Dim sb As System.Text.StringBuilder = Nothing
+            Return If(Typed.TryGetValue(name, sb), sb.ToString(), "")
+        End Function
+        Public Function Inject(keys As System.Collections.Generic.List(Of System.Tuple(Of UShort, UShort, UInteger))) As Integer
+            Injects += 1
+            Dim accepted As Integer = If(AcceptNext >= 0, System.Math.Min(AcceptNext, keys.Count), keys.Count)
+            AcceptNext = -1
+            For i As Integer = 0 To accepted - 1
+                Dim k = keys(i)
+                Dim target As String = DictationTyper.FieldOf(Focus(0))
+                If Not Typed.ContainsKey(target) Then Typed(target) = New System.Text.StringBuilder()
+                If (k.Item3 And 2UI) = 0UI Then                                   ' key down only
+                    If k.Item1 = 8US Then
+                        If Typed(target).Length > 0 Then Typed(target).Length -= 1
+                    ElseIf k.Item1 = 13US Then
+                        Typed(target).Append(vbLf)
+                    ElseIf (k.Item3 And 4UI) <> 0UI Then
+                        Typed(target).Append(ChrW(k.Item2))
+                    End If
+                End If
+                Events += 1
+                If SwitchAfterEvents >= 0 AndAlso Events >= SwitchAfterEvents Then
+                    Focus(0) = SwitchTo
+                    SwitchAfterEvents = -1
+                End If
+            Next
+            Return accepted
+        End Function
+        Public Function Pause() As String
+            Return Paused
+        End Function
+        Public Sub Sleep(ms As Integer)
+            If SleepsUntilSwitch > 0 Then
+                SleepsUntilSwitch -= 1
+                If SleepsUntilSwitch = 0 Then
+                    Focus(0) = SwitchTo
+                    Paused = ""
+                End If
+            End If
+        End Sub
+        Public Function Send(p As DictationPlan, stopFn As System.Func(Of Boolean), focusFn As System.Func(Of String)) As DictationSendResult
+            Return DictationKeys.SendCore(p, stopFn, focusFn, AddressOf Pause, AddressOf Inject, AddressOf Sleep)
+        End Function
+    End Class
+
+    Private Function NewW951Receiver(ff As FakeFields) As DictationReceiver
+        Dim cfg As New ClientConfig With {.HelperUrl = "http://127.0.0.1:9", .DictationReceiver = True}
+        Dim r As New DictationReceiver(Function() cfg)
+        r.SendKeys = AddressOf ff.Send
+        r.FocusNow = Function() ff.Focus(0)
+        r.PausedNow = Function() ff.Paused.Length > 0
+        Return r
+    End Function
+
+    Private Function PlanFor(text As String, focus As String) As DictationPlan
+        Return New DictationTyper().Plan("s", 1, text, False, focus, False)
+    End Function
+
+    ' ---- 2.1.22 W978 (BUG-16490, contract receiver-ops.md "ops-v1"): steps of AI dictation. A simulated text field
+    ' (text, cursor, selection) applies the plans exactly as the fixed key chords would; no real keystroke is sent.
+    Private NotInheritable Class SimEditor
+        Public ReadOnly Buffer As New System.Text.StringBuilder()
+        Public Caret As Integer
+        Public Anchor As Integer = -1
+        Public ReadOnly ChordsSeen As New System.Collections.Generic.List(Of String)()
+        Public Plans As Integer
+        Public AfterSend As System.Action                       ' round 2: e.g. the person clicks while keys go out
+
+        Public Sub New(Optional initial As String = "")
+            Buffer.Append(initial)
+            Caret = initial.Length
+        End Sub
+
+        Public Function Send(p As DictationPlan, stopRequested As System.Func(Of Boolean), focusNow As System.Func(Of String)) As DictationSendResult
+            Plans += 1
+            For i As Integer = 1 To p.Backspaces
+                Back()
+            Next
+            For Each c As String In p.Chords
+                ChordsSeen.Add(c)
+                Apply(c)
+            Next
+            If p.Text.Length > 0 Then Insert(p.Text)
+            If AfterSend IsNot Nothing Then AfterSend.Invoke()
+            Return New DictationSendResult With {.Complete = True, .BackspacesDone = p.Backspaces + p.Chords.Count, .UnitsDone = p.Text.Length}
+        End Function
+
+        Private Function DeleteSelection() As Boolean
+            If Anchor < 0 OrElse Anchor = Caret Then
+                Anchor = -1
+                Return False
+            End If
+            Dim s As Integer = System.Math.Min(Anchor, Caret), e As Integer = System.Math.Max(Anchor, Caret)
+            Buffer.Remove(s, e - s)
+            Caret = s
+            Anchor = -1
+            Return True
+        End Function
+
+        Private Sub Back()
+            If DeleteSelection() Then Return
+            If Caret > 0 Then
+                Buffer.Remove(Caret - 1, 1)
+                Caret -= 1
+            End If
+        End Sub
+
+        Private Sub Insert(value As String)
+            DeleteSelection()
+            Buffer.Insert(Caret, value)
+            Caret += value.Length
+        End Sub
+
+        Private Sub Apply(chord As String)
+            Dim t As String = Buffer.ToString()
+            Select Case chord
+                Case DictationOps.ChordEnter, DictationOps.ChordSoftBreak, DictationOps.ChordCellBreak : Insert(vbLf)
+                Case DictationOps.ChordLeft : Anchor = -1 : Caret = System.Math.Max(0, Caret - 1)
+                Case DictationOps.ChordRight : Anchor = -1 : Caret = System.Math.Min(t.Length, Caret + 1)
+                Case DictationOps.ChordSelectLeft
+                    If Anchor < 0 Then Anchor = Caret
+                    Caret = System.Math.Max(0, Caret - 1)
+                Case DictationOps.ChordWordLeft
+                    Anchor = -1
+                    While Caret > 0 AndAlso System.Char.IsWhiteSpace(t(Caret - 1)) : Caret -= 1 : End While
+                    While Caret > 0 AndAlso Not System.Char.IsWhiteSpace(t(Caret - 1)) : Caret -= 1 : End While
+                Case DictationOps.ChordWordRight
+                    Anchor = -1
+                    While Caret < t.Length AndAlso Not System.Char.IsWhiteSpace(t(Caret)) : Caret += 1 : End While
+                    While Caret < t.Length AndAlso System.Char.IsWhiteSpace(t(Caret)) : Caret += 1 : End While
+                Case DictationOps.ChordLineStart
+                    Anchor = -1
+                    While Caret > 0 AndAlso t(Caret - 1) <> vbLf(0) : Caret -= 1 : End While
+                Case DictationOps.ChordLineEnd
+                    Anchor = -1
+                    While Caret < t.Length AndAlso t(Caret) <> vbLf(0) : Caret += 1 : End While
+            End Select
+        End Sub
+
+        Public Overrides Function ToString() As String
+            Return Buffer.ToString()
+        End Function
+    End Class
+
+    Private Function NewOpsReceiver(ed As SimEditor, focus As String(), Optional enter As Boolean = False, Optional lineKind As String = "soft") As DictationReceiver
+        Dim cfg As New ClientConfig With {.HelperUrl = "http://127.0.0.1:9", .DictationReceiver = True, .DictationEnter = enter}
+        Dim r As New DictationReceiver(Function() cfg)
+        r.SendKeys = AddressOf ed.Send
+        r.FocusNow = Function() focus(0)
+        r.PausedNow = Function() False
+        r.LineBreakNow = Function() lineKind
+        Return r
+    End Function
+
+    ' One final segment with steps (JSON of the steps array).
+    Private Function StepSeg(seg As Integer, steps As String) As String
+        Return "[{""seg"":" & seg.ToString(System.Globalization.CultureInfo.InvariantCulture) & ",""final"":true,""text"":""(fallback)"",""steps"":" & steps & "}]"
+    End Function
+
+    Private Function T(value As String) As String
+        Return "{""t"":""text"",""v"":" & System.Text.Json.JsonSerializer.Serialize(value) & "}"
+    End Function
+
+    Private Function O(name As String, Optional n As Integer = 0) As String
+        Return "{""t"":""op"",""op"":""" & name & """" & If(n > 0, ",""n"":" & n.ToString(System.Globalization.CultureInfo.InvariantCulture), "") & "}"
+    End Function
+
+    Private Function KeysText(keys As System.Collections.Generic.List(Of System.Tuple(Of UShort, UShort, UInteger))) As String
+        Dim parts As New System.Collections.Generic.List(Of String)()
+        For Each k In keys
+            parts.Add(CInt(k.Item1).ToString("X2", System.Globalization.CultureInfo.InvariantCulture) & "/" & CInt(k.Item3).ToString(System.Globalization.CultureInfo.InvariantCulture))
+        Next
+        Return String.Join(" ", parts)
+    End Function
+
+    Private Sub W978Checks()
+        ' 1. registration announces ops-v1
+        Dim reg = DictationReceiver.RegisterBody()
+        Dim feats As String() = TryCast(reg("features"), String())
+        Check("w978 register: features ['ops-v1'], kind desktop", feats IsNot Nothing AndAlso feats.Length = 1 AndAlso feats(0) = "ops-v1" AndAlso CStr(reg("kind")) = "desktop")
+        ' 2. fixed key mapping per chord (Windows), never anything else
+        Check("w978 keys: Enter = Return down/up", KeysText(DictationKeys.ChordKeys(DictationOps.ChordEnter)) = "0D/0 0D/2")
+        Check("w978 keys: soft break = Shift+Return", KeysText(DictationKeys.ChordKeys(DictationOps.ChordSoftBreak)) = "10/0 0D/0 0D/2 10/2")
+        Check("w978 keys: word left = Ctrl+Left (extended)", KeysText(DictationKeys.ChordKeys(DictationOps.ChordWordLeft)) = "11/0 25/1 25/3 11/2")
+        Check("w978 keys: word right = Ctrl+Right (extended)", KeysText(DictationKeys.ChordKeys(DictationOps.ChordWordRight)) = "11/0 27/1 27/3 11/2")
+        Check("w978 keys: line start = Home, line end = End", KeysText(DictationKeys.ChordKeys(DictationOps.ChordLineStart)) = "24/1 24/3" AndAlso
+              KeysText(DictationKeys.ChordKeys(DictationOps.ChordLineEnd)) = "23/1 23/3")
+        Check("w978 keys: left / right / select left", KeysText(DictationKeys.ChordKeys(DictationOps.ChordLeft)) = "25/1 25/3" AndAlso
+              KeysText(DictationKeys.ChordKeys(DictationOps.ChordRight)) = "27/1 27/3" AndAlso KeysText(DictationKeys.ChordKeys(DictationOps.ChordSelectLeft)) = "10/0 25/1 25/3 10/2")
+        Check("w978 keys: unknown chord -> no key at all", DictationKeys.ChordKeys("sendMail").Count = 0 AndAlso DictationKeys.ChordKeys("").Count = 0)
+        Dim chordPlan As New DictationPlan()
+        chordPlan.Chords.Add(DictationOps.ChordSoftBreak)
+        Check("w978 keys: a chord is one stroke and counts like a backspace (input check)", DictationKeys.Strokes(chordPlan).Count = 1 AndAlso DictationKeys.Strokes(chordPlan)(0).IsBack AndAlso Not chordPlan.IsEmpty)
+        Check("w978 vocabulary: exactly the 17 ops of v1", DictationOps.OpMaxN.Count = 17)
+
+        ' 3. text + newLine: soft break without "Enter sends", plain Enter with it; "text" fallback ignored
+        Dim f = {"10:20:0"}
+        Dim e1 As New SimEditor()
+        Dim r1 = NewOpsReceiver(e1, f)
+        r1.HandleSegmentsForTest("sA", StepSeg(1, "[" & T("Besten Dank") & "," & O("newLine") & "," & T("Wir melden uns.") & "]"))
+        Check("w978 newLine: text, soft line break, text (fallback text not typed)", e1.ToString() = "Besten Dank" & vbLf & "Wir melden uns." AndAlso
+              e1.ChordsSeen.Count = 1 AndAlso e1.ChordsSeen(0) = DictationOps.ChordSoftBreak)
+        Dim e2 As New SimEditor()
+        Dim r2 = NewOpsReceiver(e2, f, enter:=True)
+        r2.HandleSegmentsForTest("sB", StepSeg(1, "[" & T("Hallo") & "," & O("newLine", 2) & "]"))
+        Check("w978 newLine n=2 with 'Enter sends': two plain Enter", e2.ChordsSeen.Count = 2 AndAlso e2.ChordsSeen.TrueForAll(Function(c) c = DictationOps.ChordEnter))
+        Dim e3 As New SimEditor()
+        Dim r3 = NewOpsReceiver(e3, f)
+        r3.HandleSegmentsForTest("sC", StepSeg(1, "[" & T("Absatz eins.") & "," & O("paragraph") & "," & T("Absatz zwei.") & "]"))
+        Check("w978 paragraph: empty line between", e3.ToString() = "Absatz eins." & vbLf & vbLf & "Absatz zwei.")
+        Dim e3b As New SimEditor()
+        Dim r3b = NewOpsReceiver(e3b, f)
+        r3b.HandleSegmentsForTest("sC2", StepSeg(1, "[" & T("Zeile a" & vbLf & "Zeile b") & "]"))
+        Check("w978 text with a line break: split into text / newLine / text (never a raw character)", e3b.ToString() = "Zeile a" & vbLf & "Zeile b" AndAlso e3b.ChordsSeen.Count = 1)
+
+        ' 4. delete ops act on our text only
+        Dim e4 As New SimEditor()
+        Dim r4 = NewOpsReceiver(e4, f)
+        r4.HandleSegmentsForTest("sD", StepSeg(1, "[" & T("Hallo schöne neue Welt.") & "," & O("deleteLastWord", 2) & "]"))
+        Check("w978 deleteLastWord n=2 (the space in front stays)", e4.ToString() = "Hallo schöne ")
+        r4.HandleSegmentsForTest("sD", StepSeg(2, "[" & T("Grüße.") & "]"))
+        Check("w978 text after a delete gets its separator space", e4.ToString() = "Hallo schöne Grüße.")
+        Dim e5 As New SimEditor()
+        Dim r5 = NewOpsReceiver(e5, f)
+        r5.HandleSegmentsForTest("sE", StepSeg(1, "[" & T("Satz eins. Satz zwei hat Fehler.") & "," & O("deleteLastSentence") & "]"))
+        Check("w978 deleteLastSentence (the space in front stays)", e5.ToString() = "Satz eins. ")
+        Dim e6 As New SimEditor()
+        Dim r6 = NewOpsReceiver(e6, f)
+        r6.HandleSegmentsForTest("sF", StepSeg(1, "[" & T("Erster Teil.") & "]"))
+        r6.HandleSegmentsForTest("sF", StepSeg(2, "[" & T("Zweiter Teil.") & "]"))
+        Dim before6 As String = e6.ToString()
+        r6.HandleSegmentsForTest("sF", StepSeg(3, "[" & O("deleteLastSegment") & "]"))
+        Check("w978 deleteLastSegment: the previous segment incl. its separator", before6 = "Erster Teil. Zweiter Teil." AndAlso e6.ToString() = "Erster Teil.")
+        Dim e7 As New SimEditor()
+        Dim r7 = NewOpsReceiver(e7, f)
+        r7.HandleSegmentsForTest("sG", StepSeg(1, "[" & T("Guten Tag") & "," & O("newLine") & "," & T("falsch") & "," & O("undoLast", 2) & "]"))
+        Check("w978 undoLast n=2: last two insertions (text + line break)", e7.ToString() = "Guten Tag")
+
+        ' 5. case ops
+        Dim e8 As New SimEditor()
+        Dim r8 = NewOpsReceiver(e8, f)
+        r8.HandleSegmentsForTest("sH", StepSeg(1, "[" & T("wir treffen müller.") & "," & O("capitalizeLastWord") & "]"))
+        Dim cap As String = e8.ToString()
+        r8.HandleSegmentsForTest("sH", StepSeg(2, "[" & O("uppercaseLastWord") & "]"))
+        Dim up As String = e8.ToString()
+        r8.HandleSegmentsForTest("sH", StepSeg(3, "[" & O("lowercaseLastWord") & "]"))
+        Check("w978 capitalize / uppercase / lowercase last word, punctuation kept", cap = "wir treffen Müller." AndAlso up = "wir treffen MÜLLER." AndAlso e8.ToString() = "wir treffen müller.")
+
+        ' 6. cursor ops
+        Dim e9 As New SimEditor()
+        Dim r9 = NewOpsReceiver(e9, f)
+        r9.HandleSegmentsForTest("sI", StepSeg(1, "[" & T("Hallo Welt") & "," & O("cursorDictationStart") & "," & T("Achtung: ") & "," & O("cursorDictationEnd") & "," & T(" Ende") & "]"))
+        Check("w978 cursorDictationStart / End: insert at the start, back to the end", e9.ToString() = "Achtung: Hallo Welt Ende" AndAlso e9.Caret = e9.Buffer.Length)
+        Dim e10 As New SimEditor()
+        Dim r10 = NewOpsReceiver(e10, f)
+        r10.HandleSegmentsForTest("sJ", StepSeg(1, "[" & T("eins zwei drei") & "," & O("cursorWordLeft", 2) & "," & O("deleteLastWord") & "]"))
+        Check("w978 cursorWordLeft n=2: two word moves; a delete after a cursor move is skipped", e10.ToString() = "eins zwei drei" AndAlso
+              e10.ChordsSeen.Count = 2 AndAlso e10.ChordsSeen.TrueForAll(Function(c) c = DictationOps.ChordWordLeft) AndAlso e10.Caret = 5)
+        r10.HandleSegmentsForTest("sJ", StepSeg(2, "[" & O("deleteLastWord") & "]"))
+        Check("w978 after a segment that ended away from the end: nothing old is deleted later", e10.ToString() = "eins zwei drei")
+        Dim e11 As New SimEditor()
+        Dim r11 = NewOpsReceiver(e11, f)
+        r11.HandleSegmentsForTest("sK", StepSeg(1, "[" & T("Zeile") & "," & O("cursorLineStart") & "," & O("cursorLineEnd") & "," & O("cursorWordRight") & "]"))
+        Check("w978 cursorLineStart / End / WordRight: fixed chords", e11.ChordsSeen.Count = 3 AndAlso e11.ChordsSeen(0) = DictationOps.ChordLineStart AndAlso
+              e11.ChordsSeen(1) = DictationOps.ChordLineEnd AndAlso e11.ChordsSeen(2) = DictationOps.ChordWordRight AndAlso e11.ToString() = "Zeile")
+
+        ' 7. selection: the next text replaces it
+        Dim e12 As New SimEditor()
+        Dim r12 = NewOpsReceiver(e12, f)
+        r12.HandleSegmentsForTest("sL", StepSeg(1, "[" & T("Hallo Welt") & "," & O("selectLastWord") & "," & T("Erde") & "]"))
+        Check("w978 selectLastWord then text: the word is replaced", e12.ToString() = "Hallo Erde")
+        Dim e13 As New SimEditor()
+        Dim r13 = NewOpsReceiver(e13, f)
+        r13.HandleSegmentsForTest("sM", StepSeg(1, "[" & T("Gut. Das ist falsch.") & "," & O("selectLastSentence") & "," & T("Das stimmt.") & "]"))
+        Check("w978 selectLastSentence then text: the sentence is replaced", e13.ToString() = "Gut. Das stimmt.")
+
+        ' 8. safety
+        Dim e14 As New SimEditor("Fremder Text")
+        Dim r14 = NewOpsReceiver(e14, f)
+        r14.HandleSegmentsForTest("sN", StepSeg(1, "[" & O("deleteLastWord") & "," & O("undoLast") & "," & O("selectLastWord") & "," & O("capitalizeLastWord") & "]"))
+        Check("w978 safety: nothing typed by us -> no delete, undo, select or case change", e14.ToString() = "Fremder Text" AndAlso e14.Plans = 0)
+        Dim f15 = {"10:20:0"}
+        Dim e15 As New SimEditor()
+        Dim r15 = NewOpsReceiver(e15, f15)
+        r15.HandleSegmentsForTest("sO", StepSeg(1, "[" & T("Mein Text") & "]"))
+        f15(0) = "10:20:1"                                  ' the person typed or clicked in the same field
+        r15.HandleSegmentsForTest("sO", StepSeg(2, "[" & O("deleteLastWord") & "]"))
+        Check("w978 safety: input of the person since our last key -> delete skipped", e15.ToString() = "Mein Text")
+        Dim f16 = {"10:20:0"}
+        Dim e16 As New SimEditor()
+        Dim r16 = NewOpsReceiver(e16, f16)
+        r16.HandleSegmentsForTest("sP", StepSeg(1, "[" & T("Mein Text") & "]"))
+        f16(0) = "11:30:0"                                  ' another window / field
+        r16.HandleSegmentsForTest("sP", StepSeg(2, "[" & O("undoLast") & "," & O("cursorDictationStart") & "]"))
+        Check("w978 safety: another field -> undo and cursorDictationStart skipped", e16.ToString() = "Mein Text" AndAlso e16.Plans = 1)
+        Dim e17 As New SimEditor()
+        Dim r17 = NewOpsReceiver(e17, f)
+        r17.HandleSegmentsForTest("sQ", StepSeg(1, "[" & T("A") & "," & O("send") & "," & O("newLine", 99) & "," & O("capitalizeLastWord", 3) & "," & "{""t"":""key"",""v"":""Enter""}" & "," & T("B") & "]"))
+        Check("w978 unknown op, count out of range, unknown step kind: skipped, the rest runs", e17.ToString() = "A B" AndAlso e17.ChordsSeen.Count = 0)
+        Dim many As New System.Text.StringBuilder("[")
+        For i As Integer = 1 To 45
+            If i > 1 Then many.Append(",")
+            many.Append(T("x"))
+        Next
+        many.Append("]")
+        Dim e18 As New SimEditor()
+        Dim r18 = NewOpsReceiver(e18, f)
+        r18.HandleSegmentsForTest("sR", StepSeg(1, many.ToString()))
+        Check("w978 limit: at most 40 steps per segment", e18.Plans = 40)
+        Dim e19 As New SimEditor()
+        Dim r19 = NewOpsReceiver(e19, f)
+        r19.HandleSegmentsForTest("sS", StepSeg(1, "[" & T("einmal") & "]"))
+        r19.HandleSegmentsForTest("sS", StepSeg(1, "[" & T("einmal") & "]"))
+        Check("w978 a segment is executed once", e19.ToString() = "einmal")
+        Dim e20 As New SimEditor()
+        Dim r20 = NewOpsReceiver(e20, f)
+        r20.HandleSegmentsForTest("sT", "[{""seg"":1,""text"":""Ohne Schritte"",""final"":true}]")
+        r20.HandleSegmentsForTest("sT", StepSeg(2, "[" & T("mit Schritten.") & "]"))
+        Check("w978 segments without steps still typed as before; a step segment follows with its space", e20.ToString() = "Ohne Schritte mit Schritten.")
+        Dim e21 As New SimEditor()
+        Dim r21 = NewOpsReceiver(e21, f)
+        r21.HandleSegmentsForTest("sU", StepSeg(1, "[" & T("Neu") & "]"))
+        r21.HandleSegmentsForTest("sV", StepSeg(1, "[" & O("deleteLastWord") & "]"))
+        Check("w978 a new dictation (session) never deletes text of the previous one", e21.ToString() = "Neu")
+        ' 9. pure helpers
+        Check("w978 last word length keeps the line break in front", DictationOps.LastWordsLength("eins" & vbLf & "zwei", 1) = 4)
+        Check("w978 last sentence: up to the previous sentence end, the space in front stays", DictationOps.LastSentencesLength("A b. C d!", 1) = 4)
+        Check("w978 case of: capitalize only the first letter", DictationOps.CaseOf("capitalizeLastWord", "éCOLE") = "ÉCOLE" AndAlso DictationOps.CaseOf("capitalizeLastWord", "école") = "École")
+        ' ---- round 2 (check-askinky-ops.md)
+        ' S1-1 REPRO1: the person clicks into the field between two segments; text + delete must never reach the text
+        ' typed before the click (ours or foreign).
+        Dim fr1 = {"10:20:0"}
+        Dim er1 As New SimEditor("ABCD")
+        Dim rr1 = NewOpsReceiver(er1, fr1)
+        rr1.HandleSegmentsForTest("sX1", StepSeg(1, "[" & T("eins zwei") & "]"))
+        er1.Caret = 4 : fr1(0) = "10:20:1"                     ' click right after ABCD
+        rr1.HandleSegmentsForTest("sX1", StepSeg(2, "[" & T("drei") & "," & O("deleteLastWord", 2) & "]"))
+        Check("w978 r2 S1-1 REPRO1: after a click, text + delete only remove the new text", er1.ToString() = "ABCDeins zwei")
+        ' S1-1 REPRO2: the person clicks WHILE a text step goes out; the next delete in the same segment does nothing.
+        Dim fr2 = {"10:20:0"}
+        Dim er2 As New SimEditor("ABCD")
+        Dim rr2 = NewOpsReceiver(er2, fr2)
+        er2.AfterSend = Sub()
+                            er2.Caret = 2 : fr2(0) = "10:20:2" : er2.AfterSend = Nothing
+                        End Sub
+        rr2.HandleSegmentsForTest("sX2", StepSeg(1, "[" & T("eins zwei") & "," & O("deleteLastWord", 2) & "]"))
+        Check("w978 r2 S1-1 REPRO2: click during a text step -> later delete removes nothing", er2.ToString() = "ABCDeins zwei" AndAlso er2.Plans = 1)
+        ' S3-2 REPRO3: a segment without steps between step segments -> case change does not count over it
+        Dim er3 As New SimEditor()
+        Dim rr3 = NewOpsReceiver(er3, f)
+        rr3.HandleSegmentsForTest("sX3", StepSeg(1, "[" & T("alpha beta") & "]"))
+        rr3.HandleSegmentsForTest("sX3", "[{""seg"":2,""text"":""gamma delta"",""final"":true}]")
+        rr3.HandleSegmentsForTest("sX3", StepSeg(3, "[" & O("capitalizeLastWord") & "]"))
+        Check("w978 r2 S3-2 REPRO3: plain segment resets the bookkeeping, nothing garbled", er3.ToString() = "alpha beta gamma delta")
+        ' S3-3 REPRO4: 60 line breaks inside one text step -> at most 20 ops and 40 steps
+        Dim er4 As New SimEditor()
+        Dim rr4 = NewOpsReceiver(er4, f)
+        rr4.HandleSegmentsForTest("sX4", StepSeg(1, "[" & T(String.Join(vbLf, System.Linq.Enumerable.Repeat("x", 61))) & "]"))
+        Check("w978 r2 S3-3 REPRO4: line breaks inside text count toward the 20-op limit", er4.ChordsSeen.Count <= DictationOps.MaxOps AndAlso er4.Plans <= DictationOps.MaxSteps)
+        ' S2-1: line break by field kind
+        Dim er5 As New SimEditor()
+        Dim rr5 = NewOpsReceiver(er5, f, lineKind:=DictationOps.LineSpace)
+        rr5.HandleSegmentsForTest("sX5", StepSeg(1, "[" & T("Hallo") & "," & O("newLine", 3) & "," & T("Welt") & "]"))
+        Check("w978 r2 S2-1: terminal/single-line/unknown field -> ONE space, no key chord", er5.ToString() = "Hallo Welt" AndAlso er5.ChordsSeen.Count = 0)
+        Dim er6 As New SimEditor()
+        Dim rr6 = NewOpsReceiver(er6, f, lineKind:=DictationOps.LineCell)
+        rr6.HandleSegmentsForTest("sX6", StepSeg(1, "[" & T("Zeile 1") & "," & O("newLine") & "," & T("Zeile 2") & "]"))
+        Check("w978 r2 S2-1: Excel cell -> Alt+Enter", er6.ChordsSeen.Count = 1 AndAlso er6.ChordsSeen(0) = DictationOps.ChordCellBreak AndAlso er6.ToString() = "Zeile 1" & vbLf & "Zeile 2")
+        Dim er7 As New SimEditor()
+        Dim rr7 = NewOpsReceiver(er7, f, enter:=True, lineKind:=DictationOps.LineSpace)
+        rr7.HandleSegmentsForTest("sX7", StepSeg(1, "[" & T("A") & "," & O("newLine") & "]"))
+        Check("w978 r2 S2-1: 'Enter sends' on -> plain Enter whatever the field (the person chose it)", er7.ChordsSeen.Count = 1 AndAlso er7.ChordsSeen(0) = DictationOps.ChordEnter)
+        Check("w978 r2 keys: cell break = Alt+Return", KeysText(DictationKeys.ChordKeys(DictationOps.ChordCellBreak)) = "12/0 0D/0 0D/2 12/2")
+        Check("w978 r2 field kind: consoles and terminals -> space",
+              DictationKeys.LineBreakKindFor("ConsoleWindowClass", "", 0, "") = DictationOps.LineSpace AndAlso
+              DictationKeys.LineBreakKindFor("CASCADIA_HOSTING_WINDOW_CLASS", "Windows.UI.Input.InputSite.WindowClass", 0, "Document") = DictationOps.LineSpace AndAlso
+              DictationKeys.LineBreakKindFor("PuTTY", "PuTTY", 0, "") = DictationOps.LineSpace)
+        Check("w978 r2 field kind: Excel -> cell, Word/Outlook body -> soft",
+              DictationKeys.LineBreakKindFor("XLMAIN", "EXCEL7", 0, "") = DictationOps.LineCell AndAlso
+              DictationKeys.LineBreakKindFor("OpusApp", "_WwG", 0, "") = DictationOps.LineSoft AndAlso
+              DictationKeys.LineBreakKindFor("rctrl_renwnd32", "_WwG", 0, "") = DictationOps.LineSoft)
+        Check("w978 r2 field kind: multi-line edit/rich edit -> soft, single-line edit (Run box) -> space",
+              DictationKeys.LineBreakKindFor("Notepad", "RichEditD2DPT", &H4, "") = DictationOps.LineSoft AndAlso
+              DictationKeys.LineBreakKindFor("Notepad", "Edit", &H50200004, "") = DictationOps.LineSoft AndAlso
+              DictationKeys.LineBreakKindFor("#32770", "Edit", &H50010080, "Edit") = DictationOps.LineSpace)
+        Check("w978 r2 R2-1: multi-line edit in a dialog only with ES_WANTRETURN -> soft, else space",
+              DictationKeys.LineBreakKindFor("#32770", "Edit", &H50010084, "") = DictationOps.LineSpace AndAlso
+              DictationKeys.LineBreakKindFor("#32770", "Edit", &H50011084, "") = DictationOps.LineSoft AndAlso
+              DictationKeys.LineBreakKindFor("#32770", "RICHEDIT50W", &H4, "") = DictationOps.LineSpace)
+        Check("w978 r2 field kind: browser document -> soft, browser edit/address bar/unknown -> space",
+              DictationKeys.LineBreakKindFor("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", 0, "Document") = DictationOps.LineSoft AndAlso
+              DictationKeys.LineBreakKindFor("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", 0, "Edit") = DictationOps.LineSpace AndAlso
+              DictationKeys.LineBreakKindFor("Chrome_WidgetWin_1", "Chrome_WidgetWin_1", 0, "Edit") = DictationOps.LineSpace AndAlso
+              DictationKeys.LineBreakKindFor("SomeApp", "SomeControl", 0, "") = DictationOps.LineSpace)
+        ' S3-1: unsure ranges are never deleted/selected; NFC
+        Dim er8 As New SimEditor()
+        Dim rr8 = NewOpsReceiver(er8, f)
+        rr8.HandleSegmentsForTest("sX8", StepSeg(1, "[" & T("Super " & ChrW(&HD83D) & ChrW(&HDC4D) & ChrW(&HD83C) & ChrW(&HDFFD)) & "," & O("deleteLastWord") & "]"))
+        Dim er9 As New SimEditor()
+        Dim rr9 = NewOpsReceiver(er9, f)
+        rr9.HandleSegmentsForTest("sX9", StepSeg(1, "[" & T("Pfeil -> rechts") & "," & O("deleteLastWord", 2) & "," & O("selectLastSentence") & "]"))
+        Check("w978 r2 S3-1: emoji cluster / AutoCorrect sequence -> delete and select skipped",
+              er8.ToString() = "Super " & ChrW(&HD83D) & ChrW(&HDC4D) & ChrW(&HD83C) & ChrW(&HDFFD) AndAlso er9.ToString() = "Pfeil -> rechts" AndAlso er9.ChordsSeen.Count = 0)
+        Dim er10 As New SimEditor()
+        Dim rr10 = NewOpsReceiver(er10, f)
+        rr10.HandleSegmentsForTest("sX10", StepSeg(1, "[" & T("Caf" & "e" & ChrW(&H301)) & "]"))
+        Check("w978 r2 S3-1: text is NFC-normalised before typing", er10.ToString() = "Caf" & ChrW(&HE9))
+        Check("w978 r2 S3-1: apostrophes and quotes do not make a range unsure (same length after AutoCorrect)",
+              Not DictationOps.IsUnsure("l'école ""gut""") AndAlso DictationOps.IsUnsure("(C) Firma") AndAlso DictationOps.IsUnsure("e" & ChrW(&H301)))
+        ' S4-1: the space in front of a deleted first word stays -> the next text does not stick to foreign text
+        Dim er11 As New SimEditor("am")
+        Dim rr11 = NewOpsReceiver(er11, f)
+        rr11.HandleSegmentsForTest("sX11", StepSeg(1, "[" & T(" Montag") & "]"))
+        rr11.HandleSegmentsForTest("sX11", StepSeg(2, "[" & O("deleteLastWord") & "]"))
+        rr11.HandleSegmentsForTest("sX11", StepSeg(3, "[" & T("Dienstag") & "]"))
+        Check("w978 r2 S4-1: foreign 'am' + ' Montag', delete, 'Dienstag' -> 'am Dienstag'", er11.ToString() = "am Dienstag")
+    End Sub
+
+    ' ---- 2.1.21 W974 (DARO UID 2369, BUG-16420): the dictation dot tells the connection truth. Grey = connecting (not
+    ' yet registered), green = connected and waiting for the phone, Red Ink red = typing, amber = a problem or a hint.
+    ' Until 2.1.20 "ready" was grey (looked like "nothing works") and was shown before the Helper accepted the receiver.
+    Private Sub W974Checks()
+        Check("w974 dot: ready green", DictationIndicator.DotColor("ready") = DictationIndicator.DotGreen)
+        Check("w974 dot: active Red Ink red", DictationIndicator.DotColor("active") = DictationIndicator.DotRed)
+        Check("w974 dot: helperOff / signIn / offline amber",
+              DictationIndicator.DotColor("helperOff") = DictationIndicator.DotAmber AndAlso DictationIndicator.DotColor("signIn") = DictationIndicator.DotAmber AndAlso
+              DictationIndicator.DotColor("offline") = DictationIndicator.DotAmber)
+        Check("w974 dot: connecting grey", DictationIndicator.DotColor("connecting") = System.Drawing.Color.Gray)
+        Check("w974 dot: green, red and amber differ", DictationIndicator.DotGreen <> DictationIndicator.DotRed AndAlso DictationIndicator.DotGreen <> DictationIndicator.DotAmber AndAlso
+              DictationIndicator.DotRed <> DictationIndicator.DotAmber)
+        For Each lang In {"de", "en", "fr", "it"}
+            Dim b = UiStrings.GetBundle(lang)
+            For Each key In {"desktop.dictation.ready", "desktop.dictation.connecting"}
+                Dim value As String = Nothing : b.TryGetValue(key, value)
+                Check("w974 text " & lang & " " & key, Not String.IsNullOrWhiteSpace(value) AndAlso value <> key AndAlso Not value.Contains(ChrW(&HDF)))
+            Next
+        Next
+        Dim de = UiStrings.GetBundle("de")
+        Check("w974 text de ready says connected", de("desktop.dictation.ready") = "Verbunden " & ChrW(&H2013) & " wartet auf das Telefon")
+        Dim priorContext As System.Threading.SynchronizationContext = System.Threading.SynchronizationContext.Current
+        Dim priorAuto As Boolean = System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = False
+        Try
+            Using ind As New DictationIndicator("de", False)          ' created, never shown
+                Dim first As String = ind.CurrentState
+                Dim firstColor As System.Drawing.Color = ind.CurrentDotColor
+                ind.SetState("ready")
+                Dim readyColor As System.Drawing.Color = ind.CurrentDotColor
+                ind.ShowNotice("desktop.dictation.restDropped")
+                Dim noticeColor As System.Drawing.Color = ind.CurrentDotColor
+                ind.EndNotice()
+                Check("w974 indicator: starts 'connecting' grey, not 'ready'", first = "connecting" AndAlso firstColor = System.Drawing.Color.Gray)
+                ' W985 (DARO UID 2390): a hint no longer turns the dot amber (it stays the state colour).
+                Check("w974/w985 indicator: ready green, a hint keeps green, then green",
+                      readyColor = DictationIndicator.DotGreen AndAlso noticeColor = DictationIndicator.DotGreen AndAlso ind.CurrentDotColor = DictationIndicator.DotGreen)
+            End Using
+        Finally
+            System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = priorAuto
+            System.Threading.SynchronizationContext.SetSynchronizationContext(priorContext)
+        End Try
+    End Sub
+    ' ---- 2.1.23 W985 (DARO UID 2390, BUG-16680..16682): adjustments during the dictation never pop up anything; the
+    ' dictation window line is the feedback. Created, never shown; no key is sent.
+    Private Sub W985Checks()
+        Dim W = System.Windows.Forms.ToolTipIcon.Warning, N = System.Windows.Forms.ToolTipIcon.None
+        Check("w985 route: dictation off -> tray balloon as before", AssistantContext.TrayNoticeRoute(False, False, N, False) = "balloon" AndAlso
+              AssistantContext.TrayNoticeRoute(False, True, W, False) = "balloon")
+        Check("w985 route: dictation on, info -> line only (typing or waiting)", AssistantContext.TrayNoticeRoute(True, False, N, False) = "line" AndAlso
+              AssistantContext.TrayNoticeRoute(True, True, System.Windows.Forms.ToolTipIcon.Info, False) = "line")
+        Check("w985 r2 route: warning -> balloon unless the receiver is typing, then line (never suppressed)",
+              AssistantContext.TrayNoticeRoute(True, False, W, False) = "balloon" AndAlso
+              AssistantContext.TrayNoticeRoute(True, True, W, False) = "lineWarning" AndAlso
+              AssistantContext.TrayNoticeRoute(True, True, System.Windows.Forms.ToolTipIcon.Error, False) = "lineWarning")
+        Check("w985 r2 route: update installing keeps its balloon (alwaysBalloon)", AssistantContext.TrayNoticeRoute(True, True, N, True) = "balloon")
+        Dim priorContext As System.Threading.SynchronizationContext = System.Threading.SynchronizationContext.Current
+        Dim priorAuto As Boolean = System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall
+        Dim priorNow As System.Func(Of Long) = DictationIndicator.NowMs
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = False
+        Dim clock As Long = 1000000
+        DictationIndicator.NowMs = Function() clock
+        Try
+            Using ind As New DictationIndicator("de", False)
+                ind.SetState("active")
+                Dim first As Boolean = ind.ShowNoticeText("desktop.dictation.restDropped", UiStrings.GetText("desktop.dictation.restDropped", "de"))
+                Dim colourKept As Boolean = ind.CurrentDotColor = DictationIndicator.DotRed
+                ind.EndNotice()
+                clock += 10000
+                Dim again As Boolean = ind.ShowNoticeText("desktop.dictation.restDropped", "x")
+                Dim quiet As Boolean = Not again AndAlso ind.CurrentNotice = "" AndAlso ind.CurrentState = "active" AndAlso ind.NoticesSuppressed = 1
+                clock += DictationIndicator.NoticeRepeatMs
+                Dim later As Boolean = ind.ShowNoticeText("desktop.dictation.restDropped", "x")
+                ind.EndNotice()
+                Dim other As Boolean = ind.ShowNoticeText("tray:abc", "abc") AndAlso ind.CurrentNotice = "tray:abc"
+                ind.EndNotice()
+                Check("w985 indicator: first hint shown, dot keeps the state colour (no amber flash)", first AndAlso colourKept)
+                Check("w985 indicator: same hint again within a minute changes nothing (only logged)", quiet)
+                Check("w985 indicator: after a minute the hint may come once more; another hint is independent", later AndAlso other)
+                Check("w985 indicator: empty text never shown", Not ind.ShowNoticeText("k", "  "))
+                ind.ShowNoticeText("tray:warn", "Warnung")
+                ind.EndNotice()
+                Check("w985 r2 indicator: a warning is never suppressed by the once-a-minute rule", ind.ShowNoticeText("tray:warn", "Warnung", True) AndAlso ind.CurrentNotice = "tray:warn")
+            End Using
+        Finally
+            DictationIndicator.NowMs = priorNow
+            System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = priorAuto
+            System.Threading.SynchronizationContext.SetSynchronizationContext(priorContext)
+        End Try
+        Dim src As String = ""
+        Try
+            Dim dir As String = System.AppContext.BaseDirectory
+            For i As Integer = 0 To 8
+                Dim candidate As String = System.IO.Path.Combine(dir, "AssistantContext.vb")
+                If System.IO.File.Exists(candidate) Then src = System.IO.File.ReadAllText(candidate) : Exit For
+                dir = System.IO.Path.GetDirectoryName(dir.TrimEnd(System.IO.Path.DirectorySeparatorChar))
+                If dir Is Nothing Then Exit For
+            Next
+        Catch
+        End Try
+        If src.Length > 0 Then
+            Dim direct As Integer = System.Text.RegularExpressions.Regex.Matches(src, "tray\.ShowBalloonTip\(").Count
+            Check("w985 source: every tray message goes through TrayNotice (one direct call inside it)", direct = 1)
+        End If
+    End Sub
+    Private Sub W951Checks()
+        Dim none = System.Threading.CancellationToken.None
+        Dim long1 As String = New String("a"c, 40) & New String("b"c, 40) & New String("c"c, 20)      ' 100 chars = 4 batches
+        ' --- P010 Windows SendCore, sibling path 1: text batch after a window change (no modifier, e.g. mouse click)
+        Dim f1 As New FakeFields With {.SwitchAfterEvents = 64, .SwitchTo = "300:400:0"}
+        Dim r1 = f1.Send(PlanFor(long1, "100:200:0"), Function() False, Function() f1.Focus(0))
+        Check("w951 P010: text batches stop at a window change (only the first batch typed, nothing in the new window)",
+              Not r1.Complete AndAlso r1.Reason = "focus" AndAlso r1.UnitsDone = 32 AndAlso f1.Field("100:200") = New String("a"c, 32) AndAlso f1.Field("300:400") = "")
+        ' sibling path 2: other control in the same window (window same, control differs)
+        Dim f2 As New FakeFields With {.SwitchAfterEvents = 64, .SwitchTo = "100:201:0"}
+        Dim r2 = f2.Send(PlanFor(long1, "100:200:0"), Function() False, Function() f2.Focus(0))
+        Check("w951 P010: other control of the same window = other field, rest not typed there",
+              r2.Reason = "focus" AndAlso r2.UnitsDone = 32 AndAlso f2.Field("100:201") = "")
+        ' sibling path 3: Alt+Tab = modifier pause, the window changes during the wait (before the first batch)
+        Dim f3 As New FakeFields With {.Paused = "modifier", .SleepsUntilSwitch = 3, .SwitchTo = "300:400:0"}
+        Dim r3 = f3.Send(PlanFor("geheimer Text", "100:200:0"), Function() False, Function() f3.Focus(0))
+        Check("w951 P010: Alt+Tab before the first batch: after the pause nothing is typed into the new window",
+              r3.Reason = "focus" AndAlso r3.UnitsDone = 0 AndAlso f3.Field("300:400") = "" AndAlso f3.Injects = 0)
+        ' sibling path 4: Alt+Tab between two batches (pause starts after batch 1)
+        Dim f4 As New FakeFields()
+        Dim injectThenPause As System.Func(Of System.Collections.Generic.List(Of System.Tuple(Of UShort, UShort, UInteger)), Integer) =
+            Function(keys)
+                Dim n As Integer = f4.Inject(keys)
+                If f4.Injects = 1 Then f4.Paused = "modifier" : f4.SleepsUntilSwitch = 4 : f4.SwitchTo = "300:400:0"
+                Return n
+            End Function
+        Dim r4 = DictationKeys.SendCore(PlanFor(long1, "100:200:0"), Function() False, Function() f4.Focus(0), AddressOf f4.Pause, injectThenPause, AddressOf f4.Sleep)
+        Check("w951 P010: Alt+Tab between batches: first batch only, nothing after the pause in the new window",
+              r4.Reason = "focus" AndAlso r4.UnitsDone = 32 AndAlso f4.Field("300:400") = "" AndAlso f4.Injects = 1)
+        ' same field, only an input of the person (mouse/keyboard) -> text continues (no regression)
+        Dim f5 As New FakeFields With {.SwitchAfterEvents = 64, .SwitchTo = "100:200:7"}
+        Dim r5 = f5.Send(PlanFor(long1, "100:200:0"), Function() False, Function() f5.Focus(0))
+        Check("w951 P010: same field after an input of the person -> text continues", r5.Complete AndAlso f5.Field("100:200") = long1)
+        ' backspace batch after an input of the person in the same field -> 'input' (no backspace), not 'focus'
+        Dim f6 As New FakeFields()
+        f6.Focus(0) = "100:200:3"
+        Dim r6 = f6.Send(New DictationPlan With {.Backspaces = 2, .NextFocus = "100:200:0"}, Function() False, Function() f6.Focus(0))
+        Check("w951 P010: backspaces after an input of the person = 'input', nothing deleted", r6.Reason = "input" AndAlso r6.BackspacesDone = 0 AndAlso f6.Injects = 0)
+        ' --- P010 receiver (Windows), whole path: interim segment, window change mid-batch, more updates + final
+        Dim f7 As New FakeFields With {.SwitchAfterEvents = 64, .SwitchTo = "300:400:0"}
+        Dim rc7 = NewW951Receiver(f7)
+        rc7.HandleSegmentsForTest("w7", "[{""seg"":1,""text"":""" & long1 & """,""final"":false}]")
+        rc7.HandleSegmentsForTest("w7", "[{""seg"":1,""text"":""" & long1 & " und mehr"",""final"":false}]")
+        rc7.HandleSegmentsForTest("w7", "[{""seg"":1,""text"":""" & long1 & " und mehr."",""final"":true}]")
+        Dim inNew7 As String = f7.Field("300:400")
+        rc7.HandleSegmentsForTest("w7", "[{""seg"":2,""text"":""Zweiter Satz."",""final"":true}]")
+        Check("w951 P010 receiver: rest of the started segment never typed in the new window, hint once",
+              inNew7 = "" AndAlso f7.Field("100:200") = New String("a"c, 32) AndAlso rc7.RestDroppedCount = 1 AndAlso Not rc7.HasPending)
+        Check("w951 P010 receiver: the next segment follows the cursor", f7.Field("300:400") = "Zweiter Satz." AndAlso f7.Field("100:200") = New String("a"c, 32))
+        ' focus moved between two updates of a segment (no batch running) -> rest dropped at plan time
+        Dim f8 As New FakeFields()
+        Dim rc8 = NewW951Receiver(f8)
+        rc8.HandleSegmentsForTest("w8", "[{""seg"":1,""text"":""Sehr geehrte"",""final"":false}]")
+        f8.Focus(0) = "300:400:1"
+        rc8.HandleSegmentsForTest("w8", "[{""seg"":1,""text"":""Sehr geehrte Frau Muster"",""final"":true}]")
+        Check("w951 P010 receiver: field change between updates -> rest dropped, hint", f8.Field("300:400") = "" AndAlso f8.Field("100:200") = "Sehr geehrte" AndAlso rc8.RestDroppedCount = 1)
+        ' rest waiting after a modifier stop, focus moves meanwhile -> dropped on retry, later updates skipped, hint
+        Dim f9 As New FakeFields()
+        Dim rc9 = NewW951Receiver(f9)
+        ' first send: 1 batch typed, then a modifier pause that outlasts 2 s (sleep never ends it)
+        Dim firstBatchThenHold As System.Func(Of System.Collections.Generic.List(Of System.Tuple(Of UShort, UShort, UInteger)), Integer) =
+            Function(keys)
+                Dim n As Integer = f9.Inject(keys)
+                If f9.Injects = 1 Then f9.Paused = "modifier"
+                Return n
+            End Function
+        rc9.SendKeys = Function(p, s, fo) DictationKeys.SendCore(p, s, fo, AddressOf f9.Pause, firstBatchThenHold, AddressOf f9.Sleep)
+        rc9.HandleSegmentsForTest("w9", "[{""seg"":1,""text"":""" & long1 & """,""final"":false}]")
+        Dim waiting9 As Boolean = rc9.HasPending
+        f9.Focus(0) = "300:400:2" : f9.Paused = ""
+        rc9.RetryPending(none)
+        rc9.HandleSegmentsForTest("w9", "[{""seg"":1,""text"":""" & long1 & "!"",""final"":true}]")
+        Check("w951 P010 receiver: waiting rest after a pause + window change -> dropped, later update skipped, hint",
+              waiting9 AndAlso Not rc9.HasPending AndAlso f9.Field("300:400") = "" AndAlso rc9.RestDroppedCount = 1)
+        ' a segment that has not typed anything yet when the window changes follows the cursor (not dropped)
+        Dim f10 As New FakeFields With {.Paused = "ownwindow"}
+        Dim rc10 = NewW951Receiver(f10)
+        rc10.HandleSegmentsForTest("w10", "[{""seg"":1,""text"":""Neuer Satz."",""final"":true}]")
+        f10.Focus(0) = "300:400:0" : f10.Paused = ""
+        rc10.RetryPending(none)
+        Check("w951 P010 receiver: nothing typed yet -> the segment follows the cursor", f10.Field("300:400") = "Neuer Satz." AndAlso f10.Field("100:200") = "" AndAlso rc10.RestDroppedCount = 0)
+        ' --- P013 partial acceptance (Windows only; the Mac CGEvent post has no partial count)
+        Dim f11 As New FakeFields With {.AcceptNext = 9}                 ' 4 strokes + key down of the 5th
+        Dim r11 = f11.Send(PlanFor("Guten Tag", "100:200:0"), Function() False, Function() f11.Focus(0))
+        Check("w951 P013: partial batch -> started keystrokes count (5), the half one is finished, not repeated",
+              r11.Reason = "sendinput" AndAlso r11.UnitsDone = 5 AndAlso f11.Field("100:200") = "Guten" AndAlso f11.Injects = 2)
+        Dim f12 As New FakeFields With {.AcceptNext = 9}
+        Dim rc12 = NewW951Receiver(f12)
+        rc12.HandleSegmentsForTest("w12", "[{""seg"":1,""text"":""Guten Tag."",""final"":true}]")
+        rc12.RetryPending(none)
+        Check("w951 P013 receiver: after a partial batch only the rest is typed (exact text, nothing twice)",
+              f12.Field("100:200") = "Guten Tag." AndAlso Not rc12.HasPending)
+        Dim f13 As New FakeFields With {.AcceptNext = 3}                 ' a + high-surrogate key down of the emoji
+        Dim emojiText As String = "a" & ChrW(&HD83D) & ChrW(&HDE00) & "b"
+        Dim r13 = f13.Send(PlanFor(emojiText, "100:200:0"), Function() False, Function() f13.Focus(0))
+        Check("w951 P013: half-sent emoji is finished (low surrogate + key ups), counted once",
+              r13.UnitsDone = 3 AndAlso f13.Field("100:200") = "a" & ChrW(&HD83D) & ChrW(&HDE00))
+        Dim f14 As New FakeFields With {.AcceptNext = 0}                 ' Windows refused all (e.g. UIPI)
+        Dim rc14 = NewW951Receiver(f14)
+        rc14.HandleSegmentsForTest("w14", "[{""seg"":1,""text"":""abc"",""final"":true}]")
+        Dim nothing14 As Boolean = f14.Field("100:200") = "" AndAlso rc14.HasPending
+        rc14.RetryPending(none)
+        Check("w951 P013: refused batch (0 accepted) is typed once on retry", nothing14 AndAlso f14.Field("100:200") = "abc")
+        Dim f15 As New FakeFields With {.AcceptNext = 3}                 ' 1 backspace + key down of the 2nd
+        Dim b15 As New DictationTyper()
+        b15.Commit(b15.Plan("s", 1, "Tach", False, "100:200:0", False))
+        f15.Typed("100:200") = New System.Text.StringBuilder("Tach")
+        Dim p15 = b15.Plan("s", 1, "Ta", False, "100:200:0", False)
+        Dim r15 = f15.Send(p15, Function() False, Function() f15.Focus(0))
+        Check("w951 P013: partial backspace batch counts started backspaces only", r15.BackspacesDone = 2 AndAlso f15.Field("100:200") = "Ta")
+        ' --- round 2 (check docs\p18\W951\check-ASKDICT.md)
+        ' F2 plan path (checker C2): mouse move, then a correction inside the protected text -> nothing appended
+        Dim g2 As New DictationTyper()
+        g2.Commit(g2.Plan("s", 1, "Hello word", False, "100:200:0", False))
+        Dim pg2 = g2.Plan("s", 1, "Hello world", True, "100:200:1", False)
+        Check("w951 F2 plan: correction inside protected text after person input -> nothing typed (no 'Hello wordd')", pg2.Backspaces = 0 AndAlso pg2.Text = "")
+        Dim pg2b = g2.Plan("s", 1, "Hello word and more", False, "100:200:1", False)
+        Check("w951 F2 plan: an update that fits the field continues", pg2b.Backspaces = 0 AndAlso pg2b.Text = " and more")
+        ' F2 input-requeue path (checker C1): input between plan and backspace batch -> requeued, retry appends nothing
+        Dim fc1 As New FakeFields()
+        Dim rcc1 = NewW951Receiver(fc1)
+        rcc1.HandleSegmentsForTest("c1", "[{""seg"":1,""text"":""Hello word"",""final"":false}]")
+        rcc1.SendKeys = Function(p, s, fo)
+                            fc1.Focus(0) = "100:200:1"            ' the person moved the mouse right after the plan
+                            Return fc1.Send(p, s, fo)
+                        End Function
+        rcc1.HandleSegmentsForTest("c1", "[{""seg"":1,""text"":""Hello world"",""final"":true}]")
+        rcc1.RetryPending(none)
+        Check("w951 F2 receiver (C1): 'input' stop + retry -> field stays 'Hello word', never 'Hello wordd'", fc1.Field("100:200") = "Hello word" AndAlso Not rcc1.HasPending)
+        ' F3 (checker C6): partial backspace batch, then the retry finishes the correction exactly
+        Dim fc6 As New FakeFields()
+        Dim rcc6 = NewW951Receiver(fc6)
+        rcc6.HandleSegmentsForTest("c6", "[{""seg"":1,""text"":""Hallo Welt"",""final"":false}]")
+        fc6.AcceptNext = 3                                    ' 1 backspace + key down of the 2nd
+        rcc6.HandleSegmentsForTest("c6", "[{""seg"":1,""text"":""Hallo Wald"",""final"":true}]")
+        Dim mid6 As String = fc6.Field("100:200")
+        rcc6.RetryPending(none)
+        Check("w951 F3 (C6): partial backspaces + retry -> exactly 'Hallo Wald' (not 'Hallo Weld')", mid6 = "Hallo We" AndAlso fc6.Field("100:200") = "Hallo Wald" AndAlso Not rcc6.HasPending)
+        ' F3 typer: a stop without person input keeps the old protection; 'input' protects all
+        Dim g3 As New DictationTyper()
+        g3.Commit(g3.Plan("s", 1, "Hallo Welt", False, "100:200:0", False))
+        Dim pg3 = g3.Plan("s", 1, "Hallo Wald", False, "100:200:0", False)
+        g3.CommitPartial(pg3, 1, 0, protectAll:=False)
+        Dim pg3r = g3.Plan("s", 1, "Hallo Wald", False, "100:200:0", False)
+        Dim g3i As New DictationTyper()
+        g3i.Commit(g3i.Plan("s", 1, "Hallo Welt", False, "100:200:0", False))
+        Dim pg3i = g3i.Plan("s", 1, "Hallo Wald", False, "100:200:0", False)
+        g3i.CommitPartial(pg3i, 1, 0, protectAll:=True)
+        Dim pg3ir = g3i.Plan("s", 1, "Hallo Wald", False, "100:200:0", False)
+        Check("w951 F3 typer: sendinput/modifier stop -> retry deletes the rest of the wrong tail; 'input' -> nothing deleted, nothing appended",
+              pg3r.Backspaces = 2 AndAlso pg3r.Text = "ald" AndAlso pg3ir.Backspaces = 0 AndAlso pg3ir.Text = "")
+        ' F4 (checker C7): after a dropped segment the next one starts in the new field without a separator space
+        Dim fc7 As New FakeFields()
+        Dim rcc7 = NewW951Receiver(fc7)
+        rcc7.HandleSegmentsForTest("c7", "[{""seg"":1,""text"":""Alt."",""final"":true}]")
+        fc7.Focus(0) = "300:400:0"
+        rcc7.HandleSegmentsForTest("c7", "[{""seg"":2,""text"":""Neu."",""final"":true}]")
+        rcc7.HandleSegmentsForTest("c7", "[{""seg"":3,""text"":""Weiter."",""final"":true}]")
+        Check("w951 F4: next segment in another field has no leading space; the one after it gets its space again",
+              fc7.Field("100:200") = "Alt." AndAlso fc7.Field("300:400") = "Neu. Weiter.")
+        ' F1 'Ersetzen' paste-back: re-check right before Ctrl+V
+        Check("w951 F1 paste-back: only same window + control, no modifier, target in front",
+              SelectionService.PasteStillAllowed("10:20", "10:20", False, True) AndAlso
+              Not SelectionService.PasteStillAllowed("10:20", "30:40", False, True) AndAlso
+              Not SelectionService.PasteStillAllowed("10:20", "10:21", False, True) AndAlso
+              Not SelectionService.PasteStillAllowed("10:20", "10:20", True, True) AndAlso
+              Not SelectionService.PasteStillAllowed("10:20", "10:20", False, False) AndAlso
+              Not SelectionService.PasteStillAllowed("", "", False, True))
+        ' --- P013 sibling: Ctrl+C chord of the selection capture partly accepted -> release only pressed keys
+        Dim chord(3) As NativeCapture.INPUT
+        chord(0).ki.wVk = NativeCapture.VK_CONTROL_U
+        chord(1).ki.wVk = NativeCapture.VK_C
+        chord(2).ki.wVk = NativeCapture.VK_C : chord(2).ki.dwFlags = NativeCapture.KEYEVENTF_KEYUP
+        chord(3).ki.wVk = NativeCapture.VK_CONTROL_U : chord(3).ki.dwFlags = NativeCapture.KEYEVENTF_KEYUP
+        Dim rel1 = SelectionService.ReleaseRest(chord, 1)
+        Dim rel2 = SelectionService.ReleaseRest(chord, 2)
+        Dim rel3 = SelectionService.ReleaseRest(chord, 3)
+        Check("w951 P013 sibling: chord partly accepted -> only key-ups of pressed keys, nothing pressed again",
+              rel1.Length = 1 AndAlso rel1(0).ki.wVk = NativeCapture.VK_CONTROL_U AndAlso
+              rel2.Length = 2 AndAlso rel2(0).ki.wVk = NativeCapture.VK_C AndAlso rel2(1).ki.wVk = NativeCapture.VK_CONTROL_U AndAlso
+              rel3.Length = 1 AndAlso rel3(0).ki.wVk = NativeCapture.VK_CONTROL_U AndAlso
+              SelectionService.ReleaseRest(chord, 4).Length = 0 AndAlso SelectionService.ReleaseRest(chord, 0).Length = 0)
+        ' --- hint texts + the dictation window notice (created, never shown)
+        For Each lang In {"de", "en", "fr", "it"}
+            Dim value As String = Nothing : UiStrings.GetBundle(lang).TryGetValue("desktop.dictation.restDropped", value)
+            Check("w951 text " & lang & " restDropped", Not String.IsNullOrWhiteSpace(value) AndAlso value <> "desktop.dictation.restDropped" AndAlso
+                  Not value.Contains(ChrW(&HDF)) AndAlso Not value.Contains(ChrW(&HC3)))
+        Next
+        Dim priorContext As System.Threading.SynchronizationContext = System.Threading.SynchronizationContext.Current
+        Dim priorAuto As Boolean = System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = False
+        Try
+            Using ind As New DictationIndicator("de", False)
+                ind.SetState("active")
+                ind.ShowNotice("desktop.dictation.restDropped")
+                Dim shown As Boolean = ind.CurrentNotice = "desktop.dictation.restDropped"
+                ind.EndNotice()
+                Check("w951 indicator: hint shown, then the state comes back", shown AndAlso ind.CurrentNotice = "" AndAlso ind.CurrentState = "active")
+                ind.ShowNotice("desktop.dictation.restDropped")
+                ind.SetState("ready")
+                Check("w951 indicator: a new state replaces the hint", ind.CurrentNotice = "" AndAlso ind.CurrentState = "ready")
+            End Using
+        Finally
+            System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = priorAuto
+            System.Threading.SynchronizationContext.SetSynchronizationContext(priorContext)
+        End Try
+        Check("w951: field key = window + control (shared by typer and receiver)", DictationTyper.FieldOf("1:2:3") = "1:2" AndAlso DictationReceiver.FieldOf("1:2:3") = "1:2")
     End Sub
 
     ' ---- 2.1.18 W925 (DARO UID 2258, BUG-14480..14486): DPI sizing, server search reason, Enter switch, line breaks.
@@ -684,6 +1510,12 @@ Module Program
 
     <System.STAThread>
     Function Main() As Integer
+        If ReaderChecks.RunAsChild() Then Return 0
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--reader-only") >= 0 Then
+            ReaderChecks.Run(AddressOf Check)                    ' no window, no key, no read of the desktop
+            System.Console.WriteLine($"{passed} passed, {failed} failed")
+            Return If(failed = 0, 0, 1)
+        End If
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--front-check") >= 0 Then Return RunFrontCheck(System.Environment.GetCommandLineArgs())
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--dictation-e2e") >= 0 Then Return RunDictationE2E()
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--confirm-shot") >= 0 Then Return RunConfirmShot(System.Environment.GetCommandLineArgs())
@@ -693,11 +1525,34 @@ Module Program
             System.Console.WriteLine($"{passed} passed, {failed} failed")
             Return If(failed = 0, 0, 1)
         End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--w1040-only") >= 0 Then
+            LanguageChecks.Run(AddressOf Check)                  ' no window, no key
+            System.Console.WriteLine($"{passed} passed, {failed} failed")
+            Return If(failed = 0, 0, 1)
+        End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--w951-only") >= 0 Then
+            ' W951: dictation focus/partial checks only (fake keyboard, no window shown, no real key)
+            W951Checks()
+            W974Checks()
+            W978Checks()
+            W985Checks()
+            DictationChecks()
+            DictationRound2Checks()
+            W13924Checks()
+            System.Console.WriteLine($"{passed} passed, {failed} failed")
+            Return If(failed = 0, 0, 1)
+        End If
         W914Checks()
         Uid2237Checks()
         W13924Checks()
         W13924CursorCheck()
         W925Checks()
+        W945Checks()
+        W951Checks()
+        W974Checks()
+        W978Checks()
+        W985Checks()
+        LanguageChecks.Run(AddressOf Check)
         ' ---- BUG-11903: licence refusal names the reason (Microsoft licenseReason, mail/set-up reason)
         Check("licence: licenseReason SEATS_FULL", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""licenseReason"":""SEATS_FULL""}").ResourceKey = "desktop.license.seatsFull")
         Check("licence: reason NOT_CONFIGURED", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""reason"":""NOT_CONFIGURED""}").ResourceKey = "desktop.license.notConfigured")
@@ -805,6 +1660,7 @@ Module Program
         srv.Wait(10000) : srv2.Wait(10000)
         DictationChecks()
         DictationRound2Checks()
+        ReaderChecks.Run(AddressOf Check)
         System.Console.WriteLine($"{passed} passed, {failed} failed")
         Return If(failed = 0, 0, 1)
     End Function
@@ -848,13 +1704,17 @@ Module Program
         Check("dictation r2: other focused control = no backspace", pf.Backspaces = 0 AndAlso pf.Text = "")
         Dim pg = f.Plan("s", 1, "Gute", False, "100:200:1", False)
         Check("dictation r2: input of the person since last keystroke = no backspace", pg.Backspaces = 0)
+        If Not NoKeys Then
         Dim sentFocus = DictationKeys.Send(New DictationPlan With {.Backspaces = 2, .NextFocus = "A"}, Function() False, Function() "B")
         Check("dictation r2: Send stops before backspaces when focus changed", Not sentFocus.Complete AndAlso sentFocus.Reason = "focus" AndAlso sentFocus.BackspacesDone = 0)
+        End If
         ' S3-3 strokes never split a character; S3-4 "Aus" stops before the next batch
         Dim strokes = DictationKeys.Strokes(New DictationPlan With {.Text = "a" & ChrW(&HD83D) & ChrW(&HDE00)})
         Check("dictation r2: emoji = one stroke with 4 key events", strokes.Count = 2 AndAlso strokes(1).Units = 2 AndAlso strokes(1).Keys.Count = 4)
+        If Not NoKeys Then
         Dim stopped = DictationKeys.Send(New DictationPlan With {.Text = "abc"}, Function() True, Nothing)
         Check("dictation r2: Aus = nothing more typed", Not stopped.Complete AndAlso stopped.Reason = "stopped" AndAlso stopped.UnitsDone = 0)
+        End If
         ' partial commit: typed part kept and never deleted, rest follows
         Dim c As New DictationTyper()
         Dim pc = c.Plan("s", 1, "Hallo Welt", False, "w", False)
@@ -897,9 +1757,12 @@ Module Program
         p = Step1(t, "s1", 2, "Wieso", False, 7)
         Check("dictation: older segment ignored", p.Seg < 0)
         p = Step1(t, "s1", 3, ", gut so", False, 9)
-        Check("dictation: focus moved: no backspace, rest typed in new window", p.Backspaces = 0 AndAlso p.Text = " so")
+        ' 2.1.20 W951 (P43-P010, DARO decision 1): the rest of a started segment is NOT typed in the new window
+        Check("dictation: focus moved mid-segment: rest dropped, nothing typed in the new window", p.Dropped AndAlso p.Backspaces = 0 AndAlso p.Text = "")
         p = Step1(t, "s1", 3, ", hm", False, 9)
-        Check("dictation: after focus move only text typed there may be deleted", p.Backspaces = 3 AndAlso p.Text = "")
+        Check("dictation: later updates of the dropped segment are skipped", p.Seg < 0 AndAlso p.Backspaces = 0 AndAlso p.Text = "")
+        p = Step1(t, "s1", 4, "weiter", False, 9)
+        Check("dictation: the next segment follows the cursor (new window), no separator space there (W951 F4)", Not p.Dropped AndAlso p.Text = "weiter")
         p = Step1(t, "s2", 1, "Neu", False, 9)
         Check("dictation: new session starts without separator", p.Backspaces = 0 AndAlso p.Text = "Neu")
         Dim u As New DictationTyper()

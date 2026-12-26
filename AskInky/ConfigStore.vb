@@ -47,7 +47,8 @@ Public NotInheritable Class ClientConfig
     ' P18 W430: loop guard for the automatic update (version tried and how often).
     Public Property UpdateAttemptVersion As String = ""
     Public Property UpdateAttemptCount As Integer = 0
-    Public Property SystemPrompt As String = "Antworte direkt, sachlich und knapp auf die Frage. Keine Begrüssung, Selbstvorstellung, Höflichkeitsfloskeln oder einleitende Ankündigung. Nur auf ausdrücklichen Wunsch ausführlich antworten. Verwende Markdown, wenn es der Lesbarkeit dient."
+    ' 2.1.25 W1040 (BUG-18400): one language-neutral default for every interface language (shared with the Mac app).
+    Public Property SystemPrompt As String = RedInk.AskInky.ModelTexts.DefaultInstruction
     Public Property ApiKeyProtected As String = ""
     Public Property DeviceTokenProtected As String = ""
     Public Property CredentialOrigin As String = ""
@@ -70,8 +71,7 @@ Public NotInheritable Class ConfigStore
         Try
             If System.IO.File.Exists(ConfigPath) Then
                 Dim json As String = System.IO.File.ReadAllText(ConfigPath, System.Text.Encoding.UTF8)
-                Dim result As ClientConfig = System.Text.Json.JsonSerializer.Deserialize(Of ClientConfig)(json)
-                If result Is Nothing Then Throw New System.IO.InvalidDataException("Empty configuration")
+                Dim result As ClientConfig = ParseConfig(json)
                 ' Property initializers supply localhost even when the JSON has no HelperUrl.
                 ' Only an explicitly persisted nonempty host counts as user configuration.
                 Using document As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(json)
@@ -110,6 +110,15 @@ Public NotInheritable Class ConfigStore
             ClientLog.Write("config.load.failed.original-file-retained", ex)
         End Try
         Return New ClientConfig()
+    End Function
+
+    ' 2.1.25 W1040 (BUG-18401): config.json always holds the instruction, also when nobody ever changed it. An unchanged
+    ' default of an earlier version becomes the current default; a text somebody wrote stays exactly as it is.
+    Friend Shared Function ParseConfig(json As String) As ClientConfig
+        Dim result As ClientConfig = System.Text.Json.JsonSerializer.Deserialize(Of ClientConfig)(json)
+        If result Is Nothing Then Throw New System.IO.InvalidDataException("Empty configuration")
+        result.SystemPrompt = RedInk.AskInky.ModelTexts.EffectiveInstruction(result.SystemPrompt)
+        Return result
     End Function
 
     Public Shared Function Clone(config As ClientConfig) As ClientConfig

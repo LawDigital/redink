@@ -1604,6 +1604,7 @@ Public NotInheritable Class WordTalkToMeHostAdapter
 
     Private Shared Function GetFocusedOverlaySurfaceName() As String
         Try
+            If Globals.ThisAddIn.HasFocusedWordChat() Then Return "chatbot"
             Dim activeForm As Form = Form.ActiveForm
 
             If activeForm Is Nothing OrElse activeForm.IsDisposed Then

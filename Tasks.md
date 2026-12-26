@@ -1,5 +1,83 @@
 # Tasks
 
+## 2026-12-25 — Inky Auto for classic Outlook, Word preferences and change-based review (V.251226)
+
+- In Word, test the separate automatic pane and last successful On settings across restarts, different documents, manual close, setup failure, protected view and shutdown. Verify the Red Ink settings checkbox, Cancel and the corresponding pane setting.
+- In both hosts, test the 180 and 600 second defaults and per-user overrides, with two documents and a pending request. Opening, scrolling or leaving an unchanged full document idle must not call the model. Test a same-length replacement, new paragraph and edits during a request. In local mode, check one unchanged paragraph per visit after dwell, retaining previous cards.
+- In classic Outlook, test Task > Inky Auto in compose and Explorer with a live inline response. Keep the editor in place. Test signature and quoted text boundaries and the explicit last paragraph setting. Reject received mail. Switch messages, send, discard and close during requests. Check Show, Preview, Apply, Apply all, Ignore and Reset ignored with rich text, hyperlinks and mixed formatting. Never send mail from a review action.
+- Build with Visual Studio 2022 and ensure Outlook imports Directory.Build.targets and its three linked review sources. Check native Office event delivery, Office focus, scroll and DPI on Windows.
+
+## 2026-12-25 — Word review scrolling during reading (V.251226)
+
+- With Full document off, keep previous cards and check a previously reviewed paragraph once on caret dwell. Verify that other paragraphs stay out of both request lanes and context. Restore Full document without clearing cards.
+- From the Word text, single-click each card action, including both Show targets. Test mouse capture and keyboard navigation. Preview should first select the exact text, then open above or below it with DPI changes, multiple screens and long descriptions. On a missing screen range use the review pane. Cancel should leave the text untouched. Apply must still validate the range again.
+- Scroll both ways with the caret elsewhere while Reading and Checking. Include a long wheel gesture, dragging the scrollbar, a small movement within one percent, page gaps and a last card shorter than the pane. Check Chat beside Auto, a second document, DPI changes, Settings and pause/resume.
+- Check WordAuto.Viewport traces for missing range hits and clamped card offsets. Viewport ticks must preserve the selection, document text, model cadence and manual card scroll when the document has not moved.
+
+## 2026-12-25 — Word review sessions, timing and visible hints (V.251226)
+
+- In two documents, ignore the same spelling in A and check B independently. Edit neighbouring text and cycle On, scope and Settings. Reset ignored should enable the affected checks in A. Verify a fresh session after closing the document.
+- Correct a flagged sentence manually, including same-length edits and changes to a second citation. Move the caret away and wait for idle cleanup. Unrelated cards should remain and unchanged evidence must not generate a new model request.
+- Test repeated whole words, embedded substrings and different replacement lengths. Check Show, Apply, Preview and Apply all with and without revisions. Reject ambiguous contextual evidence.
+- Scroll up and down with the caret off-screen and both panes docked. Verify top and bottom evidence, a page boundary and manual card scrolling. Keep the active window and selection unchanged.
+- Switch between Word documents while typing and while both asynchronous reviews run. Open Settings mid-request, edit text, return with unchanged settings, then change just the content criteria. Check stale results, unchanged request counts, no hourly cap and separate 12/30 second spacing for automatic starts. Confirm no policy or anonymization labels in Settings.
+
+## 2026-12-25 — Word review card scope (V.251226)
+
+- Keep the card insertion flag in method scope for scroll restoration in Finally. Verify BC30451 and viewport retention.
+
+## 2026-12-25 — Word review viewport, scaling and chat handoff (V.251226)
+
+- Check Word display scaling and zoom, narrow and wide panes, moving between monitors, and markup in Preview. Read every line and keep every button reachable. Check wheel scrolling without moving the caret. Manual pane scrolling should stay put until the nearest document hint changes.
+- Full document starts checked. Switch it off to check just the active paragraph. Switch while a review is pending and verify that the earlier response cannot repopulate the cards.
+- Verify Send and Clear before More and after repeated host switches. Hand off a hint to a new chat and to an existing chat with an unrelated draft. Check that only one request is sent, the short caption appears in the transcript and the full excerpt reaches the model without running commands or changing the draft.
+
+## 2026-12-25 — Word review with concurrent chat, visible hints and preview (V.251226)
+
+- Keep chat open and edit a paragraph. Verify Checking during model requests, then visible hint text and controls. Repeat with two chats, after hiding and showing the panes, and with a slow Word read. Foreground edits and typing still gate Word reads.
+- Check insertions and deletions in both the card and Preview, including the repeated-word case. Test Apply on local, protected and co-authored documents. A failed co-authoring query is distinct from an actual range lock.
+- Exercise empty results, malformed responses, an unverifiable quote, retries, changed snapshots and repeated edits. Check WordAuto.Start and WordAuto.Response trace entries without source text.
+
+## 2026-12-25 — Compact Word review and chat input (V.251226)
+
+- Dock the chat. Check More, Send, Undock and Inky Auto at different widths. Wrapped lines, dictation, paste and manual newlines grow the input up to three lines. Undock and redock without losing the draft.
+- On and the chat shortcut start per-document review directly. Verify InkyAutoLight and InkyAuto assignments separately and the primary fallback. Settings show models and data use. Review reads original main-story text incrementally during pauses.
+- Inspect one-click Show, both citations, Apply and Preview with tracking on/off, protected text, repeated words, note references and edits made after the result. Confirm the chat receives a readable editable draft and never sends automatically.
+
+## 2026-12-25 — Word chat shortcut and original-text review (V.251226)
+
+- Check Inky Auto below the scrollable chat with More collapsed and expanded. Verify docking, document switching, confirmation, pause/resume and repeated clicks. Native buttons use black text except in high contrast.
+- Start review confirms original-text transmission per document. Review uses private diagnostics settings and no shared anonymization maps. Check global API debug on/off and foreground anonymization independently. Other calls retain their policies.
+
+## 2026-12-25 — Word Inky Auto interop fixes (V.251226)
+
+- Keep Option Strict On. Pass range offsets as values to prevent COM ByRef copy-back into integer offsets. Verify paragraph capture, quote matching and replacement read-back.
+- Measure the Word client area in pixels. Check both pane opening orders at wide and narrow widths and on monitors with different scaling.
+
+## 2026-12-25 — Inky Auto for Word and compact Red Ink chat controls (V.251226)
+
+- Cumulative input is Word Chat R2. Existing chat command, two host layouts, model selection, commands, history import and retention remain available. RI_InkyAuto is a child of Task immediately after Word Chatbot. No new tile or group. Existing button instances share the red style from the Word logo.
+- Open Task > Inky Auto, inspect Settings and check On for this document. Confirm with Start review inside the pane. Review requires confirmation naming the configured models. The optional AlternateModelPath role flags InkyAutoFast and InkyAutoThorough select accessible text models. With no assignment the configured primary model serves that role. The review must stay isolated, with fixed parameters, no shared anonymization state, no API debug and no foreground gate fallback. Opening a handoff prepares editable quoted data only. Send remains manual.
+- The visible pane reads one bounded main-story slice at a time after input stops. Separate spelling and substance workers use immutable passages. The latter compares selected nearby and distant excerpts. This is a rolling review, not certification of complete document coverage. Settings, ignored suggestions and source text are session-only. The rolling 100,000-token budget is an estimate shared by these Word panes in the process.
+- Actions recheck both citations and document identity before use. Apply all is restricted to visible short spelling corrections. Preview is required for other replacements. Structural conflicts block edits. Read back tracked text and stop the batch on any uncertainty. Off clears state, hiding or pausing cancels work. The pane follows the document when explicitly opened in another view. Native Word controls right-hand docking order.
+- Static QA compares project manifests, existing controls, dispatch, model isolation, review scheduling and Word write guards. Model fixtures exercise invalid evidence, duplicate text, stale replies, rolling budget and review timing. Reconstruct the full source and .inky tree from the changed-only overlay and compare it with patch application.
+- Native QA pending on Windows with VS2022 and desktop Word. Rebuild SharedLibrary and Word. Check privilege and tracking states, application shutdown, two documents and two windows, narrow and scaled layouts, history and chat drafts, latency under sustained typing, tables, existing revisions, model refusal and interruptions. No Windows/VSTO build, live model run or typing latency measurement performed here.
+
+## 2026-12-25 — Word chat lifecycle, import and retention (V.251226, revision 2)
+
+- The previous floating close path cancelled and disposed the form and removed draft data. Hide, Escape and user close now keep the document session, draft and in-flight response. Opening Chat again restores the pane. Actual document closure and Office shutdown still end the session.
+- Import chat ... copies a snapshot from another open chat, the last stored chat per saved document, an earlier unsaved document or the shared chat from a previous version. It appends to existing conversations. Legacy context is optional and cannot replace an attached context. Word targets, commands and permissions stay local.
+- Keep for ... in the picker sets the retention period for all Word chats. Default 3 days from the last content change, measured in UTC. Undated settings receive a one-time starting date. Opening or hiding a view does not renew the date. Skip open views, in-flight sends and unsent drafts. Check on startup, periodically and before reopening or importing. Purge only known chat keys and cache names.
+- Source and model checks cover preservation of command handlers, two hidden document sessions, import isolation, retention boundaries, key matching and cumulative package reconstruction. Run native build and Office integration tests on Windows with two documents, cancelled closes, shutdown, drafts, Save As, expired sections, context copies and the legacy settings provider.
+
+## 2026-12-25 — Word chat panes and concurrent documents (V.251226)
+
+- Base RI_Gen2_261225_1149.zip. The Word host had a single chat form, ambient dialog owner, shared document permissions, transcript, last prompt, context manifest and index cache. The host tool loop also modifies the active model configuration.
+- ThisAddIn.Commands tracks one chat per live Word document. Opening Chat in a different view of that document moves its pane. Form1.ChatPane moves the same controls to a standalone window and back. Word's pane X hides the chat. Close and Escape end the session. The existing result pane keeps its separate lifecycle.
+- Form1.DocumentStorage scopes saved history and context by full path. Unsaved documents use separate temporary identities. Users can explicitly import previous shared data. Form1 retains the original send, selection and write checks and isolates model settings. The Word tool selector accepts the chat's advanced-tools flag. The tooling log, idle check and voice focus check now include pane sessions.
+- Source QA compares original event registrations and command bodies, checks project membership and the unchanged .inky tree, and reconstructs the cumulative tree from the changed files. Excel and Outlook change only their release dates. The first edit script expected a different comment near the welcome message and stopped before writing Form1.vb. Rerunning from the source archive corrected the edit anchor. The first block-count test missed a continued If across CRLF lines. The corrected check handles both line endings and distinguishes single-line from multi-line callback lambdas.
+- Native verification still requires Visual Studio 2022 and Word. Exercise two simultaneous documents, two windows on one document, selection changes, queued tools, closing during a response, Save As, pane X, repeated docking, DPI scaling, modal dialogs and host shutdown.
+
 ## 2026-12-21 — Combined delivery for the 09:21 dependency update (V.211226 Develop)
 
 - Use RI_Gen2_261221_0921.zip as the delivery baseline. The combined snapshot supersedes the separate PDF delivery. Apply it once. The earlier checkpoints below document the order of development.

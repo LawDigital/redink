@@ -2736,9 +2736,9 @@ Partial Public Class ThisAddIn
 
     Public Sub RefreshOpenToolingLogPreferenceWindows()
         Try
-            If chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then
-                chatForm.SyncToolingLogPreferenceFromSettings()
-            End If
+            For Each chat As frmAIChat In _wordChats.ToArray()
+                If Not chat.IsDisposed Then chat.SyncToolingLogPreferenceFromSettings()
+            Next
         Catch
         End Try
 

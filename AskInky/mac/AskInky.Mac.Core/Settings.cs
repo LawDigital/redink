@@ -24,8 +24,7 @@ public sealed class AskInkyConfig
     public bool LesedienstEnabled { get; set; } = true;
     public bool LesedienstAllowOthers { get; set; } = true;
     public bool StartAtLogin { get; set; } = true;
-    public string SystemPrompt { get; set; } =
-        "Antworte direkt, sachlich und knapp auf die Frage. Keine Begrüssung, Selbstvorstellung, Höflichkeitsfloskeln oder einleitende Ankündigung. Nur auf ausdrücklichen Wunsch ausführlich antworten. Verwende Markdown, wenn es der Lesbarkeit dient.";
+    public string SystemPrompt { get; set; } = ModelTexts.DefaultInstruction;   // 2.2.20 W1040: language-neutral, shared with Windows
     public double Temperature { get; set; } = 0.7;
 
     [JsonIgnore] public bool SignedIn => UserId.Length > 0 && DeviceToken.Length > 0 || ApiKey.Length > 0 && HelperUrl.Length > 0;
@@ -66,7 +65,12 @@ public sealed class ConfigStore
         try
         {
             if (File.Exists(FilePath))
-                return JsonSerializer.Deserialize<AskInkyConfig>(File.ReadAllText(FilePath)) ?? new AskInkyConfig();
+            {
+                var config = JsonSerializer.Deserialize<AskInkyConfig>(File.ReadAllText(FilePath)) ?? new AskInkyConfig();
+                // 2.2.20 W1040 (BUG-18401): an unchanged default of an earlier version is not a choice of the person.
+                config.SystemPrompt = ModelTexts.EffectiveInstruction(config.SystemPrompt);
+                return config;
+            }
         }
         catch (JsonException) { }
         return new AskInkyConfig();

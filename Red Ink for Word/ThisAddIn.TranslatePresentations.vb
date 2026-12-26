@@ -35,12 +35,12 @@ Partial Public Class ThisAddIn
     ''' PPTX uses DrawingML namespace (a:) with a:p → a:r → a:t structure.
     ''' Called from the unified ProcessWordDocuments pipeline.
     ''' </summary>
-    Private Async Function ProcessPptxOpenXml(pptxPath As String, targetLanguage As String, mode As DocumentProcessMode) As System.Threading.Tasks.Task(Of Boolean)
+    Private Async Function ProcessPptxOpenXml(sourcePath As System.String, pptxPath As System.String, targetLanguage As System.String, mode As DocumentProcessMode) As System.Threading.Tasks.Task(Of Boolean)
         Dim tempDir As String = Path.Combine(Path.GetTempPath(), $"{AN2}_pptx_{Guid.NewGuid():N}")
 
         Try
             ' Extract PPTX (it's a ZIP just like DOCX)
-            ZipFile.ExtractToDirectory(pptxPath, tempDir)
+            ZipFile.ExtractToDirectory(sourcePath, tempDir)
 
             Dim pptDir As String = Path.Combine(tempDir, "ppt")
             If Not Directory.Exists(pptDir) Then
@@ -99,8 +99,7 @@ Partial Public Class ThisAddIn
             ProgressBarModule.GlobalProgressValue = savedProgressValue
 
             ' Repack PPTX
-            File.Delete(pptxPath)
-            ZipFile.CreateFromDirectory(tempDir, pptxPath, CompressionLevel.Optimal, False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, pptxPath, overwrite:=True)
 
             Return True
 

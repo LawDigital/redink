@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.12 - W911 (DARO UID 2225/2226, BUG-13918): dictation receiver of the core.
+// Ask Inky for macOS 2.2.17 (W978 ops-v1 steps; W911 2.2.12) - W911 (DARO UID 2225/2226, BUG-13918): dictation receiver of the core.
 // "askinky-core --dictation" runs while the person has "Diktat vom Telefon empfangen" switched on. It registers this
 // Mac as a receiver of the person's own dictation on the signed-in Helper (POST /v1/prompter/dictation, the device
 // sign-in of this core; the token never leaves this program) and writes ONE JSON line per event to stdout:
@@ -80,7 +80,7 @@ public static class Dictation
                 {
                     if (receiver.Length == 0)
                     {
-                        var reg = new JsonObject { ["op"] = "register", ["name"] = MachineLabel(), ["kind"] = "desktop" };
+                        var reg = RegisterBody();
                         var (status, body, blocked) = await api.PostJsonExAsync(config, Path, reg.ToJsonString(), 10, ct).ConfigureAwait(false);
                         if (status != 200)
                         {
@@ -126,7 +126,11 @@ public static class Dictation
                                     || !segValue.TryGetInt32(out var seg) || seg < 1) continue;
                                 var text = Clean(HelperApi.Str(item, "text"));
                                 if (CodePoints(text) > MaxCodePoints) continue;          // S3-5: same unit as the Helper
-                                segments.Add(new JsonObject { ["seg"] = seg, ["text"] = text, ["final"] = HelperApi.True(item, "final") });
+                                var entry = new JsonObject { ["seg"] = seg, ["text"] = text, ["final"] = HelperApi.True(item, "final") };
+                                // 2.2.17 W978 (ops-v1): steps of a final AI segment, checked here against the closed list.
+                                if (item.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array)
+                                    entry["steps"] = ParseSteps(steps, out _);
+                                segments.Add(entry);
                             }
                         }
                         if (segments.Count > 0)
@@ -190,5 +194,77 @@ public static class Dictation
             case 429: state("offline"); await Task.Delay(10000, ct).ConfigureAwait(false); break;
             default: state("offline"); await Task.Delay(Math.Min(30, backoff) * 1000, ct).ConfigureAwait(false); break;
         }
+    }
+
+    // ---- 2.2.17 W978 (BUG-16490, contract docs/bugs/BUG-16490-dictation-spoken-format/receiver-ops.md "ops-v1",
+    // parity with Windows 2.1.22): the registration announces "ops-v1"; a final AI segment may carry "steps" = text
+    // plus a CLOSED list of operations. The core checks them (names, counts, limits, text cleaning) and hands only valid
+    // steps to the shell, which maps op names to its own fixed keys. Nothing here interprets words or sends keys.
+    public const int MaxSteps = 40;
+    public const int MaxOps = 20;
+
+    /// op name -> highest n (0 = the op takes no count). Closed vocabulary v1 (contract section 4).
+    public static readonly IReadOnlyDictionary<string, int> OpMaxN = new Dictionary<string, int>(StringComparer.Ordinal)
+    {
+        ["newLine"] = 20, ["paragraph"] = 5, ["deleteLastWord"] = 20, ["deleteLastSentence"] = 5, ["deleteLastSegment"] = 5,
+        ["undoLast"] = 5, ["capitalizeLastWord"] = 0, ["lowercaseLastWord"] = 0, ["uppercaseLastWord"] = 0,
+        ["cursorWordLeft"] = 20, ["cursorWordRight"] = 20, ["cursorLineStart"] = 0, ["cursorLineEnd"] = 0,
+        ["cursorDictationStart"] = 0, ["cursorDictationEnd"] = 0, ["selectLastWord"] = 0, ["selectLastSentence"] = 0,
+    };
+
+    public static JsonObject RegisterBody() =>
+        new() { ["op"] = "register", ["name"] = MachineLabel(), ["kind"] = "desktop", ["features"] = new JsonArray("ops-v1") };
+
+    /// Valid steps in order: {"t":"text","v":"…"} (cleaned; a line break becomes its own newLine op) and
+    /// {"t":"op","op":"<name>","n":k}. Unknown op, count out of range, bad entry: left out. Round 2 (S3-3/S4-5): at most
+    /// MaxSteps steps after splitting, MaxOps ops INCLUDING the newLine ops made from line breaks inside text, and
+    /// MaxCodePoints characters of text per segment; what goes beyond is left out. skipped = number left out.
+    public static JsonArray ParseSteps(JsonElement steps, out int skipped)
+    {
+        var list = new JsonArray();
+        skipped = 0;
+        if (steps.ValueKind != JsonValueKind.Array) return list;
+        int ops = 0, chars = 0;
+        foreach (var item in steps.EnumerateArray())
+        {
+            if (list.Count >= MaxSteps || item.ValueKind != JsonValueKind.Object) { skipped++; continue; }
+            var kind = HelperApi.Str(item, "t");
+            if (kind == "text")
+            {
+                // NFC happens in the shell (precomposedStringWithCanonicalMapping): the core runs with
+                // InvariantGlobalization, where .NET string normalisation does not change non-ASCII text.
+                var clean = Clean(HelperApi.Str(item, "v"));
+                var cp = CodePoints(clean);
+                if (chars + cp > MaxCodePoints) { skipped++; continue; }
+                chars += cp;
+                var parts = clean.Split('\n');
+                for (var i = 0; i < parts.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        if (ops >= MaxOps || list.Count >= MaxSteps) { skipped++; break; }
+                        ops++;
+                        list.Add(new JsonObject { ["t"] = "op", ["op"] = "newLine", ["n"] = 1 });
+                    }
+                    if (parts[i].Length > 0)
+                    {
+                        if (list.Count >= MaxSteps) { skipped++; break; }
+                        list.Add(new JsonObject { ["t"] = "text", ["v"] = parts[i] });
+                    }
+                }
+            }
+            else if (kind == "op")
+            {
+                var name = HelperApi.Str(item, "op");
+                if (ops >= MaxOps || !OpMaxN.TryGetValue(name, out var maxN)) { skipped++; continue; }
+                var n = 1;
+                if (item.TryGetProperty("n", out var nValue) && (nValue.ValueKind != JsonValueKind.Number || !nValue.TryGetInt32(out n))) n = -1;
+                if (n < 1 || n > Math.Max(1, maxN)) { skipped++; continue; }
+                ops++;
+                list.Add(new JsonObject { ["t"] = "op", ["op"] = name, ["n"] = n });
+            }
+            else skipped++;
+        }
+        return list;
     }
 }

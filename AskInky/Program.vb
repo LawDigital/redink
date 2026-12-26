@@ -22,6 +22,11 @@ Friend Module Program
     Friend ReadOnly PendingSetupPath As String = System.IO.Path.Combine(StoragePaths.Root, "pending-setup.txt")
     <System.STAThread>
     Public Sub Main(args As String())
+        ' 2.1.26 W1040 (BUG-18405): the reader process of a running Ask Inky; no window, no settings, no instance lock.
+        If args IsNot Nothing AndAlso args.Length = 1 AndAlso args(0) = SelectionReader.Argument Then
+            SelectionReaderChild.Run(AddressOf SelectionReaderChild.Answer)
+            Return
+        End If
         AddHandler System.AppDomain.CurrentDomain.UnhandledException, AddressOf LogUnhandledException
         ' P18 W367 (DARO UID 551): "Ask Inky mit diesem Server verbinden" on the Helper's download page opens
         ' redink-askinky://connect?helper=<address>. Only the address is passed, never a credential; the

@@ -41,7 +41,7 @@
 '
 ' Notes:
 '  - Compare document generation for Word files is handled by tooling logic in
-'    `ThisAddIn.AutoPIlot.Tools.vb` (`CreateWordCompareDocumentForAutoPilot`).
+'    `ThisAddIn.AutoPIlot.Tools.Office.vb` (`CreateWordCompareDocumentForAutoPilotAsync`).
 ' =============================================================================
 
 Option Explicit On
@@ -270,7 +270,6 @@ Partial Public Class ThisAddIn
                                                     state As DocumentProcessingState) As System.Threading.Tasks.Task(Of System.Boolean)
         Dim tempDir As String = Path.Combine(Path.GetTempPath(), AP_TempPrefix & "xml_" & Guid.NewGuid().ToString("N"))
 
-        Dim staged As System.String = Nothing
         Try
             state.Code = "document_open"
             ct.ThrowIfCancellationRequested()
@@ -317,12 +316,7 @@ Partial Public Class ThisAddIn
             Await APProcessSubParts(tempDir, instruction, ct)
 
             state.Code = "document_save"
-            ct.ThrowIfCancellationRequested()
-            staged = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(outputPath), System.IO.Path.GetRandomFileName() & ".tmp")
-            System.IO.Compression.ZipFile.CreateFromDirectory(tempDir, staged, System.IO.Compression.CompressionLevel.Optimal, False)
-            ct.ThrowIfCancellationRequested()
-            System.IO.File.Move(staged, outputPath)
-            staged = Nothing
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
             state.Code = Nothing
 
             ApDashboardLog("DocProcessor: document processing complete", "success")
@@ -334,13 +328,6 @@ Partial Public Class ThisAddIn
             state.Diagnostics = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             Return False
         Finally
-            If staged IsNot Nothing Then
-                Try
-                    System.IO.File.Delete(staged)
-                Catch cleanup As System.Exception
-                    System.Diagnostics.Trace.TraceWarning("DOCX staging cleanup: " & cleanup.GetType().Name)
-                End Try
-            End If
             If Directory.Exists(tempDir) Then
                 Try : Directory.Delete(tempDir, recursive:=True) : Catch : End Try
             End If
@@ -1691,11 +1678,8 @@ Partial Public Class ThisAddIn
         Try
             ApDashboardLog("DocProcessor: starting PowerPoint processing", "step")
 
-            ' Copy input to output (we modify the copy)
-            File.Copy(inputPath, outputPath, overwrite:=True)
-
-            ' Extract PPTX (ZIP)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ' Publish only after all slides and notes have been processed.
+            ZipFile.ExtractToDirectory(inputPath, tempDir)
 
             Dim pptDir As String = Path.Combine(tempDir, "ppt")
             If Not Directory.Exists(pptDir) Then
@@ -1777,8 +1761,7 @@ Partial Public Class ThisAddIn
             End If
 
             ' Repack PPTX
-            File.Delete(outputPath)
-            ZipFile.CreateFromDirectory(tempDir, outputPath, CompressionLevel.Optimal, False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
 
             ApDashboardLog($"DocProcessor: PowerPoint processing complete ({slideCount} slides)", "success")
             Return True
@@ -2087,8 +2070,7 @@ Partial Public Class ThisAddIn
         Try
             ApDashboardLog("DocProcessor: starting Excel processing", "step")
 
-            File.Copy(inputPath, outputPath, True)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ZipFile.ExtractToDirectory(inputPath, tempDir)
 
             ' ── 1. Load shared strings table (may not exist) ──
             Dim sstPath = Path.Combine(tempDir, "xl", "sharedStrings.xml")
@@ -2224,23 +2206,7 @@ Partial Public Class ThisAddIn
 
             ' ── 5. Repack .xlsx with forward-slash entry paths (OOXML requirement) ──
             If anyProcessed Then
-                File.Delete(outputPath)
-                Using zipStream As New FileStream(outputPath, FileMode.Create, FileAccess.Write)
-                    Using archive As New ZipArchive(zipStream, ZipArchiveMode.Create)
-                        For Each filePath In Directory.GetFiles(tempDir, "*", SearchOption.AllDirectories)
-                            ' Build the entry name relative to tempDir, then normalize to forward slashes
-                            Dim entryName = filePath.Substring(tempDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                            entryName = entryName.Replace("\"c, "/"c)
-
-                            Dim entry = archive.CreateEntry(entryName, CompressionLevel.Fastest)
-                            Using entryStream = entry.Open()
-                                Using fileStream As New FileStream(filePath, FileMode.Open, FileAccess.Read)
-                                    fileStream.CopyTo(entryStream)
-                                End Using
-                            End Using
-                        Next
-                    End Using
-                End Using
+                Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
             End If
 
             ApDashboardLog($"DocProcessor: Excel processing complete", "success")

@@ -73,9 +73,19 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .settings-control + .settings-control { margin-top: 13px; }
 .connection-top { justify-content: space-between; margin-bottom: 13px; }
 .connection-value { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-secondary); }
-.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border-strong); flex: none; }
-.connection-dot.connected { background: var(--success-color); }
-.connection-dot.failed { background: var(--error-color); }
+/* 2.1.19 W945 (DARO UID 2309): green = signed in and accepted, amber = reachable but sign-in needed, red = failed. */
+.connection-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--border-strong); flex: none; }
+.connection-dot.connected, .connection-dot.level-ok { background: var(--success-color); }
+.connection-dot.failed, .connection-dot.level-error { background: var(--error-color); }
+.connection-dot.level-warn { background: #c77700; }
+[data-theme="dark"] .connection-dot.level-warn { background: #f0a43a; }
+#connection-state { color: var(--text-primary); font-weight: 600; }
+.connection-note { margin: -4px 0 13px; padding: 9px 12px; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-color);
+    border-left-width: 4px; font-size: 1em; line-height: 1.45; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.connection-note.level-ok { border-color: var(--success-color); background: color-mix(in srgb, var(--success-color) 10%, var(--bg-primary)); }
+.connection-note.level-warn { border-color: #c77700; background: color-mix(in srgb, #c77700 12%, var(--bg-primary)); }
+.connection-note.level-error { border-color: var(--error-color); background: color-mix(in srgb, var(--error-color) 10%, var(--bg-primary)); }
+[data-theme="dark"] .connection-note.level-warn { border-color: #f0a43a; background: color-mix(in srgb, #f0a43a 16%, var(--bg-primary)); }
 .registration-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .registration-actions button { font-size: .92em; padding: 7px 9px; }
 .hotkey-display { display: flex; align-items: center; gap: 7px; }
@@ -87,7 +97,10 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .hotkey-options .dropdown { width: 68px; margin-left: auto; min-height: 29px; padding: 3px 6px; }
 .settings-actions { background: var(--bg-primary); border-top: 1px solid var(--border-color); padding: 10px 12px;
     display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
-.settings-actions .desktop-status { flex: 1; font-size: .87em; line-height: 1.35; max-height: 84px; overflow-y: auto; }
+.settings-actions .desktop-status { flex: 1; font-size: .95em; line-height: 1.4; max-height: 96px; overflow-y: auto; color: var(--text-primary); }
+/* 2.1.19 W945: a problem in the footer is a readable red box, not small grey text. */
+.settings-actions .desktop-status.error { padding: 6px 9px; border-radius: var(--radius-sm, 6px); border-left: 4px solid var(--error-color);
+    background: color-mix(in srgb, var(--error-color) 9%, var(--bg-primary)); font-weight: 600; }
 .settings-actions button { flex: none; }
 .settings-disclosure { padding: 0; }
 .settings-disclosure > summary { cursor: pointer; padding: 12px; font-weight: 600; color: var(--text-primary); }

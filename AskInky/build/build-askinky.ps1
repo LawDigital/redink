@@ -21,6 +21,17 @@ if ($Dotnet -and -not $PackageOnly) {
     $sdk = (& $Dotnet --version) 2>$null
     if (-not $sdk -or [int]($sdk.Split('.')[0]) -lt 10) { throw "Ask Inky braucht das .NET 10 SDK (gefunden: $sdk)." }
 }
+# 2.1.24 W994 (BUG-16860): minimum embedded .NET runtime (security fixes), from AskInky.vbproj.
+$minRuntime = ($proj.Project.PropertyGroup | Where-Object { $_.RedInkMinimumDotnetRuntime } | Select-Object -First 1).RedInkMinimumDotnetRuntime
+if (-not $minRuntime) { throw 'RedInkMinimumDotnetRuntime fehlt in AskInky.vbproj.' }
+if ($Dotnet -and -not $PackageOnly) {
+    $bundled = $null
+    $props = Join-Path (Split-Path -Parent $Dotnet) ("sdk\" + $sdk.Trim() + "\Microsoft.NETCoreSdk.BundledVersions.props")
+    if (Test-Path $props) { $bundled = ([xml](Get-Content $props -Raw)).Project.PropertyGroup.BundledNETCoreAppPackageVersion | Where-Object { $_ } | Select-Object -First 1 }
+    if (-not $bundled -or [version]$bundled -lt [version]$minRuntime) {
+        throw "Das .NET SDK $sdk bringt die Laufzeit $bundled mit; Ask Inky braucht mindestens $minRuntime (neueres SDK verwenden)."
+    }
+}
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
 if ($Dotnet -and -not $env:DOTNET_ROOT) { $env:DOTNET_ROOT = Split-Path -Parent $Dotnet }
 
@@ -33,6 +44,16 @@ New-Item -ItemType Directory -Force $stage, $dist | Out-Null
 if (-not $PackageOnly) {
     & $Dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'obj\publish')
     if ($LASTEXITCODE -ne 0) { throw 'dotnet publish fehlgeschlagen.' }
+    # 2.1.24 W994 (BUG-16860): every runtime pack embedded in the EXE must be at least the minimum version.
+    $deps = Join-Path $root 'obj\Release\net10.0-windows\win-x64\AskInky.deps.json'
+    if (-not (Test-Path $deps)) { throw "Laufzeit-Prüfung: $deps fehlt." }
+    $packs = @((Get-Content $deps -Raw | ConvertFrom-Json).libraries.PSObject.Properties | Where-Object { $_.Name -like 'runtimepack.*' } | ForEach-Object { $_.Name })
+    if ($packs.Count -lt 2) { throw 'Laufzeit-Prüfung: keine eingebetteten Laufzeitpakete gefunden.' }
+    foreach ($pk in $packs) {
+        $pv = $pk.Split('/')[-1]
+        if ([version]$pv -lt [version]$minRuntime) { throw "Laufzeit-Prüfung: $pk ist älter als $minRuntime." }
+        Write-Host "Laufzeit: $pk"
+    }
     $ExePath = Join-Path $root 'obj\publish\AskInky.exe'
 }
 if (-not (Test-Path $ExePath)) { throw "AskInky.exe nicht gefunden: $ExePath" }

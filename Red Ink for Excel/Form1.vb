@@ -262,12 +262,13 @@ Public Class frmAIChat
         Me.Controls.Add(mainLayout)
 
         _context = context
+        PrepareExcelChat(mainLayout)
     End Sub
 
     Protected Overrides Sub OnHandleCreated(e As System.EventArgs)
         MyBase.OnHandleCreated(e)
 
-        If _dialogOwnerScope Is Nothing Then
+        If Me.Visible AndAlso _dialogOwnerScope Is Nothing Then
             _dialogOwnerScope = SharedMethods.PushDialogOwner(Me)
         End If
     End Sub
@@ -290,6 +291,8 @@ Public Class frmAIChat
     ''' Handles form load: restores state, initializes UI, attaches handlers, sends welcome if no history.
     ''' </summary>
     Private Async Sub frmAIChat_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+        If _excelChatLoaded Then Return
+        _excelChatLoaded = True
 
         Me.StartPosition = FormStartPosition.Manual
         Me.KeyPreview = True
@@ -298,6 +301,7 @@ Public Class frmAIChat
         Dim previousChat As String = My.Settings.LastChatHistory
         If Not String.IsNullOrEmpty(previousChat) Then
             txtChatHistory.Text = previousChat
+            ReplayExcelHistory(previousChat)
             OldChat = previousChat
             PreceedingNewline = Environment.NewLine
         End If
@@ -307,7 +311,7 @@ Public Class frmAIChat
         Me.Font = New System.Drawing.Font("Segoe UI", 9)
         Me.FormBorderStyle = FormBorderStyle.Sizable ' Ensure border supports icons
         Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(Me)
-        Me.TopMost = True ' Always on top
+        Me.TopMost = Me.Visible AndAlso Not chkStayOnTop.Checked
 
         ' Set the initial and minimum size of the form
         Me.MinimumSize = New Size(830, 521)
@@ -371,7 +375,6 @@ Public Class frmAIChat
         AddHandler btnCopyLastAnswer.Click, AddressOf btnCopyLastAnswer_Click
         AddHandler btnSwitchModel.Click, AddressOf btnSwitchModel_Click
         AddHandler btnExit.Click, AddressOf btnExit_Click
-        AddHandler chkIncludeselection.Click, AddressOf chkIncludeselection_Click
         AddHandler chkIncludeDocText.Click, AddressOf chkIncludeDocText_Click
         AddHandler chkPermitCommands.Click, AddressOf chkPermitCommands_Click
         AddHandler chkStayOnTop.Click, AddressOf chkStayontop_Click
@@ -390,7 +393,12 @@ Public Class frmAIChat
             DeletePersistedContextFile(False)
         End If
 
-        Await RestoreLoadedContextAsync()
+        _conversation.SetBusy(True)
+        Try
+            Await RestoreLoadedContextAsync()
+        Finally
+            If Not ChatLifetimeEnded Then _conversation.SetBusy(False)
+        End Try
         If ChatLifetimeEnded Then Return
         UpdateLoadContextButtonText()
 
@@ -402,11 +410,11 @@ Public Class frmAIChat
             txtChatHistory.ScrollToCaret()
         End If
 
-        If Globals.ThisAddIn.SizeOfWorksheet() > Globals.ThisAddIn.LargeWorksheetSize And chkIncludeDocText.Checked Then
-            ShowCustomMessageBox($"Because this worksheet is large (a range of {Globals.ThisAddIn.SizeOfWorksheet()} cells, even if not all are used), it may slow down your interaction with the chatbot, because each time you send a question, the entire worksheet will be passed to {AN5}. If you want to speed up, include only a selection only.")
+        If chkIncludeDocText.Checked AndAlso Globals.ThisAddIn.Application.ActiveWorkbook IsNot Nothing AndAlso Globals.ThisAddIn.SizeOfWorksheet() > Globals.ThisAddIn.LargeWorksheetSize Then
+            ExcelChatMessage($"Because this worksheet is large (a range of {Globals.ThisAddIn.SizeOfWorksheet()} cells, even if not all are used), it may slow down your interaction with the chatbot, because each time you send a question, the entire worksheet will be passed to {AN5}. If you want to speed up, include only a selection only.")
         End If
 
-        If String.IsNullOrEmpty(txtUserInput.Text) Then txtUserInput.Focus()
+        If System.String.IsNullOrEmpty(txtUserInput.Text) Then _conversation.FocusInput()
 
     End Sub
 
@@ -438,6 +446,7 @@ Public Class frmAIChat
     ''' </summary>
     Private Async Sub btnSend_Click(sender As Object, e As EventArgs)
         If ChatLifetimeEnded Then Return
+        If Not btnSend.Enabled Then Return
         Dim userPrompt As String = txtUserInput.Text.Trim()
         If userPrompt = "" Then Return
 
@@ -466,6 +475,9 @@ Public Class frmAIChat
             End If
 
             Dim appGuard As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
+            Dim writeAllowed As System.Boolean = My.Settings.DoCommands AndAlso chkPermitCommands.Checked
+            Dim writeTarget As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+            If writeAllowed Then writeTarget = TryCast(appGuard.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
             If (chkIncludeDocText.Checked Or chkIncludeselection.Checked) AndAlso
                (appGuard Is Nothing _
                OrElse appGuard.Workbooks Is Nothing _
@@ -473,7 +485,7 @@ Public Class frmAIChat
                OrElse appGuard.ActiveWorkbook Is Nothing _
                OrElse appGuard.ActiveSheet Is Nothing) Then
 
-                ShowCustomMessageBox("There is no active Excel worksheet. Please open or activate a workbook, then try again.")
+                ExcelChatMessage("There is no active Excel worksheet. Please open or activate a workbook, then try again.")
                 Return
             End If
 
@@ -527,19 +539,19 @@ Public Class frmAIChat
 
             If Not String.IsNullOrEmpty(userPrompt) AndAlso userPrompt.IndexOf(ExtWSTrigger, StringComparison.OrdinalIgnoreCase) >= 0 Then
                 If Not chkIncludeDocText.Checked AndAlso String.IsNullOrEmpty(selectiontext) Then
-                    ShowCustomMessageBox("You cannot use the " & ExtWSTrigger & " trigger if you do not includ the worksheet or a selection of it - trigger ignored.")
+                    ExcelChatMessage("You cannot use the " & ExtWSTrigger & " trigger if you do not includ the worksheet or a selection of it - trigger ignored.")
                     InsertWS = ""
                 Else
                     InsertWS = Globals.ThisAddIn.GatherSelectedWorksheets()
                     Debug.WriteLine($"GatherSelectedWorksheets returned: {Microsoft.VisualBasic.Left(InsertWS, 3000)}")
                     If String.IsNullOrWhiteSpace(InsertWS) Then
-                        ShowCustomMessageBox("No content was found or an error occurred in gathering the additional worksheet(s) - doing without them.")
+                        ExcelChatMessage("No content was found or an error occurred in gathering the additional worksheet(s) - doing without them.")
                         InsertWS = ""
                     ElseIf InsertWS.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase) Then
-                        ShowCustomMessageBox($"An error occured gathering the additional worksheet(s) ({InsertWS.Substring(6).Trim()}) - doing without them.")
+                        ExcelChatMessage($"An error occured gathering the additional worksheet(s) ({InsertWS.Substring(6).Trim()}) - doing without them.")
                         InsertWS = ""
                     ElseIf InsertWS.StartsWith("NONE", StringComparison.OrdinalIgnoreCase) Then
-                        ShowCustomMessageBox($"There are no other worksheets to add - doing without them.")
+                        ExcelChatMessage($"There are no other worksheets to add - doing without them.")
                         InsertWS = ""
                     End If
                 End If
@@ -589,8 +601,11 @@ Public Class frmAIChat
             fullPrompt.AppendLine("User: " & userPrompt)
             fullPrompt.AppendLine("The conversation so far (not including any previously added worksheet content):" & vbLf & conversationSoFar)
 
+            _conversation.SetBusy(True)
+            _previousChatPrompt = txtUserInput.Text.Trim()
             ' Update UI on the UI thread
             Await UpdateUIAsync(Sub()
+                                    _conversation.AppendMessage("user", userPrompt.TrimEnd())
                                     AppendToChatHistory(PreceedingNewline & "You: " & userPrompt.TrimEnd() & Environment.NewLine & Environment.NewLine)
                                     txtUserInput.Clear()
                                     PreceedingNewline = Environment.NewLine
@@ -600,7 +615,9 @@ Public Class frmAIChat
 
             ' Add a placeholder for AI response while waiting
             Await UpdateUIAsync(Sub()
+                                    _thinkingOffset = txtChatHistory.TextLength
                                     AppendToChatHistory($"{AN5}: Thinking...")
+                                    _conversation.Mirror(New With {.progress = "Thinking…"})
                                 End Sub)
 
             ' Call the LLM function asynchronously
@@ -614,7 +631,8 @@ Public Class frmAIChat
                 Await UpdateUIAsync(Sub()
                                         RemoveLastLineFromChatHistory()
                                         AppendToChatHistory(Environment.NewLine & $"{AN5}: The model returned an empty response. Please try again." & Environment.NewLine)
-                                        txtUserInput.Text = userPrompt
+                                        _conversation.AppendMessage("system", "The model returned an empty response. Please try again.")
+                                        If txtUserInput.Text.Length = 0 Then txtUserInput.Text = userPrompt
                                     End Sub)
 
                 ' Remove the user turn we optimistically added so history stays consistent.
@@ -625,6 +643,9 @@ Public Class frmAIChat
                 Return
             End If
 
+            ' Rendering uses the unformatted source. Memory processing and Excel command
+            ' interpretation continue to use the existing plain-text path exactly once.
+            Dim richReply As System.String = SharedMethods.StripInkyMemoryBlock(aiResponseOriginal)
             Dim aiResponse As String = aiResponseOriginal.TrimEnd()
             aiResponse = aiResponse.Replace($"{vbCrLf}* ", vbCrLf & ChrW(8226) & " ").Replace($"{vbCr}* ", vbCr & ChrW(8226) & " ").Replace($"{vbLf}* ", vbLf & ChrW(8226) & " ")
             aiResponse = aiResponse.Replace($"  *  ", "  " & ChrW(8226) & "  ")
@@ -643,29 +664,41 @@ Public Class frmAIChat
             Await UpdateUIAsync(Sub()
                                     RemoveLastLineFromChatHistory()
                                     AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse.TrimEnd().Replace(vbCrLf, Environment.NewLine).Replace(vbLf, Environment.NewLine) & Environment.NewLine)
-                                    If My.Settings.DoCommands And Not String.IsNullOrWhiteSpace(CommandsString) Then
-                                        ExecuteAnyCommands(CommandsString)
+                                    _conversation.AppendMessage("assistant", aiResponse, richReply)
+                                    If writeAllowed AndAlso chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso Not System.String.IsNullOrWhiteSpace(CommandsString) Then
+                                        If writeTarget IsNot Nothing AndAlso Globals.ThisAddIn.Application.ActiveSheet Is writeTarget Then
+                                            ExecuteAnyCommands(CommandsString)
+                                        Else
+                                            AppendSystemMessage("The active worksheet changed. No commands were applied.")
+                                        End If
                                     End If
-                                    txtUserInput.Text = ""
-                                    If String.IsNullOrEmpty(txtUserInput.Text) Then txtUserInput.Focus()
+                                    If System.String.IsNullOrEmpty(txtUserInput.Text) Then _conversation.FocusInput()
                                 End Sub)
 
             _chatHistory.Add(("assistant", aiResponse.TrimEnd()))
 
         Catch ex As System.Exception
-            If Not ChatLifetimeEnded Then ShowCustomMessageBox("Error in btnSend_Click: " & ex.Message)
+            If Not ChatLifetimeEnded Then
+                RemoveLastLineFromChatHistory()
+                ExcelChatMessage("Error in btnSend_Click: " & ex.Message)
+            End If
+        Finally
+            If Not ChatLifetimeEnded Then
+                _conversation.Mirror(New With {.progress = ""})
+                _conversation.SetBusy(False)
+            End If
         End Try
     End Sub
 
     ''' <summary>
     ''' Sends a localized welcome message referencing current time of day.
     ''' </summary>
-    Private Async Function WelcomeMessage() As Task(Of String)
+    Private Async Function WelcomeMessage() As System.Threading.Tasks.Task(Of System.String)
+        _conversation.SetBusy(True)
         Try
             ' Build entire conversation so far into one string for context
             SystemPrompt = _context.SP_ChatExcel().Replace("{UserLanguage}", UserLanguage).Replace("{Location}", ThisAddIn.Location) &
                 $" Your name is '{AN5}'. The current date and time is: {DateTime.Now.ToString("F")}. "
-            txtUserInput.Text = ""
 
             ' Call the LLM function asynchronously
             Dim aiResponse As String = Await SharedMethods.LLM(_context, SystemPrompt,
@@ -679,6 +712,7 @@ Public Class frmAIChat
             ' Remove the "Thinking..." placeholder and update AI response on the UI thread
             Await UpdateUIAsync(Sub()
                                     AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse)
+                                    _conversation.AppendMessage("assistant", aiResponse)
                                 End Sub)
 
             _chatHistory.Add(("assistant", aiResponse))
@@ -688,6 +722,8 @@ Public Class frmAIChat
 
         Catch ex As System.Exception
             Return ""
+        Finally
+            If Not ChatLifetimeEnded Then _conversation.SetBusy(False)
         End Try
     End Function
 
@@ -729,16 +765,19 @@ Public Class frmAIChat
     End Sub
 
     ''' <summary>
-    ''' Removes the last line from chat history textbox.
+    ''' Removes only the pending placeholder, even if a context message arrived later.
     ''' </summary>
     Private Sub RemoveLastLineFromChatHistory()
         If txtChatHistory.InvokeRequired Then
             txtChatHistory.Invoke(Sub() RemoveLastLineFromChatHistory())
         Else
-            Dim lines As String() = txtChatHistory.Lines
-            If lines.Length > 0 Then
-                txtChatHistory.Lines = lines.Take(lines.Length - 1).ToArray()
-            End If
+            Dim offset As System.Int32 = _thinkingOffset
+            _thinkingOffset = -1
+            Dim marker As System.String = $"{AN5}: Thinking..."
+            If offset < 0 OrElse offset + marker.Length > txtChatHistory.TextLength Then Return
+            If System.String.CompareOrdinal(txtChatHistory.Text, offset, marker, 0, marker.Length) <> 0 Then Return
+            txtChatHistory.Select(offset, marker.Length)
+            txtChatHistory.SelectedText = ""
         End If
     End Sub
 
@@ -746,8 +785,8 @@ Public Class frmAIChat
     ''' Toggles TopMost state and persists setting.
     ''' </summary>
     Private Sub chkStayontop_Click(sender As Object, e As EventArgs)
-        Me.TopMost = Not Me.TopMost
-        My.Settings.NotAlwaysOnTop = Me.TopMost
+        Me.TopMost = Not _conversation.Docked AndAlso Not chkStayOnTop.Checked
+        My.Settings.NotAlwaysOnTop = chkStayOnTop.Checked
         My.Settings.Save()
     End Sub
 
@@ -768,7 +807,7 @@ Public Class frmAIChat
     ''' Toggles command execution permission and saves setting.
     ''' </summary>
     Private Sub chkPermitCommands_Click(sender As Object, e As EventArgs)
-        My.Settings.DoCommands = Not My.Settings.DoCommands
+        My.Settings.DoCommands = chkPermitCommands.Checked
         My.Settings.Save()
     End Sub
 
@@ -786,6 +825,7 @@ Public Class frmAIChat
             chkIncludeDocText.Checked = False
         End If
 
+        My.Settings.IncludeDocument = chkIncludeDocText.Checked
         My.Settings.IncludeSelection = chkIncludeselection.Checked
         My.Settings.Save()
     End Sub
@@ -822,10 +862,11 @@ Public Class frmAIChat
             chkIncludeselection.Checked = False
         End If
         My.Settings.IncludeDocument = chkIncludeDocText.Checked
+        My.Settings.IncludeSelection = chkIncludeselection.Checked
         My.Settings.Save()
 
-        If Globals.ThisAddIn.SizeOfWorksheet() > Globals.ThisAddIn.LargeWorksheetSize And chkIncludeDocText.Checked Then
-            ShowCustomMessageBox($"Because this worksheet is large (a range of {Globals.ThisAddIn.SizeOfWorksheet()} cells, even if not all are used), it may slow down your interaction with the chatbot, because each time you send a question, the entire worksheet will be passed to {AN5}. If you want to speed up, include only a selection only.")
+        If chkIncludeDocText.Checked AndAlso Globals.ThisAddIn.Application.ActiveWorkbook IsNot Nothing AndAlso Globals.ThisAddIn.SizeOfWorksheet() > Globals.ThisAddIn.LargeWorksheetSize Then
+            ExcelChatMessage($"Because this worksheet is large (a range of {Globals.ThisAddIn.SizeOfWorksheet()} cells, even if not all are used), it may slow down your interaction with the chatbot, because each time you send a question, the entire worksheet will be passed to {AN5}. If you want to speed up, include only a selection only.")
         End If
 
     End Sub
@@ -845,7 +886,7 @@ Public Class frmAIChat
         If lastAssistantMsg.Content IsNot Nothing Then
             My.Computer.Clipboard.SetText(lastAssistantMsg.Content)
         Else
-            SharedMethods.ShowCustomMessageBox("No last AI answer available.")
+            ExcelChatMessage("No last AI answer available.")
         End If
     End Sub
 
@@ -864,7 +905,10 @@ Public Class frmAIChat
     Private Sub btnClear_Click(sender As Object, e As EventArgs)
 
         _chatHistory.Clear()
+        txtUserInput.Text = ""
         txtChatHistory.Clear()
+        _previousChatPrompt = ""
+        _conversation.Mirror(New With {.clear = True}, reset:=True)
         OldChat = ""
         PreceedingNewline = ""
         My.Settings.LastChatHistory = ""
@@ -877,6 +921,7 @@ Public Class frmAIChat
     ''' </summary>
     Private Sub frmAIChat_KeyDown(sender As Object, e As KeyEventArgs) Handles Me.KeyDown
 
+        If _conversation IsNot Nothing AndAlso _conversation.Modern Then Return
         If e.KeyCode = Keys.Escape Then
 
             Try
@@ -969,7 +1014,8 @@ Public Class frmAIChat
                 txtUserInput,
                 _context.INI_PromptLibPath,
                 _context.INI_PromptLibPathLocal,
-                _context
+                _context,
+                _previousChatPrompt
             )
 
         If slashAction <> SharedMethods.PromptLibrarySlashAction.NotTriggered Then
@@ -981,7 +1027,13 @@ Public Class frmAIChat
     ''' Handles Enter to send; Shift+Enter inserts newline; suppresses default Enter behavior when sending.
     ''' </summary>
     Private Sub UserInput_KeyDown(sender As Object, e As KeyEventArgs)
-        If e.KeyCode = Keys.Enter Then
+        If e.Control AndAlso e.KeyCode = System.Windows.Forms.Keys.P Then
+            e.SuppressKeyPress = True
+            ExcelAction("previous")
+        ElseIf e.KeyCode = System.Windows.Forms.Keys.Escape Then
+            e.SuppressKeyPress = True
+            btnExit_Click(btnExit, System.EventArgs.Empty)
+        ElseIf e.KeyCode = System.Windows.Forms.Keys.Enter Then
             If e.Shift Then
                 ' Allow Shift+Enter to insert a new line (default behavior)
                 Return
@@ -1076,7 +1128,7 @@ Public Class frmAIChat
             Next
 
         Catch ex As System.Exception
-            ShowCustomMessageBox("Error in ParseCommands: " & ex.Message)
+            ExcelChatMessage("Error in ParseCommands: " & ex.Message)
         End Try
 
         Return results
@@ -1097,7 +1149,7 @@ Public Class frmAIChat
             output = collapseRegex.Replace(output, Environment.NewLine)
 
         Catch ex As System.Exception
-            ShowCustomMessageBox("Error in RemoveCommands: " & ex.Message)
+            ExcelChatMessage("Error in RemoveCommands: " & ex.Message)
         End Try
 
         Return output
@@ -1129,7 +1181,7 @@ Public Class frmAIChat
         End If
 
         Me.TopMost = topmost
-        Me.Focus()
+        _conversation.FocusInput()
     End Sub
 
     ' ---------------------- LOAD CONTEXT AND FILE HANDLING ----------------------
@@ -1422,6 +1474,7 @@ Public Class frmAIChat
     Private Sub AppendSystemMessage(message As String)
         Dim prefix As String = If(String.IsNullOrWhiteSpace(txtChatHistory.Text), "", Environment.NewLine)
         AppendToChatHistory(prefix & "[System] " & message & Environment.NewLine)
+        _conversation.AppendMessage("system", message)
     End Sub
 
     ''' <summary>
@@ -1547,7 +1600,7 @@ Public Class frmAIChat
 
             If filesToProcess.Count > 50 Then
                 If interactive Then
-                    Dim truncateAnswer As Integer = ShowCustomYesNoBox(
+                    Dim truncateAnswer As Integer = ExcelChatConfirmation(
                         $"The directory contains {filesToProcess.Count} supported files, but the maximum is 50." & vbCrLf & vbCrLf &
                         "Only the first 50 files will be loaded. Continue?",
                         "Yes, continue",
@@ -1560,7 +1613,7 @@ Public Class frmAIChat
 
                 filesToProcess = filesToProcess.GetRange(0, 50)
             ElseIf interactive AndAlso filesToProcess.Count > 10 Then
-                Dim confirmAnswer As Integer = ShowCustomYesNoBox(
+                Dim confirmAnswer As Integer = ExcelChatConfirmation(
                     $"The directory contains {filesToProcess.Count} files to load. Continue?",
                     "Yes, continue",
                     "No, abort")
@@ -1800,7 +1853,7 @@ Public Class frmAIChat
                 ActionAdd,
                 "Choose what to do with the loaded context:",
                 "Manage Context",
-                Me,
+                _conversation.DialogOwner,
                 "Close",
                 0)
         Finally
@@ -1880,7 +1933,8 @@ Public Class frmAIChat
             Dim selectedPath As String = ""
 
             Using frm As New DragDropForm(DragDropMode.FileOrDirectory)
-                If frm.ShowDialog() = DialogResult.OK Then
+                Dim owner As System.Windows.Forms.IWin32Window = _conversation.DialogOwner
+                If If(owner Is Nothing, frm.ShowDialog(), frm.ShowDialog(owner)) = System.Windows.Forms.DialogResult.OK Then
                     selectedPath = frm.SelectedFilePath
                 End If
             End Using
@@ -1891,12 +1945,13 @@ Public Class frmAIChat
             If String.IsNullOrWhiteSpace(selectedPath) Then Return
 
             Dim loaded = Await LoadContextFromPathAsync(selectedPath, True)
+            If ChatLifetimeEnded Then Return
             Dim hasLoadedDocuments As Boolean = loaded.Documents IsNot Nothing AndAlso loaded.Documents.Count > 0
 
             If String.IsNullOrWhiteSpace(loaded.Summary) AndAlso Not hasLoadedDocuments Then Return
 
             If Not String.IsNullOrWhiteSpace(loaded.Summary) Then
-                Dim proceedAnswer As Integer = ShowCustomYesNoBox(
+                Dim proceedAnswer As Integer = ExcelChatConfirmation(
                     loaded.Summary & vbCrLf & vbCrLf & "Do you want to use this context?",
                     "Yes, proceed",
                     "No, retry")
@@ -1964,7 +2019,7 @@ Public Class frmAIChat
                 End If
             Else
                 If System.IO.File.Exists(persistPath) Then
-                    Dim answer As Integer = ShowCustomYesNoBox(
+                    Dim answer As Integer = ExcelChatConfirmation(
                         "Do you want to delete the persisted context file? This cannot be undone if you quit Excel.",
                         "Yes, delete",
                         "No, keep it")

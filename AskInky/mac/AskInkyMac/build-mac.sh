@@ -45,28 +45,54 @@ for tool in iconutil codesign ditto; do command -v "$tool" >/dev/null 2>&1 || fa
 for d in /usr/local/share/dotnet "$HOME/.dotnet" /opt/homebrew/share/dotnet; do
   if ! command -v dotnet >/dev/null 2>&1 && [ -x "$d/dotnet" ]; then export PATH="$d:$PATH"; fi
 done
-if command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks | grep -q '^10\.'; then
-  DOTNET=dotnet
-elif [ -x "$ROOT/.dotnet/dotnet" ]; then
-  DOTNET="$ROOT/.dotnet/dotnet"
-else
-  echo "Installing the .NET 10 SDK into $ROOT/.dotnet (only this folder) ..."
+# 2.2.19 W994 (DARO UID 2427, BUG-16861): the embedded .NET runtime must be at least the minimum named in the core
+# project (security release); an SDK is used only if the runtime it bundles is at least that version.
+MIN_RUNTIME="$(sed -n 's:.*<RedInkMinimumDotnetRuntime>\([0-9.]*\)</RedInkMinimumDotnetRuntime>.*:\1:p' AskInky.Mac.Core/AskInky.Mac.Core.csproj | head -n 1)"
+[ -n "$MIN_RUNTIME" ] || fail "RedInkMinimumDotnetRuntime missing in the core project"
+ver_ge() { awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, "."); k = (n > m ? n : m);
+  for (i = 1; i <= k; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 } exit 0 }'; }
+bundled_runtime() {   # runtime bundled with the newest .NET 10 SDK of the given dotnet (the one 'dotnet' uses)
+  local line ver dir
+  line="$("$1" --list-sdks 2>/dev/null | grep '^10\.' | tail -n 1)" || return 0
+  [ -n "$line" ] || return 0
+  ver="${line%% *}"; dir="${line#*[}"; dir="${dir%]}"
+  sed -n 's:.*<BundledNETCoreAppPackageVersion>\([0-9.]*\)</BundledNETCoreAppPackageVersion>.*:\1:p' "$dir/$ver/Microsoft.NETCoreSdk.BundledVersions.props" 2>/dev/null | head -n 1
+}
+DOTNET=""
+for cand in dotnet "$ROOT/.dotnet/dotnet"; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    BR="$(bundled_runtime "$cand")"
+    if [ -n "$BR" ] && ver_ge "$BR" "$MIN_RUNTIME"; then DOTNET="$cand"; break; fi
+    [ -n "$BR" ] && echo "The .NET SDK in $(command -v "$cand") bundles runtime $BR, older than $MIN_RUNTIME: not used."
+  fi
+done
+if [ -z "$DOTNET" ]; then
+  echo "Installing the current .NET 10 SDK into $ROOT/.dotnet (only this folder) ..."
   curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$ROOT/.dotnet-install.sh"
   bash "$ROOT/.dotnet-install.sh" --channel 10.0 --install-dir "$ROOT/.dotnet" --no-path
   DOTNET="$ROOT/.dotnet/dotnet"
+  BR="$(bundled_runtime "$DOTNET")"
+  { [ -n "$BR" ] && ver_ge "$BR" "$MIN_RUNTIME"; } || fail ".NET SDK runtime ${BR:-unknown} is older than $MIN_RUNTIME"
 fi
+echo ".NET SDK runtime $BR (minimum $MIN_RUNTIME)"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 
-# 3. Self-tests on THIS Mac (both must pass, else the build stops): folder protection and the Ask Inky core.
-echo "Self-test 1/2 (folder protection) ..."
+# 3. Self-tests on THIS Mac (all three must pass, else the build stops; 3/3 runs after step 5): folder protection and the Ask Inky core.
+echo "Self-test 1/3 (folder protection) ..."
 "$DOTNET" run -c Release --project ../Lesedienst.Tests
-echo "Self-test 2/2 (Ask Inky core) ..."
+echo "Self-test 2/3 (Ask Inky core) ..."
 "$DOTNET" run -c Release --project AskInky.Mac.Tests
-echo "Self-tests passed."
+echo "Self-tests 1-2 passed."
 
 # 4. The core program (self-contained: nothing else needs to be installed for running it).
 rm -rf "$OUT" && mkdir -p "$OUT"
 "$DOTNET" publish AskInky.Mac.Core -c Release -r "$RID" --self-contained true -p:PublishSingleFile=true -o "$OUT/core"
+# 2.2.19 W994 (BUG-16861): the runtime pack embedded in the core must be at least the minimum.
+DEPS="AskInky.Mac.Core/obj/Release/net10.0/$RID/askinky-core.deps.json"
+[ -f "$DEPS" ] || fail "runtime check: $DEPS missing"
+EMBEDDED="$(grep -o "\"runtimepack\.Microsoft\.NETCore\.App\.Runtime\.$RID/[0-9.]*\"" "$DEPS" | head -n 1 | sed 's:.*/\([0-9.]*\)":\1:')"
+{ [ -n "$EMBEDDED" ] && ver_ge "$EMBEDDED" "$MIN_RUNTIME"; } || fail "runtime check: embedded .NET runtime ${EMBEDDED:-unknown} is older than $MIN_RUNTIME"
+echo "Embedded .NET runtime $EMBEDDED"
 
 # 5. The native shell (menu bar, Services, question window, local screen text with Apple Vision).
 echo "Compiling the Swift shell ..."
@@ -74,6 +100,10 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos12.
   -framework AppKit -framework Carbon -framework ApplicationServices -framework Vision \
   -Xlinker -weak_framework -Xlinker ScreenCaptureKit \
   -o "$OUT/AskInky" AskInkyMac/AskInky.swift
+
+# 5b. 2.2.15 W951: dictation typing rules of the compiled shell (fake keyboard: no window, no keystroke, no network).
+echo "Self-test 3/3 (dictation typing rules) ..."
+"$OUT/AskInky" --dictation-selftest || fail "dictation self-test failed (see the FAIL lines above)"
 
 # 6. App bundle. The app icon is REQUIRED (Red Ink dragon, 10 sizes incl. Retina, prepared in AskInky.iconset).
 APP="$OUT/$APP_NAME.app"

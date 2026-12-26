@@ -124,6 +124,7 @@ Partial Class Ribbon1
         Me.RI_FreestyleAM = Me.Factory.CreateRibbonButton
         Me.RI_FreestyleRepeat = Me.Factory.CreateRibbonButton
         Me.RI_Chat2 = Me.Factory.CreateRibbonButton
+        Me.RI_InkyAuto = Me.Factory.CreateRibbonButton
         Me.RI_DiscussInky = Me.Factory.CreateRibbonButton
         Me.RI_SemanticArchives = Me.Factory.CreateRibbonButton
         Me.RI_Search = Me.Factory.CreateRibbonButton
@@ -205,6 +206,7 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_FreestyleAM)
         Me.Menu1.Items.Add(Me.RI_FreestyleRepeat)
         Me.Menu1.Items.Add(Me.RI_Chat2)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_DiscussInky)
         Me.Menu1.Items.Add(Me.RI_Search)
         Me.Menu1.Items.Add(Me.Menu2)
@@ -705,6 +707,11 @@ Partial Class Ribbon1
         Me.RI_Chat2.ScreenTip = "Will open a window where you can chat with the LLM about your document and have i" &
     "t modified"
         Me.RI_Chat2.ShowImage = True
+        Me.RI_InkyAuto.Name = "RI_InkyAuto"
+        Me.RI_InkyAuto.Label = "Inky Auto"
+        Me.RI_InkyAuto.OfficeImageId = "SpellingAndGrammar"
+        Me.RI_InkyAuto.ScreenTip = "Review language and content in writing pauses"
+        Me.RI_InkyAuto.ShowImage = True
         '
         'RI_DiscussInky
         '
@@ -1371,6 +1378,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_Regex As RibbonButton
     Friend WithEvents RI_Import As RibbonButton
     Friend WithEvents RI_Chat2 As RibbonButton
+    Friend WithEvents RI_InkyAuto As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_SemanticArchives As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_Search As RibbonButton
     Friend WithEvents RI_Transcriptor As RibbonButton

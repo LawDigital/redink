@@ -186,7 +186,7 @@ Public NotInheritable Class HelperModern
 
     Public Shared Async Function AskAsync(config As ClientConfig, caps As HelperCapabilities, prompt As String, text As String, options As AskOptions,
                                           progress As System.Action(Of String), cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
-        Dim userContent As String = If(String.IsNullOrWhiteSpace(text), prompt, "Ausgewählter Text:" & vbLf & text & vbLf & vbLf & "Frage:" & vbLf & prompt)
+        Dim userContent As String = RedInk.AskInky.ModelTexts.UserContent(prompt, text, True)
         Dim body As New System.Collections.Generic.Dictionary(Of String, Object) From {
             {"channel", "office_web"},
             {"interaction_mode", If(options.Agent AndAlso caps.AgentAvailable, "AGENT", "STANDARD")},
@@ -240,7 +240,7 @@ Public NotInheritable Class HelperModern
                             If TerminalStates.Contains(status) Then
                                 If config.ShowLlmDebug Then HelperClient.LastResponse = content
                                 outcome.Status = status
-                                outcome.Text = TerminalText(doc.RootElement, status)
+                                outcome.Text = TerminalText(doc.RootElement, status, config.UiLanguage)
                                 Return outcome
                             End If
                         End Using
@@ -268,7 +268,7 @@ Public NotInheritable Class HelperModern
     End Sub
 
     ' The Helper's terminal projection: 'result' is the answer; failures carry a user 'presentation'.
-    Friend Shared Function TerminalText(root As System.Text.Json.JsonElement, status As String) As String
+    Friend Shared Function TerminalText(root As System.Text.Json.JsonElement, status As String, language As String) As String
         Dim answer As String = HelperClient.TextValue(root, "result")
         Dim presentation As String = ""
         Dim value As System.Text.Json.JsonElement
@@ -286,7 +286,7 @@ Public NotInheritable Class HelperModern
         If answer.Trim().Length > 0 AndAlso presentation.Trim().Length > 0 AndAlso Not presentation.Contains(answer.Trim()) Then Return presentation & vbLf & vbLf & answer
         If presentation.Trim().Length > 0 Then Return presentation
         If answer.Trim().Length > 0 Then Return answer
-        Return "*" & If(status = "CANCELLED", "Abgebrochen.", "Keine Antwort erhalten (" & status & ").") & "*"
+        Return "*" & If(status = "CANCELLED", UiStrings.GetText("desktop.cancelled", language), UiStrings.GetText("desktop.noAnswer", language).Replace("{status}", status)) & "*"
     End Function
 
     ' ---------------------------------------------------------------- finding the Helper from the e-mail address
