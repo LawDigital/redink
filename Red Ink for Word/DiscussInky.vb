@@ -265,7 +265,7 @@ Public Class DiscussInky
                _txtInput.Enabled = True
                _btnSend.Enabled = True
                _btnKnowledge.Enabled = True
-               _txtInput.Focus()
+               FocusDiscussionInput()
            End Sub)
         UpdateWindowTitle()
     End Sub
@@ -284,6 +284,7 @@ Public Class DiscussInky
         If String.IsNullOrEmpty(_workingIndicatorId) Then Return
         Ui(Sub()
                Try
+                   MirrorDiscussion(New With {.indicator = _workingIndicatorId, .caption = text})
                    If _chat.Document IsNot Nothing Then
                        _chat.Document.InvokeScript("setThinkingText", New Object() {_workingIndicatorId, text})
                    End If
@@ -297,6 +298,7 @@ Public Class DiscussInky
         If String.IsNullOrEmpty(_workingIndicatorId) Then Return
         Ui(Sub()
                Try
+                   MirrorDiscussion(New With {.indicator = _workingIndicatorId, .remove = True})
                    If _chat.Document IsNot Nothing Then
                        _chat.Document.InvokeScript("removeById", New Object() {_workingIndicatorId})
                    End If
@@ -589,6 +591,7 @@ Public Class DiscussInky
         AddHandler _lnkEditMemory.LinkClicked, AddressOf OnEditMemoryClicked
         AddHandler _txtInput.MouseWheel, AddressOf OnInputMouseWheel
         AddHandler Microsoft.Win32.SystemEvents.DisplaySettingsChanged, AddressOf OnDisplaySettingsChanged
+        InitializeDiscussionSurface(table)
 
     End Sub
 
@@ -644,6 +647,10 @@ Public Class DiscussInky
                 Return
             End If
 
+            If _discussionHost IsNot Nothing AndAlso _discussionHost.Docked Then
+                FocusDiscussionInput()
+                Return
+            End If
             If Me.WindowState = System.Windows.Forms.FormWindowState.Minimized Then
                 Me.WindowState = System.Windows.Forms.FormWindowState.Normal
             End If
@@ -653,13 +660,14 @@ Public Class DiscussInky
             Me.Show()
             Me.Activate()
             Me.BringToFront()
-            _txtInput.Focus()
+            FocusDiscussionInput()
 
         Catch
         End Try
     End Sub
 
     Private Sub OnTalkToMeClick(sender As Object, e As EventArgs)
+        If _discussionView IsNot Nothing AndAlso Not _discussionView.ClassicMode Then Return
         Try
             Globals.ThisAddIn.ShowTalkToMeWidget(AddressOf RestoreFocusAfterTalkToMeStart)
         Catch ex As Exception
@@ -675,6 +683,10 @@ Public Class DiscussInky
         Ui(
             Sub()
                 Try
+                    If _discussionHost IsNot Nothing AndAlso _discussionHost.Docked Then
+                        FocusDiscussionInput()
+                        Return
+                    End If
                     If Me.WindowState = FormWindowState.Minimized Then
                         Me.WindowState = FormWindowState.Normal
                     End If
@@ -683,13 +695,14 @@ Public Class DiscussInky
                     Me.Show()
                     Me.Activate()
                     Me.BringToFront()
-                    _txtInput.Focus()
+                    FocusDiscussionInput()
                 Catch
                 End Try
             End Sub)
     End Sub
 
     Private Sub ForwardOutputToTalkToMe(speakerName As String, outputText As String)
+        If _discussionView IsNot Nothing AndAlso Not _discussionView.ClassicMode Then Return
         If _suppressTalkToMeForwarding Then
             Return
         End If
@@ -767,8 +780,11 @@ Public Class DiscussInky
     ''' Gets the currently selected text from the discussion thread.
     ''' </summary>
     Private Function GetSelectedChatText(diagrams As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
-        If _chat.Document Is Nothing Then Return System.String.Empty
-        Dim payload As System.String = System.Convert.ToString(_chat.Document.InvokeScript("getSelectedParts"))
+        Dim payload As System.String = _discussionSelection
+        If payload Is Nothing Then
+            If _chat.Document Is Nothing Then Return System.String.Empty
+            payload = System.Convert.ToString(_chat.Document.InvokeScript("getSelectedParts"))
+        End If
         If System.String.IsNullOrEmpty(payload) Then Return System.String.Empty
 
         Dim output As New System.Text.StringBuilder()
@@ -1275,20 +1291,13 @@ Public Class DiscussInky
     ''' </summary>
     ''' <param name="owner">Optional owner window.</param>
     Public Sub ShowRaised(Optional owner As IWin32Window = Nothing)
-        ' Ensure window state is normal (not minimized or hidden)
-        If Me.WindowState = FormWindowState.Minimized Then Me.WindowState = FormWindowState.Normal
-
-        ' Ensure visible on at least one screen
-        SharedMethods.EnsureVisibleOnScreen(Me)
-
-        If Not Me.Visible Then
-            Dim safeOwner As System.Windows.Forms.IWin32Window = SharedMethods.IfOwnerOnCurrentThread(owner)
-            If safeOwner IsNot Nothing Then Me.Show(safeOwner) Else Me.Show()
-        End If
-
-        Me.Activate()
-        _txtInput.Focus()
+        _discussionHost.OpenSession(owner, Globals.ThisAddIn.CustomTaskPanes, Function() CObj(Globals.ThisAddIn.Application.ActiveWindow),
+            Function() Globals.ThisAddIn.IsHostModelessClosing, Sub() OnLoadForm(Me, System.EventArgs.Empty), _discussionView IsNot Nothing)
+        If FormLifetimeEnded Then Return
+        StartDiscussionSurface(Me, System.EventArgs.Empty)
+        FocusDiscussionInput()
         _txtInput.SelectAll()
+        PublishDiscussionInput()
     End Sub
 
     ' Ambient dialog-owner scope. Lifetime is bound to the form's window handle
@@ -1305,7 +1314,7 @@ Public Class DiscussInky
     ''' </summary>
     Protected Overrides Sub OnHandleCreated(e As EventArgs)
         MyBase.OnHandleCreated(e)
-        If _ownerScope Is Nothing Then
+        If Me.Visible AndAlso _ownerScope Is Nothing Then
             _ownerScope = SharedMethods.PushDialogOwner(Me)
         End If
     End Sub
@@ -1607,21 +1616,9 @@ Public Class DiscussInky
     ''' Restores persisted settings, persona, mission, knowledge cache, transcript, and optionally triggers a welcome.
     ''' </summary>
     Private Async Sub OnLoadForm(sender As Object, e As EventArgs)
-        ' Restore window position/size
-        Try
-            If My.Settings.DiscussFormLocation <> System.Drawing.Point.Empty AndAlso My.Settings.DiscussFormSize <> System.Drawing.Size.Empty Then
-                Me.Location = My.Settings.DiscussFormLocation
-                Me.Size = My.Settings.DiscussFormSize
-            Else
-                Dim area = Screen.PrimaryScreen.WorkingArea
-                Dim w = Math.Max(Me.MinimumSize.Width, 860)
-                Dim h = Math.Max(Me.MinimumSize.Height, 540)
-                Me.Location = New System.Drawing.Point(area.Left + (area.Width - w) \ 2, area.Top + (area.Height - h) \ 2)
-                Me.Size = New System.Drawing.Size(w, h)
-            End If
-            SharedMethods.EnsureVisibleOnScreen(Me)
-        Catch
-        End Try
+        If _discussionInitialized Then Return
+        _discussionInitialized = True
+        RestoreDiscussionBounds()
 
         ' Set input panel to double the original designer height (63px × 2 = 126px)
         Try
@@ -2112,6 +2109,7 @@ Public Class DiscussInky
                 My.Settings.DiscussFormSize = Me.RestoreBounds.Size
             End If
 
+            My.Settings.DiscussModernBounds = True
             My.Settings.DiscussEnableTooling = _chkEnableTooling.Checked
             My.Settings.Save()
         Catch
@@ -3326,7 +3324,7 @@ Public Class DiscussInky
             Dim selectedPath As String = ""
 
             Using frm As New DragDropForm(DragDropMode.FileOrDirectory)
-                If frm.ShowDialog(Me) = System.Windows.Forms.DialogResult.OK Then
+                If frm.ShowDialog(DiscussionOwner()) = System.Windows.Forms.DialogResult.OK Then
                     selectedPath = frm.SelectedFilePath
                 End If
             End Using
@@ -3788,7 +3786,7 @@ Public Class DiscussInky
         Globals.ThisAddIn.DragDropFormFilter = ""
 
         Using frm As New DragDropForm(DragDropMode.FileOrDirectory)
-            If frm.ShowDialog(Me) = System.Windows.Forms.DialogResult.OK Then
+            If frm.ShowDialog(DiscussionOwner()) = System.Windows.Forms.DialogResult.OK Then
                 selectedPath = frm.SelectedFilePath
             End If
         End Using
@@ -4053,7 +4051,7 @@ Public Class DiscussInky
                 End Sub
 
             refreshList.Invoke()
-            frm.ShowDialog(Me)
+            frm.ShowDialog(DiscussionOwner())
         End Using
     End Sub
 
@@ -4678,7 +4676,7 @@ Public Class DiscussInky
             rebuildList.Invoke()
             updateToggleText.Invoke()
 
-            dlg.ShowDialog(Me)
+            dlg.ShowDialog(DiscussionOwner())
         End Using
 
         Return result
@@ -4931,7 +4929,7 @@ Public Class DiscussInky
                     False,
                     _context,
                     wasSaved,
-                    Me.Handle)
+                    DiscussionOwnerHandle())
 
                 If wasSaved.HasValue AndAlso wasSaved.Value Then
                     entry.Content = File.ReadAllText(tempPath, Encoding.UTF8)
@@ -5238,7 +5236,7 @@ Public Class DiscussInky
             Await SafeGenerateWelcomeAsync().ConfigureAwait(False)
         Catch
         Finally
-            Ui(Sub() _txtInput.Focus())
+            Ui(Sub() FocusDiscussionInput())
         End Try
     End Sub
 
@@ -5439,25 +5437,29 @@ Public Class DiscussInky
                 Return
             End If
 
-            Dim oldFont As System.Drawing.Font = _txtInput.Font
-            Dim newSize As Single = oldFont.Size
-
-            If e.Delta > 0 Then
-                newSize += 1.0F
-            ElseIf e.Delta < 0 Then
-                newSize -= 1.0F
-            End If
-
-            newSize = System.Math.Max(8.0F, System.Math.Min(24.0F, newSize))
-
-            If newSize <> oldFont.Size Then
-                _txtInput.Font = New System.Drawing.Font(oldFont.FontFamily, newSize, oldFont.Style, oldFont.Unit)
-                oldFont.Dispose()
-            End If
-
+            AdjustDiscussionFont(e.Delta)
         Catch ex As System.Exception
             AppendSystemMessage($"Error changing input font size: {ex.Message}")
         End Try
+    End Sub
+
+    Private Sub AdjustDiscussionFont(delta As System.Int32)
+        Dim oldFont As System.Drawing.Font = _txtInput.Font
+        Dim newSize As System.Single = oldFont.Size
+
+        If delta > 0 Then
+            newSize += 1.0F
+        ElseIf delta < 0 Then
+            newSize -= 1.0F
+        End If
+
+        newSize = System.Math.Max(8.0F, System.Math.Min(24.0F, newSize))
+
+        If newSize <> oldFont.Size Then
+            _txtInput.Font = New System.Drawing.Font(oldFont.FontFamily, newSize, oldFont.Style, oldFont.Unit)
+            oldFont.Dispose()
+        End If
+        _discussionView?.RefreshView()
     End Sub
 
     ''' <summary>
@@ -6048,6 +6050,7 @@ Public Class DiscussInky
     ''' </summary>
     Private Sub InitializeChatHtml()
         Ui(Sub()
+               MirrorDiscussion(New With {.clear = True}, reset:=True)
                _htmlQueue.Clear()
                _htmlReady = False
                Dim baseSize = If(Me.Font IsNot Nothing, Me.Font.SizeInPoints, 9.0F)
@@ -6241,6 +6244,7 @@ Public Class DiscussInky
     Private Sub AppendHtml(fragment As String)
         If String.IsNullOrEmpty(fragment) Then Return
         Ui(Sub()
+               MirrorDiscussion(New With {.fragment = fragment})
                If Not _htmlReady OrElse _chat.Document Is Nothing Then
                    _htmlQueue.Add(fragment)
                    Return
@@ -6288,6 +6292,7 @@ Public Class DiscussInky
         If String.IsNullOrEmpty(_lastThinkingId) Then Return
         Ui(Sub()
                Try
+                   MirrorDiscussion(New With {.indicator = _lastThinkingId, .caption = statusText})
                    If _chat.Document IsNot Nothing Then
                        _chat.Document.InvokeScript("setThinkingText", New Object() {_lastThinkingId, statusText})
                    End If
@@ -6303,6 +6308,7 @@ Public Class DiscussInky
         If String.IsNullOrEmpty(_lastThinkingId) Then Return
         Ui(Sub()
                Try
+                   MirrorDiscussion(New With {.indicator = _lastThinkingId, .remove = True})
                    If _chat.Document IsNot Nothing Then
                        _chat.Document.InvokeScript("removeById", New Object() {_lastThinkingId})
                    End If
@@ -6817,7 +6823,7 @@ Public Class DiscussInky
                    _txtInput.Enabled = True
                    _btnSend.Enabled = True
                    _btnAutoRespond.Enabled = True
-                   _txtInput.Focus()
+                   FocusDiscussionInput()
                End Sub)
 
             PersistChatHtml()
@@ -7607,7 +7613,7 @@ Public Class DiscussInky
                    _btnSend.Enabled = True
                    _btnAutoRespond.Enabled = True
                    _btnSortOut.Enabled = True
-                   _txtInput.Focus()
+                   FocusDiscussionInput()
                End Sub)
 
             PersistChatHtml()
@@ -9982,7 +9988,7 @@ Public Class DiscussInky
 
             Try
                 Using dialogOwner = SharedMethods.PushDialogOwner(frm)
-                    frm.ShowDialog(Me)
+                    frm.ShowDialog(DiscussionOwner())
                 End Using
             Finally
                 loadCancellation.Cancel()
@@ -9995,7 +10001,7 @@ Public Class DiscussInky
             ShowDialogueArchiveManager()
         Catch ex As System.Exception
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_OPEN_FAILED", ex)
-            Using dialogOwner = SharedMethods.PushDialogOwner(Me)
+            Using dialogOwner = SharedMethods.PushDialogOwner(DiscussionOwner())
                 ShowCustomMessageBox("Could not open the dialogue archive. Click Archive to try again.")
             End Using
         End Try

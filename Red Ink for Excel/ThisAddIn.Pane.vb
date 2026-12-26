@@ -48,7 +48,8 @@ Partial Public Class ThisAddIn
                           header As String,
                           Optional NoRtf As Boolean = False,
                           Optional insertMarkdown As Boolean = False,
-                          Optional PreserveLiterals As Boolean = False
+                          Optional PreserveLiterals As Boolean = False,
+                          <Global.System.Runtime.CompilerServices.CallerMemberNameAttribute()> Optional caller As System.String = ""
                         )
         Try
 
@@ -58,12 +59,12 @@ Partial Public Class ThisAddIn
                 result = Await CType(mainThreadControl.Invoke(
                     New Func(Of Task(Of String))(
                         Function() As Task(Of String)
-                            Return PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals)
+                            Return PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals, office:="Excel", feature:=caller)
                         End Function
                     )
                 ), Task(Of String))
             Else
-                result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals)
+                result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals, office:="Excel", feature:=caller)
             End If
 
         Catch ex As Exception

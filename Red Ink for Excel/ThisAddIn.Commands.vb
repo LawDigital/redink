@@ -1084,12 +1084,11 @@ Partial Public Class ThisAddIn
                 chatForm.StartPosition = FormStartPosition.Manual
                 Dim screenBounds As System.Drawing.Rectangle = Screen.PrimaryScreen.WorkingArea
                 chatForm.Location = New System.Drawing.Point((screenBounds.Width - chatForm.Width) \ 2, (screenBounds.Height - chatForm.Height) \ 2)
-                chatForm.Size = New Size(650, 500) ' Set default size if needed
+                chatForm.Size = New System.Drawing.Size(System.Math.Min(1040, screenBounds.Width * 9 \ 10), System.Math.Min(740, screenBounds.Height * 9 \ 10)) ' Set default size if needed
             End If
         End If
         ' Show and bring the form to the front
-        ShowHostModelessForm(chatForm)
-        chatForm.BringToFront()
+        chatForm.ShowExcelChat(RegisterHostModelessForm(chatForm))
     End Sub
 
     ''' <summary>
@@ -1723,7 +1722,8 @@ SkipPromptWin:
                     Globals.ThisAddIn.Application.LanguageSettings.LanguageID(Microsoft.Office.Core.MsoAppLanguageID.msoLanguageIDUI)).DisplayName)
         End If
         ' Keep HelpMeInky tied to the Excel process and close it on add-in exit.
-        _win.ShowRaised(RegisterHostModelessForm(_win))
+        _win.ShowInHost(RegisterHostModelessForm(_win), Me.CustomTaskPanes,
+                        Function() CObj(Globals.ThisAddIn.Application.ActiveWindow), Function() IsHostModelessClosing, "Excel")
     End Sub
 
     ''' <summary>

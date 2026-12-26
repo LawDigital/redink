@@ -376,8 +376,8 @@ Public NotInheritable Class HelperClient
 
     Public Shared Async Function AskAsync(config As ClientConfig, prompt As String, text As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
         ' Helper decides whether device registration/licensing is necessary; no local prompt.
-        Dim userContent As String = If(String.IsNullOrWhiteSpace(text), prompt, "Ausgewählter Text:" & vbLf & text & vbLf & vbLf & "Frage:" & vbLf & prompt)
-        Dim effectiveSystemPrompt As String = If(System.String.Equals(config.SystemPrompt, "Du bist Inky, ein hilfreicher Schreibassistent. Antworte in Markdown.", System.StringComparison.Ordinal), New ClientConfig().SystemPrompt, config.SystemPrompt)
+        Dim effectiveSystemPrompt As String = RedInk.AskInky.ModelTexts.EffectiveInstruction(config.SystemPrompt)
+        Dim userContent As String = RedInk.AskInky.ModelTexts.UserContent(prompt, text, Not System.String.Equals(effectiveSystemPrompt, RedInk.AskInky.ModelTexts.DefaultInstruction, System.StringComparison.Ordinal))
         Dim body As String = System.Text.Json.JsonSerializer.Serialize(New With {.prompt_system = effectiveSystemPrompt, .prompt_user = userContent, .temperature = config.Temperature, .model = If(System.String.IsNullOrWhiteSpace(config.Model), Nothing, config.Model.Trim())})
         LastRequest = If(config.ShowLlmDebug, body, "")
         LastResponse = ""

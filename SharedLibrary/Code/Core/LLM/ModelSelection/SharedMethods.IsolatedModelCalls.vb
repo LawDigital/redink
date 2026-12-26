@@ -33,6 +33,7 @@ Namespace SharedLibrary
         Friend Class IsolatedModelCallContext
             Inherits SharedContext
             Friend Property PinnedResolution As IsolatedSpecialTaskModel
+            Friend Property AssignmentContextTokens As System.Int32
             Friend Property RequestBudgetTokens As System.Int32
             Friend Property ReservedResponseTokens As System.Int32
         End Class
@@ -123,11 +124,11 @@ Namespace SharedLibrary
             End If
             Dim isolated As IsolatedModelCallContext = DirectCast(CreateIsolatedModelCallContext(context), IsolatedModelCallContext)
             isolated.PinnedResolution = Nothing
-            Dim model As ModelConfig = Nothing
-            Dim contextWindow As System.Int32 = 0
-            Dim found As System.Boolean = TryResolveIsolatedTaskAssignment(isolated, isolated.INI_AlternateModelPath, task, model, contextWindow)
-            If found Then ApplyModelConfig(isolated, model)
-            ValidateIsolatedModelConfiguration(isolated, found)
+            ' Use the normal special-task lookup on a private copy. Retain the budget
+            ' from the same INI read, without resolving credentials a second time.
+            Dim found As System.Boolean = GetSpecialTaskModel(isolated, isolated.INI_AlternateModelPath, task)
+            Dim contextWindow As System.Int32 = isolated.AssignmentContextTokens
+            If Not found Then ValidateIsolatedModelConfiguration(isolated, False)
             Dim canonical As System.String = System.String.Join(Microsoft.VisualBasic.vbLf, New System.String() {
                 "isolated-model-v1", task, found.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 If(found, isolated.INI_Model_2, isolated.INI_Model),

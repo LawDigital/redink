@@ -362,28 +362,28 @@ Partial Public Class ThisAddIn
                     tempDocxPath = inputPath
                 End If
 
-                File.Copy(tempDocxPath, outputPath, overwrite:=True)
-
                 StartTableCompletionDebugSession(inputPath, outputPath, userInstructions)
 
-                Dim success As Boolean = Await ProcessDocxTables(outputPath, userInstructions, useSecondApi)
+                Dim success As Boolean = Await ProcessDocxTables(tempDocxPath, outputPath, userInstructions, useSecondApi)
                 If Not success Then
                     result.Message = $"✗ {Path.GetFileName(inputPath)}: Table completion failed."
                     Return result
                 End If
 
+                Dim compareNotice As System.String = System.String.Empty
                 If createCompareDocument Then
                     Dim compareSourcePath As String = tempDocxPath
                     If String.IsNullOrWhiteSpace(compareSourcePath) OrElse Not File.Exists(compareSourcePath) Then
                         compareSourcePath = inputPath
                     End If
 
-                    Dim comparePath As String = GetTableCompletionCompareFilePath(outputPath)
-                    Dim compareCreated As Boolean =
-                        _owner.CreateWordCompareDocumentForAutoPilot(compareSourcePath, outputPath, comparePath)
-
-                    If compareCreated AndAlso File.Exists(comparePath) Then
+                    Dim comparePath As System.String = ThisAddIn.GetUniqueFilePath(GetTableCompletionCompareFilePath(outputPath))
+                    Dim failure As New ToolResponse()
+                    If Await _owner.CreateWordCompareDocumentForAutoPilotAsync(compareSourcePath, outputPath, comparePath, failure, _context, _ct) Then
                         result.ComparePath = comparePath
+                    Else
+                        compareNotice = $" (comparison failed: {failure.ErrorCode})"
+                        LogWarn("Table comparison failed: " & failure.ErrorCode)
                     End If
                 End If
 
@@ -391,7 +391,7 @@ Partial Public Class ThisAddIn
                 result.Message =
                     If(Not String.IsNullOrWhiteSpace(result.ComparePath),
                        $"✓ {Path.GetFileName(inputPath)}: Tables completed successfully. Output: {Path.GetFileName(outputPath)} + compare document.",
-                       $"✓ {Path.GetFileName(inputPath)}: Tables completed successfully. Output: {Path.GetFileName(outputPath)}")
+                       $"✓ {Path.GetFileName(inputPath)}: Tables completed successfully. Output: {Path.GetFileName(outputPath)}{compareNotice}")
                 Return result
 
             Catch ex As OperationCanceledException
@@ -445,18 +445,18 @@ Partial Public Class ThisAddIn
                 End Function)
         End Function
 
-        Private Async Function ProcessDocxTables(docxPath As String,
-                                                 userInstructions As String,
-                                                 Optional useSecondAPI As Boolean = False) As Task(Of Boolean)
+        Private Async Function ProcessDocxTables(sourcePath As System.String, docxPath As System.String,
+                                                 userInstructions As System.String,
+                                                 Optional useSecondAPI As System.Boolean = False) As System.Threading.Tasks.Task(Of System.Boolean)
 
             Dim tempDir As String = Path.Combine(Path.GetTempPath(), $"RI_tbl_{Guid.NewGuid():N}")
 
             Try
                 _ct.ThrowIfCancellationRequested()
 
-                ZipFile.ExtractToDirectory(docxPath, tempDir)
+                ZipFile.ExtractToDirectory(sourcePath, tempDir)
 
-                If TableCompleteDebugIncludePackageDump Then DumpDocxPackageDiagnostics(docxPath)
+                If TableCompleteDebugIncludePackageDump Then DumpDocxPackageDiagnostics(sourcePath)
 
                 Dim documentXmlPath As String = Path.Combine(tempDir, "word", "document.xml")
                 If Not File.Exists(documentXmlPath) Then
@@ -524,8 +524,7 @@ Partial Public Class ThisAddIn
                 ApplyBodySectionUpdates(bodySections, completionResult.BodySectionUpdates, nsMgr)
 
                 xmlDoc.Save(documentXmlPath)
-                File.Delete(docxPath)
-                ZipFile.CreateFromDirectory(tempDir, docxPath, CompressionLevel.Optimal, False)
+                Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, docxPath, overwrite:=False, ct:=_ct)
 
                 If TableCompleteDebugVerifySavedDocx Then
                     VerifySavedDocxCellUpdates(docxPath, completionResult.TableUpdates)

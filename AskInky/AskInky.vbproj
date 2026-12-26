@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
@@ -8,8 +8,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <!-- P18 W367: UI Automation (System.Windows.Automation) for selection capture. -->
     <UseWPF>true</UseWPF>
-    <Version>2.1.18</Version>
-    <FileVersion>2.1.18.0</FileVersion>
+    <Version>2.1.26</Version>
+    <FileVersion>2.1.26.0</FileVersion>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky (Red Ink)</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
@@ -25,6 +25,10 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
+    <!-- 2.1.24 W994 (DARO UID 2427, BUG-16860): the embedded .NET runtime must be at least 10.0.16 (security release of
+         08.12.2026). Built with an SDK that bundles 10.0.16 (10.0.405 or newer); build\build-askinky.ps1 refuses an older
+         SDK and checks every embedded runtime pack after the publish. -->
+    <RedInkMinimumDotnetRuntime>10.0.16</RedInkMinimumDotnetRuntime>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AskInky.SelfTest" />

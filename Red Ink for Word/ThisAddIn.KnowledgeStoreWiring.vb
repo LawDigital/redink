@@ -62,11 +62,9 @@ Partial Public Class ThisAddIn
 
     Private Function IsWordIdle() As Boolean
         Try
-            If chatForm IsNot Nothing AndAlso
-               Not chatForm.IsDisposed AndAlso
-               chatForm.Visible Then
-                Return False
-            End If
+            For Each chat As frmAIChat In _wordChats.ToArray()
+                If Not chat.IsDisposed AndAlso chat.ChatVisible Then Return False
+            Next
         Catch
         End Try
 

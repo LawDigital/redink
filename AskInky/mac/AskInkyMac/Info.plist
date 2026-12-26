@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Ask Inky for macOS 2.2.13 (W925 2.2.13: Enter switch explained and clickable in the dictation line, no space after a dictated line break, server search says why nothing was found; W911 2.2.12: dictation rest typed later or dropped after 6 s, queue keeps order, no typing while Ask Inky is in front, blocked address = offline, sign-in limit text; W911 2.2.11: dictation from the Inky Prompter phone; P18 W856 2.2.10: sign-in points, changed result files are never overwritten; P18 W834 2.2.9: server address typed again when not found or not answering, licence refusal names the reason; P18 W757 2.2.8: metadata answers read with ResponseHeadersRead before the size limit; P18 W744 2.2.7: Lesedienst commit lock and save test on macOS; P18 W703-G 2.2.6: offer re-check before download and swap, revocation kept until confirmed; P18 W424 2.2.0; P18 W628 2.2.4: in-app update; P18 W626 2.2.3: empty NSRequiredContext + category public.text so the entries
+<!-- Ask Inky for macOS 2.2.20 (W1040 2.2.20: answers in the language of the question, one language-neutral default instruction; W994 2.2.19: embedded .NET runtime 10.0.16 (security release); W985 2.2.18: hints during the dictation only in the panel line, no floating hint, same hint at most once a minute; W978 2.2.17: AI dictation steps ops-v1 - line breaks, corrections, cursor moves on own text only; W974 2.2.16: dictation dot green when connected, amber on a problem; W951 2.2.15: dictation checks the field before every chunk and drops the rest of a sentence after a window change; W945 2.2.14: sign-in and new-link buttons in the dictation panel when not signed in; W925 2.2.13: Enter switch explained and clickable in the dictation line, no space after a dictated line break, server search says why nothing was found; W911 2.2.12: dictation rest typed later or dropped after 6 s, queue keeps order, no typing while Ask Inky is in front, blocked address = offline, sign-in limit text; W911 2.2.11: dictation from the Inky Prompter phone; P18 W856 2.2.10: sign-in points, changed result files are never overwritten; P18 W834 2.2.9: server address typed again when not found or not answering, licence refusal names the reason; P18 W757 2.2.8: metadata answers read with ResponseHeadersRead before the size limit; P18 W744 2.2.7: Lesedienst commit lock and save test on macOS; P18 W703-G 2.2.6: offer re-check before download and swap, revocation kept until confirmed; P18 W424 2.2.0; P18 W628 2.2.4: in-app update; P18 W626 2.2.3: empty NSRequiredContext + category public.text so the entries
      are enabled by default and may appear directly in the Control-click menu). Menu-bar app (no Dock icon). The Services entries replace the selected text
      with the returned text (NSReturnTypes); "Ask Inky: Fragen" only opens the question window. -->
 <plist version="1.0">
@@ -8,8 +8,8 @@
   <key>CFBundleName</key><string>Ask Inky</string>
   <key>CFBundleDisplayName</key><string>Ask Inky</string>
   <key>CFBundleIdentifier</key><string>ai.redink.askinky</string>
-  <key>CFBundleVersion</key><string>2.2.13</string>
-  <key>CFBundleShortVersionString</key><string>2.2.13</string>
+  <key>CFBundleVersion</key><string>2.2.20</string>
+  <key>CFBundleShortVersionString</key><string>2.2.20</string>
   <key>CFBundleExecutable</key><string>AskInky</string>
   <key>CFBundleIconFile</key><string>AskInky</string>
   <key>CFBundlePackageType</key><string>APPL</string>

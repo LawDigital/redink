@@ -11,6 +11,8 @@
     let registeredUser = '', savedOrigin = '', language = 'de', bundles = {}, probe = null, registryManaged = false;
     // 2.1.13 (BUG-11908): 'Testen' without a sign-in says so and offers the sign-in (never asks for an API key).
     let apiKeyStored = false, wantSignIn = false;
+    // 2.1.19 W945: the last 'Testen' failed (no probe answer) -> red dot + readable note.
+    let lastAction = '', testFailed = false, testFailedText = '';
     function notSignedIn() { return !registered && !apiKeyStored && !$('settings-helper-apikey').value.trim() && !isLocal($('settings-helper-url').value); }
     const editable = Array.from(document.querySelectorAll('input, textarea, select, button'));
     let savedModel = '';
@@ -114,18 +116,41 @@
         // 2.1.16 (W914, BUG-13970): refusals of /config name the HTTP status.
         return probe && probe.licenseKey ? ui.t(probe.licenseKey).replace('{product}', probe.licenseProduct || '').replace('{status}', String(probe.httpStatus || '?')) : ui.t('desktop.licenseUnknown');
     }
+    // 2.1.19 W945 (DARO UID 2309, BUG-14680/14681): "Verbunden" + green only when the Helper accepts this PC's sign-in.
+    // Reachable but sign-in missing/refused = amber "Server erreichbar · Anmeldung nötig"; test failed = red. The
+    // result is repeated in a readable note right below the line (not only in the small footer).
+    function signInProblem() {
+        return !!probe && !probe.authorized && (notSignedIn() || probe.licenseKey === 'desktop.deviceRejected' || probe.licenseKey === 'desktop.signInLimited');
+    }
+    // W945 round 2 (check F2): a failed test belongs to the address/key it was made with.
+    function clearTestFailure() { testFailed = false; testFailedText = ''; lastAction = ''; }
+    function connectionLevel() {
+        if (probe) return probe.authorized ? 'ok' : signInProblem() ? 'warn' : 'error';
+        return testFailed ? 'error' : '';
+    }
     function connectionStatus() {
         $('connection-state').removeAttribute('data-text');
         $('connection-dot').className = 'connection-dot';
-        if (probe) {
-            $('connection-state').textContent = ui.t('desktop.connected') + (probe.version ? ' · ' + probe.version : '');
-            $('connection-dot').classList.add(probe.authorized ? 'connected' : 'failed');
-            if (!probe.authorized && notSignedIn()) $('connection-state').textContent = ui.t('desktop.connected') + ' · ' + ui.t('settings.notSignedInShort');
-            $('license-status').textContent = licenseText();
+        const level = connectionLevel();
+        const version = probe && probe.version ? ' · ' + probe.version : '';
+        const note = $('connection-note');
+        note.className = 'connection-note';
+        if (level === 'ok') {
+            $('connection-state').textContent = ui.t('desktop.connected') + version;
+            note.textContent = ui.t('settings.connectedReady');
+        } else if (level === 'warn') {
+            $('connection-state').textContent = ui.t('settings.reachableSignIn');
+            note.textContent = licenseText();
+        } else if (level === 'error') {
+            $('connection-state').textContent = probe ? ui.t('settings.reachableRefused') + version : ui.t('settings.notReachable');
+            note.textContent = probe ? licenseText() : (testFailedText || ui.t('settings.notReachable'));
         } else {
             $('connection-state').textContent = ui.t('desktop.notTested');
-            $('license-status').textContent = ui.t('desktop.licenseUnknown');
         }
+        if (level) { $('connection-dot').classList.add('level-' + level); note.classList.add('level-' + level); }
+        note.hidden = !level;
+        $('connection-dot').title = $('connection-state').textContent;
+        $('license-status').textContent = probe ? licenseText() : ui.t('desktop.licenseUnknown');
     }
     function registrationStatus() {
         const changed = origin($('settings-helper-url').value) !== savedOrigin;
@@ -133,6 +158,9 @@
         else if (registered) $('registration-state').textContent = ui.t('settings.deviceRegisteredAs').replace('{user}', registeredUser);
         else $('registration-state').textContent = ui.t(isLocal($('settings-helper-url').value) ? 'desktop.localRegistration' : 'settings.deviceNotRegistered');
     }
+    // 2.1.25 W1040: says that the text in the field is the unchanged default (it is English for every language).
+    let defaultPrompt = '';
+    function systemPromptState() { $('system-prompt-default').hidden = !defaultPrompt || $('system-prompt').value !== defaultPrompt; }
     function preview() {
         language = $('language-select').value;
         ui.preferences({ strings: bundles[language], language, darkMode: $('dark-mode-toggle').checked, fontSize: Number($('font-size').value) });
@@ -166,6 +194,8 @@
             ui.status(ui.t('settings.registrationLinkMissing'), true); return;
         }
         setRecording(false);
+        lastAction = action;
+        if (action === 'test') { testFailed = false; testFailedText = ''; }
         busy = true; state();
         ui.status(action === 'test' ? ui.t('desktop.testing') : action === 'register' ? ui.t('settings.registrationInProgress') : '');
         ui.post(action, { values: candidate, ...(action === 'register' ? { link: $('settings-registration-link').value.trim() } : {}) });
@@ -238,6 +268,7 @@
                 $('font-size').value = v.fontSize;
                 $('temperature').value = Math.round(v.temperature * 100);
                 $('system-prompt').value = v.systemPrompt;
+                defaultPrompt = v.defaultSystemPrompt || ''; systemPromptState();
                 savedModel = v.model || '';
                 rebuildModels([], false);
                 if (savedModel) { $('settings-model').value = '__custom__'; $('settings-model-custom').value = savedModel; showCustomModel(); }
@@ -249,7 +280,7 @@
                 $('debug-sent').textContent = message.debugSent || '';
                 $('debug-received').textContent = message.debugReceived || '';
                 registered = v.registered; registeredUser = v.userId; savedOrigin = origin(v.helperUrl);
-                apiChanged = false; recording = false; probe = null;
+                apiChanged = false; recording = false; probe = null; clearTestFailure();
                 setShortcut(v.hotkeyModifiers, v.hotkeyKey);
                 setOcrShortcut(v.ocrHotkeyModifiers, v.ocrHotkeyKey);
                 renderLesedienst(message.lesedienst);
@@ -270,7 +301,7 @@
             }
             case 'lesedienst': renderLesedienst(message.lesedienst); break;
             case 'busy': busy = !!message.busy; state(); break;
-            case 'error': busy = false; ui.status(message.message, true); $('status').classList.remove('important'); if (offer.discover || (!offer.mailPairing && !offer.microsoft)) { linkFallback = true; signInState(); } state(); break;
+            case 'error': busy = false; if (lastAction === 'test') { probe = null; testFailed = true; testFailedText = message.message || ''; connectionStatus(); } lastAction = ''; ui.status(message.message, true); $('status').classList.remove('important'); if (offer.discover || (!offer.mailPairing && !offer.microsoft)) { linkFallback = true; signInState(); } state(); break;
             case 'requestOffer': requestSignInOffer(); break;
             case 'signInSucceeded': {
                 // 2.0.4: clear success state; the host saves everything and opens the question window by itself.
@@ -284,7 +315,7 @@
                 break;
             }
             case 'probe': {
-                probe = message; connectionStatus();
+                probe = message; testFailed = false; lastAction = ''; connectionStatus();
                 // 2.1.16 (W914): a rejected or limited device sign-in offers 'Jetzt anmelden' as well.
                 const needSignIn = !message.authorized && (notSignedIn() || message.licenseKey === 'desktop.deviceRejected' || message.licenseKey === 'desktop.signInLimited');
                 $('btn-signin-now').hidden = !needSignIn;
@@ -302,7 +333,7 @@
                 signInState(); break;
             }
             case 'askServer': showServer(); break;
-            case 'helperDiscovered': $('settings-helper-url').value = message.helperUrl || ''; savedOrigin = origin(message.helperUrl || ''); probe = null; connectionStatus(); ui.status(ui.t('desktop.helperFound').replace('{url}', message.helperUrl || '')); break;
+            case 'helperDiscovered': $('settings-helper-url').value = message.helperUrl || ''; savedOrigin = origin(message.helperUrl || ''); probe = null; clearTestFailure(); connectionStatus(); ui.status(ui.t('desktop.helperFound').replace('{url}', message.helperUrl || '')); break;
             case 'pairingCode': {
                 // P18 W367 2.0.3 (DARO UID 572): unmistakable - a mail is coming, may take a moment, must be clicked.
                 signing = true;
@@ -358,9 +389,10 @@
     for (const id of ['hotkey-ctrl', 'hotkey-shift', 'hotkey-alt', 'hotkey-key']) $(id).addEventListener('change', () => { setRecording(false); $('hotkey-display').value = shortcutText(); });
     for (const id of ['language-select', 'dark-mode-toggle', 'settings-show-llm-debug']) $(id).addEventListener('change', preview);
     for (const id of ['font-size', 'temperature']) $(id).addEventListener('input', preview);
+    $('system-prompt').addEventListener('input', systemPromptState);
     $('settings-model').addEventListener('change', showCustomModel);
-    $('settings-helper-apikey').addEventListener('input', () => { apiChanged = true; probe = null; connectionStatus(); });
-    $('settings-helper-url').addEventListener('input', () => { probe = null; connectionStatus(); registrationStatus(); });
+    $('settings-helper-apikey').addEventListener('input', () => { apiChanged = true; probe = null; clearTestFailure(); connectionStatus(); });
+    $('settings-helper-url').addEventListener('input', () => { probe = null; clearTestFailure(); connectionStatus(); registrationStatus(); });
     $('settings-registration-link').addEventListener('input', state);
     $('settings-ignore-registry-link').addEventListener('change', () => { state(); connectionStatus(); registrationStatus(); });
     $('settings-helper-url').addEventListener('change', () => { if (ready && !busy) ui.post('loadModels', { values: values() }); });
@@ -435,7 +467,7 @@
         const root = parsed.origin;
         $('signin-server-url').value = root;
         $('settings-helper-url').value = root;
-        probe = null; connectionStatus(); registrationStatus();
+        probe = null; clearTestFailure(); connectionStatus(); registrationStatus();   // W945 r3: new server address
         offer = { mailPairing: false, microsoft: false };
         serverAsk = false; linkFallback = false;
         checkingServer = true;

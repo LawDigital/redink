@@ -76,8 +76,10 @@ Namespace SharedLibrary
         Optional noRTF As Boolean = False,
         Optional insertMarkdown As Boolean = False,
         Optional mergeCallback As IntelligentMergeCallback = Nothing,
-        Optional PreserveLiterals As Boolean = False
-    ) As Task(Of String)
+        Optional PreserveLiterals As Boolean = False,
+        Optional office As System.String = "Office",
+        Optional feature As System.String = ""
+    ) As System.Threading.Tasks.Task(Of System.String)
 
                 If TaskPanes Is Nothing Then
                     Return String.Empty
@@ -92,7 +94,9 @@ Namespace SharedLibrary
             noRTF,
             insertMarkdown,
             mergeCallback,
-            PreserveLiterals
+            PreserveLiterals,
+            office,
+            feature
         )
 
                 Return result
@@ -122,8 +126,10 @@ Namespace SharedLibrary
         Optional noRTF As Boolean = False,
         Optional insertMarkdown As Boolean = False,
         Optional mergeCallback As IntelligentMergeCallback = Nothing,
-        Optional PreserveLiterals As Boolean = False
-    ) As Task(Of String)
+        Optional PreserveLiterals As Boolean = False,
+        Optional office As System.String = "Office",
+        Optional feature As System.String = ""
+    ) As System.Threading.Tasks.Task(Of System.String)
 
                 If CurrentCustomTaskPane IsNot Nothing Then
                     Try
@@ -135,12 +141,11 @@ Namespace SharedLibrary
                 End If
 
                 Dim ctrl As New CustomPaneControl() With {.MergeCallback = mergeCallback}
+                ctrl.PrepareResult(office, feature)
                 Dim pane = XtaskPanes.Add(ctrl, header)
                 pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
                 pane.DockPositionRestrict = Microsoft.Office.Core.MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNone
-                pane.Width = If(My.Settings.PaneWidth > 0, My.Settings.PaneWidth, Default_PaneWidth)
-                pane.Visible = True
-                ctrl.ParentPane = pane
+                ctrl.AttachResult(pane)
                 CurrentCustomTaskPane = pane
 
                 Return ctrl.ShowPane(introLine, bodyText, finalRemark, header, noRTF, insertMarkdown, PreserveLiterals)
@@ -158,6 +163,195 @@ Namespace SharedLibrary
             ''' <summary>
             ''' Win32 message constant for RichTextBox auto URL detection (declared, not used in current code).
             ''' </summary>
+            ' HTML supplies the responsive shell. Keep a single native editor for
+            ' RTF, Unicode selections, undo, links, and clipboard operations.
+            Private _surface As Global.SharedLibrary.WordInkySurface
+            Private ReadOnly _editorFrame As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill}
+            Private _classicTable As System.Windows.Forms.TableLayoutPanel
+            Private _feature As System.String
+            Private _office As System.String
+            Private _readyForDockEvents, _modernEditor, _editorShown As System.Boolean
+            Private _classicZoom As System.Single = 1.0F
+            Private _editorBounds As System.Drawing.RectangleF
+            Private _floating As System.Boolean
+
+            Friend Sub PrepareResult(office As System.String, feature As System.String)
+                _office = office
+                ' Use the caller's stable member name. Headers may be translated or contain document text.
+                _feature = office & ".Results" & If(System.String.IsNullOrEmpty(feature), "", "." & feature)
+                Try
+                    _surface = New Global.SharedLibrary.WordInkySurface(Me, _classicTable, AddressOf ResultState, AddressOf ResultAction,
+                        _feature, "Loading result…")
+                    _surface.SetClassicDock("Undock")
+                    AddHandler _surface.DisplayChanged, AddressOf ResultDisplayChanged
+                    AddHandler InkyDisplay.ScaleChanged, AddressOf ScaleResult
+                Catch ex As System.Exception
+                    RiCrashLogger.LogMarker("RESULT_CLASSIC", ex.ToString())
+                    If _surface IsNot Nothing Then _surface.RestoreClassic(ex)
+                End Try
+            End Sub
+
+            Friend Sub AttachResult(pane As Microsoft.Office.Tools.CustomTaskPane)
+                ParentPane = pane
+                InkyDisplay.TrackPane(Me, pane)
+                AddHandler pane.DockPositionChanged, AddressOf ResultDockChanged
+                AddHandler pane.VisibleChanged, AddressOf ResultVisibilityChanged
+                Try
+                    If InkyDisplay.PrefersWindow(_feature) Then
+                        pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating
+                    End If
+                    SizeResult()
+                Catch ex As System.Exception
+                    RiCrashLogger.LogMarker("RESULT_HOST_RESTORE", ex.ToString())
+                End Try
+                ResultDockChanged(Me, System.EventArgs.Empty)
+            End Sub
+
+            Private Sub SizeResult()
+                Dim area = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
+                If area.Width <= 0 OrElse area.Height <= 0 Then Return
+                Dim unit As System.Double = System.Math.Max(1, Me.DeviceDpi) / 96.0R
+                If ParentPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then
+                    ParentPane.Width = System.Math.Min(CInt(760 * unit), area.Width * 4 \ 5)
+                    ParentPane.Height = System.Math.Min(CInt(700 * unit), area.Height * 4 \ 5)
+                ElseIf ParentPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight OrElse
+                       ParentPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionLeft Then
+                    Dim logical As System.Int32 = If(My.Settings.PaneWidth > 0, My.Settings.PaneWidth, SharedMethods.Default_PaneWidth)
+                    ParentPane.Width = System.Math.Min(CInt(logical * unit), area.Width \ 2)
+                End If
+            End Sub
+
+            Private Sub ResultDockChanged(sender As System.Object, e As System.EventArgs)
+                If ParentPane Is Nothing OrElse IsDisposed OrElse Disposing Then Return
+                Try
+                    Dim floating = ParentPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating
+                    If _readyForDockEvents AndAlso floating <> _floating AndAlso ParentPane.Visible AndAlso sender IsNot Me Then
+                        InkyDisplay.RememberHost(_feature, floating)
+                    End If
+                    _floating = floating
+                    If _surface IsNot Nothing Then
+                        _surface.SetClassicDock(If(floating, "Dock in " & _office, "Undock"))
+                        _surface.RefreshView()
+                    End If
+                Catch ex As System.Exception
+                    RiCrashLogger.LogMarker("RESULT_DOCK", ex.ToString())
+                End Try
+            End Sub
+
+            Private Sub ResultVisibilityChanged(sender As System.Object, e As System.EventArgs)
+                If Not _readyForDockEvents OrElse ParentPane Is Nothing OrElse IsDisposed OrElse Disposing Then Return
+                If Not ParentPane.Visible Then
+                    ' Office can briefly hide the pane while docking or changing monitors.
+                    If IsHandleCreated Then Me.BeginInvoke(New System.Action(AddressOf FinishIfHidden))
+                ElseIf _surface IsNot Nothing Then
+                    _surface.RefreshView()
+                    _surface.Post(New With {.refit = True})
+                End If
+            End Sub
+
+            Private Sub FinishIfHidden()
+                If IsDisposed OrElse Disposing OrElse ParentPane Is Nothing Then Return
+                Try
+                    If Not ParentPane.Visible Then tcs?.TrySetResult(System.String.Empty)
+                Catch ex As System.Exception
+                    RiCrashLogger.LogMarker("RESULT_VISIBILITY", ex.ToString())
+                    tcs?.TrySetResult(System.String.Empty)
+                End Try
+            End Sub
+
+            Private Function ResultState() As System.Object
+                Return New With {.mode = "result", .host = _office, .floating = _floating,
+                    .intro = introLabel.Text, .remark = finalRemarkLabel.Text,
+                    .copyLabel = btnSelected.Text, .mergeLabel = btnMerge.Text,
+                    .markLabel = btnMark.Text.Replace("&&", "&"), .showMark = InsertMarkdown,
+                    .markTip = toolTip.GetToolTip(btnMark), .closeLabel = btnCancel.Text}
+            End Function
+
+            Private Sub ResultAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
+                If ParentPane Is Nothing OrElse IsDisposed OrElse Disposing Then Return
+                Select Case key
+                    Case "focusEditor"
+                        If _modernEditor AndAlso _editorShown Then bodyTextBox.Focus()
+                    Case "editorBox"
+                        _editorShown = CBool(data("show"))
+                        If _editorShown Then
+                            Dim box As New System.Drawing.RectangleF(CSng(data("x")), CSng(data("y")), CSng(data("width")), CSng(data("height")))
+                            If Not (box.X >= 0 AndAlso box.Y >= 0 AndAlso box.Width > 0 AndAlso box.Height > 0 AndAlso
+                                    box.Right <= 1.001F AndAlso box.Bottom <= 1.001F) Then Throw New System.InvalidOperationException("Invalid editor bounds.")
+                            _editorBounds = box
+                        End If
+                        FitEditor()
+                    Case "detach"
+                        Try
+                            Dim desired = If(_floating, Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight,
+                                Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating)
+                            ParentPane.DockPosition = desired
+                            If ParentPane.DockPosition <> desired Then Throw New System.InvalidOperationException("Office did not change the dock position.")
+                            If Not ParentPane.Visible Then ParentPane.Visible = True
+                            ResultDockChanged(Me, System.EventArgs.Empty)
+                            If ParentPane.Visible Then InkyDisplay.RememberHost(_feature, _floating)
+                            SizeResult()
+                        Catch ex As System.Exception
+                            RiCrashLogger.LogMarker("RESULT_MOVE", ex.ToString())
+                            _surface.Post(New With {.toast = "Office could not change the pane layout."})
+                        End Try
+                    Case "resultCopy"
+                        btnSelected.PerformClick()
+                    Case "resultMerge"
+                        btnMerge.PerformClick()
+                    Case "resultMark"
+                        If InsertMarkdown Then btnMark.PerformClick()
+                    Case "hide"
+                        btnCancel.PerformClick()
+                    Case "tsbB", "tsbI", "tsbU", "tsb•"
+                        Dim item As System.Windows.Forms.ToolStripItem = toolStrip.Items(key)
+                        If item IsNot Nothing AndAlso item.Enabled Then item.PerformClick()
+                        bodyTextBox.Focus()
+                End Select
+            End Sub
+
+            Private Sub ResultDisplayChanged(sender As System.Object, e As System.EventArgs)
+                If IsDisposed OrElse Disposing OrElse bodyTextBox.IsDisposed Then Return
+                If _surface.Active Then
+                    If Not _modernEditor Then
+                        _classicZoom = bodyTextBox.ZoomFactor
+                        _modernEditor = True
+                        _editorFrame.Dock = System.Windows.Forms.DockStyle.None
+                        Me.Controls.Add(_editorFrame)
+                        _editorFrame.BorderStyle = System.Windows.Forms.BorderStyle.None
+                    End If
+                    ScaleResult(Me, System.EventArgs.Empty)
+                    FitEditor()
+                    _surface.Post(New With {.refit = True})
+                ElseIf _modernEditor Then
+                    _modernEditor = False
+                    _editorFrame.Visible = True
+                    _editorFrame.BorderStyle = System.Windows.Forms.BorderStyle.Fixed3D
+                    bodyTextBox.ZoomFactor = _classicZoom
+                    _classicTable.Controls.Add(_editorFrame, 0, 2)
+                    _editorFrame.Dock = System.Windows.Forms.DockStyle.Fill
+                    _classicTable.BringToFront()
+                End If
+            End Sub
+
+            Private Sub ScaleResult(sender As System.Object, e As System.EventArgs)
+                If _modernEditor AndAlso Not bodyTextBox.IsDisposed Then bodyTextBox.ZoomFactor = CSng(InkyDisplay.Scale / 100.0R)
+            End Sub
+
+            Private Sub FitEditor()
+                If Not _modernEditor OrElse bodyTextBox.IsDisposed Then Return
+                Dim box = _editorBounds
+                Dim w = ClientSize.Width
+                Dim h = ClientSize.Height
+                If Not _editorShown OrElse w < 1 OrElse h < 1 Then
+                    _editorFrame.Visible = False
+                    Return
+                End If
+                _editorFrame.SetBounds(CInt(box.Left * w), CInt(box.Top * h), System.Math.Max(1, CInt(box.Width * w)), System.Math.Max(1, CInt(box.Height * h)))
+                _editorFrame.Visible = True
+                _editorFrame.BringToFront()
+            End Sub
+
             Private Const EM_AUTOURLDETECT As Integer = &H45A
 
             ''' <summary>Task completion source used to complete the task returned by <see cref="ShowPane"/>.</summary>
@@ -264,6 +458,7 @@ Namespace SharedLibrary
                 tbl.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0!))
                 tbl.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
                 tbl.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+                _classicTable = tbl
                 Me.Controls.Add(tbl)
 
                 introLabel = New System.Windows.Forms.Label() With {
@@ -315,7 +510,10 @@ Namespace SharedLibrary
 
                 AddHandler bodyTextBox.LinkClicked, AddressOf BodyTextBox_LinkClicked
                 AddHandler bodyTextBox.KeyDown, AddressOf BodyTextBox_KeyDown
-                tbl.Controls.Add(bodyTextBox, 0, 2)
+                bodyTextBox.BorderStyle = System.Windows.Forms.BorderStyle.None
+                _editorFrame.BorderStyle = System.Windows.Forms.BorderStyle.Fixed3D
+                _editorFrame.Controls.Add(bodyTextBox)
+                tbl.Controls.Add(_editorFrame, 0, 2)
 
                 finalRemarkLabel = New System.Windows.Forms.Label() With {
                 .AutoSize = True,
@@ -424,14 +622,13 @@ Namespace SharedLibrary
                                  Optional insertMarkdown As Boolean = False,
                                  Optional PreserveLiterals As Boolean = False) As System.Threading.Tasks.Task(Of String)
 
-                tcs = New System.Threading.Tasks.TaskCompletionSource(Of String)()
+                tcs = New System.Threading.Tasks.TaskCompletionSource(Of System.String)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
                 Me.NoRTF = noRTF
                 Me.InsertMarkdown = insertMarkdown
                 originalText = bodyText
 
                 ' Make pane visible first
                 If ParentPane IsNot Nothing Then
-                    ParentPane.Width = SharedMethods.Default_PaneWidth
                     ParentPane.Visible = True
                 End If
 
@@ -474,6 +671,12 @@ Namespace SharedLibrary
                 Catch
                 End Try
 
+                If ParentPane IsNot Nothing Then
+                    ResultDockChanged(Me, System.EventArgs.Empty)
+                    _readyForDockEvents = True
+                    If Not ParentPane.Visible Then tcs.TrySetResult(System.String.Empty)
+                End If
+                If _surface IsNot Nothing Then _surface.Start()
                 Return tcs.Task
             End Function
 
@@ -569,10 +772,18 @@ Namespace SharedLibrary
             ''' <param name="sender">Control instance.</param>
             ''' <param name="e">Event arguments.</param>
             Private Sub OnControlResize(sender As Object, e As System.EventArgs)
-                If ParentPane IsNot Nothing Then
-                    My.Settings.PaneWidth = ParentPane.Width
+                FitEditor()
+                If Not _readyForDockEvents OrElse ParentPane Is Nothing OrElse Disposing OrElse IsDisposed Then Return
+                Try
+                    If Not ParentPane.Visible OrElse (ParentPane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionLeft AndAlso
+                       ParentPane.DockPosition <> Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight) Then Return
+                    Dim width96 As System.Int32 = CInt(ParentPane.Width * 96.0R / System.Math.Max(1, Me.DeviceDpi))
+                    If width96 < 80 OrElse My.Settings.PaneWidth = width96 Then Return
+                    My.Settings.PaneWidth = width96
                     My.Settings.Save()
-                End If
+                Catch ex As System.Exception
+                    RiCrashLogger.LogMarker("RESULT_WIDTH", ex.ToString())
+                End Try
             End Sub
 
             ''' <summary>
@@ -604,6 +815,18 @@ Namespace SharedLibrary
             Protected Overrides Sub Dispose(disposing As Boolean)
                 Try
                     If disposing Then
+                        _readyForDockEvents = False
+                        RemoveHandler InkyDisplay.ScaleChanged, AddressOf ScaleResult
+                        tcs?.TrySetResult(System.String.Empty)
+                        If ParentPane IsNot Nothing Then
+                            Try
+                                RemoveHandler ParentPane.DockPositionChanged, AddressOf ResultDockChanged
+                                RemoveHandler ParentPane.VisibleChanged, AddressOf ResultVisibilityChanged
+                            Catch ex As System.Exception
+                                System.Diagnostics.Trace.WriteLine("Result pane release: " & ex.Message)
+                            End Try
+                            ParentPane = Nothing
+                        End If
                         toolTip?.Dispose()
                         toolStrip?.Dispose()
                     End If

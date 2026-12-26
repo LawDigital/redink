@@ -214,6 +214,9 @@ Namespace SharedLibrary
             table.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(_txtInput, _context, smallIcon:=True), 0, 1)
             table.Controls.Add(pnlButtons, 0, 2)
             Me.Controls.Add(table)
+            _helpTable = table
+            AddHandler Me.VisibleChanged, AddressOf HelpOwnerChanged
+            AddHandler _txtInput.KeyPress, AddressOf HelpPromptLibrary
 
             _mdPipeline = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateMarkdownHtmlPipeline(useSoftlineBreakAsHardlineBreak:=True)
 
@@ -235,7 +238,7 @@ Namespace SharedLibrary
         Protected Overrides Sub OnHandleCreated(e As EventArgs)
             MyBase.OnHandleCreated(e)
 
-            If _dialogOwnerScope Is Nothing Then
+            If Me.Visible AndAlso _dialogOwnerScope Is Nothing Then
                 _dialogOwnerScope = SharedMethods.PushDialogOwner(Me)
             End If
         End Sub
@@ -310,8 +313,9 @@ Namespace SharedLibrary
             End If
             Me.Activate()
             ApplyTopMostBehavior()
-            _txtInput.Focus()
+            FocusHelpInput()
             _txtInput.SelectAll()
+            _conversation?.PublishInput()
         End Sub
 
         ''' <summary>Re-applies TopMost behavior when the form becomes active.</summary>
@@ -362,7 +366,7 @@ Namespace SharedLibrary
         ''' </summary>
         Private Sub ApplyTopMostBehavior()
             ' If unchecked => stay always on top
-            If _chkNoTopMost IsNot Nothing AndAlso _chkNoTopMost.Checked Then
+            If Not Me.Visible OrElse (_conversation IsNot Nothing AndAlso _conversation.Docked) OrElse (_chkNoTopMost IsNot Nothing AndAlso _chkNoTopMost.Checked) Then
                 Me.TopMost = False
             Else
                 Me.TopMost = True
@@ -374,6 +378,8 @@ Namespace SharedLibrary
         ''' content, and generates a welcome message when needed.
         ''' </summary>
         Private Async Sub OnLoadForm(sender As Object, e As EventArgs)
+            If _helpLoaded Then Return
+            _helpLoaded = True
             Dbg("OnLoadForm start")
             Try
                 If My.Settings.HelpMeFormLocation <> System.Drawing.Point.Empty AndAlso My.Settings.HelpMeFormSize <> System.Drawing.Size.Empty Then
@@ -381,8 +387,8 @@ Namespace SharedLibrary
                     Me.Size = My.Settings.HelpMeFormSize
                 Else
                     Dim area = Screen.PrimaryScreen.WorkingArea
-                    Dim w = Math.Max(Me.MinimumSize.Width, 820)
-                    Dim h = Math.Max(Me.MinimumSize.Height, 500)
+                    Dim w = System.Math.Max(Me.MinimumSize.Width, System.Math.Min(1020, area.Width * 9 \ 10))
+                    Dim h = System.Math.Max(Me.MinimumSize.Height, System.Math.Min(720, area.Height * 9 \ 10))
                     Me.Location = New System.Drawing.Point(area.Left + (area.Width - w) \ 2, area.Top + (area.Height - h) \ 2)
                     Me.Size = New System.Drawing.Size(w, h)
                 End If
@@ -454,22 +460,33 @@ Namespace SharedLibrary
         ''' Sends the current input text: renders user text, appends it to history, shows "Thinking...",
         ''' and starts LLM invocation asynchronously.
         ''' </summary>
-        Private Sub OnSend(sender As Object, e As EventArgs)
+        Private Async Sub OnSend(sender As System.Object, e As System.EventArgs)
+            If Not _btnSend.Enabled OrElse _formLifetimeCts.IsCancellationRequested Then Return
             Dim userText = _txtInput.Text.Trim()
             Dbg($"OnSend len={userText.Length}")
             If userText.Length = 0 Then Return
 
+            _previousQuestion = userText
             AppendUserHtml(userText)
             _history.Add(("user", userText))
             _txtInput.Clear()
             ShowAssistantThinking()
-            Dim __ = SendAsync(userText)
+            _conversation?.SetBusy(True)
+            Try
+                Await SendAsync(userText)
+            Finally
+                Ui(Sub()
+                       If Not _formLifetimeCts.IsCancellationRequested Then _conversation?.SetBusy(False)
+                   End Sub)
+            End Try
         End Sub
 
         ''' <summary>
         ''' Clears the conversation state, resets persisted chat, and then generates a new welcome.
         ''' </summary>
         Private Async Sub OnClear(sender As Object, e As EventArgs)
+            If Not _btnClear.Enabled Then Return
+            _previousQuestion = ""
             Dbg("OnClear start")
             Try
                 _history.Clear()
@@ -489,13 +506,13 @@ Namespace SharedLibrary
                         Try
                             _txtInput.BeginInvoke(New System.Windows.Forms.MethodInvoker(
                                 Sub()
-                                    If Not Me.IsDisposed AndAlso Not _formLifetimeCts.IsCancellationRequested Then _txtInput.Focus()
+                                    If Not Me.IsDisposed AndAlso Not _formLifetimeCts.IsCancellationRequested Then FocusHelpInput()
                                 End Sub))
                         Catch ex As System.Exception
                             ' Host handle was already destroyed.
                         End Try
                     Else
-                        _txtInput.Focus()
+                        FocusHelpInput()
                     End If
                 End If
             End Try
@@ -511,7 +528,10 @@ Namespace SharedLibrary
         ''' Handles keyboard shortcuts in the input box (Enter sends; Escape closes).
         ''' </summary>
         Private Sub OnInputKeyDown(sender As Object, e As KeyEventArgs)
-            If e.KeyCode = Keys.Enter Then
+            If e.Control AndAlso e.KeyCode = System.Windows.Forms.Keys.P Then
+                e.SuppressKeyPress = True
+                HelpAction("previous")
+            ElseIf e.KeyCode = System.Windows.Forms.Keys.Enter AndAlso Not e.Shift Then
                 e.SuppressKeyPress = True
                 OnSend(Me, EventArgs.Empty)
             ElseIf e.KeyCode = Keys.Escape Then
@@ -529,6 +549,7 @@ Namespace SharedLibrary
                 Exit Function
             End If
             Try
+                _conversation?.SetBusy(True)
                 Await GenerateWelcomeAsync()
             Catch ex As Exception
                 Dbg("SafeGenerateWelcomeAsync fatal: " & ex.Message)
@@ -537,6 +558,9 @@ Namespace SharedLibrary
                 AppendAssistantMarkdown("*(Welcome failed: " & System.Security.SecurityElement.Escape(ex.Message) & ")*")
             Finally
                 Interlocked.Exchange(_welcomeInProgress, 0)
+                Ui(Sub()
+                       If Not _formLifetimeCts.IsCancellationRequested Then _conversation?.SetBusy(False)
+                   End Sub)
             End Try
         End Function
 
@@ -2023,6 +2047,7 @@ Namespace SharedLibrary
         ''' </summary>
         Private Sub InitializeChatHtml()
             Ui(Sub()
+                   _conversation?.Mirror(New With {.clear = True}, reset:=True)
                    _htmlQueue.Clear()
                    _htmlReady = False
                    Dbg("InitializeChatHtml")
@@ -2096,6 +2121,7 @@ Namespace SharedLibrary
         Private Sub RemoveAssistantThinking()
             If String.IsNullOrEmpty(_lastThinkingId) Then Return
             Ui(Sub()
+                   _conversation?.Mirror(New With {.indicator = _lastThinkingId, .remove = True})
                    Try
                        If _chat.Document IsNot Nothing Then
                            _chat.Document.InvokeScript("removeById", New Object() {_lastThinkingId})
@@ -2114,6 +2140,7 @@ Namespace SharedLibrary
             If String.IsNullOrEmpty(_lastThinkingId) Then Return
 
             Ui(Sub()
+                   _conversation?.Mirror(New With {.indicator = _lastThinkingId, .caption = If(statusText, "")})
                    Try
                        If _chat.Document IsNot Nothing Then
                            _chat.Document.InvokeScript(
@@ -2151,6 +2178,7 @@ Namespace SharedLibrary
         Private Sub AppendHtml(fragment As String)
             If String.IsNullOrEmpty(fragment) Then Return
             Ui(Sub()
+                   _conversation?.Mirror(New With {.fragment = fragment})
                    If Not _htmlReady OrElse _chat.Document Is Nothing Then
                        _htmlQueue.Add(fragment)
                        Return

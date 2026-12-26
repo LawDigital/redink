@@ -105,7 +105,7 @@ Public NotInheritable Class AssistantContext
         connectTimer.Start()
         If Not hotkeys.TryApply(config, False) Then WarnHotkeyUnavailable()
         If Not ocrHotkeys.TryApply(OcrShortcutConfig(config), False) Then WarnHotkeyUnavailable()
-        If ConfigStore.LoadFailed Then tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.configLoadFailed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+        If ConfigStore.LoadFailed Then TrayNotice(6000, "Ask Inky", UiStrings.GetText("desktop.configLoadFailed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
         If initialConfigurationNeeded OrElse startupRegistryCheckNeeded Then AddHandler System.Windows.Forms.Application.Idle, AddressOf InitializeFirstRun
         ' 2.0.4 (DARO UID 577): never stay silently in the tray when the person started Ask Inky or is not signed in.
         AddHandler System.Windows.Forms.Application.Idle, AddressOf OpenOnStart
@@ -113,6 +113,7 @@ Public NotInheritable Class AssistantContext
         ' P18 W415: Lesedienst (released folders) starts with the saved sign-in.
         LesedienstHost.Apply(config)
         ApplyDictation()
+        SelectionReader.Warm()   ' W1040 (BUG-18405): the first capture does not wait for the reader process
     End Sub
 
     Private Async Sub InitializeFirstRun(sender As Object, e As System.EventArgs)
@@ -204,7 +205,7 @@ Public NotInheritable Class AssistantContext
         If System.DateTime.UtcNow - lastHotkeyWarning < System.TimeSpan.FromMinutes(10) Then Return
         lastHotkeyWarning = System.DateTime.UtcNow
         ClientLog.Write("hotkey.unavailable.tray-menu-remains-available")
-        tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.hotkeyConflict", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+        TrayNotice(6000, "Ask Inky", UiStrings.GetText("desktop.hotkeyConflict", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
     End Sub
 
     Private Sub SessionSwitched(sender As Object, e As Microsoft.Win32.SessionSwitchEventArgs)
@@ -303,7 +304,7 @@ Public NotInheritable Class AssistantContext
             form.FocusQuestion()
         Catch ex As System.Exception
             ClientLog.Write("assistant.open.failed", ex)
-            tray.ShowBalloonTip(5000, "Ask Inky", HelperClient.Describe(ex, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            TrayNotice(5000, "Ask Inky", HelperClient.Describe(ex, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
         Finally
             capturing = False
         End Try
@@ -357,7 +358,7 @@ Public NotInheritable Class AssistantContext
             ClientLog.Write("ocr.capture.completed")
         Catch ex As System.Exception
             ClientLog.Write("ocr.capture.failed", ex)
-            tray.ShowBalloonTip(6000, "Ask Inky", HelperClient.Describe(ex, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            TrayNotice(6000, "Ask Inky", HelperClient.Describe(ex, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
             If form IsNot Nothing AndAlso Not form.IsDisposed Then form.Show()
         Finally
             capturing = False
@@ -676,7 +677,7 @@ Public NotInheritable Class AssistantContext
         config = attempt
         ClientLog.Write("update.install.start version=" & pendingUpdateVersion & " attempt=" & attempt.UpdateAttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
         Try
-            tray.ShowBalloonTip(4000, "Ask Inky", UiStrings.GetText("desktop.updateInstalling", config.UiLanguage).Replace("{version}", pendingUpdateVersion), System.Windows.Forms.ToolTipIcon.Info)
+            TrayNotice(4000, "Ask Inky", UiStrings.GetText("desktop.updateInstalling", config.UiLanguage).Replace("{version}", pendingUpdateVersion), System.Windows.Forms.ToolTipIcon.None, alwaysBalloon:=True)   ' W945 (UID 2310): no big blue info circle
         Catch ex As System.Exception
             ClientLog.Write("update.balloon.failed", ex)
         End Try
@@ -777,7 +778,7 @@ Public NotInheritable Class AssistantContext
                 ClientLog.Write("setup.preview." & preview.Problem)
                 ' A re-installed Ask Inky meets its already used link: an ordinary first start, no message.
                 If fromDownload AndAlso preview.Problem = "used" Then Return False
-                tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup." & preview.Problem, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+                TrayNotice(9000, "Ask Inky", UiStrings.GetText("desktop.setup." & preview.Problem, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
                 If Not fromDownload Then OpenSignInIfNeeded()
                 Return False
             End If
@@ -807,7 +808,7 @@ Public NotInheritable Class AssistantContext
                String.Equals(preview.Account, config.UserId, System.StringComparison.OrdinalIgnoreCase) AndAlso
                Not String.IsNullOrEmpty(config.DeviceTokenProtected) Then
                 ClientLog.Write("setup.already-connected")
-                tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+                TrayNotice(6000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.None)   ' W945 (UID 2310): no big blue info circle
                 If Not fromDownload Then FinishSetupSignIn()
                 Return True
             End If
@@ -833,18 +834,18 @@ Public NotInheritable Class AssistantContext
             End Using
             CommitCredentials(connected)
             ClientLog.Write("setup.completed")
-            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+            TrayNotice(9000, "Ask Inky", UiStrings.GetText("desktop.setup.done", config.UiLanguage), System.Windows.Forms.ToolTipIcon.None)   ' W945 (UID 2310): no big blue info circle
             ' 2.1.13 (BUG-11906): straight to the question window (at start-up, the start-up flow opens it).
             If Not fromDownload Then FinishSetupSignIn()
             Return True
         Catch failure As HelperFailure
             ClientLog.Write("setup.failed." & failure.ResourceKey)
-            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText(failure.ResourceKey, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            TrayNotice(9000, "Ask Inky", UiStrings.GetText(failure.ResourceKey, config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
             If Not fromDownload Then OpenSignInIfNeeded()
             Return False
         Catch ex As System.Exception
             ClientLog.Write("setup.failed", ex)
-            tray.ShowBalloonTip(9000, "Ask Inky", UiStrings.GetText("desktop.setup.failed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
+            TrayNotice(9000, "Ask Inky", UiStrings.GetText("desktop.setup.failed", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Warning)
             If Not fromDownload Then OpenSignInIfNeeded()
             Return False
         Finally
@@ -928,10 +929,43 @@ Public NotInheritable Class AssistantContext
             ClientLog.Write("dictation.switch.save.failed", ex)
             Return
         End Try
-        If config.DictationReceiver AndAlso NeedsSignIn() Then
-            tray.ShowBalloonTip(6000, "Ask Inky", UiStrings.GetText("desktop.dictation.signIn", config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
-        End If
         ApplyDictation()
+        ' 2.1.19 W945 (DARO UID 2309, BUG-14682): switched on without a sign-in -> the guided sign-in opens at once
+        ' (before: only a small balloon; the person did not know what to do next).
+        If config.DictationReceiver AndAlso NeedsSignIn() Then ShowSettings(True, True)
+    End Sub
+
+    ' W945: "Anmelden" in the dictation window = the guided sign-in (also when an old sign-in was refused).
+    Private Sub DictationSignIn()
+        If exiting Then Return
+        ShowSettings(True, True)
+    End Sub
+
+    ' W945: "Neuen Link holen" = the Ask Inky page of the person's own Red Ink server in the browser (https only).
+    Friend Shared Function DownloadPageUrl(helperUrl As String) As String
+        Try
+            If HelperModern.IsUnconfigured(helperUrl) Then Return ""
+            Dim uri As New System.Uri(HelperClient.NormalizeHelperUrl(helperUrl))
+            If uri.Scheme <> System.Uri.UriSchemeHttps OrElse uri.IsLoopback Then Return ""
+            Return uri.GetLeftPart(System.UriPartial.Authority) & "/inky/apps/askinky"
+        Catch
+            Return ""
+        End Try
+    End Function
+
+    Private Sub DictationGetLink()
+        If exiting Then Return
+        Dim target As String = DownloadPageUrl(config.HelperUrl)
+        If target.Length = 0 Then
+            DictationSignIn()                            ' no https server known: the sign-in asks for the address
+            Return
+        End If
+        Try
+            System.Diagnostics.Process.Start(New System.Diagnostics.ProcessStartInfo(target) With {.UseShellExecute = True})
+            ClientLog.Write("dictation.getLink.opened")
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.getLink.failed", ex)
+        End Try
     End Sub
 
     ' W911 round 2 (S2-1): "Zeilenumbruch als Eingabetaste senden", off by default; off = a line break is a space.
@@ -948,8 +982,9 @@ Public NotInheritable Class AssistantContext
         End Try
         If dictationEnterItem IsNot Nothing Then dictationEnterItem.Checked = config.DictationEnter
         If dictationIndicator IsNot Nothing AndAlso Not dictationIndicator.IsDisposed Then dictationIndicator.SetEnter(config.DictationEnter)
-        ' 2.1.18 W925 (BUG-14482): say in plain words what is set now (the menu closes on the click).
-        tray.ShowBalloonTip(5000, "Ask Inky", UiStrings.GetText(If(config.DictationEnter, "desktop.dictation.enterNowOn", "desktop.dictation.enterNowOff"), config.UiLanguage), System.Windows.Forms.ToolTipIcon.Info)
+        ' 2.1.19 W945 (DARO UID 2310, BUG-14684): no Windows notification for this switch any more (the big blue
+        ' circle was too loud). The dictation window line and the tray menu check mark show the new setting.
+        ClientLog.Write("dictation.enter." & If(config.DictationEnter, "on", "off"))
     End Sub
 
     Private Sub ApplyDictation()
@@ -965,11 +1000,14 @@ Public NotInheritable Class AssistantContext
             dictationAccount = account
             dictation = New DictationReceiver(Function() config)
             AddHandler dictation.StateChanged, AddressOf DictationStateChanged
+            AddHandler dictation.RestDropped, AddressOf DictationRestDropped           ' W951 (P43-P010)
             dictationIndicator = New DictationIndicator(config.UiLanguage, config.DarkMode)
             AddHandler dictationIndicator.TurnOff, Sub()
                                                        If config.DictationReceiver Then ToggleDictation()
                                                    End Sub
             AddHandler dictationIndicator.ToggleEnter, Sub() ToggleDictationEnter()   ' W925: the line is a switch too
+            AddHandler dictationIndicator.SignIn, Sub() DictationSignIn()             ' W945
+            AddHandler dictationIndicator.GetLink, Sub() DictationGetLink()           ' W945
             dictationIndicator.SetEnter(config.DictationEnter)
             dictationIndicator.Show()
             tray.Text = UiStrings.GetText("desktop.dictation.trayActive", config.UiLanguage)
@@ -980,6 +1018,7 @@ Public NotInheritable Class AssistantContext
     Private Sub StopDictation()
         If dictation IsNot Nothing Then
             RemoveHandler dictation.StateChanged, AddressOf DictationStateChanged
+            RemoveHandler dictation.RestDropped, AddressOf DictationRestDropped
             dictation.Stop()
             dictation = Nothing
         End If
@@ -1011,6 +1050,57 @@ Public NotInheritable Class AssistantContext
         End Try
     End Sub
 
+    ' 2.1.23 W985 (DARO UID 2390, BUG-16681): while the dictation is on, nothing pops up for adjustments or info.
+    ' "line"        = info text to the dictation window's status line (quiet, ~6 s, same text at most once a minute);
+    ' "lineWarning" = a warning while the receiver is typing: the line too, but never suppressed;
+    ' "balloon"     = Windows tray message (dictation off, receiver not typing, or alwaysBalloon).
+    ' W985 check S3-1/S4 (round 2): a warning (e.g. assistant.open.failed, OCR capture failed, setup failed) goes to the
+    ' line ONLY while the receiver is really typing ("active"); otherwise it stays a balloon. Warnings are never
+    ' suppressed by the once-a-minute rule (only info hints are). alwaysBalloon (update installing: explains why Ask
+    ' Inky closes) always shows the balloon.
+    Friend Shared Function TrayNoticeRoute(dictationOn As Boolean, typing As Boolean, icon As System.Windows.Forms.ToolTipIcon, alwaysBalloon As Boolean) As String
+        If Not dictationOn OrElse alwaysBalloon Then Return "balloon"
+        If icon = System.Windows.Forms.ToolTipIcon.None OrElse icon = System.Windows.Forms.ToolTipIcon.Info Then Return "line"
+        Return If(typing, "lineWarning", "balloon")
+    End Function
+
+    Private Sub TrayNotice(timeoutMs As Integer, title As String, text As String, icon As System.Windows.Forms.ToolTipIcon, Optional alwaysBalloon As Boolean = False)
+        Dim target As DictationIndicator = dictationIndicator
+        Dim dictationOn As Boolean = target IsNot Nothing AndAlso Not target.IsDisposed
+        Dim route As String = TrayNoticeRoute(dictationOn, WindowFront.DictationTyping, icon, alwaysBalloon)
+        If route = "balloon" Then
+            tray.ShowBalloonTip(timeoutMs, title, text, icon)
+            Return
+        End If
+        Dim warning As Boolean = (route = "lineWarning")
+        ClientLog.Write("dictation.notice.toLine" & If(warning, ".warning", ""))
+        Try
+            If target.InvokeRequired Then
+                target.BeginInvoke(Sub()
+                                       If Not target.IsDisposed Then target.ShowNoticeText("tray:" & text, text, warning)
+                                   End Sub)
+            Else
+                target.ShowNoticeText("tray:" & text, text, warning)
+            End If
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.indicator.notice.failed", ex)
+        End Try
+    End Sub
+
+    ' 2.1.20 W951 (P43-P010, BUG-16041): raised on the receiver's thread when the rest of a dictated segment was not
+    ' typed because another window or field has the focus now. Short hint in the dictation window (no focus change).
+    Private Sub DictationRestDropped()
+        Dim target As DictationIndicator = dictationIndicator
+        If target Is Nothing OrElse target.IsDisposed Then Return
+        Try
+            target.BeginInvoke(Sub()
+                                   If Not target.IsDisposed Then target.ShowNotice("desktop.dictation.restDropped")
+                               End Sub)
+        Catch ex As System.Exception
+            ClientLog.Write("dictation.indicator.notice.failed", ex)
+        End Try
+    End Sub
+
     Protected Overrides Sub ExitThreadCore()
         If exiting Then Return
         exiting = True
@@ -1024,6 +1114,7 @@ Public NotInheritable Class AssistantContext
         End If
         LesedienstHost.Stop()
         StopDictation()
+        SelectionReader.Stop()
         uiStallMonitor.Dispose()
         uiHeartbeatTimer.Stop()
         uiHeartbeatTimer.Dispose()

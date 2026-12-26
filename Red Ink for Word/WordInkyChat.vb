@@ -1,0 +1,247 @@
+﻿' Part of "Red Ink for Word"
+' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+Option Strict On
+Option Explicit On
+Option Infer On
+
+Partial Public Class frmAIChat
+    Private ReadOnly _chatFrame As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill}
+    Private _modernTranscript As System.Boolean
+    Private _chatView As WordInkySurface
+    Private _dictateButton As System.Windows.Forms.Button
+    Private _currentChatModel As System.String
+    Private _readingDraft As System.Boolean
+    Private _draftVersion As System.Int64
+
+    ' A docked chat has a hidden Form. Its dialogs belong to the root of
+    ' the actual Word pane, never the WebView child or a different active chat.
+    Private Function ChatDialogOwner() As System.Windows.Forms.IWin32Window
+        If ChatLifetimeEnded OrElse Not Me.IsHandleCreated OrElse Me.InvokeRequired Then Return Nothing
+        If _taskPane Is Nothing AndAlso Me.Visible AndAlso Me.WindowState <> System.Windows.Forms.FormWindowState.Minimized Then
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.IfOwnerOnCurrentThread(Me)
+        End If
+        Try
+            Dim hwnd As System.IntPtr = System.IntPtr.Zero
+            If _paneHost IsNot Nothing AndAlso Not _paneHost.IsDisposed AndAlso _paneHost.IsHandleCreated Then
+                hwnd = _paneHost.Handle
+            ElseIf _targetWindow IsNot Nothing AndAlso _targetWindow.Document Is _document Then
+                hwnd = New System.IntPtr(_targetWindow.Hwnd)
+            End If
+            If hwnd = System.IntPtr.Zero Then Return Nothing
+            Dim root = Global.SharedLibrary.SharedLibrary.NativeMethods.GetAncestor(hwnd, 2UI)
+            If root = System.IntPtr.Zero OrElse Not Global.SharedLibrary.SharedLibrary.NativeMethods.IsWindowVisible(root) Then Return Nothing
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.IfOwnerOnCurrentThread(
+                New Global.SharedLibrary.SharedLibrary.WindowWrapper(root))
+        Catch ex As System.Exception
+            TraceWordPlan("Dialog owner unavailable: " & ex.ToString())
+            Return Nothing
+        End Try
+    End Function
+
+    ' The ambient stack is thread-local. Resolve afresh for each synchronous
+    ' interaction, including confirmations after an asynchronous context load.
+    Private Function ChatDialogScope() As System.IDisposable
+        Return Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(ChatDialogOwner())
+    End Function
+
+    Private Sub ChatMessage(message As System.String)
+        If ChatLifetimeEnded Then Return
+        Using scope As System.IDisposable = ChatDialogScope()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(message)
+        End Using
+    End Sub
+
+    Private Function ChatConfirmation(message As System.String, accept As System.String, cancel As System.String) As System.Int32
+        If ChatLifetimeEnded Then Return 0
+        Using scope As System.IDisposable = ChatDialogScope()
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomYesNoBox(message, accept, cancel)
+        End Using
+    End Function
+
+    Private Sub StartChatSurface()
+        If _chatView IsNot Nothing AndAlso _modernTranscript Then _chatView.Start()
+    End Sub
+
+    Private Sub PrepareChatSurface()
+        Try
+            _chatView = New WordInkySurface(_chatFrame, mainLayout, AddressOf ChatPresentation, AddressOf ChatAction, "Word.Chat", "Loading Inky Chat…")
+            AddHandler _chatView.DisplayChanged, AddressOf ChatDisplayChanged
+            AddHandler _chatView.Connected, AddressOf BeginTranscript
+            AddHandler txtUserInput.TextChanged, AddressOf DraftChanged
+            For Each item As System.Windows.Forms.Control In txtUserInput.Parent.Controls
+                If TypeOf item Is System.Windows.Forms.Button Then _dictateButton = DirectCast(item, System.Windows.Forms.Button)
+            Next
+            With _chatView
+                .Bind("selection", chkIncludeselection, AddressOf chkIncludeselection_Click)
+                .Bind("document", chkIncludeDocText, AddressOf chkIncludeDocText_Click)
+                .Bind("write", chkPermitCommands, AddressOf chkPermitCommands_Click)
+                .Bind("others", chkIncludeOtherDocs, AddressOf chkIncludeOtherDocs_Click)
+                .Bind("persist", chkPersistContext)
+                .Bind("agents", chkEnableTooling, AddressOf chkEnableTooling_Click)
+                .Bind("advanced", chkAdvancedTools, AddressOf chkAdvancedTools_Click)
+                .Bind("log", chkShowToolingLog)
+                .Bind("format", chkConvertMarkdown, AddressOf chkConvertMarkdown_Click)
+                .Bind("memory", chkInkyMemory, AddressOf chkInkyMemory_Click)
+                .Bind("top", chkStayOnTop, AddressOf chkStayontop_Click)
+                .Watch(Me, _thinkingStatus, btnSend, btnClear, btnSwitchModel, btnLoadContext, btnTools)
+                _modernTranscript = True
+            End With
+        Catch ex As System.Exception
+            _modernTranscript = False
+            If _chatView IsNot Nothing Then _chatView.RestoreClassic(ex)
+            TraceWordPlan("Classic chat: " & ex.ToString())
+        End Try
+    End Sub
+
+    Private Sub BeginTranscript(sender As System.Object, e As System.EventArgs)
+        For Each fragment As System.String In _htmlQueue.ToArray()
+            _chatView.Post(New With {.fragment = fragment})
+        Next
+        SendDraft()
+    End Sub
+
+    Private Sub ChatDisplayChanged(sender As System.Object, e As System.EventArgs)
+        If ChatLifetimeEnded Then Return
+        If Not _chatView.Active AndAlso _modernTranscript Then
+            ' Manual Classic still uses the canonical host history. A failed
+            ' controller hands the queue over to the original browser permanently.
+            _modernTranscript = _chatView.KeepsTranscript
+            txtChatHistory.Visible = False
+            wbChat.BringToFront()
+            InitializeChatHtml()
+        ElseIf _chatView.Active Then
+            SendDraft()
+        End If
+        SyncChatHost()
+        If Not _chatView.Active AndAlso ChatVisible Then txtUserInput.Focus()
+    End Sub
+
+    Private Sub SyncChatHost()
+        If _chatView Is Nothing OrElse ChatLifetimeEnded Then Return
+        If _paneHost IsNot Nothing Then
+            _paneHost.Actions.Visible = Not _chatView.Active
+            _paneHost.ChatBody.AutoScrollMinSize = System.Drawing.Size.Empty
+            _paneHost.ChatBody.AutoScroll = Not _chatView.Active
+            mainLayout.PerformLayout()
+        End If
+        _chatView.RefreshView()
+    End Sub
+
+    Private Sub FocusChatInput()
+        If _chatView IsNot Nothing AndAlso _chatView.Active Then
+            _chatView.FocusView()
+        Else
+            txtUserInput.Focus()
+        End If
+    End Sub
+
+    Private Function ChatPresentation() As System.Object
+        Return New With {
+            .mode = "chat", .name = _documentName, .floating = _taskPane Is Nothing,
+            .model = _currentChatModel, .modelAction = btnSwitchModel.Text,
+            .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
+            .canSend = btnSend.Enabled, .canClear = btnClear.Enabled,
+            .loaded = Not System.String.IsNullOrWhiteSpace(_loadedContextContent) OrElse HasLoadedIndex(),
+            .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
+            .contextTip = _contextToolTip.GetToolTip(chkPersistContext),
+            .tools = btnTools.Text, .canChoose = btnTools.Enabled,
+            .dictate = _dictateButton IsNot Nothing, .library = _context.INI_PromptLib,
+            .help = lblInstructions.Text, .status = If(_thinkingStatus.Visible, _thinkingStatus.Text, "")}
+    End Function
+
+    ' Send only host-originated edits back. An older reply must never overwrite
+    ' keystrokes which have already been entered in the browser.
+    Private Sub DraftChanged(sender As System.Object, e As System.EventArgs)
+        If _readingDraft OrElse Not _chatView.Active OrElse ChatLifetimeEnded Then Return
+        SendDraft()
+    End Sub
+
+    Private Sub SendDraft()
+        _chatView.Post(New With {.draft = txtUserInput.Text, .version = _draftVersion,
+                                  .caret = txtUserInput.SelectionStart, .length = txtUserInput.SelectionLength})
+    End Sub
+
+    Private Sub ReadDraft(data As Newtonsoft.Json.Linq.JObject)
+        Dim version As System.Int64 = CLng(data("version"))
+        If version < _draftVersion Then Return
+        _draftVersion = version
+        _readingDraft = True
+        Try
+            Dim value As System.String = CStr(data("text"))
+            If Not System.String.Equals(value, txtUserInput.Text, System.StringComparison.Ordinal) Then txtUserInput.Text = value
+            txtUserInput.Select(CInt(data("caret")), CInt(data("length")))
+        Finally
+            _readingDraft = False
+        End Try
+    End Sub
+
+    Private Sub ChatAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
+        If ChatLifetimeEnded OrElse _changingHost OrElse _endingDocumentChat Then Return
+        Select Case key
+            Case "draft", "send", "previous", "slash", "mic"
+                ReadDraft(data)
+                Select Case key
+                    Case "send"
+                        If btnSend.Enabled Then btnSend_Click(btnSend, System.EventArgs.Empty)
+                    Case "previous", "slash", "mic"
+                        If key = "previous" Then
+                            UserInput_KeyDown(txtUserInput, New System.Windows.Forms.KeyEventArgs(System.Windows.Forms.Keys.Control Or System.Windows.Forms.Keys.P))
+                        ElseIf key = "slash" Then
+                            Dim press As New System.Windows.Forms.KeyPressEventArgs("/"c)
+                            UserInput_KeyPress(txtUserInput, press)
+                            If Not press.Handled Then txtUserInput.SelectedText = "/"
+                        ElseIf _dictateButton IsNot Nothing Then
+                            Using scope As System.IDisposable = ChatDialogScope()
+                                _dictateButton.PerformClick()
+                            End Using
+                        End If
+                        If Not ChatLifetimeEnded Then
+                            SendDraft()
+                            FocusChatInput()
+                        End If
+                End Select
+            Case "detach"
+                ToggleChatHost(_switchHost, System.EventArgs.Empty)
+            Case "hide"
+                HideChatView()
+            Case "auto"
+                If ActivateChatTarget() Then Globals.ThisAddIn.ShowAutoReview(_targetWindow)
+            Case "context"
+                If btnLoadContext.Enabled Then btnLoadContext_Click(btnLoadContext, System.EventArgs.Empty)
+            Case "model"
+                If btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled Then btnSwitchModel_Click(btnSwitchModel, System.EventArgs.Empty)
+            Case "tools"
+                If btnTools.Enabled Then btnTools_Click(btnTools, System.EventArgs.Empty)
+            Case "editmem"
+                If chkInkyMemory.Checked Then lnkEditMemory_LinkClicked(lnkEditMemory, Nothing)
+            Case "importChat"
+                ImportPreviousChat(Me, System.EventArgs.Empty)
+            Case "copyall"
+                btnCopy_Click(btnCopy, System.EventArgs.Empty)
+            Case "copylast"
+                btnCopyLastAnswer_Click(btnCopyLastAnswer, System.EventArgs.Empty)
+            Case "clearNow", "clear"
+                ' Both the toolbar and the menu use the document-scoped native reset.
+                If btnClear.Enabled Then btnClear_Click(btnClear, System.EventArgs.Empty)
+            Case "link"
+                If Not Global.SharedLibrary.SharedLibrary.SharedMethods.SafeOpenExternalLink(CStr(data("url"))) Then
+                    _chatView.Post(New With {.toast = "Could not open this link."})
+                End If
+            Case "copy"
+                Dim value As System.String = CStr(data("text"))
+                Try
+                    If Not System.String.IsNullOrEmpty(value) Then System.Windows.Forms.Clipboard.SetText(value)
+                    _chatView.Post(New With {.toast = "Copied"})
+                Catch ex As System.Exception
+                    TraceWordPlan("Copy answer: " & ex.ToString())
+                    _chatView.Post(New With {.toast = "Could not copy this answer."})
+                End Try
+        End Select
+        If Not ChatLifetimeEnded AndAlso ChatHasFocus Then
+            Select Case key
+                Case "context", "model", "tools", "editmem", "importChat", "clear", "clearNow"
+                    _chatView.Post(New With {.focus = True})
+            End Select
+        End If
+    End Sub
+End Class

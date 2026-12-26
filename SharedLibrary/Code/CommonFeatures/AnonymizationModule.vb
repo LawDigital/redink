@@ -164,11 +164,17 @@ Namespace SharedLibrary
         ''' or an empty string when the file does not exist.
         ''' </returns>
         Public Function LoadAnonSettingsForModel(ByVal modelName As String) As String
+            Return LoadAnonSettingsForModel(modelName, False)
+        End Function
+
+        ' Optional configuration can be absent. In a background review an
+        ' unreadable file must never be mistaken for permission to send text.
+        Public Function LoadAnonSettingsForModel(modelName As System.String, strictRead As System.Boolean) As System.String
             Dim allSetting As String = String.Empty
             Dim modelSetting As String = String.Empty
 
             Try
-                If Not File.Exists(AnonFilepath) Then
+                If Not strictRead AndAlso Not File.Exists(AnonFilepath) Then
                     Return String.Empty
                 End If
 
@@ -217,7 +223,10 @@ Namespace SharedLibrary
                     End If
                 Next
 
+            Catch ex As System.IO.FileNotFoundException When strictRead
+                Return System.String.Empty
             Catch ex As System.Exception
+                If strictRead Then Throw New System.NotSupportedException("Cannot verify anonymization settings.")
                 ShowCustomMessageBox($"Error loading anonymization settings: {ex.Message}")
                 Return String.Empty
             End Try

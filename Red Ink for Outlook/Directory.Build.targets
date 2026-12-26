@@ -1,0 +1,4 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Keep this file empty. Red Ink for Outlook.vbproj now includes all Inky Auto
+       sources and the HTML resource directly for design-time and regular builds. -->
+</Project>

@@ -92,8 +92,7 @@ Partial Public Class ThisAddIn
         Try
             ApDashboardLog("CommentProcessor: starting comment processing", "step")
 
-            File.Copy(inputPath, outputPath, overwrite:=True)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ZipFile.ExtractToDirectory(inputPath, tempDir)
 
             Dim documentXmlPath = Path.Combine(tempDir, "word", "document.xml")
             If Not File.Exists(documentXmlPath) Then
@@ -145,8 +144,7 @@ Partial Public Class ThisAddIn
                                      effectiveAuthor, usePrefix)
 
             ' Repack DOCX
-            File.Delete(outputPath)
-            ZipFile.CreateFromDirectory(tempDir, outputPath, CompressionLevel.Optimal, False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
 
             ApDashboardLog("CommentProcessor: comment processing complete", "success")
             Return True

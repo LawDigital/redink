@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.13 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
+// Ask Inky for macOS 2.2.20 - native shell (Swift, AppKit). Copyright (c) LawDigital AG, Switzerland.
 // (P18 W424 2.2.0; P18 W626 2.2.3: Services also in the context menu, screen text read locally with Apple Vision,
 //  Red Ink logo in the question window, personal set-up link; P18 W628 2.2.4: shortcut Ctrl+Option+O, guided
 //  permissions, progress panel for the Services, drop on the menu-bar icon (DARO's Mac agent, reviewed), and the
@@ -51,18 +51,27 @@ enum L {
         "quit": ["Ask Inky beenden", "Quit Ask Inky", "Quitter Ask Inky", "Esci da Ask Inky"],
         // W911 (2.2.11): dictation from the Inky Prompter phone
         "dictation": ["Diktat vom Telefon empfangen", "Receive dictation from the phone", "Recevoir la dictée du téléphone", "Ricevere la dettatura dal telefono"],
-        "dictationReady": ["Diktat an: wartet auf das Telefon", "Dictation on: waiting for the phone", "Dictée activée : attend le téléphone", "Dettatura attiva: in attesa del telefono"],
+        // 2.2.16 W974 (DARO UID 2369, BUG-16420): "ready" says plainly that the connection stands (green dot).
+        "dictationReady": ["Verbunden – wartet auf das Telefon", "Connected – waiting for the phone", "Connecté – attend le téléphone", "Connesso – in attesa del telefono"],
+        "dictationConnecting": ["Diktat: verbindet mit dem Helper …", "Dictation: connecting to the Helper …", "Dictée : connexion au Helper …", "Dettatura: connessione al Helper …"],
         "dictationActive": ["Diktat aktiv: tippt beim Cursor", "Dictation active: typing at the cursor", "Dictée active : saisie au curseur", "Dettatura in corso: scrive al cursore"],
         "dictationHelperOff": ["Diktat ist im Helper ausgeschaltet", "Dictation is switched off in the Helper", "La dictée est désactivée dans le Helper", "La dettatura è disattivata nel Helper"],
-        "dictationSignIn": ["Für das Diktat zuerst bei Ask Inky anmelden", "Sign in to Ask Inky first to use dictation", "Connectez-vous d’abord à Ask Inky pour la dictée", "Per la dettatura accedere prima ad Ask Inky"],
+        "dictationSignIn": ["Diktat wartet: Ask Inky ist nicht angemeldet", "Dictation waiting: Ask Inky is not signed in", "Dictée en attente : Ask Inky n’est pas connecté", "Dettatura in attesa: Ask Inky non ha effettuato l’accesso"],
+        // 2.2.14 W945 (DARO UID 2309, BUG-14682): next steps in the dictation panel when not signed in.
+        "dictationSignInButton": ["Anmelden", "Sign in", "Se connecter", "Accedi"],
+        "dictationSignInTip": ["Öffnet die Anmeldung von Ask Inky.", "Opens the Ask Inky sign-in.", "Ouvre la connexion d’Ask Inky.", "Apre l’accesso di Ask Inky."],
+        "dictationGetLink": ["Neuen Link holen", "Get a new link", "Obtenir un nouveau lien", "Ottieni un nuovo link"],
+        "dictationGetLinkTip": ["Öffnet die Ask-Inky-Seite Ihres Red-Ink-Servers im Browser. Dort erhalten Sie einen neuen Anmelde-Link.", "Opens the Ask Inky page of your Red Ink server in the browser. There you get a new sign-in link.", "Ouvre la page Ask Inky de votre serveur Red Ink dans le navigateur. Vous y obtenez un nouveau lien de connexion.", "Apre nel browser la pagina Ask Inky del suo server Red Ink. Lì riceve un nuovo link di accesso."],
         "dictationOffline": ["Diktat: Helper nicht erreichbar, versuche erneut", "Dictation: Helper not reachable, trying again", "Dictée : Helper injoignable, nouvel essai", "Dettatura: Helper non raggiungibile, nuovo tentativo"],
+        // 2.2.15 W951 (P43-P010, BUG-16042): hint after the rest of a dictated sentence was not typed (window/field change).
+        "dictationRestDropped": ["Anderes Fenster oder Feld: Der Rest des Satzes wurde nicht getippt.", "Other window or field: the rest of the sentence was not typed.", "Autre fenêtre ou champ : la fin de la phrase n’a pas été saisie.", "Altra finestra o campo: il resto della frase non è stato digitato."],
         "dictationAccess": ["Diktat: bitte Ask Inky unter Bedienungshilfen erlauben", "Dictation: please allow Ask Inky under Accessibility", "Dictée : autorisez Ask Inky dans Accessibilité", "Dettatura: consentire Ask Inky in Accessibilità"],
         "dictationOff": ["Aus", "Off", "Désactiver", "Spegni"],
         // 2.2.13 W925 (DARO UID 2258, BUG-14482): the Enter switch says what a spoken "Enter" does; the panel line is a switch.
         "dictationEnter": ["Diktat: «Enter» / «neue Zeile» drückt die Eingabetaste", "Dictation: “Enter” / “new line” presses the Return key", "Dictée : « Entrée » / « nouvelle ligne » appuie sur la touche Entrée", "Dettatura: «Invio» / «nuova riga» preme il tasto Invio"],
         "dictationEnterOn": ["«Enter» = neue Zeile", "“Enter” = new line", "« Entrée » = nouvelle ligne", "«Invio» = nuova riga"],
-        "dictationEnterOff": ["«Enter» = Leerzeichen", "“Enter” = space", "« Entrée » = espace", "«Invio» = spazio"],
-        "dictationEnterTip": ["Mit Häkchen: Sagen Sie «Enter» oder «neue Zeile», drückt Ask Inky die Eingabetaste (neue Zeile; in einem Chat kann das die Nachricht senden). Ohne Häkchen: Ask Inky tippt ein Leerzeichen. Klicken zum Umschalten.", "Ticked: when you say “Enter” or “new line”, Ask Inky presses the Return key (new line; in a chat this may send the message). Not ticked: Ask Inky types a space. Click to switch.", "Coché : quand vous dites « Entrée » ou « nouvelle ligne », Ask Inky appuie sur la touche Entrée (nouvelle ligne ; dans un chat, cela peut envoyer le message). Non coché : Ask Inky saisit un espace. Cliquez pour changer.", "Con la spunta: quando dice «Invio» o «nuova riga», Ask Inky preme il tasto Invio (nuova riga; in una chat può inviare il messaggio). Senza spunta: Ask Inky digita uno spazio. Clicchi per cambiare."],
+        "dictationEnterOff": ["«Enter» = neue Zeile, wo sicher (sonst Leerzeichen)", "“Enter” = new line where safe (else a space)", "« Entrée » = nouvelle ligne si sûr (sinon espace)", "«Invio» = nuova riga dove sicuro (altrimenti spazio)"],
+        "dictationEnterTip": ["Mit Häkchen: Sagen Sie «Enter» oder «neue Zeile», drückt Ask Inky die Eingabetaste (in einem Chat kann das die Nachricht senden). Ohne Häkchen: In Word, Pages, Mail, TextEdit und anderen mehrzeiligen Textfeldern macht Ask Inky eine neue Zeile, ohne zu senden; in Excel einen Zeilenumbruch in der Zelle. In Terminals, einzeiligen Feldern (Suche, Adresszeile) und unbekannten Feldern tippt Ask Inky ein Leerzeichen.", "Ticked: when you say “Enter” or “new line”, Ask Inky presses the Enter key (in a chat this may send the message). Not ticked: in Word, Pages, Mail, TextEdit and other multi-line text fields Ask Inky starts a new line without sending; in Excel a line break inside the cell. In terminals, single-line fields (search, address bar) and unknown fields Ask Inky types a space.", "Coché : si vous dites « Entrée » ou « nouvelle ligne », Ask Inky appuie sur la touche Entrée (dans un chat, cela peut envoyer le message). Non coché : dans Word, Pages, Mail, TextEdit et les autres champs de texte multiligne, Ask Inky crée une nouvelle ligne sans envoyer ; dans Excel, un saut de ligne dans la cellule. Dans les terminaux, les champs d’une seule ligne (recherche, barre d’adresse) et les champs inconnus, Ask Inky tape une espace.", "Con la spunta: se dice «Invio» o «nuova riga», Ask Inky preme il tasto Invio (in una chat può inviare il messaggio). Senza spunta: in Word, Pages, Mail, TextEdit e altri campi di testo su più righe Ask Inky va a capo senza inviare; in Excel va a capo nella cella. Nei terminali, nei campi a una riga (ricerca, barra degli indirizzi) e nei campi sconosciuti Ask Inky digita uno spazio."],
         "notSignedIn": ["Nicht angemeldet", "Not signed in", "Non connecté", "Non connesso"],
         "signedInAt": ["Angemeldet bei %@", "Signed in at %@", "Connecté à %@", "Connesso a %@"],
         "pending": ["%d Freigabe(n) warten auf Ihre Zustimmung", "%d share(s) waiting for your approval", "%d partage(s) en attente", "%d condivisione/i in attesa"],
@@ -842,8 +851,13 @@ final class QuestionWindowController: NSWindowController, NSTextViewDelegate, NS
 
 @MainActor
 enum NotificationHint {
+    /// 2.2.18 W985 (DARO UID 2390): while the dictation runs, INFO hints go to the dictation panel line instead.
+    /// A hint that needs an action of the person (actionNeeded, e.g. screen permission) always floats (W985 check S3-2).
+    static var redirect: ((String) -> Bool)?
+
     /// A short hint without the notification permission: a small floating panel that disappears after 3 s.
-    static func show(_ text: String) {
+    static func show(_ text: String, actionNeeded: Bool = false) {
+        if !actionNeeded, let redirect = redirect, redirect(text) { return }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 54), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "Ask Inky"
         panel.level = .floating
@@ -988,6 +1002,8 @@ struct DictationPlan {
     var nextFinal: Bool = false
     var previousTyped: Bool = false
     var previousEndsSpace: Bool = false   // 2.2.13 W925 (BUG-14486): last typed character of the previous segment was a space/line break
+    var dropped: Bool = false             // 2.2.15 W951 (P43-P010): the field changed mid-segment -> its rest is not typed
+    var chords: [String] = []             // 2.2.17 W978 (ops-v1): fixed key chords after the deletes, before the text
 }
 
 struct DictationPostResult {
@@ -1007,6 +1023,7 @@ struct DictationTyper {
     private var curWindow = ""
     private var curSeparator: [UInt16]? = nil
     private var curFinal = false
+    private var curDropped = false        // 2.2.15 W951: rest of the current segment dropped after a field change
     private var anyTyped = false
     private var curEndsSpace = false
 
@@ -1057,26 +1074,53 @@ struct DictationTyper {
         p.enter = enter
         var typed = curTyped, base = curBase, window = curWindow, separator = curSeparator
         var closed = curFinal, current = curSeg, previousTyped = anyTyped, previousSpace = curEndsSpace
+        var dropped = curDropped
         if tag != session {
             typed = []; base = 0; window = ""; separator = nil; closed = false; current = 0; previousTyped = false; previousSpace = false
+            dropped = false
         }
-        if seg < current || (seg == current && closed) { p.seg = -1; return p }
+        if seg < current || (seg == current && (closed || dropped)) { p.seg = -1; return p }
         if seg > current {
             previousTyped = previousTyped || !typed.isEmpty
+            // 2.2.15 W951 round 2 (F4, BUG-16049): a new segment in another field than the previous one gets no separator space.
+            if !window.isEmpty && DictationKeys.fieldOf(window) != DictationKeys.fieldOf(front) { previousTyped = false }
             // 2.2.13 W925 (BUG-14486): after a dictated line break the next segment starts without a space
             if let last = typed.last { previousSpace = Unicode.Scalar(last).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false }
-            typed = []; base = 0; window = front; separator = nil; closed = false
+            typed = []; base = 0; window = front; separator = nil; closed = false; dropped = false
         }
         let text = DictationTyper.sanitize(raw, enter: enter)
         if separator == nil && !text.isEmpty { separator = DictationTyper.separator(previousTyped && !previousSpace, text) }
         let desired = (separator ?? []) + text
-        if window != front { base = typed.count; window = front }
-        var keep = max(DictationTyper.commonPrefix(typed, desired), base)
+        if window != front {
+            // 2.2.15 W951 (P43-P010, DARO decision 1): another field has the focus while this segment already typed
+            // text in the old one -> the rest of THIS segment is dropped (never typed into the new field); the next
+            // segment starts where the cursor is then. Same field, only a click of the person -> nothing typed before
+            // may be deleted, the rest follows (unchanged).
+            if !typed.isEmpty && DictationKeys.fieldOf(window) != DictationKeys.fieldOf(front) {
+                p.dropped = true
+                p.typed = typed
+                p.keep = typed.count
+                p.nextTyped = typed
+                p.nextBase = typed.count
+                p.nextWindow = window
+                p.nextSeparator = separator
+                p.nextFinal = isFinal
+                p.previousTyped = previousTyped
+                p.previousEndsSpace = previousSpace
+                return p                      // backspaces 0, text empty: nothing is posted
+            }
+            base = typed.count; window = front
+        }
+        let prefix = DictationTyper.commonPrefix(typed, desired)
+        var keep = max(prefix, base)
         if DictationTyper.codePoints(typed[keep...]) > DictationTyper.maxBackspaces { base = typed.count; keep = typed.count }
+        // 2.2.15 W951 round 2 (F2, BUG-16047): the new text differs inside the protected part -> nothing is typed for this
+        // update (before: the misaligned tail was appended, 'Hello word' -> 'Hello wordd').
+        if keep > prefix { keep = typed.count }
         p.typed = typed
         p.keep = keep
         p.backspaces = DictationTyper.codePoints(typed[keep...])
-        p.text = keep < desired.count ? Array(desired[keep...]) : []
+        p.text = (keep <= prefix && keep < desired.count) ? Array(desired[keep...]) : []
         p.nextTyped = Array(typed[..<keep]) + p.text
         p.nextBase = min(base, p.nextTyped.count)
         p.nextWindow = window
@@ -1098,11 +1142,15 @@ struct DictationTyper {
         curWindow = p.nextWindow
         curSeparator = p.nextSeparator
         curFinal = p.nextFinal
+        curDropped = p.dropped                // 2.2.15 W951: a dropped plan closes the rest of its segment
     }
 
     /// Only part of the plan reached the app: keep exactly what was typed and never delete it later.
-    mutating func commitPartial(_ p: DictationPlan, backspacesDone: Int, unitsDone: Int) {
-        guard p.seg >= 0, backspacesDone > 0 || unitsDone > 0 else { return }
+    /// 2.2.15 W951: dropRest = the field changed -> the rest of this segment is closed (later updates are skipped).
+    /// 2.2.15 W951 round 2 (F3, BUG-16048): protectAll only after a click of the person ('input') or a field change; after a
+    /// stop without it (modifier, Ask Inky in front) the old protection stays, so the retry finishes a correction exactly.
+    mutating func commitPartial(_ p: DictationPlan, backspacesDone: Int, unitsDone: Int, dropRest: Bool = false, protectAll: Bool = true) {
+        guard p.seg >= 0, dropRest || backspacesDone > 0 || unitsDone > 0 else { return }
         var now: [UInt16]
         if backspacesDone < p.backspaces {
             now = p.typed
@@ -1120,10 +1168,46 @@ struct DictationTyper {
         curEndsSpace = p.previousEndsSpace
         curSeg = p.seg
         curTyped = now
-        curBase = now.count
+        curBase = (protectAll || dropRest) ? now.count : min(p.nextBase, now.count)
         curWindow = p.nextWindow
         curSeparator = p.nextSeparator
         curFinal = false
+        curDropped = dropRest
+    }
+
+    /// 2.2.17 W978: an older or already final segment of this dictation (never executed twice).
+    func isClosed(session tag: String, seg: Int) -> Bool {
+        guard tag == session else { return false }
+        return seg < curSeg || (seg == curSeg && (curFinal || curDropped))
+    }
+
+    /// 2.2.17 W978: does a text step need a separator space in front of it (same rule as a new segment in plan())?
+    func previousNeedsSpace(session tag: String, window front: String) -> Bool {
+        guard tag == session else { return false }
+        if !curWindow.isEmpty && DictationKeys.fieldOf(curWindow) != DictationKeys.fieldOf(front) { return false }
+        if let last = curTyped.last { return !DictationOps.isWhite(last) }
+        return anyTyped && !curEndsSpace
+    }
+
+    /// 2.2.17 W978: a step segment was executed outside plan(); record it as the current, final segment. tail = our text
+    /// in this field now (empty = unknown, e.g. the cursor stayed inside the text).
+    mutating func commitExternal(session tag: String, seg: Int, tail: [UInt16], window front: String) {
+        if tag != session { anyTyped = false; curEndsSpace = false }
+        session = tag
+        if seg > curSeg { curSeg = seg }
+        anyTyped = !tail.isEmpty
+        curEndsSpace = tail.last.map { DictationOps.isWhite($0) } ?? false
+        curTyped = tail.last.map { [$0] } ?? []
+        curBase = curTyped.count
+        curWindow = front
+        curSeparator = []
+        curFinal = true
+        curDropped = false
+    }
+    /// 2.2.15 W951: the waiting rest of a segment was not typed because another field has the focus now: later
+    /// updates of that segment are skipped too (only when it is the current segment of this typer).
+    mutating func markDropped(session tag: String, seg: Int) {
+        if tag == session && seg == curSeg { curDropped = true }
     }
 }
 
@@ -1193,8 +1277,123 @@ enum DictationKeys {
         up.post(tap: .cghidEventTap)
     }
 
+    /// 2.2.17 W978 (ops-v1, contract section 5.1): the ONLY keys an op can produce, fixed here (parity with Windows
+    /// DictationKeys.ChordKeys). Nothing from the Helper or the model becomes a key code. Arrow keys carry the flags macOS
+    /// sets for them itself (numeric pad + fn).
+    static func chordSpec(_ name: String) -> (code: Int, flags: CGEventFlags)? {
+        let arrow: CGEventFlags = [.maskNumericPad, .maskSecondaryFn]
+        switch name {
+        case "enter": return (kVK_Return, [])
+        case "softBreak": return (kVK_Return, [.maskShift])
+        case "cellBreak": return (kVK_Return, [.maskControl, .maskAlternate])   // W978 r2: line break in an Excel cell
+        case "wordLeft": return (kVK_LeftArrow, arrow.union(.maskAlternate))
+        case "wordRight": return (kVK_RightArrow, arrow.union(.maskAlternate))
+        case "lineStart": return (kVK_LeftArrow, arrow.union(.maskCommand))
+        case "lineEnd": return (kVK_RightArrow, arrow.union(.maskCommand))
+        case "left": return (kVK_LeftArrow, arrow)
+        case "right": return (kVK_RightArrow, arrow)
+        case "selectLeft": return (kVK_LeftArrow, arrow.union(.maskShift))
+        default: return nil
+        }
+    }
+
+    /// 2.2.17 W978 round 2 (S2-1, decision main): which line break the focused field takes safely when "Enter sends" is
+    /// off. Shift+Return submits or executes in terminals, single-line fields, search and address fields. Excel -> a line
+    /// break in the cell (Control+Option+Return); multi-line text (AXTextArea, editable web document AXWebArea) ->
+    /// Shift+Return; everything else (AXTextField, AXSearchField, AXComboBox, terminals, unknown) -> a space.
+    static let terminalBundles: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "co.zeit.hyper",
+                                              "com.github.wez.wezterm", "net.kovidgoyal.kitty", "io.alacritty", "com.mitchellh.ghostty"]
+
+    static func lineBreakKind(bundle: String, role: String) -> String {
+        if terminalBundles.contains(bundle) { return DictationOps.lineSpace }
+        if bundle == "com.microsoft.Excel" { return DictationOps.lineCell }
+        if role == "AXTextArea" || role == "AXWebArea" { return DictationOps.lineSoft }
+        return DictationOps.lineSpace
+    }
+
+    static func lineBreakKind() -> String {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return DictationOps.lineSpace }
+        let bundle = app.bundleIdentifier ?? ""
+        var role = ""
+        if AXIsProcessTrusted() {
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            var focused: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let f = focused,
+               CFGetTypeID(f) == AXUIElementGetTypeID() {
+                var value: CFTypeRef?
+                if AXUIElementCopyAttributeValue(f as! AXUIElement, kAXRoleAttribute as CFString, &value) == .success {
+                    role = value as? String ?? ""
+                }
+            }
+        }
+        return lineBreakKind(bundle: bundle, role: role)
+    }
+
+    fileprivate static func chord(_ name: String, _ source: CGEventSource?) {
+        guard let spec = chordSpec(name),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(spec.code), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(spec.code), keyDown: false) else { return }
+        down.flags = spec.flags
+        up.flags = spec.flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
     private static var lastPost = Date.distantPast
     private static var clickGeneration = 0
+
+    private static var lastElementPid: pid_t = 0
+    private static var lastElement = "0"
+    private static var lastElementWindow = 0
+    private static var lastElementAt = Date.distantPast
+
+    /// 2.2.15 W951 round 3 (N1, BUG-16052): a failed Accessibility read ("0") reuses the last element ONLY when the same
+    /// app and the same front window are in front, the person did not click or press a key since that good read and
+    /// it is less than 1 s old. Otherwise "0" stays (fail-closed: it differs from the element the segment started in,
+    /// so the rest of the sentence is dropped with the hint instead of going into a possibly new field).
+    static func reuseLastElement(samePid: Bool, sameWindow: Bool, personInputSinceGood: Bool, ageOfGood: TimeInterval) -> Bool {
+        return samePid && sameWindow && !personInputSinceGood && ageOfGood >= 0 && ageOfGood < 1.0
+    }
+
+    static func stableElement(pid: pid_t, element: String, window: Int, now: Date, personInputSinceGood: Bool) -> String {
+        if element != "0" {
+            lastElementPid = pid
+            lastElement = element
+            lastElementWindow = window
+            lastElementAt = now
+            return element
+        }
+        if reuseLastElement(samePid: pid != 0 && pid == lastElementPid, sameWindow: window != 0 && window == lastElementWindow,
+                            personInputSinceGood: personInputSinceGood, ageOfGood: now.timeIntervalSince(lastElementAt)) {
+            return lastElement
+        }
+        return element
+    }
+
+    /// 2.2.15 W951 round 3: number of the front (layer 0) on-screen window of the app, 0 when unknown.
+    static func frontWindowNumber(pid: pid_t) -> Int {
+        guard pid != 0, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return 0 }
+        for w in list {
+            let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            if owner == pid && layer == 0 { return (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0 }
+        }
+        return 0
+    }
+
+    /// 2.2.15 W951 round 3 (N1/N2): did the person click or press a key since `since`? Our own keystrokes do not count
+    /// (a key event counts only when it is newer than our last post).
+    static func personInputSince(_ since: Date) -> Bool {
+        let age = Date().timeIntervalSince(since)
+        let sinceClick = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let sincePost = Date().timeIntervalSince(lastPost)
+        return sinceClick < age || (sinceKey < age && sinceKey < sincePost - 0.02)
+    }
+
+    /// N2: a click or key press of the person since our last keystroke (e.g. Option+G or Cmd+V during a pause).
+    static func personInputSinceLastPost() -> Bool {
+        return lastPost != Date.distantPast && personInputSince(lastPost)
+    }
 
     /// S3-2: the focused element = front app PID + its AXFocusedUIElement (when readable) + a counter that moves when
     /// the person clicked with the mouse since our last keystroke (we never post mouse events).
@@ -1208,8 +1407,19 @@ enum DictationKeys {
                 element = String(CFHash(v))
             }
         }
+        // 2.2.15 W951 round 2/3 (F5 BUG-16051, N1 BUG-16052): one failed Accessibility read (busy app, Chrome/Electron
+        // web field) is not a field change - but only within 1 s, same front window and without a click or key press.
+        let now = Date()
+        element = stableElement(pid: pid, element: element, window: frontWindowNumber(pid: pid), now: now,
+                                personInputSinceGood: personInputSince(lastElementAt))
+        // 2.2.15 W951 round 4 (N3, BUG-16054): the counter moves on a click AND on a key press of the person since our
+        // last keystroke (Option+G, Cmd+V ...; our own keystrokes are older than lastPost, a held modifier alone does
+        // not count), like the Windows input counter. It is read again right before every chunk and before a retry, so
+        // text the person typed after a stop is never deleted.
+        let sincePost = Date().timeIntervalSince(lastPost)
         let sinceClick = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
-        if lastPost != Date.distantPast && sinceClick < Date().timeIntervalSince(lastPost) {
+        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        if lastPost != Date.distantPast && (sinceClick < sincePost || sinceKey < sincePost - 0.02) {
             clickGeneration += 1
             lastPost = Date()
         }
@@ -1222,32 +1432,67 @@ enum DictationKeys {
         return !(unit < 0x20 || (unit >= 0x7F && unit <= 0x9F))
     }
 
-    /// Posts the plan in chunks of up to 20 units. Before EVERY chunk: "Aus" -> stop at once and drop the rest;
-    /// modifier held or Ask Inky in front (2.2.12) -> wait up to 2 s, then stop; Delete only while the focus is still where the plan was made.
+    /// 2.2.15 W951: one visible step of a plan (Delete n times, the Return key, or a chunk of Unicode units).
+    enum Step {
+        case delete(Int)
+        case returnKey
+        case text([UInt16])
+        case chord(String)                // 2.2.17 W978: one fixed chord of DictationKeys.chordSpec
+    }
+
+    /// Posts the plan with real CGEvent keystrokes (needs Accessibility). The rules are in run().
     static func post(_ plan: DictationPlan, stopRequested: @escaping () -> Bool, focusNow: @escaping () -> String) -> DictationPostResult {
-        var r = DictationPostResult()
-        if plan.backspaces == 0 && plan.text.isEmpty { r.complete = true; return r }
-        guard AXIsProcessTrusted() else { r.reason = "access"; return r }
+        if plan.backspaces == 0 && plan.text.isEmpty && plan.chords.isEmpty { var done = DictationPostResult(); done.complete = true; return done }
+        guard AXIsProcessTrusted() else { var denied = DictationPostResult(); denied.reason = "access"; return denied }
         let source = CGEventSource(stateID: .hidSystemState)
+        return run(plan, stopRequested: stopRequested, focusNow: focusNow, pauseNow: { DictationKeys.pauseReason() },
+                   sleepMs: { ms in usleep(useconds_t(ms * 1000)) },
+                   emit: { step in
+                       switch step {
+                       case .delete(let n): for _ in 0..<n { DictationKeys.key(kVK_Delete, source) }
+                       case .returnKey: DictationKeys.key(kVK_Return, source)
+                       case .text(let units): DictationKeys.unicode(units, source)
+                       case .chord(let name): DictationKeys.chord(name, source)
+                       }
+                       DictationKeys.lastPost = Date()
+                   })
+    }
+
+    /// Chunks of up to 20 units. Before EVERY chunk: "Aus" -> stop at once and drop the rest; modifier held or Ask Inky
+    /// in front (2.2.12) -> wait up to 2 s, then stop. 2.2.15 W951 (P43-P010): AFTER that wait and before every chunk
+    /// the field (front app + focused element) is compared with the one the plan was made for: another field -> stop
+    /// with "focus" (the controller drops the rest of the segment); a Delete chunk also needs no click of the person
+    /// since the plan ("input", nothing deleted). The Mac CGEvent post reports no partial count (P43-P013 is Windows only).
+    /// Seams for the self-test (--dictation-selftest): pauseNow, sleepMs, emit; no real key unless emit posts one.
+    static func run(_ plan: DictationPlan, stopRequested: @escaping () -> Bool, focusNow: @escaping () -> String,
+                    pauseNow: @escaping () -> String, sleepMs: @escaping (Int) -> Void, emit: @escaping (Step) -> Void) -> DictationPostResult {
+        var r = DictationPostResult()
+        if plan.backspaces == 0 && plan.text.isEmpty && plan.chords.isEmpty { r.complete = true; return r }
         func ready(backspace: Bool) -> Bool {
             if stopRequested() { r.reason = "stopped"; return false }
             var waited = 0
-            var pause = pauseReason()
+            var pause = pauseNow()
             while !pause.isEmpty {
                 if waited >= 2000 || stopRequested() { r.reason = pause; return false }
-                usleep(50_000)
+                sleepMs(50)
                 waited += 50
-                pause = pauseReason()
+                pause = pauseNow()
             }
-            if backspace && focusNow() != plan.nextWindow { r.reason = "focus"; return false }
+            let now = focusNow()
+            if fieldOf(now) != fieldOf(plan.nextWindow) { r.reason = "focus"; return false }
+            if backspace && now != plan.nextWindow { r.reason = "input"; return false }
             return true
         }
         while r.backspacesDone < plan.backspaces {
             guard ready(backspace: true) else { return r }
             let n = min(20, plan.backspaces - r.backspacesDone)
-            for _ in 0..<n { key(kVK_Delete, source) }
-            lastPost = Date()
+            emit(.delete(n))
             r.backspacesDone += n
+        }
+        // 2.2.17 W978: chords like deletes - same field AND no click of the person since the plan, one chord per check.
+        for name in plan.chords {
+            guard ready(backspace: true) else { return r }
+            emit(.chord(name))
         }
         var i = 0
         let text = plan.text
@@ -1255,8 +1500,7 @@ enum DictationKeys {
             guard ready(backspace: false) else { return r }
             let unit = text[i]
             if unit == 10 {
-                if plan.enter { key(kVK_Return, source) } else { unicode([32], source) }
-                lastPost = Date()
+                emit(plan.enter ? Step.returnKey : Step.text([32]))   // a line break presses Return only with the option, else a space
                 i += 1
                 r.unitsDone = i
                 continue
@@ -1267,8 +1511,7 @@ enum DictationKeys {
                 if isTypable(text[j]) { chunk.append(text[j]) }
                 j += 1
             }
-            unicode(chunk, source)
-            lastPost = Date()
+            if !chunk.isEmpty { emit(.text(chunk)) }
             i = j
             r.unitsDone = i
         }
@@ -1288,6 +1531,377 @@ struct DictationPending {
     var deadline: Date
 }
 
+/// 2.2.17 W978 round 2 (S4-2): local log of the dictation steps - op names, counts and outcomes only, never text.
+/// ~/Library/Logs/AskInky/dictation.log, kept below 256 KB (the older half is dropped).
+enum DictationLog {
+    private static let lock = NSLock()
+    static func write(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AskInky", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("dictation.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        guard let data = (stamp + " " + line + "\n").data(using: .utf8) else { return }
+        if let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int, size > 256 * 1024,
+           let old = try? Data(contentsOf: file) {
+            try? old.suffix(old.count / 2).write(to: file)
+        }
+        if let handle = try? FileHandle(forWritingTo: file) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            handle.closeFile()
+        } else {
+            try? data.write(to: file)
+        }
+    }
+}
+/// 2.2.17 W978 (BUG-16490, contract docs/bugs/BUG-16490-dictation-spoken-format/receiver-ops.md "ops-v1", parity with
+/// Windows 2.1.22 DictationOps.vb): one step of a final AI segment, already checked by the core (closed op list,
+/// counts, limits, cleaned text; a line break is its own newLine op).
+struct DictationStep {
+    var kind: String = ""        // text | op
+    var text: [UInt16] = []
+    var op: String = ""
+    var n: Int = 1
+}
+
+/// What this receiver typed in the CURRENT dictation into the CURRENT field. Destructive operations only ever act on
+/// this text; anything else in the field is never deleted or selected.
+struct DictationLedger {
+    struct Piece {
+        var units: [UInt16]
+        var seg: Int
+    }
+    var pieces: [Piece] = []
+    var session = ""
+    var fieldKey = ""            // focus key right after our last keystroke ("" = none yet)
+    var moved = false            // the cursor is not at the end of our text (cursor op or selection)
+    var offsetFromEnd = 0        // code points between the cursor and the end of our text; -1 = unknown
+    var typedWhileMoved = false  // text was inserted while moved (the end bookkeeping no longer matches)
+
+    var text: [UInt16] { return pieces.flatMap { $0.units } }
+
+    mutating func clear() {
+        pieces.removeAll()
+        moved = false
+        offsetFromEnd = 0
+        typedWhileMoved = false
+    }
+
+    mutating func trimEnd(_ count: Int) {
+        var k = count
+        while k > 0, let last = pieces.last {
+            if last.units.count <= k {
+                k -= last.units.count
+                pieces.removeLast()
+            } else {
+                pieces[pieces.count - 1].units.removeLast(k)
+                k = 0
+            }
+        }
+    }
+
+    mutating func add(_ units: [UInt16], seg: Int) {
+        if !units.isEmpty { pieces.append(Piece(units: units, seg: seg)) }
+    }
+
+    mutating func appendToLast(_ units: [UInt16], seg: Int) {
+        if units.isEmpty { return }
+        if pieces.isEmpty { add(units, seg: seg) } else { pieces[pieces.count - 1].units += units }
+    }
+}
+
+enum DictationOps {
+    static let maxCursorMoves = 2000
+    static let opMaxN: [String: Int] = [
+        "newLine": 20, "paragraph": 5, "deleteLastWord": 20, "deleteLastSentence": 5, "deleteLastSegment": 5,
+        "undoLast": 5, "capitalizeLastWord": 0, "lowercaseLastWord": 0, "uppercaseLastWord": 0,
+        "cursorWordLeft": 20, "cursorWordRight": 20, "cursorLineStart": 0, "cursorLineEnd": 0,
+        "cursorDictationStart": 0, "cursorDictationEnd": 0, "selectLastWord": 0, "selectLastSentence": 0]
+    static let destructive: Set<String> = ["deleteLastWord", "deleteLastSentence", "deleteLastSegment", "undoLast",
+        "capitalizeLastWord", "lowercaseLastWord", "uppercaseLastWord", "selectLastWord", "selectLastSentence"]
+
+    static func isWhite(_ u: UInt16) -> Bool {
+        guard let s = Unicode.Scalar(u) else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(s)
+    }
+
+    static func isSpace(_ u: UInt16) -> Bool { return u == 32 || u == 0xA0 }
+
+    static func isWordUnit(_ u: UInt16) -> Bool {
+        if UTF16.isLeadSurrogate(u) || UTF16.isTrailSurrogate(u) { return true }
+        guard let s = Unicode.Scalar(u) else { return false }
+        return CharacterSet.alphanumerics.contains(s)
+    }
+
+    static func isSentenceEnd(_ u: UInt16) -> Bool { return u == 46 || u == 33 || u == 63 || u == 0x2026 }
+
+    static let maxSteps = 40
+    static let maxOps = 20
+    static let lineSoft = "soft", lineCell = "cell", lineSpace = "space"
+
+    /// The steps the core handed over (it checked them already); names, counts and limits are checked again here
+    /// (round 2 S3-3: line breaks inside text count as ops; at most 40 steps, 20 ops, 2000 characters). Text is NFC.
+    static func steps(from raw: [[String: Any]]) -> [DictationStep] {
+        var list: [DictationStep] = []
+        var ops = 0, chars = 0
+        for item in raw {
+            if list.count >= maxSteps { DictationLog.write("dictation.steps.limit"); break }
+            let kind = item["t"] as? String ?? ""
+            if kind == "text", let v = item["v"] as? String {
+                let units = DictationTyper.sanitize(v.precomposedStringWithCanonicalMapping, enter: true)
+                let cp = DictationTyper.codePoints(units[...])
+                if chars + cp > DictationTyper.maxCodePoints { DictationLog.write("dictation.steps.textLimit"); continue }
+                chars += cp
+                let parts = units.split(separator: 10, omittingEmptySubsequences: false)
+                for (i, part) in parts.enumerated() {
+                    if i > 0 {
+                        if ops >= maxOps || list.count >= maxSteps { DictationLog.write("dictation.steps.limit"); break }
+                        ops += 1
+                        list.append(DictationStep(kind: "op", op: "newLine", n: 1))
+                    }
+                    if !part.isEmpty {
+                        if list.count >= maxSteps { break }
+                        list.append(DictationStep(kind: "text", text: Array(part)))
+                    }
+                }
+            } else if kind == "op", let name = item["op"] as? String, let maxN = opMaxN[name] {
+                let n = item["n"] as? Int ?? 1
+                if ops >= maxOps || n < 1 || n > max(1, maxN) { DictationLog.write("dictation.op.\(name).skipped"); continue }
+                ops += 1
+                list.append(DictationStep(kind: "op", op: name, n: n))
+            } else {
+                DictationLog.write("dictation.op.unknown")
+            }
+        }
+        return list
+    }
+
+    /// Units of the last n words: trailing white space and the word with its punctuation. Round 2 (S4-1): the space in
+    /// front of the last deleted word stays (the next text never sticks to the word before it).
+    static func lastWordsLength(_ t: [UInt16], _ n: Int) -> Int {
+        var i = t.count
+        for k in 1...max(1, n) {
+            while i > 0 && isWhite(t[i - 1]) { i -= 1 }
+            if i == 0 { break }
+            while i > 0 && !isWhite(t[i - 1]) { i -= 1 }
+            if k < n { while i > 0 && isSpace(t[i - 1]) { i -= 1 } }
+        }
+        return t.count - i
+    }
+
+    /// Units of the last n sentences: back to the previous sentence end (. ! ? … + white space) or line break; the
+    /// space in front of the last deleted sentence stays.
+    static func lastSentencesLength(_ t: [UInt16], _ n: Int) -> Int {
+        var i = t.count
+        for k in 1...max(1, n) {
+            while i > 0 && isWhite(t[i - 1]) { i -= 1 }
+            if i == 0 { break }
+            while i > 0 && isSentenceEnd(t[i - 1]) { i -= 1 }
+            while i > 0 {
+                let c = t[i - 1]
+                if c == 10 { break }
+                if isWhite(c) && i >= 2 && isSentenceEnd(t[i - 2]) { break }
+                i -= 1
+            }
+            if k < n { while i > 0 && isSpace(t[i - 1]) { i -= 1 } }
+        }
+        return t.count - i
+    }
+
+    /// Round 2 (S3-1): a range whose length on screen may differ from its code points (emoji, joiners, variation
+    /// selectors, combining marks, non-BMP) or that AutoCorrect may shorten ((c), ->, --, ..., :), 1/2): skipped.
+    /// Straight quotes and apostrophes are not in the list (smart quotes replace one character by one).
+    static let autoCorrectProne = ["(c)", "(r)", "(tm)", "(e)", "->", "<-", "=>", "<=", "--", "...", ":)", ":(", ";)", ":-)", ":-(", "1/2", "1/4", "3/4"]
+
+    static func isUnsure(_ range: [UInt16]) -> Bool {
+        if range.isEmpty { return false }
+        for u in range {
+            if UTF16.isLeadSurrogate(u) || UTF16.isTrailSurrogate(u) || u == 0x200D || u == 0x200C || (u >= 0xFE00 && u <= 0xFE0F) || u == 0x20E3 { return true }
+            if let s = Unicode.Scalar(u) {
+                switch s.properties.generalCategory {
+                case .nonspacingMark, .enclosingMark, .spacingMark: return true
+                default: break
+                }
+            }
+        }
+        let low = String(decoding: range, as: UTF16.self).lowercased()
+        return autoCorrectProne.contains { low.contains($0) }
+    }
+
+    /// The last word (letters/digits, inner ' - ’) on the last line: (start, length), nil when none.
+    static func lastWord(_ t: [UInt16]) -> (start: Int, length: Int)? {
+        var e = t.count
+        while e > 0 && !isWordUnit(t[e - 1]) {
+            if t[e - 1] == 10 { return nil }
+            e -= 1
+        }
+        if e == 0 { return nil }
+        var s = e
+        while s > 0 && (isWordUnit(t[s - 1]) || ((t[s - 1] == 39 || t[s - 1] == 45 || t[s - 1] == 0x2019) && s >= 2 && isWordUnit(t[s - 2]))) {
+            s -= 1
+        }
+        return e > s ? (s, e - s) : nil
+    }
+
+    static func caseOf(_ op: String, _ word: [UInt16]) -> [UInt16] {
+        let text = String(decoding: word, as: UTF16.self)
+        switch op {
+        case "lowercaseLastWord": return Array(text.lowercased().utf16)
+        case "uppercaseLastWord": return Array(text.uppercased().utf16)
+        default:
+            guard let first = text.first else { return word }
+            return Array((String(first).uppercased() + String(text.dropFirst())).utf16)
+        }
+    }
+
+    static func separator(_ ledger: DictationLedger, _ text: [UInt16], _ previousNeedsSpace: Bool) -> [UInt16] {
+        if ledger.moved { return [] }
+        let t = ledger.text
+        if let last = t.last { return DictationTyper.separator(!isWhite(last), text) }
+        return DictationTyper.separator(previousNeedsSpace, text)
+    }
+
+    /// Plans one step: reason "" + plan + bookkeeping after the keys went out, or the reason it is skipped (nothing is
+    /// sent): notOurs, moved, nothing, tooLong, unsure, unknown. lineBreak = "enter" when "Enter sends" is on, else the
+    /// field's kind (soft | cell | space). Round 2 (S1-1): at the start of EVERY step a ledger whose focus key differs
+    /// from the field now, or with an input of the person since our last keystroke, is replaced by an empty one first.
+    static func planStep(_ s: DictationStep, seg: Int, session: String, ledger: DictationLedger, focusNow: String,
+                         personInput: Bool, lineBreak: String, previousNeedsSpace: Bool) -> (reason: String, plan: DictationPlan, after: DictationLedger, baseReset: Bool) {
+        var p = DictationPlan()
+        p.session = session
+        p.seg = seg
+        p.enter = lineBreak == "enter"
+        p.nextWindow = focusNow
+        var base = ledger
+        var baseReset = false
+        if !ledger.fieldKey.isEmpty && (focusNow != ledger.fieldKey || personInput) {
+            base = DictationLedger()
+            base.session = ledger.session
+            baseReset = true
+        }
+        var after = base
+        let t = base.text
+        func done(_ reason: String) -> (reason: String, plan: DictationPlan, after: DictationLedger, baseReset: Bool) {
+            return (reason, p, after, baseReset)
+        }
+        func ours() -> Bool { return !base.fieldKey.isEmpty && focusNow == base.fieldKey && !personInput }
+        if s.kind == "text" {
+            p.text = (baseReset ? [] : separator(base, s.text, previousNeedsSpace)) + s.text
+            if base.moved { after.typedWhileMoved = true } else { after.add(p.text, seg: seg) }
+            return done(p.text.isEmpty ? "nothing" : "")
+        }
+        let n = s.n
+        if destructive.contains(s.op) {
+            if !ours() { return done("notOurs") }
+            if base.moved || base.typedWhileMoved { return done("moved") }
+            if t.isEmpty { return done("nothing") }
+        }
+        switch s.op {
+        case "newLine", "paragraph":
+            let breaks = s.op == "paragraph" ? 2 * n : n
+            var inserted: [UInt16] = Array(repeating: 10, count: breaks)
+            switch lineBreak {
+            case "enter": p.chords = Array(repeating: "enter", count: breaks)
+            case lineSoft: p.chords = Array(repeating: "softBreak", count: breaks)
+            case lineCell: p.chords = Array(repeating: "cellBreak", count: breaks)
+            default:
+                // Round 2 (S2-1): where a line break could send or execute: ONE space (none at the start or after one).
+                let needs = t.last.map { !isWhite($0) } ?? (previousNeedsSpace && !baseReset)
+                if base.moved || !needs { return done("nothing") }
+                p.text = [32]
+                inserted = [32]
+            }
+            if base.moved { after.typedWhileMoved = true } else { after.add(inserted, seg: seg) }
+        case "deleteLastWord", "deleteLastSentence", "deleteLastSegment", "undoLast":
+            var units = 0
+            switch s.op {
+            case "deleteLastWord": units = lastWordsLength(t, n)
+            case "deleteLastSentence": units = lastSentencesLength(t, n)
+            case "deleteLastSegment":
+                var segs: [Int] = []
+                for piece in base.pieces.reversed() {
+                    if !segs.contains(piece.seg) {
+                        if segs.count == n { break }
+                        segs.append(piece.seg)
+                    }
+                    units += piece.units.count
+                }
+            default:
+                for piece in base.pieces.suffix(n) { units += piece.units.count }
+            }
+            if units <= 0 { return done("nothing") }
+            let removed = Array(t[(t.count - units)...])
+            if isUnsure(removed) { return done("unsure") }
+            p.backspaces = DictationTyper.codePoints(removed[...])
+            if p.backspaces > DictationTyper.maxBackspaces { return done("tooLong") }
+            after.trimEnd(units)
+        case "capitalizeLastWord", "lowercaseLastWord", "uppercaseLastWord":
+            guard let w = lastWord(t) else { return done("nothing") }
+            let word = Array(t[w.start..<(w.start + w.length)])
+            let tail = Array(t[(w.start + w.length)...])
+            if isUnsure(word + tail) { return done("unsure") }
+            let changed = caseOf(s.op, word)
+            if changed == word { return done("nothing") }
+            p.backspaces = DictationTyper.codePoints(t[w.start...])
+            if p.backspaces > DictationTyper.maxBackspaces { return done("tooLong") }
+            p.text = changed + tail
+            after.trimEnd(word.count + tail.count)
+            after.appendToLast(changed + tail, seg: seg)
+        case "cursorWordLeft", "cursorWordRight":
+            p.chords = Array(repeating: s.op == "cursorWordLeft" ? "wordLeft" : "wordRight", count: n)
+            after.moved = true
+            after.offsetFromEnd = -1
+        case "cursorLineStart", "cursorLineEnd":
+            p.chords = [s.op == "cursorLineStart" ? "lineStart" : "lineEnd"]
+            after.moved = true
+            after.offsetFromEnd = -1
+        case "cursorDictationStart":
+            if !ours() { return done("notOurs") }
+            if base.moved { return done("moved") }
+            if isUnsure(t) { return done("unsure") }
+            let cp = DictationTyper.codePoints(t[...])
+            if cp == 0 { return done("nothing") }
+            if cp > maxCursorMoves { return done("tooLong") }
+            p.chords = Array(repeating: "left", count: cp)
+            after.moved = true
+            after.offsetFromEnd = cp
+        case "cursorDictationEnd":
+            if !base.moved { return done("nothing") }
+            if base.offsetFromEnd < 0 || !ours() { return done("notOurs") }
+            p.chords = Array(repeating: "right", count: base.offsetFromEnd)
+            if base.typedWhileMoved { after.clear() } else { after.moved = false; after.offsetFromEnd = 0 }
+        case "selectLastWord", "selectLastSentence":
+            var units = 0
+            if s.op == "selectLastWord" {
+                guard let w = lastWord(t) else { return done("nothing") }
+                units = t.count - w.start
+            } else {
+                units = lastSentencesLength(t, 1)
+                while units > 0 && isSpace(t[t.count - units]) { units -= 1 }
+            }
+            let range = Array(t[(t.count - units)...])
+            if isUnsure(range) { return done("unsure") }
+            let cp = DictationTyper.codePoints(range[...])
+            if cp == 0 { return done("nothing") }
+            if cp > maxCursorMoves { return done("tooLong") }
+            p.chords = Array(repeating: "selectLeft", count: cp)
+            after.moved = true
+            after.offsetFromEnd = -1
+        default:
+            return done("unknown")
+        }
+        let empty = p.backspaces == 0 && p.text.isEmpty && p.chords.isEmpty
+        return done(empty ? "nothing" : "")
+    }
+
+    /// End of a segment: a cursor still away from the end of our text -> the bookkeeping starts again, empty.
+    static func endSegment(_ ledger: inout DictationLedger) {
+        if ledger.moved || ledger.typedWhileMoved { ledger.clear() }
+    }
+}
+
 final class DictationController: NSObject {
     static let retryWindow: TimeInterval = 6      // a waiting rest is typed within 6 s or dropped (never later)
     static let maxQueued = 64
@@ -1296,10 +1910,16 @@ final class DictationController: NSObject {
     private var typer = DictationTyper()
     private var pending: [DictationPending] = []  // only touched on `queue`
     private var retryScheduled = false
+    var autoRetry = true               // 2.2.15 W951: the self-test retries by hand (no timer thread)
     private let queue = DispatchQueue(label: "ai.redink.askinky.dictation")
     private var panel: NSPanel?
     private var label: NSTextField?
     private var enterLabel: NSButton?
+    // 2.2.14 W945 (DARO UID 2309, BUG-14682, parity with Windows 2.1.19): not signed in = two next steps in the panel.
+    private var signInButton: NSButton?
+    private var linkButton: NSButton?
+    var signInRequested: (() -> Void)?
+    var linkRequested: (() -> Void)?
     private let onLock = NSLock()
     private var onFlag = false         // S3-4: false after "Aus"/stop -> nothing more is typed, queued data dropped
     var changed: (() -> Void)?
@@ -1375,7 +1995,8 @@ final class DictationController: NSObject {
             isOn = true
             try p.run()
             process = p
-            showPanel(Selection.trusted ? "dictationReady" : "dictationAccess")
+            // W974: green "ready" only after the Helper accepted the registration (state line from the core).
+            showPanel(Selection.trusted ? "dictationConnecting" : "dictationAccess")
         } catch {
             isOn = false
             showPanel("dictationOffline")
@@ -1389,7 +2010,7 @@ final class DictationController: NSObject {
             p.terminationHandler = nil
             if p.isRunning { p.terminate() }       // SIGTERM: the core removes this Mac as receiver on the Helper
         }
-        queue.async { self.typer.reset(); self.buffer = Data(); self.pending.removeAll() }
+        queue.async { self.typer.reset(); self.buffer = Data(); self.pending.removeAll(); self.ledger = DictationLedger() }
         panel?.orderOut(nil)
     }
 
@@ -1416,7 +2037,7 @@ final class DictationController: NSObject {
 
     private func handle(_ line: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: line, options: []) as? [String: Any] else { return }
-        if object["reset"] as? Bool == true { typer.reset(); pending.removeAll() }
+        if object["reset"] as? Bool == true { typer.reset(); pending.removeAll(); ledger = DictationLedger() }
         if let state = object["state"] as? String {
             let key: String
             switch state {
@@ -1434,6 +2055,11 @@ final class DictationController: NSObject {
         guard let session = object["session"] as? String, let segments = object["segments"] as? [[String: Any]] else { return }
         for segment in segments {
             guard isOn else { return }
+            // 2.2.17 W978 (ops-v1): a final AI segment with steps -> the steps in order ("text" is only the fallback).
+            if let seg = segment["seg"] as? Int, seg >= 1, let raw = segment["steps"] as? [[String: Any]] {
+                typeSteps(session: session, seg: seg, raw: raw)
+                continue
+            }
             guard let seg = segment["seg"] as? Int, let text = segment["text"] as? String,
                   text.unicodeScalars.count <= DictationTyper.maxCodePoints else { continue }   // S3-5: code points
             let isFinal = segment["final"] as? Bool ?? false
@@ -1462,22 +2088,153 @@ final class DictationController: NSObject {
 
     /// One segment update. False = typing stopped (pause) and the rest now waits at the front of the queue.
     private func typeOne(session: String, seg: Int, text: String, isFinal: Bool, waiting: DictationPending?) -> Bool {
-        let focus = DictationKeys.focusKey()
+        let focus = focusNow()
         let plan = typer.plan(session: session, seg: seg, text: text, isFinal: isFinal, window: focus, enter: enterForNewline)
+        if plan.dropped {
+            // 2.2.15 W951: the field changed since this segment started typing: its rest is not typed in the new field.
+            typer.commit(plan)
+            noteRestDropped(session: session, seg: seg)
+            return true
+        }
         if plan.seg < 0 { return true }
-        let result = DictationKeys.post(plan, stopRequested: { [weak self] in !(self?.isOn ?? false) },
-                                        focusNow: { DictationKeys.focusKey() })
+        let result = postKeys(plan, { [weak self] in !(self?.isOn ?? false) }, focusNow)
+        // 2.2.17 W978 round 2 (S3-2): text typed without steps is not in the step bookkeeping -> it starts again empty.
+        if result.complete || result.unitsDone > 0 || result.backspacesDone > 0 { ledger = DictationLedger(); ledger.session = session }
         if result.complete { typer.commit(plan); return true }
         guard isOn else { return true }
-        typer.commitPartial(plan, backspacesDone: result.backspacesDone, unitsDone: result.unitsDone)
-        // Another field has the focus: the rest is never typed there. No Accessibility permission: nothing to retry.
-        if result.reason == "focus" || result.reason == "access" { return true }
+        // No Accessibility permission: nothing to retry.
+        if result.reason == "access" { return true }
+        // 2.2.15 W951: "started" = some text of this segment is already in a field (earlier updates or this one).
+        let started = !plan.typed.isEmpty || result.unitsDone > 0 || result.backspacesDone > 0
+        if result.reason == "focus" && started {
+            // Another field has the focus: the rest is never typed there; the next segment follows the cursor.
+            typer.commitPartial(plan, backspacesDone: result.backspacesDone, unitsDone: result.unitsDone, dropRest: true)
+            noteRestDropped(session: session, seg: seg)
+            return true
+        }
+        // 2.2.15 W951 round 3 (N2, BUG-16053): a key press or click of the person during the pause (Option+G, Cmd+V)
+        // protects everything typed so far, like the input counter on Windows; without one the retry finishes exactly.
+        typer.commitPartial(plan, backspacesDone: result.backspacesDone, unitsDone: result.unitsDone,
+                            protectAll: result.reason == "input" || personInputSinceTyping())
         var entry = waiting ?? DictationPending(session: session, seg: seg, text: text, isFinal: isFinal, field: "",
                                                 deadline: Date().addingTimeInterval(DictationController.retryWindow))
-        entry.field = DictationKeys.fieldOf(focus)
+        // Started: the rest may only go into the same field. Not started yet: it follows the cursor when typed (W951).
+        entry.field = started ? DictationKeys.fieldOf(plan.nextWindow) : ""
         pending.insert(entry, at: 0)
         return false
     }
+
+    // ---- 2.2.17 W978 (BUG-16490, contract receiver-ops.md "ops-v1", parity with Windows 2.1.22 TypeSteps).
+    private var ledger = DictationLedger()
+    var ledgerTextForTest: String { return String(decoding: ledger.text, as: UTF16.self) }
+
+    /// Executes the steps IN ORDER, each as its own small plan through the same postKeys path as dictated text (pause,
+    /// field and "Aus" checks before every chunk). A skipped step changes nothing; a step that stops halfway ends the
+    /// segment and the bookkeeping starts again (never a blind retry). No text is logged anywhere.
+    private func typeSteps(session: String, seg: Int, raw: [[String: Any]]) {
+        if typer.isClosed(session: session, seg: seg) { return }
+        if !pending.isEmpty {
+            flush()
+            if !pending.isEmpty { pending.removeAll() }       // an older rest never comes after newer steps
+        }
+        let steps = DictationOps.steps(from: raw)
+        let start = focusNow()
+        let field = DictationKeys.fieldOf(start)
+        if ledger.session != session { ledger = DictationLedger(); ledger.session = session }
+        if !ledger.fieldKey.isEmpty && DictationKeys.fieldOf(ledger.fieldKey) != field { ledger.clear(); ledger.fieldKey = "" }
+        var previousNeedsSpace = typer.previousNeedsSpace(session: session, window: start)
+        var lineBreak: String? = nil                       // read once, when the first line break comes
+        let tag = "dictation.seg.\(seg).steps"
+        var done = 0, skipped = 0
+        for s in steps {
+            guard isOn else { break }
+            let now = focusNow()
+            if DictationKeys.fieldOf(now) != field {
+                noteRestDropped(session: session, seg: seg)
+                ledger = DictationLedger(); ledger.session = session
+                DictationLog.write(tag + ".fieldChanged")
+                break
+            }
+            let name = s.kind == "text" ? "text" : s.op
+            if lineBreak == nil && (s.op == "newLine" || s.op == "paragraph") {
+                lineBreak = enterForNewline ? "enter" : lineBreakNow()
+                if !enterForNewline { DictationLog.write(tag + ".lineBreak." + (lineBreak ?? "")) }
+            }
+            let planned = DictationOps.planStep(s, seg: seg, session: session, ledger: ledger, focusNow: now,
+                                                personInput: personInputSinceTyping(), lineBreak: lineBreak ?? DictationOps.lineSpace,
+                                                previousNeedsSpace: previousNeedsSpace)
+            if planned.baseReset { DictationLog.write(tag + ".ledger.reset") }
+            if !planned.reason.isEmpty {
+                DictationLog.write(tag + "." + name + ".skipped." + planned.reason)    // S4-2: names only
+                skipped += 1
+                continue
+            }
+            let result = postKeys(planned.plan, { [weak self] in !(self?.isOn ?? false) }, focusNow)
+            if !result.complete {
+                DictationLog.write(tag + "." + name + ".stopped." + result.reason)
+                if result.reason == "focus" { noteRestDropped(session: session, seg: seg) }
+                ledger = DictationLedger(); ledger.session = session
+                break
+            }
+            // Round 2 (S1-1): the person typed or clicked while our keys went out -> nothing typed so far stays ours.
+            let afterKey = focusNow()
+            var after = planned.after
+            if afterKey != planned.plan.nextWindow || personInputSinceTyping() {
+                after.clear()
+                DictationLog.write(tag + ".ledger.inputDuringSend")
+            }
+            ledger = after
+            ledger.session = session
+            ledger.fieldKey = afterKey
+            previousNeedsSpace = false
+            done += 1
+        }
+        DictationOps.endSegment(&ledger)
+        DictationLog.write(tag + " done=\(done) skipped=\(skipped)")
+        typer.commitExternal(session: session, seg: seg, tail: ledger.moved ? [] : ledger.text, window: focusNow())
+    }
+
+    /// Self-test entry: one final segment with steps as the core sends it.
+    func stepsForTest(session: String, seg: Int, raw: [[String: Any]]) {
+        isOn = true
+        typeSteps(session: session, seg: seg, raw: raw)
+    }
+
+    /// 2.2.15 W951: seams for the self-test (--dictation-selftest); normal use = the real keyboard and focus.
+    var postKeys: (DictationPlan, @escaping () -> Bool, @escaping () -> String) -> DictationPostResult = { plan, stop, focus in
+        DictationKeys.post(plan, stopRequested: stop, focusNow: focus)
+    }
+    var focusNow: () -> String = { DictationKeys.focusKey() }
+    var lineBreakNow: () -> String = { DictationKeys.lineBreakKind() }   // 2.2.17 W978 r2 (S2-1): soft | cell | space
+    var pausedNow: () -> Bool = { DictationKeys.paused() }
+    var personInputSinceTyping: () -> Bool = { DictationKeys.personInputSinceLastPost() }
+    var restDroppedCount = 0
+    private var lastDroppedKey = ""
+
+    /// 2.2.15 W951 (P43-P010, BUG-16042): the rest of a segment was not typed because another field has the focus now.
+    /// Once per segment: a short hint in the dictation panel (the panel never takes the focus).
+    private func noteRestDropped(session: String, seg: Int) {
+        let key = "\(session)#\(seg)"
+        if key == lastDroppedKey { return }
+        lastDroppedKey = key
+        restDroppedCount += 1
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.process != nil else { return }
+            self.showNotice("dictationRestDropped")
+        }
+    }
+
+    /// Self-test entry: one segment update as the core sends it (runs on the caller's thread).
+    func receiveForTest(session: String, seg: Int, text: String, isFinal: Bool) {
+        isOn = true
+        receive(session: session, seg: seg, text: text, isFinal: isFinal)
+    }
+
+    /// Self-test entry: one retry round (normally every 300 ms on the dictation queue).
+    @discardableResult
+    func retryForTest() -> Bool { return flush() }
+
+    var pendingCount: Int { return pending.count }
 
     /// Types what waits, oldest first: only without a pause and in the field where it stopped; a rest older than
     /// retryWindow is dropped (S4-4, never typed later). True while something still waits.
@@ -1485,9 +2242,11 @@ final class DictationController: NSObject {
     private func flush() -> Bool {
         while let first = pending.first, isOn {
             if Date() > first.deadline { pending.removeFirst(); continue }
-            if DictationKeys.paused() { return true }
-            if !first.field.isEmpty && DictationKeys.fieldOf(DictationKeys.focusKey()) != first.field {
+            if pausedNow() { return true }
+            if !first.field.isEmpty && DictationKeys.fieldOf(focusNow()) != first.field {
                 pending.removeFirst()
+                typer.markDropped(session: first.session, seg: first.seg)   // 2.2.15 W951: later updates skipped too
+                noteRestDropped(session: first.session, seg: first.seg)
                 continue
             }
             pending.removeFirst()
@@ -1499,7 +2258,7 @@ final class DictationController: NSObject {
 
     /// While something waits: try again every 300 ms on the dictation queue.
     private func scheduleRetry() {
-        guard !pending.isEmpty, !retryScheduled else { return }
+        guard autoRetry, !pending.isEmpty, !retryScheduled else { return }
         retryScheduled = true
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self = self else { return }
@@ -1510,7 +2269,82 @@ final class DictationController: NSObject {
         }
     }
 
+    // 2.2.15 W951 (P43-P010, BUG-16042): the state shown now; a hint replaces it for about 6 s.
+    private var shownKey = "dictationConnecting"
+    private var dotField: NSTextField?
+
+    /// 2.2.16 W974 (DARO UID 2369, BUG-16420): the dot tells the connection truth. Until 2.2.15 it was always red.
+    /// connecting = grey, ready = green (connected, waiting for the phone), active = Red Ink red (typing),
+    /// every problem or hint (helper off, not signed in, offline, access missing, notices) = amber.
+    static func dotColor(for key: String) -> NSColor {
+        switch key {
+        case "dictationReady": return NSColor(calibratedRed: 0.06, green: 0.49, blue: 0.06, alpha: 1)
+        case "dictationActive": return NSColor(calibratedRed: 0.78, green: 0.06, blue: 0.18, alpha: 1)
+        case "dictationConnecting": return NSColor.systemGray
+        default: return NSColor(calibratedRed: 0.78, green: 0.47, blue: 0.0, alpha: 1)
+        }
+    }
+    private var noticeGeneration = 0
+
+    // 2.2.18 W985 (DARO UID 2390, BUG-16682, parity with Windows 2.1.23): adjustments during the dictation never pop
+    // up anything. A hint is a quiet line in the dictation panel: only the text changes for about 6 s, the dot keeps
+    // the colour of the state (no amber flash), the same hint comes at most once per noticeRepeat (later ones only
+    // counted). Info hints of the rest of the app (NotificationHint) go to this line while the dictation runs.
+    static let noticeRepeat: TimeInterval = 60
+    private var lastNoticeAt: [String: Date] = [:]
+    var noticesSuppressed = 0
+    var noticeNow: () -> Date = { Date() }      // self-test seam
+
+    /// W985: the same hint again only after noticeRepeat seconds (pure rule, also used by the self-test).
+    static func noticeAllowed(last: Date?, now: Date) -> Bool {
+        guard let last = last else { return true }
+        return now.timeIntervalSince(last) >= noticeRepeat
+    }
+
+    private func showNotice(_ key: String) {
+        showNoticeText(key, L.t(key))
+    }
+
+    /// False when the text is empty or the same hint was shown less than noticeRepeat ago (nothing changes then).
+    @discardableResult
+    func showNoticeText(_ noticeKey: String, _ text: String) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        let now = noticeNow()
+        if !DictationController.noticeAllowed(last: lastNoticeAt[noticeKey], now: now) {
+            noticesSuppressed += 1
+            return false
+        }
+        lastNoticeAt[noticeKey] = now
+        let back = shownKey
+        showPanel(back)                   // the state (and its dot colour) stays; only the line text changes
+        label?.stringValue = text
+        if let p = panel, let screen = NSScreen.main {
+            p.setContentSize(p.contentView?.fittingSize ?? p.frame.size)
+            let frame = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: frame.maxX - p.frame.width - 12, y: frame.minY + 12))
+        }
+        let generation = noticeGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self = self, self.noticeGeneration == generation, self.process != nil else { return }
+            self.showPanel(self.shownKey)
+        }
+        return true
+    }
+
+    /// W985: an info hint of the app while the dictation runs -> the panel line (true = handled, no floating hint).
+    func showInfoHint(_ text: String) -> Bool {
+        guard process != nil else { return false }
+        showNoticeText("hint:" + text, text)
+        return true
+    }
+
+    /// W985 self-test seam: the line text and dot colour shown now (nil before the panel exists).
+    var lineTextForTest: String? { return label?.stringValue }
+    var dotColorForTest: NSColor? { return dotField?.textColor }
+
     private func showPanel(_ key: String) {
+        shownKey = key
+        noticeGeneration += 1             // a newer state or hint replaces a waiting "back to the state"
         if panel == nil {
             let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 34),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -1531,15 +2365,34 @@ final class DictationController: NSObject {
             enter.font = NSFont.systemFont(ofSize: 11)
             enter.toolTip = L.t("dictationEnterTip")
             enterLabel = enter
-            let stack = NSStackView(views: [dot, text, enter, off])
+            // 2.2.14 W945: "Anmelden" (bold) + "Neuen Link holen", shown only in the state dictationSignIn.
+            let signIn = NSButton(title: L.t("dictationSignInButton"), target: self, action: #selector(signInClicked))
+            signIn.bezelStyle = .inline
+            signIn.font = NSFont.boldSystemFont(ofSize: 12)
+            signIn.toolTip = L.t("dictationSignInTip")
+            signIn.isHidden = true
+            let link = NSButton(title: L.t("dictationGetLink"), target: self, action: #selector(linkClicked))
+            link.bezelStyle = .inline
+            link.font = NSFont.systemFont(ofSize: 12)
+            link.toolTip = L.t("dictationGetLinkTip")
+            link.isHidden = true
+            signInButton = signIn
+            linkButton = link
+            let stack = NSStackView(views: [dot, text, enter, signIn, link, off])
             stack.orientation = .horizontal
             stack.spacing = 6
             stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
             p.contentView = stack
             panel = p
             label = text
+            dotField = dot
         }
         label?.stringValue = L.t(key)
+        dotField?.textColor = DictationController.dotColor(for: key)
+        let needSignIn = (key == "dictationSignIn")
+        signInButton?.isHidden = !needSignIn
+        linkButton?.isHidden = !needSignIn
+        enterLabel?.isHidden = needSignIn
         updateEnterLabel()
         if let p = panel, let screen = NSScreen.main {
             p.setContentSize(p.contentView?.fittingSize ?? NSSize(width: 320, height: 34))
@@ -1553,6 +2406,323 @@ final class DictationController: NSObject {
         enabled = false
         stop()
         changed?()
+    }
+
+    @objc private func signInClicked() { signInRequested?() }
+    @objc private func linkClicked() { linkRequested?() }
+
+    /// 2.2.14 W945: the Ask Inky page of the person's own Red Ink server (https only, never loopback), else nil.
+    static func downloadPageURL(_ helperUrl: String) -> URL? {
+        let raw = helperUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: raw), comps.scheme?.lowercased() == "https",
+              let host = comps.host, !host.isEmpty, host != "localhost", !host.hasPrefix("127."), host != "::1" else { return nil }
+        var page = URLComponents()
+        page.scheme = "https"
+        page.host = host
+        page.port = comps.port
+        page.path = "/inky/apps/askinky"
+        return page.url
+    }
+}
+
+// MARK: - 2.2.15 W951 (P18V43 audit P43-P010): dictation self-test
+// build-mac.sh runs "AskInky --dictation-selftest" right after compiling (the build stops when a check fails). No
+// window, no real keystroke, no network: a fake keyboard behind the REAL run()/typer/controller rules. Text lands in the
+// field that has the focus at each step, so a rest typed into the wrong window is visible.
+enum DictationSelfTest {
+    final class Fields {
+        var focus = "100:200:0"
+        var typed: [String: [UInt16]] = [:]
+        var paused = ""
+        var sleepsUntilSwitch = -1        // during a pause: after this many sleeps the focus moves, the pause ends
+        var switchTo = ""
+        var switchAfterSteps = -1         // after this many steps the focus moves to switchTo
+        var pauseAfterSteps = -1          // after this many steps a modifier is held (and not released)
+        var personInput = false           // round 3: the person clicked or pressed a key since our last keystroke
+        var steps = 0
+        var chords: [String] = []         // 2.2.17 W978: chords posted (line breaks also go into the field)
+        var lineKind = "soft"             // 2.2.17 W978 r2: kind of line break the fake field takes
+
+        func field(_ name: String) -> String { return String(decoding: typed[name] ?? [], as: UTF16.self) }
+
+        func emit(_ step: DictationKeys.Step) {
+            let target = DictationKeys.fieldOf(focus)
+            var units = typed[target] ?? []
+            switch step {
+            case .delete(let n): for _ in 0..<n where !units.isEmpty { units.removeLast() }
+            case .returnKey: units.append(10)
+            case .text(let chunk): units.append(contentsOf: chunk)
+            case .chord(let name):
+                chords.append(name)
+                if name == "enter" || name == "softBreak" || name == "cellBreak" { units.append(10) }
+            }
+            typed[target] = units
+            steps += 1
+            if switchAfterSteps >= 0 && steps >= switchAfterSteps { focus = switchTo; switchAfterSteps = -1 }
+            if pauseAfterSteps >= 0 && steps >= pauseAfterSteps { paused = "modifier"; pauseAfterSteps = -1 }
+        }
+
+        func sleep(_ ms: Int) {
+            if sleepsUntilSwitch > 0 {
+                sleepsUntilSwitch -= 1
+                if sleepsUntilSwitch == 0 { focus = switchTo; paused = "" }
+            }
+        }
+
+        func post(_ plan: DictationPlan, _ stop: @escaping () -> Bool, _ focusNow: @escaping () -> String) -> DictationPostResult {
+            return DictationKeys.run(plan, stopRequested: stop, focusNow: focusNow, pauseNow: { self.paused },
+                                     sleepMs: { self.sleep($0) }, emit: { self.emit($0) })
+        }
+
+        func send(_ plan: DictationPlan) -> DictationPostResult { return post(plan, { false }, { self.focus }) }
+
+        func controller() -> DictationController {
+            let c = DictationController()
+            c.autoRetry = false
+            c.postKeys = { plan, stop, focusNow in self.post(plan, stop, focusNow) }
+            c.focusNow = { self.focus }
+            c.pausedNow = { !self.paused.isEmpty }
+            c.personInputSinceTyping = { self.personInput }
+            c.lineBreakNow = { self.lineKind }
+            return c
+        }
+    }
+
+    static func plan(_ text: String, _ focus: String) -> DictationPlan {
+        return DictationTyper().plan(session: "s", seg: 1, text: text, isFinal: false, window: focus, enter: false)
+    }
+
+    static func run() -> Int32 {
+        var passed = 0, failed = 0
+        func check(_ name: String, _ ok: Bool) {
+            if ok { passed += 1; print("PASS " + name) } else { failed += 1; print("FAIL " + name) }
+        }
+        let long1 = String(repeating: "a", count: 40) + String(repeating: "b", count: 40) + String(repeating: "c", count: 20)
+        let first20 = String(repeating: "a", count: 20)
+        // P010 run(): text chunk after a window change (no modifier, e.g. a click into another app)
+        let f1 = Fields(); f1.switchAfterSteps = 1; f1.switchTo = "300:400:0"
+        let r1 = f1.send(plan(long1, "100:200:0"))
+        check("w951 P010: text chunks stop at a window change (first chunk only, nothing in the new window)",
+              !r1.complete && r1.reason == "focus" && r1.unitsDone == 20 && f1.field("100:200") == first20 && f1.field("300:400").isEmpty)
+        let f2 = Fields(); f2.switchAfterSteps = 1; f2.switchTo = "100:201:0"
+        let r2 = f2.send(plan(long1, "100:200:0"))
+        check("w951 P010: other focused element of the same app = other field", r2.reason == "focus" && f2.field("100:201").isEmpty)
+        let f3 = Fields(); f3.paused = "modifier"; f3.sleepsUntilSwitch = 3; f3.switchTo = "300:400:0"
+        let r3 = f3.send(plan("geheimer Text", "100:200:0"))
+        check("w951 P010: Cmd+Tab before the first chunk: after the pause nothing goes to the new window",
+              r3.reason == "focus" && r3.unitsDone == 0 && f3.steps == 0 && f3.field("300:400").isEmpty)
+        let f4 = Fields(); f4.switchAfterSteps = 1; f4.switchTo = "100:200:7"
+        let r4 = f4.send(plan(long1, "100:200:0"))
+        check("w951 P010: same field after a click of the person -> text continues", r4.complete && f4.field("100:200") == long1)
+        let f5 = Fields(); f5.focus = "100:200:3"
+        var p5 = DictationPlan(); p5.seg = 1; p5.backspaces = 2; p5.nextWindow = "100:200:0"
+        let r5 = f5.send(p5)
+        check("w951 P010: Delete after a click of the person = 'input', nothing deleted", r5.reason == "input" && r5.backspacesDone == 0 && f5.steps == 0)
+        // P010 typer: rest of a started segment dropped, later updates skipped, next segment follows the cursor
+        var t = DictationTyper()
+        t.commit(t.plan(session: "s", seg: 1, text: "Sehr geehrte", isFinal: false, window: "100:200:0", enter: false))
+        let d1 = t.plan(session: "s", seg: 1, text: "Sehr geehrte Frau", isFinal: false, window: "300:400:1", enter: false)
+        t.commit(d1)
+        let d2 = t.plan(session: "s", seg: 1, text: "Sehr geehrte Frau Muster", isFinal: true, window: "300:400:1", enter: false)
+        let d3 = t.plan(session: "s", seg: 2, text: "Weiter", isFinal: false, window: "300:400:1", enter: false)
+        check("w951 P010 typer: field change mid-segment -> rest dropped, later update skipped, next segment follows the cursor",
+              d1.dropped && d1.text.isEmpty && d1.backspaces == 0 && d2.seg < 0 && !d3.dropped && String(decoding: d3.text, as: UTF16.self) == "Weiter")
+        var u = DictationTyper()
+        u.commit(u.plan(session: "s", seg: 1, text: "", isFinal: false, window: "100:200:0", enter: false))
+        let u1 = u.plan(session: "s", seg: 1, text: "Hallo", isFinal: false, window: "300:400:0", enter: false)
+        check("w951 P010 typer: nothing typed yet -> the segment follows the cursor", !u1.dropped && String(decoding: u1.text, as: UTF16.self) == "Hallo")
+        // P010 controller: window change in the middle of a long interim segment, more updates, then segment 2
+        let f7 = Fields(); f7.switchAfterSteps = 1; f7.switchTo = "300:400:0"
+        let c7 = f7.controller()
+        c7.receiveForTest(session: "w7", seg: 1, text: long1, isFinal: false)
+        c7.receiveForTest(session: "w7", seg: 1, text: long1 + " und mehr", isFinal: false)
+        c7.receiveForTest(session: "w7", seg: 1, text: long1 + " und mehr.", isFinal: true)
+        let inNew7 = f7.field("300:400")
+        c7.receiveForTest(session: "w7", seg: 2, text: "Zweiter Satz.", isFinal: true)
+        check("w951 P010 controller: rest of the started segment never typed in the new window, hint once",
+              inNew7.isEmpty && f7.field("100:200") == first20 && c7.restDroppedCount == 1 && c7.pendingCount == 0)
+        check("w951 P010 controller: the next segment follows the cursor",
+              f7.field("300:400") == "Zweiter Satz." && f7.field("100:200") == first20)
+        // waiting rest after a held modifier, window changes meanwhile -> dropped on retry, later update skipped, hint
+        let f8 = Fields(); f8.pauseAfterSteps = 1
+        let c8 = f8.controller()
+        c8.receiveForTest(session: "w8", seg: 1, text: long1, isFinal: false)
+        let waiting8 = c8.pendingCount == 1
+        f8.focus = "300:400:2"; f8.paused = ""
+        c8.retryForTest()
+        c8.receiveForTest(session: "w8", seg: 1, text: long1 + "!", isFinal: true)
+        check("w951 P010 controller: waiting rest + window change -> dropped, later update skipped, hint",
+              waiting8 && c8.pendingCount == 0 && f8.field("300:400").isEmpty && c8.restDroppedCount == 1)
+        // nothing typed yet when the window changes (own window in front) -> follows the cursor, no hint
+        let f9 = Fields(); f9.paused = "ownwindow"
+        let c9 = f9.controller()
+        c9.receiveForTest(session: "w9", seg: 1, text: "Neuer Satz.", isFinal: true)
+        f9.focus = "300:400:0"; f9.paused = ""
+        c9.retryForTest()
+        check("w951 P010 controller: nothing typed yet -> the segment follows the cursor",
+              f9.field("300:400") == "Neuer Satz." && f9.field("100:200").isEmpty && c9.restDroppedCount == 0)
+        // round 2 (check-ASKDICT F2/F3/F4/F5)
+        var g2 = DictationTyper()
+        g2.commit(g2.plan(session: "s", seg: 1, text: "Hello word", isFinal: false, window: "100:200:0", enter: false))
+        let pg2 = g2.plan(session: "s", seg: 1, text: "Hello world", isFinal: true, window: "100:200:1", enter: false)
+        check("w951 F2 typer: correction inside protected text after a click -> nothing typed", pg2.backspaces == 0 && pg2.text.isEmpty)
+        let fc1 = Fields()
+        let cc1 = fc1.controller()
+        cc1.receiveForTest(session: "c1", seg: 1, text: "Hello word", isFinal: false)
+        cc1.postKeys = { plan, stop, focusNow in fc1.focus = "100:200:1"; return fc1.post(plan, stop, focusNow) }
+        cc1.receiveForTest(session: "c1", seg: 1, text: "Hello world", isFinal: true)
+        cc1.retryForTest()
+        check("w951 F2 controller: 'input' stop + retry -> 'Hello word', never 'Hello wordd'", fc1.field("100:200") == "Hello word" && cc1.pendingCount == 0)
+        let fc6 = Fields()
+        let cc6 = fc6.controller()
+        let wrong = "Hallo " + String(repeating: "x", count: 25)
+        cc6.receiveForTest(session: "c6", seg: 1, text: wrong, isFinal: false)
+        fc6.pauseAfterSteps = fc6.steps + 1           // a modifier is held after the first Delete chunk (20 of 25)
+        cc6.receiveForTest(session: "c6", seg: 1, text: "Hallo Welt", isFinal: true)
+        let mid6 = fc6.field("100:200")
+        fc6.paused = ""
+        cc6.retryForTest()
+        check("w951 F3 controller: modifier stop mid-Delete, retry finishes exactly", mid6 == "Hallo xxxxx" && fc6.field("100:200") == "Hallo Welt" && cc6.pendingCount == 0)
+        // N1 (round 3): a failed AX read reuses the last element only within 1 s, same window, without person input
+        let t0 = Date()
+        let good = DictationKeys.stableElement(pid: 4242, element: "77", window: 9, now: t0, personInputSinceGood: false)
+        let reuse = DictationKeys.stableElement(pid: 4242, element: "0", window: 9, now: t0.addingTimeInterval(0.5), personInputSinceGood: false)
+        let afterKey = DictationKeys.stableElement(pid: 4242, element: "0", window: 9, now: t0.addingTimeInterval(0.5), personInputSinceGood: true)
+        let otherWindow = DictationKeys.stableElement(pid: 4242, element: "0", window: 10, now: t0.addingTimeInterval(0.5), personInputSinceGood: false)
+        let tooOld = DictationKeys.stableElement(pid: 4242, element: "0", window: 9, now: t0.addingTimeInterval(1.5), personInputSinceGood: false)
+        let otherApp = DictationKeys.stableElement(pid: 4343, element: "0", window: 9, now: t0.addingTimeInterval(0.5), personInputSinceGood: false)
+        check("w951 N1: failed AX read -> last element only within 1 s, same app + window, no click/key; else fail-closed",
+              good == "77" && reuse == "77" && afterKey == "0" && otherWindow == "0" && tooOld == "0" && otherApp == "0")
+        // N1 controller: AX fails after a Cmd+` in the same app (element "0") -> the rest of the sentence is dropped
+        let fn1 = Fields(); fn1.switchAfterSteps = 1; fn1.switchTo = "100:0:0"
+        let cn1 = fn1.controller()
+        cn1.receiveForTest(session: "n1", seg: 1, text: long1, isFinal: false)
+        check("w951 N1 controller: unreadable field after a switch -> rest not typed, hint",
+              fn1.field("100:200") == first20 && fn1.field("100:0").isEmpty && cn1.restDroppedCount == 1)
+        // N2 (round 3): the person pressed a key during the modifier pause -> retry deletes nothing of it
+        let fn2 = Fields()
+        let cn2 = fn2.controller()
+        cn2.receiveForTest(session: "n2", seg: 1, text: wrong, isFinal: false)
+        fn2.pauseAfterSteps = fn2.steps + 1
+        fn2.personInput = true                        // e.g. Option+G / Cmd+V while the dictation waited
+        cn2.receiveForTest(session: "n2", seg: 1, text: "Hallo Welt", isFinal: true)
+        fn2.paused = ""
+        let deletesBefore = fn2.steps
+        cn2.retryForTest()
+        check("w951 N2 controller: key press during the pause protects the text, no further Delete",
+              fn2.field("100:200") == "Hallo xxxxx" && fn2.steps == deletesBefore && cn2.pendingCount == 0)
+        // N3 (round 4): the person types AFTER the stop (no input at stop time) -> the retry deletes nothing of it
+        let fn3 = Fields()
+        let cn3 = fn3.controller()
+        cn3.receiveForTest(session: "n3", seg: 1, text: wrong, isFinal: false)
+        fn3.pauseAfterSteps = fn3.steps + 1
+        cn3.receiveForTest(session: "n3", seg: 1, text: "Hallo Welt", isFinal: true)
+        let stopped3 = fn3.field("100:200") == "Hallo xxxxx" && cn3.pendingCount == 1
+        fn3.typed["100:200", default: []].append(contentsOf: Array("\u{00A9}".utf16))   // Option+G typed by the person
+        fn3.focus = "100:200:1"                       // focusKey counts that key press (input counter moves)
+        fn3.paused = ""
+        cn3.retryForTest()
+        check("w951 N3 controller: key press after the stop, before the retry -> nothing of it deleted",
+              stopped3 && fn3.field("100:200") == "Hallo xxxxx\u{00A9}" && cn3.pendingCount == 0)
+        check("w951: field = app + focused element", DictationKeys.fieldOf("1:2:3") == "1:2")
+        // ---- 2.2.18 W985 (DARO UID 2390): a hint is a quiet line, the same one at most once a minute; info hints of
+        // the app do not float while the dictation is off-limits (no panel is created here, pure rules only).
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        check("w985: first hint allowed, same hint after 10 s not, after 60 s again",
+              DictationController.noticeAllowed(last: nil, now: t0) &&
+              !DictationController.noticeAllowed(last: t0, now: t0.addingTimeInterval(10)) &&
+              DictationController.noticeAllowed(last: t0, now: t0.addingTimeInterval(DictationController.noticeRepeat)))
+        check("w985: info hint not taken over while the dictation is off (normal floating hint then)",
+              DictationController().showInfoHint("x") == false)
+        // ---- 2.2.17 W978 (ops-v1): fixed chords, steps through the controller, safety (no real key: fake fields)
+        check("w978 keys: soft break = Shift+Return, Enter = Return",
+              DictationKeys.chordSpec("softBreak").map { $0.code == kVK_Return && $0.flags.contains(.maskShift) } == true &&
+              DictationKeys.chordSpec("enter").map { $0.code == kVK_Return && $0.flags.isEmpty } == true)
+        check("w978 keys: word moves = Option+arrows, line start/end = Cmd+arrows, select = Shift+Left",
+              DictationKeys.chordSpec("wordLeft").map { $0.code == kVK_LeftArrow && $0.flags.contains(.maskAlternate) } == true &&
+              DictationKeys.chordSpec("wordRight").map { $0.code == kVK_RightArrow && $0.flags.contains(.maskAlternate) } == true &&
+              DictationKeys.chordSpec("lineStart").map { $0.code == kVK_LeftArrow && $0.flags.contains(.maskCommand) } == true &&
+              DictationKeys.chordSpec("lineEnd").map { $0.code == kVK_RightArrow && $0.flags.contains(.maskCommand) } == true &&
+              DictationKeys.chordSpec("selectLeft").map { $0.code == kVK_LeftArrow && $0.flags.contains(.maskShift) } == true)
+        check("w978 keys: unknown chord -> no key", DictationKeys.chordSpec("sendMail") == nil)
+        func tx(_ v: String) -> [String: Any] { return ["t": "text", "v": v] }
+        func op(_ name: String, _ n: Int = 1) -> [String: Any] { return ["t": "op", "op": name, "n": n] }
+        let fo1 = Fields()
+        let co1 = fo1.controller()
+        co1.stepsForTest(session: "o1", seg: 1, raw: [tx("Besten Dank"), op("newLine"), tx("Wir melden uns.")])
+        check("w978 newLine: soft line break without 'Enter sends'", fo1.field("100:200") == "Besten Dank\nWir melden uns." && fo1.chords == ["softBreak"])
+        let fo2 = Fields()
+        let co2 = fo2.controller()
+        co2.stepsForTest(session: "o2", seg: 1, raw: [tx("Hallo schöne neue Welt."), op("deleteLastWord", 2)])
+        check("w978 deleteLastWord n=2 (the space in front stays)", fo2.field("100:200") == "Hallo schöne ")
+        let fo3 = Fields()
+        let co3 = fo3.controller()
+        co3.stepsForTest(session: "o3", seg: 1, raw: [tx("wir treffen müller."), op("capitalizeLastWord")])
+        check("w978 capitalizeLastWord keeps the punctuation", fo3.field("100:200") == "wir treffen Müller.")
+        let fo4 = Fields()
+        let co4 = fo4.controller()
+        co4.stepsForTest(session: "o4", seg: 1, raw: [tx("Mein Text")])
+        fo4.personInput = true
+        co4.stepsForTest(session: "o4", seg: 2, raw: [op("deleteLastWord"), op("undoLast")])
+        check("w978 safety: input of the person since our last key -> nothing deleted", fo4.field("100:200") == "Mein Text")
+        let fo5 = Fields()
+        fo5.typed["100:200"] = Array("Fremder Text".utf16)
+        let co5 = fo5.controller()
+        co5.stepsForTest(session: "o5", seg: 1, raw: [op("deleteLastWord"), op("selectLastWord")])
+        check("w978 safety: text we did not type is never deleted or selected", fo5.field("100:200") == "Fremder Text" && fo5.chords.isEmpty)
+        let fo6 = Fields()
+        let co6 = fo6.controller()
+        co6.stepsForTest(session: "o6", seg: 1, raw: [tx("eins zwei"), op("cursorWordLeft", 2), op("deleteLastWord")])
+        check("w978 cursor move: two Option+Left, the delete after it is skipped", fo6.chords == ["wordLeft", "wordLeft"] && fo6.field("100:200") == "eins zwei")
+        check("w978 last sentence length (the space in front stays)", DictationOps.lastSentencesLength(Array("A b. C d!".utf16), 1) == 4)
+        // ---- round 2 (check-askinky-ops.md)
+        let fr1 = Fields()
+        let cr1 = fr1.controller()
+        cr1.stepsForTest(session: "r1", seg: 1, raw: [tx("eins zwei")])
+        fr1.focus = "100:200:1"                       // the person clicked into the field
+        cr1.stepsForTest(session: "r1", seg: 2, raw: [tx("drei"), op("deleteLastWord", 2)])
+        check("w978 r2 S1-1 REPRO1: after a click, text + delete only remove the new text", fr1.field("100:200") == "eins zwei")
+        let fr2 = Fields(); fr2.switchAfterSteps = 1; fr2.switchTo = "100:200:5"
+        let cr2 = fr2.controller()
+        cr2.stepsForTest(session: "r2", seg: 1, raw: [tx("eins zwei"), op("deleteLastWord", 2)])
+        check("w978 r2 S1-1 REPRO2: click while a text step goes out -> the later delete removes nothing", fr2.field("100:200") == "eins zwei")
+        let fr3 = Fields()
+        let cr3 = fr3.controller()
+        cr3.stepsForTest(session: "r3", seg: 1, raw: [tx("alpha beta")])
+        cr3.receiveForTest(session: "r3", seg: 2, text: "gamma delta", isFinal: true)
+        cr3.stepsForTest(session: "r3", seg: 3, raw: [op("capitalizeLastWord")])
+        check("w978 r2 S3-2 REPRO3: a plain segment resets the bookkeeping", fr3.field("100:200") == "alpha beta gamma delta")
+        check("w978 r2 S3-3 REPRO4: line breaks inside text count toward the limits",
+              DictationOps.steps(from: [tx(Array(repeating: "x", count: 61).joined(separator: "\n"))]).filter { $0.kind == "op" }.count <= DictationOps.maxOps)
+        let fr5 = Fields(); fr5.lineKind = "space"
+        let cr5 = fr5.controller()
+        cr5.stepsForTest(session: "r5", seg: 1, raw: [tx("Hallo"), op("newLine", 3), tx("Welt")])
+        check("w978 r2 S2-1: terminal / single-line / unknown field -> one space, no chord", fr5.field("100:200") == "Hallo Welt" && fr5.chords.isEmpty)
+        let fr6 = Fields(); fr6.lineKind = "cell"
+        let cr6 = fr6.controller()
+        cr6.stepsForTest(session: "r6", seg: 1, raw: [tx("Zeile 1"), op("newLine"), tx("Zeile 2")])
+        check("w978 r2 S2-1: Excel cell -> Control+Option+Return", fr6.chords == ["cellBreak"] && fr6.field("100:200") == "Zeile 1\nZeile 2")
+        check("w978 r2 keys: cell break flags", DictationKeys.chordSpec("cellBreak").map { $0.code == kVK_Return && $0.flags.contains(.maskControl) && $0.flags.contains(.maskAlternate) } == true)
+        check("w978 r2 field kind: terminals space, Excel cell, text area / web area soft, text field / search / unknown space",
+              DictationKeys.lineBreakKind(bundle: "com.apple.Terminal", role: "AXTextArea") == "space" &&
+              DictationKeys.lineBreakKind(bundle: "com.microsoft.Excel", role: "AXTextField") == "cell" &&
+              DictationKeys.lineBreakKind(bundle: "com.apple.TextEdit", role: "AXTextArea") == "soft" &&
+              DictationKeys.lineBreakKind(bundle: "com.google.Chrome", role: "AXWebArea") == "soft" &&
+              DictationKeys.lineBreakKind(bundle: "com.google.Chrome", role: "AXTextField") == "space" &&
+              DictationKeys.lineBreakKind(bundle: "com.apple.Safari", role: "AXSearchField") == "space" &&
+              DictationKeys.lineBreakKind(bundle: "x.y", role: "") == "space")
+        let fr8 = Fields()
+        let cr8 = fr8.controller()
+        cr8.stepsForTest(session: "r8", seg: 1, raw: [tx("Pfeil -> rechts"), op("deleteLastWord", 2), op("selectLastSentence")])
+        check("w978 r2 S3-1: AutoCorrect sequence -> delete and select skipped", fr8.field("100:200") == "Pfeil -> rechts" && fr8.chords.isEmpty)
+        check("w978 r2 S3-1: unsure ranges", DictationOps.isUnsure(Array("👍🏽".utf16)) && DictationOps.isUnsure(Array("e\u{301}".utf16)) &&
+              !DictationOps.isUnsure(Array("l'école".utf16)))
+        let fr9 = Fields()
+        let cr9 = fr9.controller()
+        cr9.stepsForTest(session: "r9", seg: 1, raw: [tx("Cafe\u{301}")])
+        check("w978 r2 S3-1: NFC before typing (4 UTF-16 units, precomposed e acute)", fr9.typed["100:200"] == Array("Caf\u{E9}".utf16) && fr9.typed["100:200"]?.count == 4)
+        print("\(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
     }
 }
 
@@ -1621,6 +2791,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.addSubview(drop)
         }
         provider.app = self
+        // 2.2.18 W985 (DARO UID 2390): no floating hint while the dictation runs - the panel line shows it instead.
+        let dictationForHints = dictation
+        NotificationHint.redirect = { text in dictationForHints.showInfoHint(text) }
+        // 2.2.14 W945 (BUG-14682): next steps from the dictation panel when Ask Inky is not signed in.
+        dictation.signInRequested = { [weak self] in self?.runInteractive("signin") }
+        dictation.linkRequested = { [weak self] in
+            guard let self = self else { return }
+            if let url = DictationController.downloadPageURL(self.status["helperUrl"] as? String ?? "") {
+                NSWorkspace.shared.open(url)
+            } else {
+                self.runInteractive("signin")
+            }
+        }
         NSApp.servicesProvider = provider
         NSUpdateDynamicServices()
         let unavailable = HotKey.register(ask: { [weak self] in self?.hotKeyPressed() },
@@ -1936,7 +3119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case nil: break
                     }
                 }
-            } else { NotificationHint.show(L.t("screenPermission")) }
+            } else { NotificationHint.show(L.t("screenPermission"), actionNeeded: true) }
             return
         }
         // P18 W626: the screenshot lives only in a private temp folder (0700) and is deleted right after reading.
@@ -1955,7 +3138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try capture.run()
                 capture.waitUntilExit()
                 guard capture.terminationStatus == 0, files.fileExists(atPath: image.path) else {
-                    DispatchQueue.main.async { NotificationHint.show(L.t("captureEmpty")) }
+                    DispatchQueue.main.async { NotificationHint.show(L.t("captureEmpty"), actionNeeded: true) }
                     return
                 }
                 let text = try ScreenText.recognize(image, lang: lang)
@@ -2126,6 +3309,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 struct AskInkyMain {
     @MainActor
     static func main() {
+        // 2.2.15 W951: dictation self-test for build-mac.sh (no window, no keystroke, no network)
+        if CommandLine.arguments.contains("--dictation-selftest") { exit(DictationSelfTest.run()) }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate

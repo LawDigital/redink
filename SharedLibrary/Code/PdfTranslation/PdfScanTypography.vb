@@ -581,9 +581,118 @@ Namespace Agents
                 .Baseline = reference.Bottom, .ReferenceLeft = reference.Left}
         End Function
 
+        ' A word box includes accents, descenders and recognition padding. Measure
+        ' separated ink components before erasure. Two independent height bands
+        ' must imply the same em for the output face (x height and capitals).
+        Private Shared Function ScanInkEm(row As ScanRow, bitmap As System.Drawing.Bitmap) As System.Double
+            Dim heights As New System.Collections.Generic.List(Of System.Double)()
+            For Each word As System.Drawing.Rectangle In row.Geometry.WordBoxes
+                If word.Height < 7 OrElse word.Width < 2 OrElse word.Left < 0 OrElse word.Top < 0 OrElse
+                   word.Right > bitmap.Width OrElse word.Bottom > bitmap.Height Then Continue For
+                For Each part As System.Drawing.Rectangle In ScanInkColumns(bitmap, word)
+                    Dim h As System.Double = part.Height
+                    If h >= System.Math.Max(5.0, 0.34 * row.Geometry.Height) AndAlso
+                       part.Width >= 0.12 * h AndAlso part.Width <= 1.43 * h Then heights.Add(h)
+                Next
+                If heights.Count >= 100 Then Exit For
+            Next
+            If heights.Count < 6 Then Return 0
+            heights.Sort()
+            Dim lower = heights((heights.Count - 1) \ 4)
+            Dim tall = heights.Where(Function(h) h >= 1.21 * lower AndAlso h <= 1.55 * lower).ToArray()
+            If tall.Length < 2 Then Return 0
+            Dim cap = Middle(tall)
+            Dim small = heights.Where(Function(h) System.Math.Abs(h - 0.74 * cap) <= System.Math.Max(1.0, 0.085 * cap)).ToArray()
+            If small.Length < 2 OrElse small.Length + tall.Length < 0.63 * heights.Count Then Return 0
+            Dim xHeight = Middle(small)
+            If xHeight < 0.66 * cap OrElse xHeight > 0.81 * cap Then Return 0
+            Return (xHeight / 0.52 + cap / 0.72) / 2
+        End Function
+
+        ' Calibrate distinct sizes separately. Carry only supported sizes in physical
+        ' points within this translation, never pixels, document content or global state.
+        Private Shared Sub CalibrateScanType(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
+                scaleY As System.Double, known As System.Collections.Generic.List(Of System.Double),
+                page As System.Int32, cancel As System.Action, trace As System.Action(Of System.String))
+            Dim measured As New System.Collections.Generic.Dictionary(Of ScanRow, System.Double)()
+            For Each row As ScanRow In rows
+                cancel()
+                If row.Anchor.Leader IsNot Nothing OrElse row.Geometry.WordBoxes.Count = 0 Then Continue For
+                Dim size = ScanInkEm(row, bitmap) * scaleY
+                row.Anchor.HasInkSample = size > 0
+                If size > 0 Then measured.Add(row, size)
+            Next
+            Dim remaining = measured.Where(Function(pair) pair.Key.Geometry.WordBoxes.Count >= 3 AndAlso
+                Not pair.Key.Anchor.Strong AndAlso pair.Key.Anchor.Centre < 0).Select(Function(pair) pair.Value).OrderBy(Function(v) v).ToList()
+            Dim local As New System.Collections.Generic.List(Of System.Double)()
+            While remaining.Count >= 3
+                cancel()
+                Dim left As System.Int32 = 0
+                Dim first As System.Int32 = 0
+                Dim count As System.Int32 = 0
+                For i As System.Int32 = 0 To remaining.Count - 1
+                    While remaining(i) > remaining(left) * 1.09
+                        left += 1
+                    End While
+                    If i - left + 1 > count Then
+                        first = left
+                        count = i - left + 1
+                    End If
+                Next
+                If count < 3 Then Exit While
+                Dim estimate = Middle(remaining.GetRange(first, count))
+                remaining.RemoveRange(first, count)
+                Dim nearest = known.OrderBy(Function(v) System.Math.Abs(v - estimate)).FirstOrDefault()
+                If System.Math.Abs(nearest - estimate) > 0.035 * estimate Then
+                    nearest = System.Math.Round(2 * estimate, System.MidpointRounding.AwayFromZero) / 2
+                    If nearest > 0 AndAlso Not known.Contains(nearest) Then known.Add(nearest)
+                End If
+                local.Add(nearest)
+                trace(System.FormattableString.Invariant($"scan ink type page={page} samples={count} estimatePt={estimate:F2} selectedPt={nearest:F2}"))
+            End While
+            Dim assigned As System.Int32 = 0
+            For Each pair In measured
+                Dim row = pair.Key
+                Dim estimate = pair.Value
+                Dim nearest = local.OrderBy(Function(v) System.Math.Abs(v - estimate)).FirstOrDefault()
+                If System.Math.Abs(nearest - estimate) > 0.075 * estimate Then
+                    nearest = known.OrderBy(Function(v) System.Math.Abs(v - estimate)).FirstOrDefault()
+                    If System.Math.Abs(nearest - estimate) > 0.04 * estimate Then Continue For
+                End If
+                If nearest <= 0 OrElse row.Geometry.Height * scaleY < 0.56 * nearest Then Continue For
+                row.Anchor.InkPointSize = nearest
+                row.Anchor.ScanPointSize = nearest
+                assigned += 1
+            Next
+            trace($"scan ink type page={page} measured={measured.Count} calibrated={assigned} geometricFallback={rows.Count - assigned}")
+        End Sub
+
+        ' A short last line may not supply both height bands. Only inherit
+        ' within a verified passage, with no conflicting measured size.
+        Private Shared Sub CompletePassageType(rows As System.Collections.Generic.List(Of ScanRow), scaleY As System.Double,
+                page As System.Int32, trace As System.Action(Of System.String))
+            For Each passage In rows.Where(Function(r) r.Passage > 0).GroupBy(Function(r) r.Passage)
+                Dim samples = passage.Where(Function(r) r.Anchor.InkPointSize > 0).ToArray()
+                If samples.Length < 2 OrElse samples.Length * 2 < passage.Count() OrElse samples.Length = passage.Count() Then Continue For
+                Dim pt As System.Double = samples(0).Anchor.InkPointSize
+                If samples.Any(Function(r) r.Anchor.InkPointSize <> pt OrElse r.Anchor.Strong) Then Continue For
+                For Each row As ScanRow In passage
+                    Dim a = row.Anchor
+                    If a.HasInkSample OrElse a.Strong OrElse a.Leader IsNot Nothing OrElse a.Centre >= 0 OrElse a.RightEdge >= 0 OrElse
+                       a.StartsItem OrElse row.StartsLabel OrElse row.Marker.Length > 0 OrElse row.Geometry.WordBoxes.Count > 3 Then Continue For
+                    Dim height = row.Geometry.Height * scaleY
+                    If height < 0.6 * pt OrElse height > 1.09 * pt Then Continue For
+                    a.ScanPointSize = pt
+                    trace(System.FormattableString.Invariant($"scan passage type page={page} row={row.Number} samples={samples.Length} selectedPt={pt:F2}"))
+                Next
+            Next
+        End Sub
+
         Private Shared Sub MeasureScanTypography(rows As System.Collections.Generic.List(Of ScanRow), bitmap As System.Drawing.Bitmap,
-                scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String))
+                scaleY As System.Double, cancel As System.Action, trace As System.Action(Of System.String),
+                known As System.Collections.Generic.List(Of System.Double), page As System.Int32)
             MeasureScanBodyType(rows, bitmap, scaleY, cancel, trace)
+            CalibrateScanType(rows, bitmap, scaleY, known, page, cancel, trace)
             Dim found As New System.Collections.Generic.Dictionary(Of ScanRow, ScanLeader)()
             For Each row In rows
                 cancel()
@@ -615,6 +724,7 @@ Namespace Agents
                     part.Anchor.Centre = -1
                     part.Anchor.BodyLeft = -1
                     part.Anchor.RightEdge = -1
+                    part.Anchor.InkPointSize = 0
                     part.Anchor.ScanPointSize = size
                 Next
                 trace(System.FormattableString.Invariant($"scan leader row={row.Number} bands={entry.Count} tabPx={tab.ReferenceLeft} pitchPx={tab.Pitch:F2} sizePt={size:F2}"))
@@ -813,6 +923,46 @@ Namespace Agents
             trace(System.FormattableString.Invariant($"scan typography capPx={cap:F2} pitchPx={pitch:F2} bodyPt={pointSize:F2} strokePx={stroke:F2} assigned={rows.Where(Function(r) r.Anchor.ScanPointSize > 0).Count()} bold={rows.Where(Function(r) r.Anchor.Strong).Count()}"))
         End Sub
 
+        ' Word boxes may include quotation marks and punctuation. Require
+        ' independent full-height, solid stems before accepting an OCR label.
+        ' A single decimal 1 is never converted on shape alone.
+        Private Shared Function QuotedScanNumeral(bitmap As System.Drawing.Bitmap, box As System.Drawing.Rectangle,
+                terms As System.Text.RegularExpressions.MatchCollection, index As System.Int32) As System.String
+            If index = 0 OrElse box.Left < 0 OrElse box.Top < 0 OrElse box.Right > bitmap.Width OrElse box.Bottom > bitmap.Height Then Return Nothing
+            Dim candidate = System.Text.RegularExpressions.Regex.Match(terms(index).Value,
+                "\A([lI|1]{1,4})([\u0022\u0027\u2019\u201C\u201D\u00BB\u00AB\u203A\u2039][,.:;!?)]*|\.)\z")
+            If Not candidate.Success Then Return Nothing
+            Dim before = terms(index - 1).Value
+            Dim quoted = candidate.Groups(2).Value <> "."
+            If Not System.Text.RegularExpressions.Regex.IsMatch(before, "[\p{L}\p{M}]{2,}$") Then Return Nothing
+            Dim stem = candidate.Groups(1).Value
+            If stem.Length = 1 Then
+                If stem = "1" Then Return Nothing
+                If Not quoted AndAlso (index + 1 >= terms.Count OrElse
+                    Not System.Text.RegularExpressions.Regex.IsMatch(terms(index + 1).Value, "^\p{Lu}\p{L}")) Then Return Nothing
+            End If
+            Dim parts = ScanInkColumns(bitmap, box)
+            If parts.Count <= stem.Length Then Return Nothing
+            For k As System.Int32 = 0 To stem.Length - 1
+                Dim p = parts(k)
+                If p.Height < 0.8 * box.Height OrElse p.Width < 0.07 * p.Height OrElse p.Width > 0.215 * p.Height OrElse
+                   System.Math.Abs(p.Top - parts(0).Top) > 0.12 * p.Height OrElse
+                   (k > 0 AndAlso p.Left - parts(k - 1).Right > 0.43 * p.Height) Then Return Nothing
+                Dim ink As System.Int32 = 0
+                For y As System.Int32 = p.Top To p.Bottom - 1
+                    For x As System.Int32 = p.Left To p.Right - 1
+                        If bitmap.GetPixel(x, y).GetBrightness() < 0.55F Then ink += 1
+                    Next
+                Next
+                If ink < 0.7 * p.Height * p.Width Then Return Nothing
+            Next
+            Dim suffix = parts.Skip(stem.Length).ToArray()
+            If suffix.Any(Function(p) p.Height > 0.49 * parts(0).Height) Then Return Nothing
+            If Not quoted AndAlso (suffix.Length <> 1 OrElse suffix(0).Height > 0.26 * parts(0).Height OrElse
+                suffix(0).Bottom < parts(0).Bottom - 0.15 * parts(0).Height) Then Return Nothing
+            Return New System.String("I"c, stem.Length)
+        End Function
+
         ' OCR can turn straight stems into decimal digits and flatten raised
         ' numerals. Accept a correction only when separate ink components
         ' prove the distinction. Never infer a reference from the language.
@@ -828,6 +978,13 @@ Namespace Agents
                     Dim word = terms(i)
                     Dim box = line.WordBoxes(i)
                     If box.Height < 21 OrElse box.Width < 5 Then Continue For
+                    Dim numeral = QuotedScanNumeral(bitmap, box, terms, i)
+                    If numeral IsNot Nothing Then
+                        identifiers.Add(numeral)
+                        line.Text = line.Text.Remove(word.Index, numeral.Length).Insert(word.Index, numeral)
+                        trace($"scan glyph x={box.Left} y={box.Top} verified=roman-label stems={numeral.Length}")
+                        Continue For
+                    End If
                     Dim reference = i > 0 AndAlso System.Text.RegularExpressions.Regex.IsMatch(word.Value, "^1{2,4}\.?$") AndAlso
                         System.Text.RegularExpressions.Regex.IsMatch(terms(i - 1).Value, "^\p{L}{2,}\.?$")
                     Dim power = System.Text.RegularExpressions.Regex.IsMatch(word.Value, "^\p{L}{1,6}[23]$")

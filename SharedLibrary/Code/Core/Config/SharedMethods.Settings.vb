@@ -95,6 +95,11 @@ Namespace SharedLibrary
         ''' <param name="SettingsTips">Map of setting key to tooltip text.</param>
         ''' <param name="context">Shared context containing the current in-memory configuration values.</param>
         Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String), ByRef context As ISharedContext)
+            ShowSettingsWindow(Settings, SettingsTips, context, Nothing, False, Nothing)
+        End Sub
+
+        Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String),
+                ByRef context As ISharedContext, localTitle As System.String, localInitial As System.Boolean, persistLocal As System.Action(Of System.Boolean))
 
             InitializeConfig(context, False, False)
             If context.INIloaded = False Then Return
@@ -159,6 +164,13 @@ Namespace SharedLibrary
             settingsForm.Controls.Add(scrollPanel)
 
             Dim yPos As Integer = 0
+            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
+            If persistLocal IsNot Nothing Then
+                localToggle = New System.Windows.Forms.CheckBox With {.Text = localTitle, .AutoSize = True, .Checked = localInitial,
+                    .Location = New System.Drawing.Point(0, yPos), .UseMnemonic = False}
+                scrollPanel.Controls.Add(localToggle)
+                yPos += lineSpacing
+            End If
 
             For Each setting In rows
                 Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
@@ -206,8 +218,20 @@ Namespace SharedLibrary
                 yPos += lineSpacing
             Next
 
-            Dim saveOcrPreference As System.Func(Of System.Boolean) =
+            Dim saveLocalPreferences As System.Func(Of System.Boolean) =
                 Function()
+                    If localToggle IsNot Nothing AndAlso localToggle.Checked <> localInitial Then
+                        Try
+                            persistLocal.Invoke(localToggle.Checked)
+                            localInitial = localToggle.Checked
+                        Catch ex As System.Exception
+                            System.Diagnostics.Trace.WriteLine("Local preference: " & ex.GetType().Name)
+                            Using SharedMethods.PushDialogOwner(settingsForm)
+                                ShowCustomMessageBox("Cannot save this preference. Check your user settings." & System.Environment.NewLine & localTitle)
+                            End Using
+                            Return False
+                        End Try
+                    End If
                     If windowsOcrCheck.Checked = originalOcrPreference Then Return True
                     Try
                         SaveWindowsOcrPreference(windowsOcrCheck.Checked)
@@ -617,7 +641,7 @@ Namespace SharedLibrary
                                                  End Sub
 
             AddHandler saveConfigButton.Click, Sub(sender, e)
-                                                   If Not saveOcrPreference() Then Return
+                                                   If Not saveLocalPreferences() Then Return
                                                    For Each settingKey In settingControls.Keys
                                                        Dim control = settingControls(settingKey)
                                                        If TypeOf control Is System.Windows.Forms.TextBox Then
@@ -728,7 +752,7 @@ Namespace SharedLibrary
             End If
 
             AddHandler okButton.Click, Sub(sender, e)
-                                           If Not saveOcrPreference() Then Return
+                                           If Not saveLocalPreferences() Then Return
 
                                            Dim SaveToMySettings As New Dictionary(Of String, String) From {
                                                      {"DefaultPrefix", "DefaultPrefix"},

@@ -9,7 +9,7 @@
 '   presents or applies results back to the Word host.
 '
 ' Architecture / Function:
-'   - WinForms/WebBrowser chat UI with persisted window/session preferences and bounded
+'   - WebView2 chat with a WinForms fallback, persisted window/session preferences and bounded
 '     conversation history; UI controls determine which Word context is exposed.
 '   - Prompt assembly keeps system instructions, selected document/selection/other-document
 '     context and user turns separate before calling the shared LLM bridge.
@@ -53,7 +53,7 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 ''' - System and user prompt construction based on document context
 ''' - LLM model selection and switching (primary/secondary/alternate)
 ''' - Bot command parsing and execution
-''' - Markdown rendering via WebBrowser control
+''' - Markdown rendering via WebView2 with a classic WebBrowser fallback
 ''' - Chat history persistence (plain text and HTML)
 ''' See file header for complete architecture documentation.
 ''' </remarks>
@@ -89,7 +89,7 @@ Public Class frmAIChat
     ''' <summary>Abbreviated name prefixed to comment replies (e.g., "RI: Reply text").</summary>
     Const AN6 As String = "RI"
 
-    Const ToolTrigger As String = "(ag)"
+    Friend Const ToolTrigger As System.String = "(ag)"
 
     ' The host supplies plain fallback feedback for a globally unreadable reply.
     ' Never expose parser internals or raw exception text in the Word chat UI.
@@ -125,13 +125,6 @@ Public Class frmAIChat
     Private PreceedingNewline As String = ""
 
     ''' <summary>
-    ''' Stores older chat history preserved during model switches.
-    ''' Appended to conversationSoFar in btnSend_Click to maintain context across model changes.
-    ''' Cleared after first use to prevent duplication.
-    ''' </summary>
-    Private OldChat As String = ""
-
-    ''' <summary>
     ''' Word's default UI language code (e.g., "en-US", "de-DE").
     ''' Retrieved from Globals.ThisAddIn.GetWordDefaultInterfaceLanguage().
     ''' Interpolated into system prompt as {UserLanguage} to guide LLM response localization.
@@ -160,6 +153,11 @@ Public Class frmAIChat
             Return _chatLifetimeCts.IsCancellationRequested OrElse Me.IsDisposed OrElse Me.Disposing
         End Get
     End Property
+
+    Private ReadOnly mainLayout As System.Windows.Forms.TableLayoutPanel
+    Private Shared ReadOnly ChatWriteGate As New System.Threading.SemaphoreSlim(1, 1)
+    Private Shared ReadOnly ChatToolGate As New System.Threading.SemaphoreSlim(1, 1)
+    Private Shared _beforeTooling As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext
 
     Private _dialogOwnerScope As System.IDisposable = Nothing
 
@@ -212,8 +210,8 @@ Public Class frmAIChat
     ''' <summary>Clears conversation history and displays new welcome message.</summary>
     Private WithEvents btnClear As New Button() With {.Text = "Clear", .AutoSize = True}
 
-    ''' <summary>Closes chat window after saving conversation and window state.</summary>
-    Private WithEvents btnExit As New Button() With {.Text = "Close", .AutoSize = True}
+    ''' <summary>Hides the current view and keeps the document chat available.</summary>
+    Private WithEvents btnExit As New System.Windows.Forms.Button() With {.Text = "Hide", .AutoSize = True}
 
     ''' <summary>Submits user message to LLM and displays response.</summary>
     Private WithEvents btnSend As New Button() With {.Text = "Send", .AutoSize = True}
@@ -251,7 +249,7 @@ Public Class frmAIChat
     ''' When checked, includes complete active document content in prompt.
     ''' Reads the final revision projection without changing the Word window.
     ''' Mutually exclusive with chkIncludeSelection in UI logic.
-    ''' Persisted to My.Settings.IncludeDocument.
+    ''' Persisted with the document chat.
     ''' </summary>
     Private WithEvents chkIncludeDocText As New System.Windows.Forms.CheckBox() With {
         .Text = "Include document",
@@ -270,7 +268,7 @@ Public Class frmAIChat
     ''' <summary>
     ''' When checked, requires a current selection of text or table cells at send time.
     ''' Mutually exclusive with chkIncludeDocText in UI logic.
-    ''' Persisted to My.Settings.IncludeSelection.
+    ''' Persisted with the document chat.
     ''' </summary>
     Private WithEvents chkIncludeselection As New System.Windows.Forms.CheckBox() With {
         .Text = "Include selection",
@@ -282,7 +280,7 @@ Public Class frmAIChat
     ''' When checked, allows LLM to execute bot commands on the document.
     ''' Requires either chkIncludeDocText or chkIncludeselection to be checked.
     ''' Commands parsed from LLM response and executed via ExecuteAnyCommands().
-    ''' Persisted to My.Settings.DoCommands.
+    ''' Each document keeps its own write permission.
     ''' </summary>
     Private WithEvents chkPermitCommands As New System.Windows.Forms.CheckBox() With {
         .Text = "Grant write access",
@@ -361,7 +359,7 @@ Public Class frmAIChat
     ''' When checked, silently includes all other open Word documents in prompt.
     ''' Calls GatherSelectedDocuments(IncludeName:=True, ExceptCurrent:=True, SilentAndGetAll:=True).
     ''' Each document wrapped in numbered DOCUMENTn tags with document name.
-    ''' Persisted to My.Settings.ChatIncludeOtherOpenWordDocs.
+    ''' Persisted with the document chat.
     ''' </summary>
     Private WithEvents chkIncludeOtherDocs As New System.Windows.Forms.CheckBox() With {
         .Text = "Include all other open Word docs",
@@ -445,8 +443,8 @@ Public Class frmAIChat
         ".vb", ".cs", ".js", ".ts", ".py", ".java", ".cpp", ".c", ".h", ".sql", ".yaml", ".yml"
     }
 
-    Private Shared _cachedLoadedContextContent As String = Nothing
-    Private Shared _cachedLoadedContextPath As String = Nothing
+    Private _cachedLoadedContextContent As String = Nothing
+    Private _cachedLoadedContextPath As String = Nothing
 
     Private _loadedContextContent As String = Nothing
     Private _loadedContextPath As String = Nothing
@@ -465,8 +463,8 @@ Public Class frmAIChat
     ' Loaded semantic index state (either a document context or an index is active, never both).
     Private _loadedIndexSourcePath As String = Nothing
     Private _loadedIndexDisplayName As String = Nothing
-    Private Shared _cachedLoadedIndexPath As String = Nothing
-    Private Shared _cachedLoadedIndexDisplayName As String = Nothing
+    Private _cachedLoadedIndexPath As String = Nothing
+    Private _cachedLoadedIndexDisplayName As String = Nothing
     Private _semanticConversationState As New SharedMethods.SemanticSearchConversationState()
 
     ''' <summary>Button: attach or remove external context material (files or a folder).</summary>
@@ -492,6 +490,7 @@ Public Class frmAIChat
     Public Sub New(context As ISharedContext)
         ' Required designer initialization
         InitializeComponent()
+        _context = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(If(_beforeTooling, context))
 
         Me.AutoSize = False
 
@@ -502,9 +501,9 @@ Public Class frmAIChat
         txtUserInput.WordWrap = True
 
         ' Create main layout container (4 rows, 1 column)
-        Dim mainLayout As New TableLayoutPanel() With {
+        mainLayout = New System.Windows.Forms.TableLayoutPanel() With {
             .ColumnCount = 1,
-            .RowCount = 4,
+            .RowCount = 5,
             .Dock = DockStyle.Fill,
             .AutoSize = False,
             .Padding = New Padding(10)
@@ -515,7 +514,7 @@ Public Class frmAIChat
         mainLayout.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
 
         ' Override padding to add extra space on right edge
-        mainLayout.Padding = New Padding(left:=10, top:=10, right:=20, bottom:=10)
+        mainLayout.Padding = New System.Windows.Forms.Padding(7, 6, 7, 6)
 
         ' Define row sizing behavior:
         ' Row 0 (instructions): Auto-size to content
@@ -536,7 +535,7 @@ Public Class frmAIChat
         ' Configure the SplitContainer panels
         ' Panel1 = chat history (top), Panel2 = user input (bottom, resizable via splitter)
         splitChat.Panel1.Controls.Add(txtChatHistory)
-        splitChat.Panel2.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(txtUserInput, context, smallIcon:=True))
+        splitChat.Panel2.Controls.Add(Global.SharedLibrary.SharedLibrary.SharedMethods.CreateChatDictationInput(txtUserInput, _context, smallIcon:=True))
         splitChat.SplitterDistance = 300 ' Default: generous space for chat history
 
         ' Add controls to layout (column 0, respective rows)
@@ -550,25 +549,30 @@ Public Class frmAIChat
 
         ' Replace form's control collection with new layout
         Me.Controls.Clear()
-        Me.Controls.Add(mainLayout)
+        _chatFrame.Controls.Add(mainLayout)
+        Me.Controls.Add(_chatFrame)
 
-        ' Store shared context reference
-        _context = context
     End Sub
 
-    ' =========================================================================
-    ' Form Load Event
-    ' =========================================================================
-
-    Protected Overrides Sub OnHandleCreated(e As System.EventArgs)
-        MyBase.OnHandleCreated(e)
-
-        If _dialogOwnerScope Is Nothing Then
-            _dialogOwnerScope = SharedMethods.PushDialogOwner(Me)
+    ' A hidden form must never become the owner of dialogs in a different chat.
+    Protected Overrides Sub OnActivated(e As System.EventArgs)
+        MyBase.OnActivated(e)
+        If Me.Visible AndAlso _taskPane Is Nothing AndAlso _dialogOwnerScope Is Nothing Then
+            _dialogOwnerScope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
         End If
     End Sub
 
+    Protected Overrides Sub OnDeactivate(e As System.EventArgs)
+        ReleaseChatOwner()
+        MyBase.OnDeactivate(e)
+    End Sub
+
     Protected Overrides Sub OnHandleDestroyed(e As System.EventArgs)
+        ReleaseChatOwner()
+        MyBase.OnHandleDestroyed(e)
+    End Sub
+
+    Private Sub ReleaseChatOwner()
         Dim scope As System.IDisposable = _dialogOwnerScope
         _dialogOwnerScope = Nothing
 
@@ -578,8 +582,6 @@ Public Class frmAIChat
             Catch
             End Try
         End If
-
-        MyBase.OnHandleDestroyed(e)
     End Sub
 
     ''' <summary>
@@ -588,35 +590,21 @@ Public Class frmAIChat
     ''' positions window from saved settings, configures UI elements,
     ''' and displays welcome message if no prior chat exists.
     ''' </summary>
-    Private Async Sub frmAIChat_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+    Private Sub InitializeDocumentChat()
 
         ' Configure form positioning and keyboard handling
         Me.StartPosition = FormStartPosition.Manual
-        Me.KeyPreview = True  ' Enable form-level key event handling (for ESC to close)
+        Me.KeyPreview = True  ' Enable form-level key event handling (ESC hides the view)
 
         ' Restore saved plain text chat history from settings
-        Dim previousChat As String = My.Settings.LastChatHistory
+        Dim previousChat As String = _chatSettings.LastChatHistory
+        If System.String.IsNullOrEmpty(previousChat) AndAlso Not System.String.IsNullOrEmpty(_chatSettings.LastChatHistoryHtml) Then
+            previousChat = ConvertHtmlToPlainText(_chatSettings.LastChatHistoryHtml)
+        End If
         If Not String.IsNullOrEmpty(previousChat) Then
             txtChatHistory.Text = previousChat
-            OldChat = previousChat  ' Preserve for context in first message after load
+            _chatHistory.Add(("history", previousChat))
             PreceedingNewline = Environment.NewLine
-        End If
-
-        ' Initialize HTML rendering engine
-        InitializeChatHtml()
-
-        ' Restore chat transcript (prefer HTML format for rich rendering)
-        Dim previousChatHtml As String = My.Settings.LastChatHistoryHtml
-        Dim hasExistingChat As Boolean = False
-
-        If Not String.IsNullOrEmpty(previousChatHtml) Then
-            ' Restore HTML transcript (links auto-wired via wireLinks JavaScript)
-            AppendHtml(previousChatHtml)
-            hasExistingChat = True
-        ElseIf Not String.IsNullOrEmpty(previousChat) Then
-            ' Fallback: convert plain text to HTML format
-            AppendTranscriptToHtml(previousChat)
-            hasExistingChat = True
         End If
 
         ' Configure form appearance
@@ -676,7 +664,7 @@ Public Class frmAIChat
         lblInstructions.TextAlign = ContentAlignment.MiddleLeft
 
         ' Populate button panel
-        pnlButtons.Padding = New Padding(0, 2, 8, 12)
+        pnlButtons.Padding = New System.Windows.Forms.Padding(0, 1, 0, 2)
         pnlButtons.Controls.Add(btnSend)
         pnlButtons.Controls.Add(btnLoadContext)
         pnlButtons.Controls.Add(btnCopyLastAnswer)
@@ -693,7 +681,7 @@ Public Class frmAIChat
         pnlButtons.Controls.Add(btnExit)
 
         ' Populate checkbox panel
-        pnlCheckboxes.Padding = New Padding(0, 1, 8, 1)
+        pnlCheckboxes.Padding = New System.Windows.Forms.Padding(0, 1, 0, 1)
         pnlCheckboxes.Controls.Add(chkIncludeselection)
         pnlCheckboxes.Controls.Add(chkIncludeDocText)
         pnlCheckboxes.Controls.Add(chkPermitCommands)
@@ -734,7 +722,7 @@ Public Class frmAIChat
         AddHandler btnTools.Click, AddressOf btnTools_Click
 
         _isUpdatingPersistContextCheckbox = True
-        Try : chkPersistContext.Checked = My.Settings.ChatPersistContext : Catch : chkPersistContext.Checked = False : End Try
+        Try : chkPersistContext.Checked = _chatSettings.ChatPersistContext : Catch : chkPersistContext.Checked = False : End Try
         _isUpdatingPersistContextCheckbox = False
         UpdatePersistContextTooltip()
 
@@ -743,36 +731,64 @@ Public Class frmAIChat
             DeletePersistedIndexFile(False)
         End If
 
-        Await RestoreLoadedContextAsync()
-        If ChatLifetimeEnded Then Return
-        UpdateLoadContextButtonText()
-
+        btnSend.Enabled = False
+        btnClear.Enabled = False
+        btnLoadContext.Enabled = False
+        btnSwitchModel.Enabled = False
         RestoreAlternateModelFromSettings()
-
-        ' Update window title with active model name
         UpdateTitle()
+        OfferPreviousChat()
+        InitializeChatHosts()
+        ' The classic browser is initialized only if the WebView2 surface is unavailable.
+        If Not _modernTranscript Then InitializeChatHtml()
 
-        ' Either restore existing chat or show welcome message
-        If hasExistingChat Then
-            txtChatHistory.SelectionStart = txtChatHistory.Text.Length
-            txtChatHistory.ScrollToCaret()
-        Else
-            Dim result = Await WelcomeMessage()
-            If ChatLifetimeEnded Then Return
+        ' Restore chat transcript (prefer HTML format for rich rendering)
+        Dim previousChatHtml As String = _chatSettings.LastChatHistoryHtml
+        Dim hasExistingChat As Boolean = False
+
+        If Not String.IsNullOrEmpty(previousChatHtml) Then
+            ' Restore HTML transcript (links auto-wired via wireLinks JavaScript)
+            AppendHtml(previousChatHtml)
+            hasExistingChat = True
+        ElseIf Not String.IsNullOrEmpty(previousChat) Then
+            ' Fallback: convert plain text to HTML format
+            AppendTranscriptToHtml(previousChat)
+            hasExistingChat = True
         End If
 
-
-        ' Update tooling controls based on current model support
-        UpdateToolingControlsState()
-
-        ' Set focus to user input if empty
-        If String.IsNullOrEmpty(txtUserInput.Text) Then txtUserInput.Focus()
-
+        FinishChatStartupAsync(hasExistingChat)
     End Sub
 
-    ''' <summary>
-    ''' Repositions the form after monitor or resolution changes.
-    ''' </summary>
+    Private Async Sub FinishChatStartupAsync(hasExistingChat As System.Boolean)
+        Try
+            ShowAssistantThinking()
+            UpdateAssistantThinking("Restoring chat…")
+            Await RestoreLoadedContextAsync()
+            If ChatLifetimeEnded Then Return
+            UpdateLoadContextButtonText()
+            If hasExistingChat Then
+                txtChatHistory.SelectionStart = txtChatHistory.Text.Length
+                txtChatHistory.ScrollToCaret()
+            ElseIf _pendingReview Is Nothing Then
+                ShowAssistantThinking()
+                Await WelcomeMessage()
+            End If
+        Catch ex As System.Exception
+            If Not ChatLifetimeEnded Then ShowWordChatOperationError("Startup", ex, "Could not fully restore this chat. Check the context before sending.")
+        Finally
+            If Not ChatLifetimeEnded Then
+                RemoveAssistantThinking()
+                btnSend.Enabled = True
+                btnClear.Enabled = True
+                btnLoadContext.Enabled = True
+                btnSwitchModel.Enabled = True
+                UpdateToolingControlsState()
+                If ChatHasFocus AndAlso System.String.IsNullOrEmpty(txtUserInput.Text) Then FocusChatInput()
+            End If
+        End Try
+        DispatchPendingReview()
+    End Sub
+
     Private Sub OnDisplaySettingsChanged(sender As Object, e As EventArgs)
         If Me.IsDisposed Then Return
 
@@ -811,7 +827,10 @@ Public Class frmAIChat
             titleModel = If(_useSecondApi, _context.INI_Model_2, _context.INI_Model)
         End If
 
-        Me.Text = $"Chat (using {titleModel})"
+        _currentChatModel = titleModel
+        Me.Text = $"{_documentName} — Chat (using {titleModel})"
+        _contextToolTip.SetToolTip(_more, Me.Text)
+        _contextToolTip.SetToolTip(btnSwitchModel, Me.Text)
     End Sub
 
     ' =========================================================================
@@ -888,6 +907,11 @@ Public Class frmAIChat
         If ChatLifetimeEnded OrElse Not btnSend.Enabled Then Return
         Dim userPrompt As String = txtUserInput.Text.Trim()
         If userPrompt = "" Then Return
+        If Not ActivateChatTarget() Then
+            ChatMessage("The original Word window is unavailable. Reopen Chat from the intended document. Nothing was sent.")
+            Return
+        End If
+        RefreshDocumentIdentity()
 
         ' ──────────────────────────────────────────────────────────────
         ' STEP 0: Detect and strip explicit ToolTrigger "(t)" from user prompt
@@ -904,19 +928,42 @@ Public Class frmAIChat
             End If
         End If
 
+        Await SubmitChatAsync(userPrompt, explicitToolTriggerDetected, Nothing)
+    End Sub
+
+    Private Async Function SubmitChatAsync(userPrompt As System.String, explicitToolTriggerDetected As System.Boolean,
+            reviewSummary As System.String) As System.Threading.Tasks.Task
         Try
             btnSend.Enabled = False
+            btnClear.Enabled = False
+            btnSwitchModel.Enabled = False
+            ' Refresh normal settings between turns, never copy an active tool override.
+            _context = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(If(_beforeTooling, ThisAddIn._context))
+            UpdateTitle()
             ShowAssistantThinking()
-            Await SendChatRequestAsync(userPrompt, explicitToolTriggerDetected)
+            Await SendChatRequestAsync(userPrompt, explicitToolTriggerDetected, reviewSummary)
+        Catch ex As System.Exception
+            If Not ChatLifetimeEnded Then ShowWordChatOperationError("Send", ex, "Word could not finish this request. Check the document before retrying.")
         Finally
             If Not ChatLifetimeEnded Then
                 RemoveAssistantThinking()
                 btnSend.Enabled = True
+                btnClear.Enabled = True
+                btnSwitchModel.Enabled = True
             End If
         End Try
-    End Sub
+    End Function
 
-    Private Async Function SendChatRequestAsync(userPrompt As System.String, explicitToolTriggerDetected As System.Boolean) As System.Threading.Tasks.Task
+    Private Async Function LocalizeChatReportAsync(report As WordPlanReport, userPrompt As System.String) As System.Threading.Tasks.Task
+        Await ChatToolGate.WaitAsync(_chatLifetimeCts.Token)
+        Try
+            If Not ChatLifetimeEnded Then Await report.LocalizeAsync(userPrompt, _useSecondApi, _chatLifetimeCts.Token)
+        Finally
+            ChatToolGate.Release()
+        End Try
+    End Function
+
+    Private Async Function SendChatRequestAsync(userPrompt As System.String, explicitToolTriggerDetected As System.Boolean, reviewSummary As System.String) As System.Threading.Tasks.Task
         SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
             "WordChat",
             "btnSend_Click start (promptLength=" &
@@ -944,7 +991,13 @@ Public Class frmAIChat
         Dim selectionCaptureMessage As System.String = System.String.Empty
         Dim requestDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim requestWindow As Microsoft.Office.Interop.Word.Window = Nothing
-        Dim includeDocumentAtSend As System.Boolean = chkIncludeDocText.Checked
+        ' A review is a read-only message with its own verified excerpts.
+        ' Leave the user's checkboxes and unfinished input untouched.
+        Dim isReview As System.Boolean = reviewSummary IsNot Nothing
+        Dim visiblePrompt As System.String = If(reviewSummary, userPrompt.TrimEnd())
+        Dim includeDocumentAtSend As System.Boolean = Not isReview AndAlso chkIncludeDocText.Checked
+        Dim includeSelectionAtSend As System.Boolean = Not isReview AndAlso chkIncludeselection.Checked
+        Dim includeOthersAtSend As System.Boolean = Not isReview AndAlso chkIncludeOtherDocs.Checked
         Dim acceptProgress As System.Boolean = True
         Dim reportProgress As System.Action(Of System.String) =
             Sub(status)
@@ -962,8 +1015,13 @@ Public Class frmAIChat
             End Sub
 
         Try
-            requestWindow = Globals.ThisAddIn.Application.ActiveWindow
+            requestWindow = _targetWindow
             requestDoc = requestWindow.Document
+            If requestDoc IsNot _document OrElse Globals.ThisAddIn.Application.ActiveWindow IsNot requestWindow OrElse
+               Globals.ThisAddIn.Application.ActiveDocument IsNot requestDoc Then
+                ChatMessage("Word changed windows. Nothing was sent. Return to the original document and try again.")
+                Return
+            End If
             If requestDoc IsNot Nothing Then
                 requestTargetDocumentName = requestDoc.Name
                 Try : requestTargetDocumentFullName = requestDoc.FullName : Catch : requestTargetDocumentFullName = "" : End Try
@@ -973,7 +1031,7 @@ Public Class frmAIChat
                     If requestSelection IsNot Nothing Then
                         requestTargetSelectionStart = requestSelection.Start
                         requestTargetSelectionEnd = requestSelection.End
-                        If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) Then
+                        If chkPermitCommands.Checked AndAlso (includeSelectionAtSend OrElse includeDocumentAtSend) Then
                             pinnedSelection = requestSelection.Range.Duplicate
                             If requestSelection.Type = Microsoft.Office.Interop.Word.WdSelectionType.wdSelectionBlock Then
                                 ' The bounding range of a vertical text block includes unselected words.
@@ -1017,26 +1075,28 @@ Public Class frmAIChat
                 selectionCaptureFailed = True
             End If
         Catch ex As System.Exception
-            selectionCaptureFailed = True
+            ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
+            ShowWordChatOperationError("Target", ex, "The original document is no longer available. Nothing was sent.")
+            Return
         End Try
-        If My.Settings.DoCommands AndAlso (chkIncludeselection.Checked OrElse chkIncludeDocText.Checked) AndAlso selectionCaptureFailed Then
+        If chkPermitCommands.Checked AndAlso (includeSelectionAtSend OrElse includeDocumentAtSend) AndAlso selectionCaptureFailed Then
             ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
             If System.String.IsNullOrEmpty(selectionCaptureMessage) Then
-                selectionCaptureMessage = If(chkIncludeselection.Checked,
+                selectionCaptureMessage = If(includeSelectionAtSend,
                     "In Word, select the passage or table cells you want to use in the main body of the document.",
                     "Click in the main text of the Word document you want to use. To edit only part of it, select that passage.")
             End If
-            ShowCustomMessageBox(selectionCaptureMessage & " Then return to the chat and click Send." &
+            ChatMessage(selectionCaptureMessage & " Then return to the chat and click Send." &
                                  vbCrLf & vbCrLf & "Red Ink hasn't sent your request.")
             Return
         End If
-        Dim requestAllowsCommands As System.Boolean = CanApplyChatCommands(includeDocumentAtSend)
-        Dim selectionWriteScope As System.Boolean = chkIncludeselection.Checked OrElse requestTargetSelectionEnd > requestTargetSelectionStart
+        Dim requestAllowsCommands As System.Boolean = Not isReview AndAlso CanApplyChatCommands(includeDocumentAtSend)
+        Dim selectionWriteScope As System.Boolean = includeSelectionAtSend OrElse requestTargetSelectionEnd > requestTargetSelectionStart
 
         ' The checkbox represents a persistent selection-scope preference, not a
         ' cached range. Never reuse a previous document's selection when the active
         ' document changes: require a real selection in the current document.
-        If chkIncludeselection.Checked Then
+        If includeSelectionAtSend Then
             Dim hasCurrentSelection As Boolean = False
             Try
                 Dim currentSelection As Microsoft.Office.Interop.Word.Selection = Globals.ThisAddIn.Application.Selection
@@ -1046,31 +1106,31 @@ Public Class frmAIChat
                     (selectedCells.Count > 0 OrElse Not System.String.IsNullOrWhiteSpace(If(pinnedSource, ReadChatSource(currentSelection.Range))))
             Catch ex As ChatSourceContextException
                 ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-                ShowCustomMessageBox(ex.Message)
+                ChatMessage(ex.Message)
                 Return
             Catch ex As System.Exception
                 hasCurrentSelection = False
             End Try
 
-            If hasCurrentSelection AndAlso My.Settings.DoCommands Then
+            If hasCurrentSelection AndAlso chkPermitCommands.Checked Then
                 Dim story As Microsoft.Office.Interop.Word.WdStoryType = Globals.ThisAddIn.Application.Selection.StoryType
                 If story = Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory OrElse story = Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then
                     ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-                    ShowCustomMessageBox("In Word, select the passage you want to edit in the main text. Then return to the chat and click Send.")
+                    ChatMessage("In Word, select the passage you want to edit in the main text. Then return to the chat and click Send.")
                     Return
                 End If
             End If
 
             If Not hasCurrentSelection Then
                 ReleaseChatSelection(pinnedSelection, selectedCells, textBounds)
-                ShowCustomMessageBox("With 'Include selection' on, select the text or table cells you want to use in Word. Then return to the chat and click Send. Your chat settings are unchanged.")
+                ChatMessage("With 'Include selection' on, select the text or table cells you want to use in Word. Then return to the chat and click Send. Your chat settings are unchanged.")
                 Return
             End If
         End If
 
         Try
-            My.Settings.LastPromptChat = promptToRestore
-            My.Settings.Save()
+            If Not isReview Then _chatSettings.LastPromptChat = promptToRestore
+            SaveDocumentChat()
         Catch
         End Try
 
@@ -1086,14 +1146,14 @@ Public Class frmAIChat
                         Replace("{UserLanguage}", UserLanguage).
                         Replace("{Location}", ThisAddIn.Location) &
                         $" Your name is '{AN5}'. The current date and time is: {DateTime.Now.ToString("MMMM dd, yyyy hh:mm tt")}." &
-                        If(chkIncludeDocText.Checked, vbLf & "You have access to the user's active document." & vbLf, "") &
-                        If(chkIncludeselection.Checked Or chkIncludeDocText.Checked, vbLf & "You have access to the current selection or cursor context in the active document." & vbLf, "") &
-                        If(chkIncludeOtherDocs.Checked, vbLf & "You also have read-only access to all other open Word documents for context only. Commands must never target those other documents." & vbLf, "") & If(My.Settings.DoCommands And (chkIncludeDocText.Checked Or chkIncludeselection.Checked),
+                        If(includeDocumentAtSend, vbLf & "You have access to the user's active document." & vbLf, "") &
+                        If(includeSelectionAtSend Or includeDocumentAtSend, vbLf & "You have access to the current selection or cursor context in the active document." & vbLf, "") &
+                        If(includeOthersAtSend, vbLf & "You also have read-only access to all other open Word documents for context only. Commands must never target those other documents." & vbLf, "") & If(chkPermitCommands.Checked And (includeDocumentAtSend Or includeSelectionAtSend),
                            GetEffectiveChatWordCommandPrompt(),
                            _context.SP_Add_Chat_NoCommands)
 
             ' Inject InkyMemory into system prompt if enabled
-            If chkInkyMemory.Checked Then
+            If Not isReview AndAlso chkInkyMemory.Checked Then
                 Dim memoryContent = SharedMethods.ReadInkyMemory(_context.INI_InkyMemoryCap)
                 SystemPrompt &= vbLf & _context.SP_Add_InkyMemory
                 If Not String.IsNullOrWhiteSpace(memoryContent) Then
@@ -1109,7 +1169,7 @@ Public Class frmAIChat
                     "and never expose internal source IDs."
             End If
 
-            If My.Settings.DoCommands AndAlso (chkIncludeDocText.Checked Or chkIncludeselection.Checked) Then
+            If chkPermitCommands.Checked AndAlso (includeDocumentAtSend Or includeSelectionAtSend) Then
                 Dim activeDocumentNameForCommands As String = ""
 
                 If Not String.IsNullOrWhiteSpace(requestTargetDocumentName) Then
@@ -1145,30 +1205,27 @@ Public Class frmAIChat
             ' Only the current input box text can request an archive or select scope.
             ' Source documents and stored conversation text are appended afterwards.
             Dim conversationSoFar As System.String = BuildConversationString(_chatHistory)
-            If Not System.String.IsNullOrWhiteSpace(OldChat) Then
-                conversationSoFar = OldChat & System.Environment.NewLine & conversationSoFar
-            End If
             ' ──────────────────────────────────────────────────────────────
             ' STEP 3: Validate Word Application State
             ' ──────────────────────────────────────────────────────────────
             Dim appGuard As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
 
             ' If user requested document context but no document is active, abort
-            If (chkIncludeDocText.Checked Or chkIncludeselection.Checked) AndAlso
+            If (includeDocumentAtSend Or includeSelectionAtSend) AndAlso
                (appGuard Is Nothing OrElse
                 appGuard.Documents Is Nothing OrElse
                 appGuard.Documents.Count = 0 OrElse
                 appGuard.ActiveDocument Is Nothing OrElse
                 appGuard.ActiveWindow Is Nothing) Then
 
-                ShowCustomMessageBox("There is no active Word document. Please open or activate a document, then try again.")
+                ChatMessage("There is no active Word document. Please open or activate a document, then try again.")
                 Return
             End If
 
             ' Refuse a reentrant switch during synchronous context capture.
-            If (chkIncludeDocText.Checked OrElse chkIncludeselection.Checked) AndAlso
+            If (includeDocumentAtSend OrElse includeSelectionAtSend) AndAlso
                (requestDoc IsNot appGuard.ActiveDocument OrElse requestWindow IsNot appGuard.ActiveWindow) Then
-                ShowCustomMessageBox("The active Word document changed while the request was being prepared. Activate the intended document and send again.")
+                ChatMessage("The active Word document changed while the request was being prepared. Activate the intended document and send again.")
                 Return
             End If
 
@@ -1179,7 +1236,7 @@ Public Class frmAIChat
             ' Read the character count cheaply via Content.End (O(1), no text
             ' extraction), and if it exceeds the threshold, automatically uncheck
             ' "Include document" and abort with a message before any expensive work.
-            If chkIncludeDocText.Checked Then
+            If includeDocumentAtSend Then
                 Dim documentCharacterCount As Integer = 0
                 Try
                     documentCharacterCount = appGuard.ActiveDocument.Content.End
@@ -1189,7 +1246,7 @@ Public Class frmAIChat
 
                 If documentCharacterCount > MaxIncludeDocumentCharacters Then
                     chkIncludeDocText.Checked = False
-                    ShowCustomMessageBox($"The active document is too large to include in full ({documentCharacterCount:N0} characters, limit is {MaxIncludeDocumentCharacters:N0}). ""Include document"" has been unchecked. Please use 'Include selection' instead after selecting the relevant portion of the document, and try again.")
+                    ChatMessage($"The active document is too large to include in full ({documentCharacterCount:N0} characters, limit is {MaxIncludeDocumentCharacters:N0}). ""Include document"" has been unchecked. Please use 'Include selection' instead after selecting the relevant portion of the document, and try again.")
                     Return
                 End If
             End If
@@ -1200,7 +1257,7 @@ Public Class frmAIChat
             ' Extract active document text (if checkbox enabled)
             Dim documentSource As System.String = Nothing
             Dim requestBubbles As System.String = Nothing
-            Dim docText As System.String = If(chkIncludeDocText.Checked, GetActiveDocumentText(documentSource, requestBubbles), "")
+            Dim docText As System.String = If(includeDocumentAtSend, GetActiveDocumentText(documentSource, requestBubbles), "")
 
             ' Extract selection text or cursor context when either selection or full document access is enabled
             Dim selectionText As String = ""
@@ -1227,7 +1284,7 @@ Public Class frmAIChat
                 Else
                     selectionText = ChatCellContext(selectedCells, requestDoc, requestBubbles)
                 End If
-            ElseIf chkIncludeDocText.Checked Then
+            ElseIf includeDocumentAtSend Then
                 ' "Include document": the full document is always included (handled via docText above).
                 ' In addition, include the selection and the current cursor position (if available).
                 If requestTargetSelectionStart >= 0 AndAlso requestTargetSelectionStart = requestTargetSelectionEnd Then
@@ -1235,7 +1292,7 @@ Public Class frmAIChat
                 Else
                     selectionText = GetCurrentSelectionText(pinnedSelection, pinnedSource, requestBubbles)
                 End If
-            ElseIf chkIncludeselection.Checked Then
+            ElseIf includeSelectionAtSend Then
                 ' "Include selection": include only the selection, nothing more.
                 ' If there is no actual selection (collapsed cursor), include nothing.
                 If pinnedSelection IsNot Nothing OrElse (sel IsNot Nothing AndAlso sel.Start <> sel.End) Then
@@ -1245,7 +1302,7 @@ Public Class frmAIChat
 
             ' Gather other open Word documents (if checkbox enabled)
             Dim otherDocs As String = ""
-            If chkIncludeOtherDocs.Checked Then
+            If includeOthersAtSend Then
                 otherDocs = Globals.ThisAddIn.GatherSelectedDocuments(
                     IncludeName:=True,
                     IncludeNone:=False,
@@ -1288,7 +1345,7 @@ Public Class frmAIChat
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the cursor is currently positioned in the following context: '{selectionText}'")
                 Else
                     fullPrompt.AppendLine($"In the user's document '{Globals.ThisAddIn.Application.ActiveDocument.Name}' the user has selected the following text: '{selectionText}'")
-                    If selectedCells.Count = 0 AndAlso Not chkIncludeDocText.Checked AndAlso chkIncludeselection.Checked Then
+                    If selectedCells.Count = 0 AndAlso Not includeDocumentAtSend AndAlso includeSelectionAtSend Then
                         Try
                             Dim selectedRange As Microsoft.Office.Interop.Word.Range = If(pinnedSelection, sel.Range)
                             Dim numbering = ThisAddIn.BuildParagraphNumberingContext(selectedRange, ReadRangeText:=AddressOf ReadOnlyChatSource)
@@ -1302,7 +1359,7 @@ Public Class frmAIChat
             End If
 
             ' Add other open documents if available and valid
-            If chkIncludeOtherDocs.Checked AndAlso
+            If includeOthersAtSend AndAlso
                Not String.IsNullOrEmpty(otherDocs) AndAlso
                Not otherDocs.Equals("NONE", StringComparison.OrdinalIgnoreCase) AndAlso
                Not otherDocs.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase) Then
@@ -1351,14 +1408,14 @@ Public Class frmAIChat
 
             ' Finish capturing Word context before archive preparation can yield to another window.
             Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
-            If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
-                archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=conversationSoFar)
+            If Not isReview AndAlso Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userPrompt) Then
+                archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareWithOwnerAsync(
+                    _context, userPrompt, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), True,
+                    _chatLifetimeCts.Token, conversationSoFar, AddressOf ChatDialogOwner)
                 If ChatLifetimeEnded Then Return
                 SystemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
             End If
             If ChatLifetimeEnded Then Return
-            OldChat = ""
             Dim retrievalUserPrompt As System.String = If(archivePrepared Is Nothing, userPrompt, archivePrepared.CleanPrompt)
 
             ' The user message and conversation history are appended after any index retrieval
@@ -1368,13 +1425,13 @@ Public Class frmAIChat
             ' STEP 6: Update UI - Show User Message
             ' ──────────────────────────────────────────────────────────────
             Await UpdateUIAsync(Sub()
-                                    AppendToChatHistory(PreceedingNewline & "You: " & userPrompt.TrimEnd() & Environment.NewLine & Environment.NewLine)
-                                    txtUserInput.Clear()
+                                    AppendToChatHistory(PreceedingNewline & "You: " & visiblePrompt & Environment.NewLine & Environment.NewLine)
+                                    If Not isReview Then txtUserInput.Clear()
                                     PreceedingNewline = Environment.NewLine
                                 End Sub)
 
             Await UpdateUIAsync(Sub()
-                                    AppendUserHtml(userPrompt.TrimEnd())
+                                    AppendUserHtml(visiblePrompt)
                                 End Sub)
 
             ' Add to in-memory history
@@ -1389,13 +1446,13 @@ Public Class frmAIChat
             Dim useTooling As Boolean = False
             Dim toolTriggerConfig As ModelConfig = Nothing
             Dim toolTriggerDetected As System.Boolean = explicitToolTriggerDetected
-            If chkEnableTooling.Checked AndAlso Not explicitToolTriggerDetected Then
+            If Not isReview AndAlso chkEnableTooling.Checked AndAlso Not explicitToolTriggerDetected Then
                 Dim currentConfig As ModelConfig = If(_alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing,
                                                       _alternateModelConfig, SharedMethods.GetCurrentConfig(_context))
                 useTooling = SharedMethods.ModelSupportsTooling(currentConfig)
             End If
 
-            If explicitToolTriggerDetected OrElse (chkEnableTooling.Checked AndAlso Not useTooling) Then
+            If explicitToolTriggerDetected OrElse (Not isReview AndAlso chkEnableTooling.Checked AndAlso Not useTooling) Then
                 Dim foundToolModel As System.Boolean = SharedMethods.TryGetSpecialTaskModelConfig(
                     _context, _context.INI_AlternateModelPath, "ToolDefaultModel", toolTriggerConfig)
                 Dim supportsTools As System.Boolean = foundToolModel AndAlso SharedMethods.ModelSupportsTooling(toolTriggerConfig)
@@ -1405,7 +1462,7 @@ Public Class frmAIChat
                         "No AI model is configured for the requested tools. Please choose a model that supports tools or ask your administrator to check the model settings.")
                     Await UpdateUIAsync(Sub()
                                             ReportCommandExecutionError(message)
-                                            txtUserInput.Text = promptToRestore
+                                            If Not isReview Then txtUserInput.Text = promptToRestore
                                         End Sub)
                     Return
                 End If
@@ -1419,8 +1476,10 @@ Public Class frmAIChat
                     Dim wasTopMost As Boolean = Me.TopMost
                     Try
                         Me.TopMost = False
-                        _selectedToolsForChat = Globals.ThisAddIn.SelectToolsForSession(
-                            forceDialog:=False)
+                        Using ownerScope As System.IDisposable = ChatDialogScope()
+                            _selectedToolsForChat = Globals.ThisAddIn.SelectToolsForSession(
+                                forceDialog:=False, advancedOverride:=chkAdvancedTools.Checked)
+                        End Using
                     Finally
                         Me.TopMost = wasTopMost
                     End Try
@@ -1430,7 +1489,7 @@ Public Class frmAIChat
                             Await UpdateUIAsync(Sub()
                                                     ReportCommandExecutionError(
                                                         $"The {ToolTrigger} trigger requires {Globals.ThisAddIn.ToolFriendlyName.ToLower} to be selected. Please select at least one tool and try again.")
-                                                    txtUserInput.Text = promptToRestore
+                                                    If Not isReview Then txtUserInput.Text = promptToRestore
                                                 End Sub)
                             Return
                         Else
@@ -1488,20 +1547,34 @@ Public Class frmAIChat
 
             If ChatLifetimeEnded Then Return
             If useTooling AndAlso _selectedToolsForChat IsNot Nothing AndAlso _selectedToolsForChat.Count > 0 Then
-                ' Apply model config temporarily for the tooling call
+                ' Tooling uses the host model and a single active tool context. Wait
+                ' only after capturing this chat's Word window, ranges and prompt.
+                Dim toolsAtSend = _selectedToolsForChat
+                If ChatToolGate.CurrentCount = 0 Then UpdateAssistantThinking("Waiting for Word tools…")
+                Await ChatToolGate.WaitAsync(_chatLifetimeCts.Token)
+                Dim hostContext As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext = ThisAddIn._context
                 Dim backupConfig As ModelConfig = Nothing
                 Dim appliedOverride As Boolean = False
 
                 Try
+                    If ChatLifetimeEnded Then Return
+                    If requestDoc Is Nothing OrElse requestDoc IsNot _document OrElse requestWindow Is Nothing OrElse requestWindow.Document IsNot requestDoc OrElse
+                       Not System.String.Equals(requestDoc.Name, requestTargetDocumentName, System.StringComparison.OrdinalIgnoreCase) OrElse
+                       (requestTargetDocumentFullName.Length > 0 AndAlso Not System.String.Equals(requestDoc.FullName, requestTargetDocumentFullName, System.StringComparison.OrdinalIgnoreCase)) Then
+                        ReportCommandExecutionError("The original Word document changed while waiting for tools. Check the document and send the request again.")
+                        Return
+                    End If
+                    _beforeTooling = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(hostContext)
+                    UpdateAssistantThinking("Thinking with Word tools…")
                     If toolTriggerDetected AndAlso toolTriggerConfig IsNot Nothing Then
                         ' (t) trigger: apply the one-shot ToolDefaultModel config
-                        backupConfig = SharedMethods.GetCurrentConfig(_context)
-                        SharedMethods.ApplyModelConfig(_context, toolTriggerConfig)
+                        backupConfig = SharedMethods.GetCurrentConfig(hostContext)
+                        SharedMethods.ApplyModelConfig(hostContext, toolTriggerConfig)
                         appliedOverride = True
                     ElseIf _alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing Then
                         ' Standard alternate model
-                        backupConfig = SharedMethods.GetCurrentConfig(_context)
-                        SharedMethods.ApplyModelConfig(_context, _alternateModelConfig)
+                        backupConfig = SharedMethods.GetCurrentConfig(hostContext)
+                        SharedMethods.ApplyModelConfig(hostContext, _alternateModelConfig)
                         appliedOverride = True
                     End If
 
@@ -1515,7 +1588,7 @@ Public Class frmAIChat
                     aiResponseOriginal = Await Globals.ThisAddIn.ExecuteToolingLoop(
                         SystemPrompt,
                         userPrompt,
-                        _selectedToolsForChat,
+                        toolsAtSend,
                         If(toolTriggerDetected, True, _useSecondApi),
                         fullPromptOverride:=fullPrompt.ToString(),
                         hideSplash:=True,
@@ -1528,9 +1601,14 @@ Public Class frmAIChat
                         semanticArchivePrepared:=archivePrepared,
                         cancellationToken:=_chatLifetimeCts.Token)
                 Finally
-                    If appliedOverride AndAlso backupConfig IsNot Nothing Then
-                        SharedMethods.RestoreDefaults(_context, backupConfig)
-                    End If
+                    Try
+                        If appliedOverride AndAlso backupConfig IsNot Nothing Then
+                            Global.SharedLibrary.SharedLibrary.SharedMethods.RestoreDefaults(hostContext, backupConfig)
+                        End If
+                    Finally
+                        _beforeTooling = Nothing
+                        ChatToolGate.Release()
+                    End Try
                 End Try
             Else
                 ' Standard LLM call (normal behavior)
@@ -1560,7 +1638,7 @@ Public Class frmAIChat
                 Await UpdateUIAsync(Sub()
                                         RemoveAssistantThinking()
                                         ReportCommandExecutionError("The model returned an empty response. Please try again.")
-                                        txtUserInput.Text = promptToRestore
+                                        If Not isReview Then txtUserInput.Text = promptToRestore
                                     End Sub)
 
                 ' Remove the user turn we optimistically added so history stays consistent.
@@ -1572,7 +1650,7 @@ Public Class frmAIChat
             End If
 
             ' Process InkyMemory updates from LLM response (if enabled)
-            If chkInkyMemory.Checked Then
+            If Not isReview AndAlso chkInkyMemory.Checked Then
                 aiResponseOriginal = SharedMethods.ProcessInkyMemoryResponse(
                     aiResponseOriginal, _context.INI_InkyMemoryCap)
             End If
@@ -1771,7 +1849,7 @@ Public Class frmAIChat
                                         ReportCommandExecutionError(replacementPlanConflict & " " &
                                             "No Word chat command was executed; any earlier tool actions are unaffected. " &
                                             If(recovery.Blocks.Count > 0, "Clarify any conflicting instructions." & WordPlanPassageHint(recovery), System.String.Empty))
-                                        txtUserInput.Text = promptToRestore
+                                        If Not isReview Then txtUserInput.Text = promptToRestore
                                     End Sub)
                 Return
             End If
@@ -1783,7 +1861,7 @@ Public Class frmAIChat
                                         RemoveAssistantThinking()
                                         ReportCommandExecutionError(
                                             InvalidWordCommandUserMessage)
-                                        txtUserInput.Text = promptToRestore
+                                        If Not isReview Then txtUserInput.Text = promptToRestore
                                     End Sub)
                 Return
             End If
@@ -1791,14 +1869,14 @@ Public Class frmAIChat
             If planReport.Items.Count > 0 OrElse planReport.Choices.Count > 0 Then
                 If planReport.ExpectedSource Is Nothing Then planReport.ExpectedSource = NormalizeWordReplacementPlanText(If(pinnedSource, documentSource))
                 If parsedCommands.Count = 0 Then
-                    Await planReport.LocalizeAsync(userPrompt, _useSecondApi, _chatLifetimeCts.Token)
+                    Await LocalizeChatReportAsync(planReport, userPrompt)
                     If ChatLifetimeEnded Then Return
                     Await UpdateUIAsync(Sub()
                                             RemoveAssistantThinking()
                                             FailedCommandsList.Clear()
                                             ReportFailedCommands(noChangesMade:=True, report:=planReport)
                                             ShowWordChoices(planReport)
-                                            txtUserInput.Text = promptToRestore
+                                            If Not isReview Then txtUserInput.Text = promptToRestore
                                         End Sub)
                     Return
                 End If
@@ -1827,7 +1905,12 @@ Public Class frmAIChat
             ' ──────────────────────────────────────────────────────────────
             Dim verifiedForReply As System.Int32 = 0
             Dim publishModelReply As System.Boolean = True
-            Await UpdateUIAsync(Sub()
+            ' Word pumps messages during large edits. Another chat may finish its
+            ' model call at that point. Never nest two document command batches.
+            If commandHarnessShouldRun Then Await ChatWriteGate.WaitAsync(_chatLifetimeCts.Token)
+            Try
+                If ChatLifetimeEnded Then Return
+                Await UpdateUIAsync(Sub()
                                     ' Hide progress before applying Word commands and showing the reply.
                                     RemoveAssistantThinking()
 
@@ -1899,13 +1982,17 @@ Public Class frmAIChat
                                         End If
                                     End If
 
-                                    ' Clear user input and restore focus unless a goto/jump/show/select
+                                    ' Preserve any new draft and restore focus unless a goto/jump/show/select
                                     ' command intentionally moved focus back to Word.
-                                    txtUserInput.Text = ""
-                                    If String.IsNullOrEmpty(txtUserInput.Text) AndAlso Not _keepFocusOnDocumentAfterCommands AndAlso Me.ContainsFocus Then
-                                        txtUserInput.Focus()
+                                    If String.IsNullOrEmpty(txtUserInput.Text) AndAlso Not _keepFocusOnDocumentAfterCommands AndAlso ChatHasFocus Then
+                                        FocusChatInput()
                                     End If
                                 End Sub)
+
+            Finally
+                If commandHarnessShouldRun Then ChatWriteGate.Release()
+            End Try
+            If ChatLifetimeEnded Then Return
 
             ' Add to in-memory history
             If publishModelReply Then _chatHistory.Add(("assistant", aiResponsePlain.TrimEnd()))
@@ -1913,7 +2000,7 @@ Public Class frmAIChat
             ' Include runtime-only issues in the same language pass as planning
             ' issues. Reporting never calls back into the execution loop.
             If planReport.Deferred Then
-                Await planReport.LocalizeAsync(userPrompt, _useSecondApi, _chatLifetimeCts.Token)
+                Await LocalizeChatReportAsync(planReport, userPrompt)
                 If ChatLifetimeEnded Then Return
                 Await UpdateUIAsync(Sub()
                                         ReportFailedCommands(planReport.Total = 0, planReport.Completed, planReport.Total, planReport)
@@ -1950,7 +2037,7 @@ Public Class frmAIChat
             Await UpdateUIAsync(Sub()
                                     ReportCommandExecutionError(errorMessage)
                                     ' Restore user input so they can try again
-                                    txtUserInput.Text = userPrompt
+                                    If Not isReview Then txtUserInput.Text = userPrompt
                                 End Sub)
         End If
     End Function
@@ -2000,7 +2087,7 @@ Public Class frmAIChat
         System.Diagnostics.Debug.WriteLine("WordChat " & operation & ": " & ex.ToString())
         SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb(
             "WordChat", operation & " failed: " & ex.GetType().FullName & ": " & ex.Message)
-        ShowCustomMessageBox(userMessage)
+        ChatMessage(userMessage)
     End Sub
 
     ' =========================================================================
@@ -2087,12 +2174,11 @@ Public Class frmAIChat
     ''' The response is displayed in both plain text and HTML formats and added to chat history.
     ''' All Markdown formatting is stripped from the plain text version.
     ''' </remarks>
-    Private Async Function WelcomeMessage() As Task(Of String)
+    Private Async Function WelcomeMessage() As System.Threading.Tasks.Task(Of System.String)
         Try
             ' Build system prompt with assistant identity and current timestamp
             SystemPrompt = _context.SP_ChatWord().Replace("{UserLanguage}", UserLanguage).Replace("{Location}", ThisAddIn.Location) &
                           $" Your name is '{AN5}'. The current date and time is: {DateTime.Now.ToString("F")}."
-            txtUserInput.Text = ""
 
             ' Request localized greeting from LLM based on time of day
             Dim aiResponseRaw As String = Await CallLlmWithSelectedModelAsync(
@@ -2113,7 +2199,7 @@ Public Class frmAIChat
             Await UpdateUIAsync(Sub()
                                     AppendToChatHistory(Environment.NewLine & $"{AN5}: " &
                                                        aiResponseTxt.Replace(vbCrLf, Environment.NewLine).
-                                                                   Replace(vbLf, Environment.NewLine))
+                                                                   Replace(vbLf, Environment.NewLine), contentChange:=False)
                                     AppendAssistantMarkdown(aiDisplayMd)
                                 End Sub)
 
@@ -2139,12 +2225,12 @@ Public Class frmAIChat
     ''' <returns>Plain text with all HTML tags removed</returns>
     ''' <remarks>
     ''' This is a utility function for processing HTML content.
-    ''' Currently not actively used in main workflow but available for future features.
+    ''' Recovers reference text from an older HTML-only chat.
     ''' </remarks>
-    Private Function ConvertHtmlToPlainText(html As String) As String
-        Dim doc As New HtmlAgilityPack.HtmlDocument()
+    Private Shared Function ConvertHtmlToPlainText(html As System.String) As System.String
+        Dim doc As New Global.HtmlAgilityPack.HtmlDocument()
         doc.LoadHtml(html)
-        Return doc.DocumentNode.InnerText
+        Return Global.HtmlAgilityPack.HtmlEntity.DeEntitize(doc.DocumentNode.InnerText)
     End Function
 
     ''' <summary>
@@ -2190,12 +2276,13 @@ Public Class frmAIChat
     ''' This maintains the plain text transcript used as fallback when HTML is unavailable.
     ''' Text is appended to end of existing content without overwriting.
     ''' </remarks>
-    Private Sub AppendToChatHistory(text As String)
+    Private Sub AppendToChatHistory(text As System.String, Optional contentChange As System.Boolean = True)
         If txtChatHistory.InvokeRequired Then
-            txtChatHistory.Invoke(Sub() txtChatHistory.AppendText(text))
-        Else
-            txtChatHistory.AppendText(text)
+            txtChatHistory.Invoke(New System.Action(Sub() AppendToChatHistory(text, contentChange)))
+            Return
         End If
+        txtChatHistory.AppendText(text)
+        If contentChange Then ConversationChanged()
     End Sub
 
     ' =========================================================================
@@ -2251,21 +2338,21 @@ Public Class frmAIChat
     ''' <remarks>
     ''' Commands require either document or selection to be included.
     ''' If enabling commands when neither is checked, automatically checks chkIncludeDocText.
-    ''' Setting persisted to My.Settings.DoCommands.
+    ''' The document stores its own write permission.
     ''' </remarks>
     Private Sub chkPermitCommands_Click(sender As Object, e As EventArgs)
         ' Persist the actual UI state rather than inverting the last saved value.
-        My.Settings.DoCommands = chkPermitCommands.Checked
+        _chatSettings.DoCommands = chkPermitCommands.Checked
 
         ' Commands require an active content scope; preserve the existing
         ' behavior of choosing the document when selection mode is not active.
         If chkPermitCommands.Checked AndAlso Not chkIncludeselection.Checked Then
             chkIncludeDocText.Checked = True
-            My.Settings.IncludeDocument = True
-            My.Settings.IncludeSelection = False
+            _chatSettings.IncludeDocument = True
+            _chatSettings.IncludeSelection = False
         End If
 
-        My.Settings.Save()
+        SaveDocumentChat()
     End Sub
 
     ''' <summary>
@@ -2278,7 +2365,7 @@ Public Class frmAIChat
     '''   (an actual selection is validated when sending a request)
     ''' - If document checkbox is checked, unchecks document (mutually exclusive)
     ''' - If neither selection nor document checked, disables commands
-    ''' Setting persisted to My.Settings.IncludeSelection.
+    ''' The document stores the selected scope.
     ''' </remarks>
     Private Sub chkIncludeselection_Click(sender As Object, e As EventArgs)
         ' This is a preference for the scope of future requests. The actual
@@ -2287,16 +2374,16 @@ Public Class frmAIChat
             chkIncludeDocText.Checked = False
         End If
 
-        My.Settings.IncludeSelection = chkIncludeselection.Checked
-        My.Settings.IncludeDocument = chkIncludeDocText.Checked
+        _chatSettings.IncludeSelection = chkIncludeselection.Checked
+        _chatSettings.IncludeDocument = chkIncludeDocText.Checked
 
         ' Auto-disable commands if no context available
         If Not chkIncludeselection.Checked AndAlso Not chkIncludeDocText.Checked Then
-            My.Settings.DoCommands = False
+            _chatSettings.DoCommands = False
             chkPermitCommands.Checked = False
         End If
 
-        My.Settings.Save()
+        SaveDocumentChat()
     End Sub
 
     ''' <summary>
@@ -2306,7 +2393,7 @@ Public Class frmAIChat
     ''' Checkbox state logic:
     ''' - If selection checkbox is checked, unchecks selection (mutually exclusive)
     ''' - If neither selection nor document checked, disables commands
-    ''' Setting persisted to My.Settings.IncludeDocument.
+    ''' The document stores the selected scope.
     ''' </remarks>
     Private Sub chkIncludeDocText_Click(sender As Object, e As EventArgs)
         ' Enforce mutual exclusivity
@@ -2314,16 +2401,16 @@ Public Class frmAIChat
             chkIncludeselection.Checked = False
         End If
 
-        My.Settings.IncludeDocument = chkIncludeDocText.Checked
-        My.Settings.IncludeSelection = chkIncludeselection.Checked
+        _chatSettings.IncludeDocument = chkIncludeDocText.Checked
+        _chatSettings.IncludeSelection = chkIncludeselection.Checked
 
         ' Auto-disable commands if no context available
         If Not chkIncludeselection.Checked AndAlso Not chkIncludeDocText.Checked Then
-            My.Settings.DoCommands = False
+            _chatSettings.DoCommands = False
             chkPermitCommands.Checked = False
         End If
 
-        My.Settings.Save()
+        SaveDocumentChat()
     End Sub
 
     ''' <summary>
@@ -2365,15 +2452,17 @@ Public Class frmAIChat
     ''' Handles chkIncludeOtherDocs checkbox click. Persists preference.
     ''' </summary>
     Private Sub chkIncludeOtherDocs_Click(sender As Object, e As EventArgs)
-        My.Settings.ChatIncludeOtherOpenWordDocs = chkIncludeOtherDocs.Checked
-        My.Settings.Save()
+        _chatSettings.ChatIncludeOtherOpenWordDocs = chkIncludeOtherDocs.Checked
+        SaveDocumentChat()
     End Sub
 
     ''' <summary>
     ''' Opens the Inky Memory file for manual editing.
     ''' </summary>
     Private Sub lnkEditMemory_LinkClicked(sender As Object, e As LinkLabelLinkClickedEventArgs)
-        SharedMethods.EditInkyMemoryFile()
+        Using ownerScope As System.IDisposable = ChatDialogScope()
+            SharedMethods.EditInkyMemoryFile()
+        End Using
     End Sub
 
     ' =========================================================================
@@ -2396,11 +2485,25 @@ Public Class frmAIChat
     ''' Only copies plain text content (Markdown already stripped).
     ''' </remarks>
     Private Sub btnCopyLastAnswer_Click(sender As Object, e As EventArgs)
-        Dim lastAssistantMsg = _chatHistory.Where(Function(x) x.Role = "assistant").LastOrDefault()
-        If lastAssistantMsg.Content IsNot Nothing Then
-            My.Computer.Clipboard.SetText(lastAssistantMsg.Content)
+        Dim lastAssistantMsg = _chatHistory.Where(Function(x) x.Role = "assistant" OrElse x.Role = "history").LastOrDefault()
+        Dim answer As System.String = lastAssistantMsg.Content
+        If lastAssistantMsg.Role = "history" Then
+            ' A restored transcript is reference data, never a new assistant turn.
+            ' Copy its last answer without replaying any commands.
+            Dim text As System.String = txtChatHistory.Text.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf)
+            Dim tag As System.String = vbLf & AN5 & ": "
+            text = vbLf & text
+            Dim start As System.Int32 = text.LastIndexOf(tag, System.StringComparison.Ordinal)
+            answer = ""
+            If start >= 0 Then
+                Dim tail As System.String = text.Substring(start + tag.Length)
+                answer = System.Text.RegularExpressions.Regex.Split(tail, "\n(?:You: |System: |\[Imported · |\[System\] )")(0).Trim()
+            End If
+        End If
+        If Not System.String.IsNullOrEmpty(answer) Then
+            My.Computer.Clipboard.SetText(answer)
         Else
-            SharedMethods.ShowCustomMessageBox("No last AI answer available.")
+            ChatMessage("No last AI answer available.")
         End If
     End Sub
 
@@ -2417,10 +2520,13 @@ Public Class frmAIChat
         Dim wasTopMost As Boolean = Me.TopMost
         Try
             Me.TopMost = False
-            Dim selectedTools = Globals.ThisAddIn.SelectToolsForSession(forceDialog:=True, Globals.ThisAddIn.ToolFriendlyName)
-            If selectedTools IsNot Nothing Then
-                _selectedToolsForChat = selectedTools
-            End If
+            Using ownerScope As System.IDisposable = ChatDialogScope()
+                Dim selectedTools = Globals.ThisAddIn.SelectToolsForSession(forceDialog:=True, FriendlyName:=Globals.ThisAddIn.ToolFriendlyName, advancedOverride:=chkAdvancedTools.Checked)
+                If selectedTools IsNot Nothing Then
+                    _selectedToolsForChat = selectedTools
+                    chkAdvancedTools.Checked = Globals.ThisAddIn.GetDiscussInkyAdvancedToolsEnabled()
+                End If
+            End Using
         Finally
             Me.TopMost = wasTopMost
         End Try
@@ -2541,13 +2647,16 @@ Public Class frmAIChat
 
                 ' Show model selection dialog
                 SharedMethods.LastAlternateModel = "" ' Sentinel value
-                Dim ok As Boolean = SharedMethods.ShowModelSelection(
-                    _context,
-                    _context.INI_AlternateModelPath,
-                    "Alternate Model",
-                    "Select the alternate model you want to use:",
-                    "",
-                    2)
+                Dim ok As System.Boolean
+                Using ownerScope As System.IDisposable = ChatDialogScope()
+                    ok = SharedMethods.ShowModelSelection(
+                        _context,
+                        _context.INI_AlternateModelPath,
+                        "Alternate Model",
+                        "Select the alternate model you want to use:",
+                        "",
+                        2)
+                End Using
 
                 If Not ok Then
                     ' User cancelled dialog
@@ -2628,30 +2737,30 @@ Public Class frmAIChat
     ' =========================================================================
 
     ''' <summary>
-    ''' Persists the current alternate model selection to My.Settings.
+    ''' Persists the current alternate model selection with this document.
     ''' Only saves the display name - config is reloaded from INI on next session.
     ''' </summary>
     Private Sub PersistAlternateModelToSettings()
         Try
             If _alternateModelSelected AndAlso Not String.IsNullOrWhiteSpace(_alternateModelDisplayName) Then
-                My.Settings.ChatAlternateModelName = _alternateModelDisplayName
+                _chatSettings.ChatAlternateModelName = _alternateModelDisplayName
             Else
-                My.Settings.ChatAlternateModelName = ""
+                _chatSettings.ChatAlternateModelName = ""
             End If
-            My.Settings.Save()
+            SaveDocumentChat()
         Catch ex As Exception
             Debug.WriteLine($"PersistAlternateModelToSettings error: {ex.Message}")
         End Try
     End Sub
 
     ''' <summary>
-    ''' Restores the alternate model selection from My.Settings by looking up
+    ''' Restores the document's alternate model selection by looking up
     ''' the saved model name in the alternate models INI file.
     ''' Falls back to primary model if saved model is no longer available.
     ''' </summary>
     Private Sub RestoreAlternateModelFromSettings()
         Try
-            Dim savedName As String = My.Settings.ChatAlternateModelName
+            Dim savedName As String = _chatSettings.ChatAlternateModelName
 
             If String.IsNullOrWhiteSpace(savedName) Then
                 ' No saved alternate model - use primary
@@ -2660,8 +2769,8 @@ Public Class frmAIChat
 
             If String.IsNullOrWhiteSpace(_context.INI_AlternateModelPath) Then
                 ' No alternate model INI configured - clear saved setting
-                My.Settings.ChatAlternateModelName = ""
-                My.Settings.Save()
+                _chatSettings.ChatAlternateModelName = ""
+                SaveDocumentChat()
                 Return
             End If
 
@@ -2675,8 +2784,8 @@ Public Class frmAIChat
 
             If availableModels Is Nothing OrElse availableModels.Count = 0 Then
                 ' No models available - clear saved setting and use primary
-                My.Settings.ChatAlternateModelName = ""
-                My.Settings.Save()
+                _chatSettings.ChatAlternateModelName = ""
+                SaveDocumentChat()
                 Return
             End If
 
@@ -2687,8 +2796,8 @@ Public Class frmAIChat
             If matchedModel Is Nothing Then
                 ' Saved model no longer available - clear setting and use primary
                 Debug.WriteLine($"RestoreAlternateModelFromSettings: Model '{savedName}' no longer available, using primary")
-                My.Settings.ChatAlternateModelName = ""
-                My.Settings.Save()
+                _chatSettings.ChatAlternateModelName = ""
+                SaveDocumentChat()
                 Return
             End If
 
@@ -2707,8 +2816,8 @@ Public Class frmAIChat
             Debug.WriteLine($"RestoreAlternateModelFromSettings error: {ex.Message}")
             ' On error, clear the persisted setting and use primary
             Try
-                My.Settings.ChatAlternateModelName = ""
-                My.Settings.Save()
+                _chatSettings.ChatAlternateModelName = ""
+                SaveDocumentChat()
             Catch
             End Try
         End Try
@@ -2739,9 +2848,8 @@ Public Class frmAIChat
     ''' Clears:
     ''' - In-memory _chatHistory list
     ''' - Plain text txtChatHistory control
-    ''' - OldChat preserved context
     ''' - PreceedingNewline formatting state
-    ''' - Both My.Settings.LastChatHistory and LastChatHistoryHtml
+    ''' - Both _chatSettings.LastChatHistory and LastChatHistoryHtml
     ''' - HTML WebBrowser content via ClearChatHtml()
     ''' 
     ''' Then displays new welcome message asynchronously.
@@ -2749,16 +2857,26 @@ Public Class frmAIChat
     Private Async Sub btnClear_Click(sender As Object, e As EventArgs)
         _chatHistory.Clear()
         txtChatHistory.Clear()
-        OldChat = ""
+        _hasConversation = False
+        MarkChatModified()
         PreceedingNewline = ""
-        My.Settings.LastChatHistory = ""
-        My.Settings.LastChatHistoryHtml = ""
-        My.Settings.Save()
+        _chatSettings.LastChatHistory = ""
+        _chatSettings.LastChatHistoryHtml = ""
+        SaveDocumentChat()
 
         ClearChatHtml()
         ClearRecentWordChangeHistory()
 
-        Await WelcomeMessage()
+        btnSend.Enabled = False
+        btnClear.Enabled = False
+        Try
+            Await WelcomeMessage()
+        Finally
+            If Not ChatLifetimeEnded Then
+                btnSend.Enabled = True
+                btnClear.Enabled = True
+            End If
+        End Try
     End Sub
 
     ' =========================================================================
@@ -2766,56 +2884,18 @@ Public Class frmAIChat
     ' =========================================================================
 
     ''' <summary>
-    ''' Handles form-level KeyDown event. Closes form when ESC pressed.
-    ''' Saves conversation history (trimmed to INI_ChatCap) and HTML before closing.
+    ''' Escape hides the floating view without ending the document's chat.
     ''' </summary>
-    ''' <remarks>
-    ''' Requires KeyPreview = True (set in Load event).
-    ''' Conversation trimming ensures settings don't grow unbounded.
-    ''' Both plain text and HTML history persisted before close.
-    ''' </remarks>
     Private Sub frmAIChat_KeyDown(sender As Object, e As KeyEventArgs) Handles Me.KeyDown
 
-        If e.KeyCode = Keys.Escape Then
-
-            Try
-                RemoveHandler Microsoft.Win32.SystemEvents.DisplaySettingsChanged, AddressOf OnDisplaySettingsChanged
-            Catch
-            End Try
-
-            ' Trim conversation to capacity limit
-            Dim conversation As String = txtChatHistory.Text
-            If conversation.Length > _context.INI_ChatCap Then
-                conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
-            End If
-
-            My.Settings.LastChatHistory = conversation
-            PersistChatHtml()
-            My.Settings.Save()
-            Close()
+        If e.KeyCode = System.Windows.Forms.Keys.Escape Then
+            e.SuppressKeyPress = True
+            HideChatView()
         End If
     End Sub
 
-    ''' <summary>
-    ''' Handles btnExit click. Same behavior as ESC key (saves state and closes).
-    ''' </summary>
     Private Sub btnExit_Click(sender As Object, e As EventArgs)
-
-        Try
-            RemoveHandler Microsoft.Win32.SystemEvents.DisplaySettingsChanged, AddressOf OnDisplaySettingsChanged
-        Catch
-        End Try
-
-        ' Trim conversation to capacity limit
-        Dim conversation As String = txtChatHistory.Text
-        If conversation.Length > _context.INI_ChatCap Then
-            conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
-        End If
-
-        My.Settings.LastChatHistory = conversation
-        PersistChatHtml()
-        My.Settings.Save()
-        Close()
+        HideChatView()
     End Sub
 
     ''' <summary>
@@ -2830,8 +2910,16 @@ Public Class frmAIChat
     ''' RestoreBounds ensures correct position/size restored when user maximized/minimized.
     ''' </remarks>
     Private Sub frmAIChat_FormClosing(sender As Object, e As FormClosingEventArgs) Handles Me.FormClosing
+        If e.CloseReason = System.Windows.Forms.CloseReason.UserClosing AndAlso Not _endingDocumentChat AndAlso
+            Not Globals.ThisAddIn.IsHostModelessClosing AndAlso _document IsNot Nothing Then
+            e.Cancel = True
+            HideChatView()
+            Return
+        End If
+        _endingDocumentChat = True
+        RefreshDocumentIdentity()
         Try
-        If Not _chatLifetimeCts.IsCancellationRequested Then _chatLifetimeCts.Cancel()
+            If Not _chatLifetimeCts.IsCancellationRequested Then _chatLifetimeCts.Cancel()
         Catch ex As System.Exception
             System.Diagnostics.Debug.WriteLine("Form lifetime cancellation failed: " & ex.Message)
         End Try
@@ -2841,26 +2929,28 @@ Public Class frmAIChat
         Catch
         End Try
 
-        ' Trim and save conversation
-        Dim conversation As String = txtChatHistory.Text
-        If conversation.Length > _context.INI_ChatCap Then
-            conversation = conversation.Substring(conversation.Length - _context.INI_ChatCap)
+        If _hasConversation Then
+            _chatSettings.LastChatHistory = BoundedTranscript()
+            PersistChatHtml()
+            SaveDocumentChat()
+            ArchiveClosedDraft()
         End If
-        My.Settings.LastChatHistory = conversation
-
-        ' Save window position and size
-        If Me.WindowState = FormWindowState.Normal Then
-            My.Settings.FormLocation = Me.Location
-            My.Settings.FormSize = Me.Size
-        Else
-            ' Use RestoreBounds for minimized/maximized states
-            My.Settings.FormLocation = Me.RestoreBounds.Location
-            My.Settings.FormSize = Me.RestoreBounds.Size
-        End If
-
-        PersistChatHtml()
-        My.Settings.Save()
+        CleanDraftStorage()
+        ReleasePane()
+        SaveChatWindowBounds()
         ClearRecentWordChangeHistory()
+    End Sub
+
+    Private Sub SaveChatWindowBounds()
+        If Not Me.Visible Then Return
+        Try
+            Dim boundsToSave As System.Drawing.Rectangle = If(Me.WindowState = System.Windows.Forms.FormWindowState.Normal, Me.Bounds, Me.RestoreBounds)
+            My.Settings.FormLocation = boundsToSave.Location
+            My.Settings.FormSize = boundsToSave.Size
+            My.Settings.Save()
+        Catch ex As System.Exception
+            TraceWordPlan("Cannot save chat window bounds: " & ex.ToString())
+        End Try
     End Sub
 
     ' =========================================================================
@@ -2877,11 +2967,11 @@ Public Class frmAIChat
     ''' - Shift+Enter: Inserts newline (default TextBox behavior, no action taken)
     ''' 
     ''' This provides familiar chat UI pattern matching modern messaging apps.
-    ''' Handler attached in frmAIChat_Load event.
+    ''' InitializeDocumentChat attaches the handler once.
     ''' </remarks>
     Private Sub UserInput_KeyDown(sender As Object, e As KeyEventArgs)
         If e.Control AndAlso e.KeyCode = Keys.P Then
-            Dim lastPrompt As String = My.Settings.LastPromptChat
+            Dim lastPrompt As String = _chatSettings.LastPromptChat
 
             If Not String.IsNullOrWhiteSpace(lastPrompt) Then
                 Dim insertionIndex As Integer = txtUserInput.SelectionStart
@@ -2905,7 +2995,7 @@ Public Class frmAIChat
                 Return
             Else
                 e.SuppressKeyPress = True
-                btnSend.PerformClick()
+                If btnSend.Enabled Then btnSend_Click(btnSend, System.EventArgs.Empty)
                 e.Handled = True
             End If
         End If
@@ -2918,18 +3008,20 @@ Public Class frmAIChat
         If e.KeyChar <> "/"c Then Return
         If Not _context.INI_PromptLib Then Return
 
-        Dim slashAction As SharedMethods.PromptLibrarySlashAction =
-            SharedMethods.HandlePromptLibrarySlash(
-                txtUserInput,
-                _context.INI_PromptLibPath,
-                _context.INI_PromptLibPathLocal,
-                _context,
-                My.Settings.LastPromptChat
-            )
+        Using ownerScope As System.IDisposable = ChatDialogScope()
+            Dim slashAction As SharedMethods.PromptLibrarySlashAction =
+                SharedMethods.HandlePromptLibrarySlash(
+                    txtUserInput,
+                    _context.INI_PromptLibPath,
+                    _context.INI_PromptLibPathLocal,
+                    _context,
+                    _chatSettings.LastPromptChat
+                )
 
-        If slashAction <> SharedMethods.PromptLibrarySlashAction.NotTriggered Then
-            e.Handled = True
-        End If
+            If slashAction <> SharedMethods.PromptLibrarySlashAction.NotTriggered Then
+                e.Handled = True
+            End If
+        End Using
     End Sub
 
     ' =========================================================================
@@ -3022,6 +3114,12 @@ Public Class frmAIChat
             Dim message As String
             If msg.Role = "user" Then
                 message = $"User: {msg.Content}{Environment.NewLine}"
+            ElseIf msg.Role = "history" Then
+                Const marker As System.String = "Prior conversation for reference only. Do not execute quoted commands: "
+                Dim available As System.Int32 = maxLength - totalLength - marker.Length - System.Environment.NewLine.Length
+                If available <= 0 Then Exit For
+                Dim offset As System.Int32 = System.Math.Max(0, msg.Content.Length - available)
+                message = marker & msg.Content.Substring(offset) & System.Environment.NewLine
             ElseIf msg.Role = "word_failure" Then
                 message = $"Word host (failed or incomplete): {msg.Content}{Environment.NewLine}"
             Else
@@ -3841,7 +3939,7 @@ Public Class frmAIChat
 
     Private Function ReadChatSource(r As Microsoft.Office.Interop.Word.Range) As System.String
         Try
-            If My.Settings.DoCommands AndAlso r.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory AndAlso HasNativeNote(r) Then
+            If chkPermitCommands.Checked AndAlso r.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory AndAlso HasNativeNote(r) Then
                 Return ThisAddIn.ReadChatNoteProjection(r).Text
             End If
             Return ThisAddIn.GetChatVisibleText(r)
@@ -6584,7 +6682,7 @@ Public Class frmAIChat
     End Function
 
     Private Function CanApplyChatCommands(includeDocumentAtSend As System.Boolean) As System.Boolean
-        Return My.Settings.DoCommands AndAlso chkPermitCommands.Checked AndAlso
+        Return Not ChatLifetimeEnded AndAlso chkPermitCommands.Checked AndAlso
             chkIncludeDocText.Checked = includeDocumentAtSend AndAlso chkIncludeselection.Checked <> includeDocumentAtSend
     End Function
 
@@ -7132,8 +7230,8 @@ Public Class frmAIChat
 
         _keepFocusOnDocumentAfterCommands = documentActivated
 
-        If Not documentActivated AndAlso Me.ContainsFocus Then
-            Me.Focus()
+        If Not documentActivated AndAlso ChatHasFocus Then
+            If _taskPane Is Nothing Then Me.Focus() Else FocusChatInput()
         End If
 
         If deferReport Then
@@ -9266,7 +9364,7 @@ Partial Public Class frmAIChat
     ''' <summary>True when WebBrowser document is ready to receive HTML fragments</summary>
     Private _htmlReady As Boolean = False
 
-    ''' <summary>Queue of HTML fragments waiting to be appended when WebBrowser becomes ready</summary>
+    ''' <summary>Transcript fragments for WebView2, replay queue for the classic view.</summary>
     Private ReadOnly _htmlQueue As New List(Of String)()
 
     ''' <summary>
@@ -9426,7 +9524,7 @@ Partial Public Class frmAIChat
         Dim raw As String = ""
 
         Try
-            raw = My.Settings.ChatContextPath
+            raw = _chatSettings.ChatContextPath
         Catch
             Return
         End Try
@@ -9555,17 +9653,19 @@ Partial Public Class frmAIChat
         End If
 
         Try
-            My.Settings.ChatContextPath =
+            If _changingContext Then MarkChatModified()
+            _chatSettings.ChatContextPath =
                 String.Join(vbLf, lines.ToArray())
-            My.Settings.Save()
+            SaveDocumentChat()
         Catch
         End Try
     End Sub
 
     Private Sub ClearContextSourceManifest()
         Try
-            My.Settings.ChatContextPath = ""
-            My.Settings.Save()
+            If _changingContext Then MarkChatModified()
+            _chatSettings.ChatContextPath = ""
+            SaveDocumentChat()
         Catch
         End Try
     End Sub
@@ -9589,6 +9689,7 @@ Partial Public Class frmAIChat
                 Await LoadSingleContextFileAsync(
                     sourcePath,
                     False)
+            If ChatLifetimeEnded Then Return 0
 
             If result.FailureMessage IsNot Nothing Then
                 AppendSystemMessage(System.IO.Path.GetFileName(sourcePath) & ": " & result.FailureMessage)
@@ -9662,7 +9763,7 @@ Partial Public Class frmAIChat
 
     Private Sub AppendSystemMessage(message As String)
         Try
-            AppendToChatHistory(Environment.NewLine & "[System] " & message & Environment.NewLine)
+            AppendToChatHistory(Environment.NewLine & "[System] " & message & Environment.NewLine, contentChange:=False)
         Catch
         End Try
         Try
@@ -9676,7 +9777,7 @@ Partial Public Class frmAIChat
     ''' Gets the Red Ink storage directory in the user's application data folder
     ''' (same location convention used by DiscussInky).
     ''' </summary>
-    Private Function GetRedInkStorageDirectoryPath() As String
+    Private Shared Function GetRedInkStorageDirectoryPath() As System.String
         Dim storageDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "redink")
         Try
             If Not System.IO.Directory.Exists(storageDir) Then
@@ -9688,7 +9789,7 @@ Partial Public Class frmAIChat
     End Function
 
     Private Function GetPersistedContextFilePath() As String
-        Return System.IO.Path.Combine(GetRedInkStorageDirectoryPath(), PersistedContextFileName)
+        Return ChatStorageFile(PersistedContextFileName)
     End Function
 
     Private Function GetContextDragDropFilter() As String
@@ -9701,7 +9802,9 @@ Partial Public Class frmAIChat
 
 
     Private Sub UpdatePersistContextTooltip()
-        If chkPersistContext.Checked Then
+        If _temporaryStorage Then
+            _contextToolTip.SetToolTip(chkPersistContext, "Save this document to keep its context after the document closes.")
+        ElseIf chkPersistContext.Checked Then
             If HasLoadedIndex() Then
                 _contextToolTip.SetToolTip(chkPersistContext, "Index currently stored in: " & GetPersistedIndexFilePath())
             Else
@@ -9739,7 +9842,7 @@ Partial Public Class frmAIChat
 
     ''' <summary>Full path of the durably persisted index copy under %AppData%\redink\.</summary>
     Private Function GetPersistedIndexFilePath() As String
-        Return System.IO.Path.Combine(GetRedInkStorageDirectoryPath(), PersistedIndexFileName)
+        Return ChatStorageFile(PersistedIndexFileName)
     End Function
 
     ''' <summary>True when a semantic index is currently attached to the session.</summary>
@@ -9838,7 +9941,7 @@ Partial Public Class frmAIChat
 
     ''' <summary>Offers to persist a newly attached index when persistence is currently off.</summary>
     Private Sub OfferIndexPersistence()
-        Dim answer = ShowCustomYesNoBox(
+        Dim answer = ChatConfirmation(
             $"The index '{_loadedIndexDisplayName}' is currently referenced from its original location only. " &
             "Do you want to persist a copy to durable storage so it is retained across restarts?",
             "Yes, persist",
@@ -9858,8 +9961,8 @@ Partial Public Class frmAIChat
         End Try
 
         Try
-            My.Settings.ChatPersistContext = True
-            My.Settings.Save()
+            _chatSettings.ChatPersistContext = True
+            SaveDocumentChat()
         Catch
         End Try
 
@@ -9887,7 +9990,7 @@ Partial Public Class frmAIChat
             End If
         Else
             If System.IO.File.Exists(persistPath) Then
-                Dim answer = ShowCustomYesNoBox(
+                Dim answer = ChatConfirmation(
                     "Do you want to delete the persisted index file? The chatbot will then rely on the original index file, if still available.",
                     "Yes, delete",
                     "No, keep it")
@@ -9915,8 +10018,8 @@ Partial Public Class frmAIChat
             End If
         End If
 
-        My.Settings.ChatPersistContext = chkPersistContext.Checked
-        My.Settings.Save()
+        _chatSettings.ChatPersistContext = chkPersistContext.Checked
+        SaveDocumentChat()
         UpdatePersistContextTooltip()
     End Sub
 
@@ -9981,7 +10084,11 @@ Partial Public Class frmAIChat
         End If
 
         ' Silent suppresses per-file error boxes; AskUser lets GetFileContentEx handle the OCR prompt itself.
-        Dim result = Await Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser, LegacyWordRangeReader:=AddressOf ReadOnlyChatSource)
+        Dim reading As System.Threading.Tasks.Task(Of Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult)
+        Using ownerScope As System.IDisposable = ChatDialogScope()
+            reading = Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser, LegacyWordRangeReader:=AddressOf ReadOnlyChatSource)
+        End Using
+        Dim result = Await reading
         Select Case System.IO.Path.GetExtension(filePath).ToLowerInvariant()
             Case ".doc", ".docx", ".xlsx", ".pptx"
                 If Not System.String.IsNullOrWhiteSpace(result.ReadError) OrElse System.String.IsNullOrWhiteSpace(result.Content) Then
@@ -10030,7 +10137,7 @@ Partial Public Class frmAIChat
 
             If filesToProcess.Count > 50 Then
                 If interactive Then
-                    Dim truncateAnswer = ShowCustomYesNoBox(
+                    Dim truncateAnswer = ChatConfirmation(
                         $"The directory contains {filesToProcess.Count} supported files, but the maximum is 50." & vbCrLf & vbCrLf &
                         "Only the first 50 files will be loaded. Continue?",
                         "Yes, continue",
@@ -10043,7 +10150,7 @@ Partial Public Class frmAIChat
 
                 filesToProcess = filesToProcess.GetRange(0, 50)
             ElseIf interactive AndAlso filesToProcess.Count > 10 Then
-                Dim confirmAnswer = ShowCustomYesNoBox(
+                Dim confirmAnswer = ChatConfirmation(
                     $"The directory contains {filesToProcess.Count} files to load. Continue?",
                     "Yes, continue",
                     "No, abort")
@@ -10062,6 +10169,7 @@ Partial Public Class frmAIChat
 
         For Each filePath In filesToProcess
             Dim result = Await LoadSingleContextFileAsync(filePath, interactive)
+            If ChatLifetimeEnded Then Return (New System.Collections.Generic.List(Of ContextDocument)(), "", 0, "")
             Dim content = result.Content
 
             If result.PdfMayBeIncomplete Then
@@ -10247,6 +10355,7 @@ Partial Public Class frmAIChat
             Dim restoredCount As Integer =
                 Await RestoreLoadedDocumentsFromSourcePathsAsync(
                     savedDocumentPaths)
+            If ChatLifetimeEnded Then Return
 
             If restoredCount > 0 Then
                 SaveContextSourceManifest()
@@ -10278,6 +10387,7 @@ Partial Public Class frmAIChat
             Await LoadContextFromPathAsync(
                 legacyPath,
                 False)
+        If ChatLifetimeEnded Then Return
 
         If restored.Documents Is Nothing OrElse
            restored.Documents.Count = 0 Then
@@ -10304,11 +10414,19 @@ Partial Public Class frmAIChat
     End Function
 
     Private Async Sub btnLoadContext_Click(sender As Object, e As EventArgs)
-        If HasLoadedIndex() OrElse (_loadedContextDocuments IsNot Nothing AndAlso _loadedContextDocuments.Count > 0) Then
-            Await ManageLoadedContextAsync()
-        Else
-            Await PromptForLoadedContextAsync()
-        End If
+        If _changingContext Then Return
+        _changingContext = True
+        btnLoadContext.Enabled = False
+        Try
+            If HasLoadedIndex() OrElse (_loadedContextDocuments IsNot Nothing AndAlso _loadedContextDocuments.Count > 0) Then
+                Await ManageLoadedContextAsync()
+            Else
+                Await PromptForLoadedContextAsync()
+            End If
+        Finally
+            _changingContext = False
+            If Not ChatLifetimeEnded Then btnLoadContext.Enabled = True
+        End Try
     End Sub
 
     ''' <summary>
@@ -10344,7 +10462,7 @@ Partial Public Class frmAIChat
                 ActionAdd,
                 "Choose what to do with the loaded context:",
                 "Manage Context",
-                Me,
+                ChatDialogOwner(),
                 "Close",
                 0)
         Finally
@@ -10358,7 +10476,7 @@ Partial Public Class frmAIChat
 
             Case ActionAdd
                 If HasLoadedIndex() Then
-                    Dim confirm = ShowCustomYesNoBox(
+                    Dim confirm = ChatConfirmation(
                         "Adding documents will replace the currently loaded index. Continue?",
                         "Yes, add documents",
                         "No, keep index")
@@ -10438,20 +10556,23 @@ Partial Public Class frmAIChat
 
     Private Async Function PromptForLoadedContextAsync(Optional appendMode As Boolean = False) As System.Threading.Tasks.Task
         Try
-            Globals.ThisAddIn.DragDropFormLabel = "... a file or folder you want to use as external context, or click Browse"
-            Globals.ThisAddIn.DragDropFormFilter = GetContextDragDropFilter()
-
-            Dim selectedPath As String = ""
-
-            Using frm As New DragDropForm(DragDropMode.FileOrDirectory)
-                Dim __safeDialogOwner5998 As System.Windows.Forms.IWin32Window = SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
-                If If(__safeDialogOwner5998 IsNot Nothing, frm.ShowDialog(__safeDialogOwner5998), frm.ShowDialog()) = DialogResult.OK Then
-                    selectedPath = frm.SelectedFilePath
-                End If
-            End Using
-
-            Globals.ThisAddIn.DragDropFormLabel = ""
-            Globals.ThisAddIn.DragDropFormFilter = ""
+            Dim selectedPath As System.String = ""
+            Dim oldLabel As System.String = ThisAddIn.DragDropFormLabel
+            Dim oldFilter As System.String = ThisAddIn.DragDropFormFilter
+            Try
+                ThisAddIn.DragDropFormLabel = "... a file or folder you want to use as external context, or click Browse"
+                ThisAddIn.DragDropFormFilter = GetContextDragDropFilter()
+                ' Resolve before construction. DragDropForm pushes itself when its handle is created.
+                Dim owner As System.Windows.Forms.IWin32Window = ChatDialogOwner()
+                Using frm As New DragDropForm(DragDropMode.FileOrDirectory)
+                    Dim result As System.Windows.Forms.DialogResult = If(owner IsNot Nothing, frm.ShowDialog(owner), frm.ShowDialog())
+                    If result = System.Windows.Forms.DialogResult.OK Then selectedPath = frm.SelectedFilePath
+                End Using
+            Finally
+                ThisAddIn.DragDropFormLabel = oldLabel
+                ThisAddIn.DragDropFormFilter = oldFilter
+            End Try
+            If ChatLifetimeEnded Then Return
 
             If String.IsNullOrWhiteSpace(selectedPath) Then
                 Return
@@ -10481,6 +10602,9 @@ Partial Public Class frmAIChat
             End If
 
             Dim loaded = Await LoadContextFromPathAsync(selectedPath, True)
+            If ChatLifetimeEnded Then Return
+            If Me.InvokeRequired Then Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+            If ChatLifetimeEnded Then Return
 
             Dim hasLoadedDocuments As Boolean = loaded.Documents IsNot Nothing AndAlso loaded.Documents.Count > 0
 
@@ -10490,12 +10614,12 @@ Partial Public Class frmAIChat
 
             If Not hasLoadedDocuments Then
                 AppendSystemMessage(loaded.Summary)
-                ShowCustomMessageBox(loaded.Summary)
+                ChatMessage(loaded.Summary)
                 Return
             End If
 
             If Not String.IsNullOrWhiteSpace(loaded.Summary) Then
-                Dim proceedAnswer = ShowCustomYesNoBox(
+                Dim proceedAnswer = ChatConfirmation(
                     loaded.Summary & vbCrLf & vbCrLf & "Do you want to use this context?",
                     "Yes, proceed",
                     "No, retry")
@@ -10533,9 +10657,7 @@ Partial Public Class frmAIChat
         Catch ex As System.Exception
             AppendSystemMessage($"Error loading context: {ex.Message}")
         Finally
-            Globals.ThisAddIn.DragDropFormLabel = ""
-            Globals.ThisAddIn.DragDropFormFilter = ""
-            UpdateLoadContextButtonText()
+            If Not ChatLifetimeEnded Then UpdateLoadContextButtonText()
         End Try
     End Function
 
@@ -10564,7 +10686,7 @@ Partial Public Class frmAIChat
                 End If
             Else
                 If System.IO.File.Exists(persistPath) Then
-                    Dim answer = ShowCustomYesNoBox(
+                    Dim answer = ChatConfirmation(
                         "Do you want to delete the persisted context file? This cannot be undone if you quit Word.",
                         "Yes, delete",
                         "No, keep it")
@@ -10580,8 +10702,8 @@ Partial Public Class frmAIChat
                 End If
             End If
 
-            My.Settings.ChatPersistContext = chkPersistContext.Checked
-            My.Settings.Save()
+            _chatSettings.ChatPersistContext = chkPersistContext.Checked
+            SaveDocumentChat()
             UpdatePersistContextTooltip()
 
         Catch ex As System.Exception
@@ -10594,18 +10716,28 @@ Partial Public Class frmAIChat
     ' =========================================================================
 
     ''' <summary>
-    ''' Persists inner HTML of #chat container to My.Settings.LastChatHistoryHtml.
+    ''' Persists the host transcript or the classic #chat inner HTML.
     ''' Called after each message append to preserve chat across sessions.
     ''' </summary>
     Private Sub PersistChatHtml()
+        If Not _hasConversation Then Return
         Try
+            If _modernTranscript Then
+                If _htmlQueue.Count = 0 Then Return
+                _chatSettings.LastChatHistory = BoundedTranscript()
+                _chatSettings.LastChatHistoryHtml = System.String.Concat(_htmlQueue)
+                SaveDocumentChat()
+                Return
+            End If
             If wbChat Is Nothing OrElse wbChat.Document Is Nothing Then Return
             Dim chat = wbChat.Document.GetElementById("chat")
             If chat Is Nothing Then Return
-            My.Settings.LastChatHistoryHtml = chat.InnerHtml
-            My.Settings.Save()
-        Catch
-            ' Best-effort; ignore errors
+            If _htmlQueue.Count > 0 OrElse Not _htmlReady Then Return
+            _chatSettings.LastChatHistory = BoundedTranscript()
+            _chatSettings.LastChatHistoryHtml = If(chat.InnerHtml, System.String.Empty)
+            SaveDocumentChat()
+        Catch ex As System.Exception
+            TraceWordPlan("Cannot persist the chat transcript: " & ex.ToString())
         End Try
     End Sub
 
@@ -10718,7 +10850,7 @@ body{{font-family:'Segoe UI',Tahoma,Arial,sans-serif;font-size:{fontPt}pt;line-h
 .msg{{margin:6px 0;word-wrap:break-word;}}
 .msg:after{{content:'';display:block;clear:both;}}
 .msg .who{{font-weight:600;margin-right:4px;float:left;}}
-.msg .content{{display:block;overflow:hidden;}}
+.msg .content{{display:block;overflow:auto;word-wrap:break-word;}}
 .msg.user .who{{color:#333;}}
 .msg.assistant .who{{color:#003366;}}
 .msg.thinking .content{{opacity:.75;font-style:italic;}}
@@ -10783,7 +10915,13 @@ function appendMessage(html) {{
     ''' </summary>
     Public Sub ClearChatHtml()
         _htmlQueue.Clear()
+        If _modernTranscript Then
+            _chatView.Post(New With {.clear = True})
+            If _chatView.Active OrElse Not _chatView.KeepsTranscript Then Return
+        End If
         _htmlReady = False
+        txtChatHistory.Visible = False
+        wbChat.BringToFront()
         InitializeChatHtml()
     End Sub
 
@@ -10996,6 +11134,15 @@ function appendMessage(html) {{
     Private Sub AppendHtml(fragment As String)
         If String.IsNullOrEmpty(fragment) Then Return
 
+        ' Keep the original host fragments. The UI itself (copy buttons, icons,
+        ' transient status) must never enter saved history or a later import.
+        If _modernTranscript Then
+            _htmlQueue.Add(fragment)
+            _chatView.Post(New With {.fragment = fragment})
+            If _chatView.KeepsTranscript AndAlso Not _chatView.Active AndAlso _htmlReady Then AppendClassicFragment(fragment)
+            Return
+        End If
+
         ' Queue if WebBrowser not ready
         If Not _htmlReady OrElse wbChat.Document Is Nothing Then
             _htmlQueue.Add(fragment)
@@ -11011,10 +11158,31 @@ function appendMessage(html) {{
     End Sub
 
     ''' <summary>
+    ''' Displays the same host fragments while the modern surface is parked.
+    ''' </summary>
+    Private Sub AppendClassicFragment(fragment As System.String)
+        If System.String.IsNullOrEmpty(fragment) Then Return
+        Try
+            wbChat.Document.InvokeScript("appendMessage", New System.Object() {fragment})
+        Catch ex As System.Exception
+            TraceWordPlan("Classic chat replay: " & ex.ToString())
+            txtChatHistory.Visible = True
+            txtChatHistory.BringToFront()
+        End Try
+    End Sub
+
+    ''' <summary>
     ''' Handles DocumentCompleted event to flush queued HTML fragments.
     ''' Wires document click handler for link opening.
     ''' </summary>
     Private Sub WbChat_DocumentCompleted(sender As Object, e As WebBrowserDocumentCompletedEventArgs)
+        If _modernTranscript Then
+            If _chatView.Active OrElse Not _chatView.KeepsTranscript OrElse _htmlReady Then Return
+            _htmlReady = True
+            WireDocumentClick()
+            AppendClassicFragment(System.String.Concat(_htmlQueue))
+            Return
+        End If
         _htmlReady = True
 
         WireDocumentClick()
@@ -11022,13 +11190,15 @@ function appendMessage(html) {{
         ' Flush any queued messages
         If _htmlQueue.Count > 0 Then
             Try
-                For Each frag In _htmlQueue
-                    wbChat.Document.InvokeScript("appendMessage", New Object() {frag})
-                Next
-            Catch
-                ' Ignore errors during flush
-            Finally
-                _htmlQueue.Clear()
+                While _htmlQueue.Count > 0
+                    wbChat.Document.InvokeScript("appendMessage", New System.Object() {_htmlQueue(0)})
+                    _htmlQueue.RemoveAt(0)
+                End While
+                If Not ChatLifetimeEnded Then PersistChatHtml()
+            Catch ex As System.Exception
+                TraceWordPlan("Chat display queue failed: " & ex.ToString())
+                txtChatHistory.Visible = True
+                txtChatHistory.BringToFront()
             End Try
         End If
     End Sub

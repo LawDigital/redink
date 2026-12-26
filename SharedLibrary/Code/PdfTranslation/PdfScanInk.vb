@@ -751,8 +751,27 @@ Namespace Agents
 
             ' After the word wipes, small JPEG remnants can be left next to
             ' a glyph. Exclude ONLY isolated, pale, neutral components from
-            ' layout measurements. Original pixels return in Composite.
+            ' layout measurements. Unconfirmed paper specks return in Composite.
             Private restoreNeeded As System.Boolean
+
+            ' Reject a fringe classification unless the component is next to ink
+            ' that actually disappeared in this wipe. A grey mark merely inside
+            ' the OCR rectangle (or any layer protected by the scanner) is not evidence.
+            Private Function NearWipedInk(image As System.Drawing.Bitmap, x0 As System.Int32, y0 As System.Int32,
+                                          x1 As System.Int32, y1 As System.Int32, distance As System.Int32) As System.Boolean
+                Dim removed As System.Int32 = 0
+                For y As System.Int32 = System.Math.Max(0, y0 - distance) To System.Math.Min(height - 1, y1 + distance)
+                    For x As System.Int32 = System.Math.Max(0, x0 - distance) To System.Math.Min(width - 1, x1 + distance)
+                        Dim k = y * width + x
+                        If roles(k) <> 0 OrElse Peak(pixels(k)) >= 140 Then Continue For
+                        If LightPaper(image.GetPixel(x, y)) Then
+                            removed += 1
+                            If removed >= 3 Then Return True
+                        End If
+                    Next
+                Next
+                Return False
+            End Function
 
             Public Sub MaskResidualSpecks(image As System.Drawing.Bitmap, areas As System.Drawing.Rectangle(),
                                           page As System.Int32, trace As System.Action(Of System.String))
@@ -760,18 +779,21 @@ Namespace Agents
                 Dim seen As New System.Collections.BitArray(pixels.Length)
                 Dim component As New System.Collections.Generic.List(Of System.Int32)()
                 Dim count As System.Int32 = 0
+                Dim fringes As System.Int32 = 0
+                Const fringeThreshold As System.Int32 = 175
                 For Each area In areas
                     If area.IsEmpty Then Continue For
                     stopCheck()
                     Dim zone = area
                     zone.Inflate(limit, limit)
                     zone.Intersect(extent)
+                    Dim oversized = False
                     For y As System.Int32 = zone.Top To zone.Bottom - 1
                         For x As System.Int32 = zone.Left To zone.Right - 1
                             Dim i = y * width + x
                             If seen(i) OrElse roles(i) <> 0 Then Continue For
                             Dim value = Low(pixels(i))
-                            If value >= 235 OrElse value < 202 OrElse LightPaper(image.GetPixel(x, y)) Then Continue For
+                            If value >= 235 OrElse value < fringeThreshold OrElse LightPaper(image.GetPixel(x, y)) Then Continue For
                             component.Clear()
                             component.Add(i)
                             seen(i) = True
@@ -781,6 +803,7 @@ Namespace Agents
                             Dim y1 = y
                             Dim pos As System.Int32 = 0
                             Dim isolated = True
+                            Dim pale = True
                             While pos < component.Count
                                 Dim k = component(pos)
                                 Dim a = k Mod width
@@ -790,36 +813,61 @@ Namespace Agents
                                 x1 = System.Math.Max(x1, a)
                                 y0 = System.Math.Min(y0, b)
                                 y1 = System.Math.Max(y1, b)
-                                If x1 - x0 >= limit OrElse y1 - y0 >= limit OrElse Peak(pixels(k)) - Low(pixels(k)) > 8 Then isolated = False
+                                If Low(pixels(k)) < 202 Then pale = False
+                                If Peak(pixels(k)) - Low(pixels(k)) > 8 Then isolated = False
                                 For v As System.Int32 = System.Math.Max(0, b - 1) To System.Math.Min(height - 1, b + 1)
                                     For u As System.Int32 = System.Math.Max(0, a - 1) To System.Math.Min(width - 1, a + 1)
                                         Dim nextPixel = v * width + u
-                                        If seen(nextPixel) OrElse LightPaper(image.GetPixel(u, v)) Then Continue For
+                                        If LightPaper(image.GetPixel(u, v)) Then Continue For
+                                        If seen(nextPixel) Then
+                                            If Not component.Contains(nextPixel) Then isolated = False
+                                            Continue For
+                                        End If
                                         Dim shade = Low(pixels(nextPixel))
-                                        If roles(nextPixel) <> 0 OrElse shade < 202 OrElse shade >= 235 Then
+                                        If roles(nextPixel) <> 0 OrElse shade < fringeThreshold OrElse shade >= 235 Then
                                             isolated = False
                                         Else
                                             If component.Count > limit * limit Then
                                                 trace($"scan paper page={page} retained=large-component ignoredSpecks={count}")
-                                                Return
+                                                oversized = True
+                                                Exit For
                                             End If
                                             component.Add(nextPixel)
                                             seen(nextPixel) = True
                                         End If
                                     Next
+                                    If oversized Then Exit For
                                 Next
+                                If oversized Then Exit While
                             End While
+                            If oversized Then Exit For
                             If Not isolated Then Continue For
+                            Dim small = x1 - x0 < limit AndAlso y1 - y0 < limit
+                            Dim thin = x1 - x0 < 3 * limit AndAlso y1 - y0 < 0.6 * limit
+                            Dim faint = pale AndAlso x1 - x0 < 4 * limit AndAlso y1 - y0 < 0.4 * limit
+                            If Not small AndAlso Not thin AndAlso Not faint Then Continue For
+                            ' Erase only tiny, neutral remnants directly next to a wipe.
+                            ' Grain further away and wider hairlines may be discounted
+                            ' for placement only. Composite restores their original pixels.
+                            Dim fringe = (small OrElse thin) AndAlso NearWipedInk(image, x0, y0, x1, y1, limit)
+                            If Not fringe AndAlso Not (small AndAlso pale) AndAlso
+                               Not NearWipedInk(image, x0, y0, x1, y1, CInt(System.Math.Ceiling(limit * 1.75))) Then Continue For
                             For Each k In component
-                                roles(k) = Tint
+                                If Not fringe Then roles(k) = Tint
                                 image.SetPixel(k Mod width, k \ width, System.Drawing.Color.White)
                             Next
-                            restoreNeeded = True
-                            count += 1
+                            If fringe Then
+                                fringes += 1
+                            Else
+                                restoreNeeded = True
+                                count += 1
+                            End If
                         Next
+                        If oversized Then Exit For
                     Next
                 Next
                 If count > 0 Then trace($"scan paper page={page} ignoredSpecks={count}")
+                If fringes > 0 Then trace($"scan paper page={page} removedFringes={fringes}")
             End Sub
 
             Public Shared Async Function PrepareAsync(image As System.Drawing.Bitmap, lines As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.OcrLineLayout),

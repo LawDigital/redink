@@ -224,7 +224,7 @@ public sealed class CoreCommands
         var options = new AskOptions
         {
             ConversationId = HelperApi.NewConversationId(), Web = false, ThinkingLevel = "",
-            SystemPromptOverride = "Du bist ein sorgfältiger Lektor und Übersetzer. Du gibst nur den bearbeiteten Text zurück.",
+            SystemPromptOverride = Transforms.EditorInstruction,
             TemperatureOverride = 0.2,
         };
         var outcome = await api.AskAsync(c, caps, instruction, text, options, null, ct);
@@ -514,7 +514,7 @@ public sealed class CoreCommands
         // 1. Target language for "Ask Inky: Übersetzen"
         var auto = Texts.Get("settings.translateAuto", Language);
         var options = new List<string> { auto };
-        options.AddRange(Transforms.Languages.Select(kv => kv.Value + " (" + kv.Key + ")"));
+        options.AddRange(Transforms.Languages.Select(code => Texts.Get("lang." + code, Language) + " (" + code + ")"));
         var pick = Dialog.Choose(title, Texts.Get("settings.translate", Language), options.ToArray());
         if (pick.Length > 0) c.TranslateTarget = pick == auto ? "" : pick[(pick.LastIndexOf('(') + 1)..^1];
         // 2. Language of Ask Inky
