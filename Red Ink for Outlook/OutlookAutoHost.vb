@@ -26,13 +26,33 @@ Namespace My
             End Set
         End Property
 
-        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("False")>
-        Public Property OpenInkyAutoForReplies As System.Boolean
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property OpenInkyAutoForReplies As System.String
             Get
-                Return DirectCast(Me(NameOf(OpenInkyAutoForReplies)), System.Boolean)
+                Return DirectCast(Me(NameOf(OpenInkyAutoForReplies)), System.String)
             End Get
-            Set(value As System.Boolean)
+            Set(value As System.String)
                 Me(NameOf(OpenInkyAutoForReplies)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property OpenInkyAutoForNewMail As System.String
+            Get
+                Return DirectCast(Me(NameOf(OpenInkyAutoForNewMail)), System.String)
+            End Get
+            Set(value As System.String)
+                Me(NameOf(OpenInkyAutoForNewMail)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property OpenInkyAutoForForwards As System.String
+            Get
+                Return DirectCast(Me(NameOf(OpenInkyAutoForForwards)), System.String)
+            End Get
+            Set(value As System.String)
+                Me(NameOf(OpenInkyAutoForForwards)) = value
             End Set
         End Property
 
@@ -51,20 +71,37 @@ End Namespace
 
 Partial Public Class ThisAddIn
     Private WithEvents _replyWatch As System.Windows.Forms.Timer
+    Private WithEvents _composeInspectors As Microsoft.Office.Interop.Outlook.InspectorsEvents_Event
     Private _openingReply As System.Boolean
     Private _replyWatchStamp As System.UInt32
     Private _replyWatchRetry As System.Int32
 
     Private Sub StartReplyWatch() Handles Me.Startup
         _replyWatch = New System.Windows.Forms.Timer With {.Interval = 900}
+        AddHandler StartupAvailabilityChanged, AddressOf UpdateReplyWatch
+        Try
+            _composeInspectors = DirectCast(Application.Inspectors, Microsoft.Office.Interop.Outlook.InspectorsEvents_Event)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("MailAuto.Inspectors: timer fallback. " & ex.GetType().Name)
+        End Try
         UpdateReplyWatch()
+    End Sub
+
+    ' A new Inspector can appear without any new keyboard/mouse timestamp.
+    ' Rearm only. WordEditor is often unavailable until after this event.
+    Private Sub ComposeWindowCreated(inspector As Microsoft.Office.Interop.Outlook.Inspector) Handles _composeInspectors.NewInspector
+        If _replyWatch Is Nothing Then Return
+        If Not _replyWatch.Enabled Then UpdateReplyWatch()
+        _replyWatchRetry = 15
     End Sub
 
     Friend Sub UpdateReplyWatch()
         If _replyWatch Is Nothing Then Return
         _replyWatch.Stop()
-        _replyWatchRetry = 4
-        If WordAutoPane.OpenReplies() Then _replyWatch.Start()
+        _replyWatchRetry = 15
+        If Not StartupCommandsAvailable OrElse Not INIloaded Then Return
+        If WordAutoPane.AutoOpen(ComposeKind.NewMail) OrElse WordAutoPane.AutoOpen(ComposeKind.Reply) OrElse
+           WordAutoPane.AutoOpen(ComposeKind.Forward) Then _replyWatch.Start()
     End Sub
 
     ' Inspect only the foreground editor once input has settled. The retry
@@ -76,7 +113,7 @@ Partial Public Class ThisAddIn
         If Not WordAutoPane.ReadyForReply(stamp) Then Return
         If stamp <> _replyWatchStamp Then
             _replyWatchStamp = stamp
-            _replyWatchRetry = 4
+            _replyWatchRetry = 15
         End If
         If _replyWatchRetry = 0 Then Return
         _replyWatchRetry -= 1
@@ -97,15 +134,13 @@ Partial Public Class ThisAddIn
                 _replyWatchRetry = 0
                 Return
             End If
-            If Not IsReplyDraft(draft) Then
-                _replyWatchRetry = 0
-                Return
-            End If
+            Dim kind As ComposeKind = DraftKind(draft)
+            If Not WordAutoPane.AutoOpen(kind) Then Return
             Dim current As Microsoft.Office.Interop.Outlook.MailItem = Nothing
             Dim editor = DraftEditor(owner, current)
-            If current IsNot draft OrElse (editor Is Nothing AndAlso _replyWatchRetry > 0) Then Return
+            If current IsNot draft OrElse editor Is Nothing Then Return
             If Not WordAutoPane.ReadyForReply(stamp) OrElse stamp <> _replyWatchStamp Then Return
-            ShowMailReview(owner, True)
+            ShowMailReview(owner, True, kind)
             If _mailReviews.Exists(Function(v) v.MailOwner Is owner AndAlso v.MailDraft Is draft) Then _replyWatchRetry = 0
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("MailAuto.Watch: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
@@ -114,20 +149,39 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
-    Private Shared Function IsReplyDraft(draft As Microsoft.Office.Interop.Outlook.MailItem) As System.Boolean
-        Dim subject As System.String = If(draft.Subject, "")
-        If System.Text.RegularExpressions.Regex.IsMatch(subject, "(?i)^\s*(?:fw|fwd|wg|tr|i|rv)\s*:") Then Return False
+
+    Private ReadOnly _mailReviews As New System.Collections.Generic.List(Of WordAutoPane)()
+
+    Friend Enum ComposeKind
+        Unknown
+        NewMail
+        Reply
+        Forward
+    End Enum
+
+    Private Shared Function ComposeType(subject As System.String, icon As System.Int32, hasParent As System.Boolean) As ComposeKind
+        Dim title As System.String = If(subject, "")
+        If icon = &H106 OrElse System.Text.RegularExpressions.Regex.IsMatch(title, "(?i)^\s*(?:fw|fwd|wg|tr|i|rv|enc|轉寄|转发|転送)\s*:") Then Return ComposeKind.Forward
+        If icon = &H105 OrElse hasParent OrElse System.Text.RegularExpressions.Regex.IsMatch(title,
+            "(?i)^\s*(?:re|aw|sv|antw|odp|r[ée]p|risp|r|res|vs|答复|回复|返信)\s*(?:\[\d+\])?\s*:") Then Return ComposeKind.Reply
+        Return ComposeKind.NewMail
+    End Function
+
+    Private Shared Function DraftKind(draft As Microsoft.Office.Interop.Outlook.MailItem) As ComposeKind
+        Dim icon As System.Int32 = 0
+        Dim parentId As System.String = Nothing
         Try
-            Dim reference = TryCast(draft.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x1042001F"), System.String)
-            If Not System.String.IsNullOrWhiteSpace(reference) Then Return True
+            icon = CInt(draft.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x10800003"))
+        Catch ex As System.Runtime.InteropServices.COMException
+            ' New unsaved messages may lack both optional MAPI properties.
+        End Try
+        Try
+            parentId = TryCast(draft.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x1042001F"), System.String)
         Catch ex As System.Runtime.InteropServices.COMException
             ' Some stores populate In-Reply-To only on send.
         End Try
-        Return System.Text.RegularExpressions.Regex.IsMatch(subject, "(?i)^\s*(?:re|aw|sv|antw|odp|r[ée]p|risp|r|res|vs|答复|回复|返信)\s*(?:\[\d+\])?\s*:")
+        Return ComposeType(draft.Subject, icon, Not System.String.IsNullOrWhiteSpace(parentId))
     End Function
-
-
-    Private ReadOnly _mailReviews As New System.Collections.Generic.List(Of WordAutoPane)()
 
     Friend Shared Function AutoUiThread() As Global.SharedLibrary.SharedLibrary.OfficeUiThreadAwaitable
         Return EnsureUIThread()
@@ -168,7 +222,7 @@ Partial Public Class ThisAddIn
         End Try
     End Function
 
-    Friend Sub ShowMailReview(owner As System.Object, Optional automatic As System.Boolean = False)
+    Friend Sub ShowMailReview(owner As System.Object, Optional automatic As System.Boolean = False, Optional detected As ComposeKind = ComposeKind.Unknown)
         If Not StartupCommandsAvailable OrElse AutoDocumentBusy() Then Return
         Dim review As WordAutoPane = Nothing
         Try
@@ -194,11 +248,11 @@ Partial Public Class ThisAddIn
                 _mailReviews.Add(review)
                 AddHandler review.Disposed, AddressOf ForgetMailReview
             End If
-            review.ShowMail(owner, draft)
+            review.ShowMail(owner, draft, If(detected = ComposeKind.Unknown, DraftKind(draft), detected))
         Catch ex As System.Exception
             If review IsNot Nothing Then review.EndSession()
             System.Diagnostics.Trace.WriteLine("MailAuto.Open: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
-            If Not automatic Then Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Click inside your reply and open Inky Auto again.", "Inky Auto")
+            If Not automatic Then Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Click inside your message and open Inky Auto again.", "Inky Auto")
         End Try
     End Sub
 
@@ -211,6 +265,8 @@ Partial Public Class ThisAddIn
     Private Sub CloseMailReviews() Handles Me.Shutdown, Application.Quit
         If _replyWatch IsNot Nothing Then
             _replyWatch.Stop()
+            RemoveHandler StartupAvailabilityChanged, AddressOf UpdateReplyWatch
+            _composeInspectors = Nothing
             _replyWatch.Dispose()
             _replyWatch = Nothing
         End If
@@ -265,16 +321,24 @@ Partial Friend NotInheritable Class WordAutoPane
     Private ReadOnly _chooseText As System.Windows.Forms.Button = ActionButton("Choose review text…", AddressOf ToggleTextOptions)
     Private ReadOnly _textOptions As New System.Collections.Generic.List(Of System.Windows.Forms.Control)()
     Private ReadOnly _replyHelp As System.Windows.Forms.Label = Caption("Place the cursor in your last paragraph, before your signature.")
-    Private ReadOnly _sourceHelp As System.Windows.Forms.Label = Caption("Select the sender's message below your reply to check for open points.")
+    Private ReadOnly _sourceHelp As System.Windows.Forms.Label = Caption("Select the sender's message below your message to check for open points.")
     Private _choosingText As System.Boolean
     Private ReadOnly _reconnect As System.Windows.Forms.Button = ActionButton("Retry", AddressOf RetryMail)
     Private _bodyFormat As Microsoft.Office.Interop.Outlook.OlBodyFormat
     Private _disconnected As System.Boolean
-    Private _priorPlainText As System.String
+    Private _priorDraftText As System.String
+    Private _composeKind As ThisAddIn.ComposeKind
+    Private _isReply As System.Boolean
+    Private _followDraftEnd As System.Boolean
+    Private _boundaryInterior As Microsoft.Office.Interop.Word.Range
+    Private _boundaryPrefix As System.String
+    Private _manualOriginal As System.Boolean
     Private _cursorOutside As System.Boolean
     Private _noCursor As System.Boolean
 
-    Private ReadOnly _openReplies As System.Windows.Forms.CheckBox = Check("Open Inky Auto automatically for replies", False)
+    Private ReadOnly _openNewMail As System.Windows.Forms.CheckBox = Check("Open automatically for new mail", True)
+    Private ReadOnly _openReplies As System.Windows.Forms.CheckBox = Check("Open automatically for replies", True)
+    Private ReadOnly _openForwards As System.Windows.Forms.CheckBox = Check("Open automatically for forwards", True)
     Private ReadOnly _answerCheck As System.Windows.Forms.CheckBox = Check("Check for unanswered questions and requests", True)
     Private _pointStatus As System.String = ""
     Private _openPoints As New System.Collections.Generic.List(Of (Quote As System.String, PartialAnswer As System.Boolean))()
@@ -285,13 +349,20 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _lastComparison As System.String
     Private _coverageText As System.String = ""
 
-    Friend Shared Function OpenReplies() As System.Boolean
+    Friend Shared Function AutoOpen(kind As ThisAddIn.ComposeKind) As System.Boolean
         Try
-            Return My.Settings.OpenInkyAutoForReplies
+            Select Case kind
+                Case ThisAddIn.ComposeKind.NewMail
+                    Return ReviewPreference(My.Settings.OpenInkyAutoForNewMail, ThisAddIn.INI_InkyAutoOutlookDefault)
+                Case ThisAddIn.ComposeKind.Reply
+                    Return ReviewPreference(My.Settings.OpenInkyAutoForReplies, ThisAddIn.INI_InkyAutoOutlookDefault)
+                Case ThisAddIn.ComposeKind.Forward
+                    Return ReviewPreference(My.Settings.OpenInkyAutoForForwards, ThisAddIn.INI_InkyAutoOutlookDefault)
+            End Select
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("MailAuto.OpenPreference: " & ex.GetType().Name)
-            Return False
         End Try
+        Return False
     End Function
 
     Friend Shared Function ReadyForReply(ByRef stamp As System.UInt32) As System.Boolean
@@ -359,7 +430,9 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Sub BindReviewHost(view As WordInkySurface)
         view.Bind("on", _on)
+        view.Bind("autoNew", _openNewMail, AddressOf SaveMailOptions)
         view.Bind("always", _openReplies, AddressOf SaveMailOptions)
+        view.Bind("autoForward", _openForwards, AddressOf SaveMailOptions)
         view.Bind("answers", _answerCheck, AddressOf SaveMailOptions)
         view.Watch(_reconnect, _summaryTile, _chooseText, _scopeNote)
         view.Watch(_textOptions.ToArray())
@@ -381,6 +454,7 @@ Partial Friend NotInheritable Class WordAutoPane
             Next
         End If
         Return New With {
+            .reply = ReplyPresentation(), .isReply = _isReply,
             .retry = _reconnect.Visible, .canRetry = _reconnect.Enabled,
             .scopeNote = If(_scopeNote.Visible, _scopeNote.Text, ""),
             .choose = _chooseText.Text, .canChoose = _chooseText.Enabled, .options = options,
@@ -389,8 +463,23 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub ReviewHostAction(key As System.String, data As Newtonsoft.Json.Linq.JObject)
+        If key = "replyCancel" Then
+            CancelReply()
+            Return
+        End If
+        If key = "replyStatus" Then
+            ' A view change may discard a queued action. A status query never writes.
+            _reviewView.Post(New With {.replyState = ReplyPresentation(), .requested = CLng(data("version"))})
+            Return
+        End If
         If _acting Then Return
         Select Case key
+            Case "replyHeight"
+                If data("value") IsNot Nothing AndAlso data("value").Type = Newtonsoft.Json.Linq.JTokenType.Integer Then
+                    SetReplyHeight(CInt(data("value")))
+                End If
+            Case "draft", "replyGenerate", "replyDictate"
+                ReplyAction(key, data)
             Case "retry"
                 If _reconnect.Visible AndAlso _reconnect.Enabled Then _reconnect.PerformClick()
             Case "chooseText"
@@ -408,6 +497,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub ConfigureHostOptions()
+        ConfigureReplyComposer()
         _hostIdleStatus = AddressOf MailIdleStatus
         _hostReadFailure = AddressOf MailReadFailed
         _reconnect.Visible = False
@@ -415,14 +505,16 @@ Partial Friend NotInheritable Class WordAutoPane
         _track.Checked = False
         _track.Visible = False
         _rest.Text = "Check entire reply"
+        _options.Controls.Add(_openNewMail)
         _options.Controls.Add(_openReplies)
+        _options.Controls.Add(_openForwards)
         _options.Controls.Add(_answerCheck)
         _scopeHelp.SetToolTip(_answerCheck, "Checks only the previous email, with Content or, if disabled, Spelling and grammar.")
         _scopeHelp.SetToolTip(_rest, "When off, only the current paragraph is checked. Checking for unanswered requests requires the whole reply.")
         _options.Controls.Add(_scopeNote)
         _options.Controls.Add(_chooseText)
         _textOptions.Add(_replyHelp)
-        _textOptions.Add(ActionButton("Set last paragraph of my reply", AddressOf LimitToParagraph))
+        _textOptions.Add(ActionButton("Set last paragraph of my message", AddressOf LimitToParagraph))
         _textOptions.Add(_sourceHelp)
         _textOptions.Add(ActionButton("Use selection as original email", AddressOf ChooseIncoming))
         _textOptions.Add(Caption("Undo both choices for this draft."))
@@ -435,7 +527,9 @@ Partial Friend NotInheritable Class WordAutoPane
             .BackColor = System.Drawing.SystemColors.Window, .Visible = False, .AccessibleName = "Reply coverage"}
         _cards.Controls.Add(_summaryTile)
         RefreshHostOptions()
+        AddHandler _openNewMail.Click, AddressOf SaveMailOptions
         AddHandler _openReplies.Click, AddressOf SaveMailOptions
+        AddHandler _openForwards.Click, AddressOf SaveMailOptions
         AddHandler _answerCheck.Click, AddressOf SaveMailOptions
         AddHandler _rest.CheckedChanged, AddressOf AnswerScopeChanged
         AddHandler _on.CheckedChanged, AddressOf AnswerScopeChanged
@@ -447,16 +541,20 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub RefreshHostOptions()
-        _openReplies.Checked = OpenReplies()
-        _answerCheck.Checked = My.Settings.InkyAutoCheckAnswers
-        _scopeNote.Visible = _answerCheck.Checked AndAlso Not _rest.Checked
-        If _replyLimit Is Nothing Then
+        _openNewMail.Checked = AutoOpen(ThisAddIn.ComposeKind.NewMail)
+        _openReplies.Checked = AutoOpen(ThisAddIn.ComposeKind.Reply)
+        _openForwards.Checked = AutoOpen(ThisAddIn.ComposeKind.Forward)
+        _answerCheck.Visible = _isReply
+        _answerCheck.Checked = _isReply AndAlso My.Settings.InkyAutoCheckAnswers
+        _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
+        If _replyLimit Is Nothing OrElse _followDraftEnd Then
             _replyHelp.Text = "Signature included by mistake? Place the cursor in your last paragraph."
         Else
-            _replyHelp.Text = "To change how much of your reply is checked, click in its last paragraph."
+            _replyHelp.Text = "To change how much of your message is checked, click in its last paragraph."
         End If
-        _sourceHelp.Text = If(_incoming Is Nothing, "Original email not detected. ", "") &
-            "For open points, select only the immediately preceding message below your reply."
+        _sourceHelp.Text = If(_isReply, If(_incoming Is Nothing, "Original email not detected. ", "") &
+            "For open points, select only the immediately preceding message below your reply.",
+            "To exclude a previous message from the review, select it in the editor.")
         If Not _configuring Then SetTextOptions(False)
     End Sub
 
@@ -479,32 +577,39 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub SaveMailOptions(sender As System.Object, e As System.EventArgs)
-        Dim opened As System.Boolean = My.Settings.OpenInkyAutoForReplies
+        Dim openedNew As System.String = My.Settings.OpenInkyAutoForNewMail
+        Dim opened As System.String = My.Settings.OpenInkyAutoForReplies
+        Dim openedForward As System.String = My.Settings.OpenInkyAutoForForwards
         Dim compare As System.Boolean = My.Settings.InkyAutoCheckAnswers
         Try
-            If sender Is _openReplies Then My.Settings.OpenInkyAutoForReplies = _openReplies.Checked
-            If sender Is _answerCheck Then My.Settings.InkyAutoCheckAnswers = _answerCheck.Checked
+            If sender Is _openNewMail Then My.Settings.OpenInkyAutoForNewMail = _openNewMail.Checked.ToString()
+            If sender Is _openReplies Then My.Settings.OpenInkyAutoForReplies = _openReplies.Checked.ToString()
+            If sender Is _openForwards Then My.Settings.OpenInkyAutoForForwards = _openForwards.Checked.ToString()
+            If _isReply AndAlso sender Is _answerCheck Then My.Settings.InkyAutoCheckAnswers = _answerCheck.Checked
             My.Settings.Save()
             Globals.ThisAddIn.UpdateReplyWatch()
             If sender Is _answerCheck Then
-                _scopeNote.Visible = _answerCheck.Checked AndAlso Not _rest.Checked
+                _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
                 If _proof.Supplement IsNot Nothing Then _proof.ClearRequest()
                 If _deep.Supplement IsNot Nothing Then _deep.ClearRequest()
                 ResetPoints()
             End If
         Catch ex As System.Exception
+            My.Settings.OpenInkyAutoForNewMail = openedNew
             My.Settings.OpenInkyAutoForReplies = opened
+            My.Settings.OpenInkyAutoForForwards = openedForward
             My.Settings.InkyAutoCheckAnswers = compare
             RefreshHostOptions()
-            _status.Text = "Cannot save reply preferences."
+            _status.Text = "Cannot save mail preferences."
             System.Diagnostics.Trace.WriteLine("MailAuto.Preferences: " & ex.GetType().Name)
         End Try
     End Sub
 
     Private Sub AnswerScopeChanged(sender As System.Object, e As System.EventArgs)
         If _closing Then Return
+        _replyPanel.Visible = Not _configuring
         If _cards.Visible AndAlso _choosingText Then SetTextOptions(False)
-        _scopeNote.Visible = _answerCheck.Checked AndAlso Not _rest.Checked
+        _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
         If Not _rest.Checked OrElse Not _on.Checked Then ResetPoints()
         _summaryTile.Visible = _cards.Visible AndAlso _rest.Checked AndAlso _answerCheck.Checked AndAlso _on.Checked AndAlso _pointStatus.Length > 0
     End Sub
@@ -536,6 +641,8 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Sub DisconnectMail(reason As System.String)
         If _closing OrElse _disconnected Then Return
         _disconnected = True
+        CancelReply()
+        _replyPanel.Enabled = False
         StopReading()
         If _on.Checked Then _on.Checked = False
         _on.Enabled = False
@@ -545,8 +652,8 @@ Partial Friend NotInheritable Class WordAutoPane
         _on.Text = "Off"
         _status.Text = If(IsPlainMail(), "Plain text · ", "") & reason & " " &
             If(TypeOf MailOwner Is Microsoft.Office.Interop.Outlook.Explorer,
-                "Click in the reply and retry, or pop it out and open Inky Auto there.",
-                "Click in the message body and retry. If unavailable, choose Format Text > HTML and retry.")
+                "Click in your message and retry, or pop it out and open Inky Auto there.",
+                "Click in the message body and retry. The current message format will be kept.")
         _reconnect.Visible = True
         System.Diagnostics.Trace.WriteLine("MailAuto.Disconnect: " & _bodyFormat.ToString() & " · " & reason)
     End Sub
@@ -556,28 +663,35 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Function MailIdleStatus() As System.String
-        If _lastReplyEnd <= 0 Then Return "No reply text detected. Use Settings > Choose review text."
-        If _cursorOutside Then Return "Click in your reply or use Settings > Choose review text."
+        Dim noun As System.String = If(_isReply, "reply", "mail")
+        If _lastReplyEnd <= 0 Then Return "Edit your " & noun & " to start checking."
+        If _cursorOutside Then Return "Click in your " & noun & " or use Settings > Choose review text."
         If Not _rest.Checked Then
-            If _noCursor OrElse _localStart < 0 Then Return "Click in your reply or enable Check entire reply."
+            If _noCursor OrElse _localStart < 0 Then Return "Click in your " & noun & " or enable Check entire " & noun & "."
             Return If(_blocks.Values.Any(Function(p) InReviewScope(p.Sample)), "Checked", "Type in the current paragraph to start.")
         End If
-        If _replyLimit IsNot Nothing AndAlso _changeRevision = 0 Then Return "Edit your reply to start. Adjust the range in Settings > Choose review text."
-        Return If(_changeRevision = 0, "Edit your reply to start checking.", "Waiting for changes")
+        Return If(_changeRevision = 0, "Edit your " & noun & " to start checking.", "Waiting for changes")
     End Function
 
-    ' In plain text the editor can omit Selection or leave it on the quoted
-    ' message. Find the first actual change in the bounded reply, never in the
-    ' signature or incoming mail. The first read only establishes a baseline.
-    Private Sub CheckPlainReply(finish As System.Int32)
-        If finish <= 0 OrElse finish > 8000 Then
-            _priorPlainText = Nothing
+    ' Model preparation and delayed auto-opening can complete after the first
+    ' keystrokes. A nonempty first sample must schedule a check in every format.
+    Private Sub CheckDraftText(finish As System.Int32)
+        If finish <= 0 Then
+            _priorDraftText = Nothing
             Return
         End If
-        Dim area = Document.Range((0), (finish))
+        Dim limit As System.Int32 = System.Math.Min(finish, 8000)
+        Dim area = Document.Range((0), (limit))
         Dim current As System.String = ReviewText(area)
-        Dim previous As System.String = _priorPlainText
-        _priorPlainText = current
+        Dim previous As System.String = _priorDraftText
+        _priorDraftText = current
+        If _changeRevision = 0 AndAlso (Not System.String.IsNullOrWhiteSpace(current) OrElse finish > limit) Then
+            _changeRevision += 1
+            _probeAfter = System.DateTime.MinValue
+            _sweepAfter = System.DateTime.MinValue
+            If _noCursor OrElse _cursorOutside Then _pendingReviewPosition = 0
+            Return
+        End If
         If previous Is Nothing OrElse previous = current Then Return
         Dim index As System.Int32 = 0
         Dim common As System.Int32 = System.Math.Min(previous.Length, current.Length)
@@ -585,7 +699,7 @@ Partial Friend NotInheritable Class WordAutoPane
             index += 1
         End While
         If _baselineReady AndAlso finish = _length Then _changeRevision += 1
-        If current.Length = finish Then
+        If current.Length = limit Then
             _pendingReviewPosition = System.Math.Min(index, finish - 1)
         Else
             ' Do not use projected string offsets as physical positions.
@@ -595,11 +709,20 @@ Partial Friend NotInheritable Class WordAutoPane
         _probeAfter = System.DateTime.MinValue
     End Sub
 
-    Friend Sub ShowMail(owner As System.Object, draft As Microsoft.Office.Interop.Outlook.MailItem)
+    Friend Sub ShowMail(owner As System.Object, draft As Microsoft.Office.Interop.Outlook.MailItem, kind As ThisAddIn.ComposeKind)
         Dim failure As System.String = ""
         If _pane Is Nothing Then
             MailOwner = owner
             MailDraft = draft
+            _composeKind = kind
+            _isReply = kind = ThisAddIn.ComposeKind.Reply
+            _answerCheck.Visible = _isReply
+            _answerCheck.Checked = _isReply AndAlso My.Settings.InkyAutoCheckAnswers
+            If Not _isReply Then
+                _rest.Text = "Check entire mail"
+                _scopeHelp.SetToolTip(_rest, "When off, only the current paragraph is checked.")
+                _scopeNote.Text = "Open points paused. Enable 'Check entire mail' below."
+            End If
             Dim inspector = TryCast(owner, Microsoft.Office.Interop.Outlook.Inspector)
             If inspector IsNot Nothing Then
                 _inspectorEvents = DirectCast(inspector, Microsoft.Office.Interop.Outlook.InspectorEvents_10_Event)
@@ -625,7 +748,7 @@ Partial Friend NotInheritable Class WordAutoPane
                     If IsPlainMail() Then _on.Text = "On · Plain text"
                 End If
             Catch ex As System.Exception
-                failure = "Outlook cannot read the reply area."
+                failure = "Outlook cannot read the message body."
                 System.Diagnostics.Trace.WriteLine("MailAuto.Attach: " & ex.HResult.ToString("X8"))
             End Try
             _lastWidth = 0
@@ -645,6 +768,7 @@ Partial Friend NotInheritable Class WordAutoPane
             If _hwnd = System.IntPtr.Zero Then Throw New System.InvalidOperationException("No Outlook host window.")
         End If
         StartReviewSurface()
+        If failure = "" Then LoadReplyStyles()
         If failure <> "" Then
             DisconnectMail(failure)
             Return
@@ -663,6 +787,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub ReleaseReviewHost()
+        CancelReply()
         _scopeHelp.Dispose()
         Try
             _explorerEvents = Nothing
@@ -673,6 +798,8 @@ Partial Friend NotInheritable Class WordAutoPane
         _incoming = Nothing
         _nativeLimit = Nothing
         _replyLimit = Nothing
+        _boundaryInterior = Nothing
+        _boundaryPrefix = Nothing
         MailOwner = Nothing
         MailDraft = Nothing
     End Sub
@@ -684,7 +811,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If current Is MailDraft AndAlso editor Is Document AndAlso current.BodyFormat = _bodyFormat Then Return True
         ' Losing foreground focus alone must not discard a different editor session.
         If Globals.ThisAddIn.Application.ActiveWindow() Is MailOwner AndAlso Not _closing AndAlso Not _configuring Then
-            DisconnectMail("The active reply, format or editor changed.")
+            DisconnectMail("The active draft, format or editor changed.")
         End If
         Return False
     End Function
@@ -729,7 +856,15 @@ Partial Friend NotInheritable Class WordAutoPane
                 Dim head = Document.Content.Duplicate
                 head.SetRange(0, System.Math.Min(head.End, 24000))
                 Dim raw As System.String = If(head.Text, "")
-                Dim separator = ReplyHeaders.Match(raw.Replace(Microsoft.VisualBasic.ChrW(11), Microsoft.VisualBasic.ChrW(13)))
+                Dim scan As System.String = raw.Replace(Microsoft.VisualBasic.ChrW(11), Microsoft.VisualBasic.ChrW(13))
+                If _nativeLimit Is Nothing AndAlso IsPlainMail() Then
+                    Dim signature = PlainSignature.Match(scan)
+                    If signature.Success Then
+                        Dim boundary As System.Int32 = ThisAddIn.MailOffset(head, raw, signature.Index)
+                        _nativeLimit = Document.Range((boundary), (head.End))
+                    End If
+                End If
+                Dim separator = ReplyHeaders.Match(scan)
                 If separator.Success Then
                     Dim pos As System.Int32 = ThisAddIn.MailOffset(head, raw, separator.Index)
                     head.SetRange(pos, head.End)
@@ -744,16 +879,31 @@ Partial Friend NotInheritable Class WordAutoPane
             _incoming = Nothing
             System.Diagnostics.Trace.WriteLine("MailAuto.Separator: " & ex.GetType().Name)
         End Try
+        ' When a message starts with its signature or history, typing at offset
+        ' zero can expand the native range. Retain a second anchor INSIDE the
+        ' protected text. Never guess a boundary from managed string lengths.
+        _boundaryInterior = Nothing
+        _boundaryPrefix = Nothing
+        If _nativeLimit IsNot Nothing AndAlso _nativeLimit.Start = 0 AndAlso _nativeLimit.End > 1 Then
+            _boundaryPrefix = Document.Range((0), (System.Math.Min(96, _nativeLimit.End))).Text
+            _boundaryInterior = Document.Range((1), (2))
+        End If
+        _followDraftEnd = False
         If _nativeLimit Is Nothing Then
             SetParagraphLimit(True)
+            ' An empty compose window has no separator. A live range pinned
+            ' to the first paragraph does not necessarily follow a new paragraph.
+            _followDraftEnd = _replyLimit.End = Document.Content.End
             System.Diagnostics.Trace.WriteLine("MailAuto.Scope: no detected separator, using the activation paragraph as the reply limit")
         End If
     End Sub
 
     ' Require structured header lines. A sentence beginning with "From" or
     ' a date in the draft is insufficient to classify text as correspondence.
+    Private Shared ReadOnly PlainSignature As New System.Text.RegularExpressions.Regex(
+        "(?:\A|(?<=[\r\n]))-- (?=[\r\n])", System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromMilliseconds(100))
     Private Shared ReadOnly ReplyHeaders As New System.Text.RegularExpressions.Regex(
-        "(?i)(?:\A|(?<=[\r\n]))[ \t\u00A0>]*(?:-{3,}[ \t]*(?:original message|ursprüngliche nachricht|message d.origine|messaggio originale|mensaje original)[ \t]*-{3,}|" &
+        "(?i)(?:\A|(?<=[\r\n]))[ \t\u00A0>]*(?:-{3,}[ \t]*(?:original message|ursprüngliche nachricht|message d.origine|messaggio originale|mensaje original|forwarded message|weitergeleitete nachricht|message transféré|messaggio inoltrato|mensaje reenviado)[ \t]*-{3,}|" &
         "(?:from|von|de|da|van|från|od)[ \t]*:[^\r\n]{1,700}[\r\n][\r\n \t>\u00A0]*(?:sent|gesendet|envoyé|inviato|enviado|verzonden|skickat|wysłano|date|datum|data|fecha|to|an|à|para|aan|till|do|subject|betreff|objet|oggetto|asunto|onderwerp)[ \t]*:[^\r\n]{1,400}|" &
         "(?:on |am |le |il |el |op |den )[^\r\n]{1,350}(?:wrote|schrieb[^\r\n]{0,160}|a écrit|ha scritto|escribió|schreef[^\r\n]{0,160}|skrev[^\r\n]{0,160})[ \t]*:)",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromMilliseconds(100))
@@ -763,6 +913,9 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim previousLimit = _nativeLimit
         Dim previousEnd = _replyLimit
         Dim previousSource = _incoming
+        Dim previousFollow = _followDraftEnd
+        Dim previousInterior = _boundaryInterior
+        Dim previousPrefix = _boundaryPrefix
         Try
             _nativeLimit = Nothing
             _replyLimit = Nothing
@@ -773,12 +926,16 @@ Partial Friend NotInheritable Class WordAutoPane
             _lastReplyEnd = -1
             RenderAfterBoundary()
             RefreshHostOptions()
-            _status.Text = If(_replyLimit Is Nothing, "Reply detected.", "Using the cursor paragraph as the end.")
+            _manualOriginal = False
+            _status.Text = If(_replyLimit Is Nothing OrElse _followDraftEnd, "Message detected.", "Using the cursor paragraph as the end.")
         Catch ex As System.Exception
             _nativeLimit = previousLimit
             _replyLimit = previousEnd
             _incoming = previousSource
-            _status.Text = "Could not detect the reply end."
+            _followDraftEnd = previousFollow
+            _boundaryInterior = previousInterior
+            _boundaryPrefix = previousPrefix
+            _status.Text = "Could not detect the end of the message."
             System.Diagnostics.Trace.WriteLine("MailAuto.Detect: " & ex.GetType().Name)
         End Try
     End Sub
@@ -789,10 +946,11 @@ Partial Friend NotInheritable Class WordAutoPane
             Dim selection = ReviewSelection()
             If selection Is Nothing OrElse selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
                 selection.Start <= 0 OrElse selection.End <= selection.Start OrElse selection.End - selection.Start > 12000 Then
-                _status.Text = "Select the original email below your reply (up to 12,000 characters)."
+                _status.Text = "Select the original email below your message (up to 12,000 characters)."
                 Return
             End If
             _incoming = selection.Range.Duplicate
+            _manualOriginal = True
             StopReading()
             ResetReview()
             _lastReplyEnd = -1
@@ -818,12 +976,13 @@ Partial Friend NotInheritable Class WordAutoPane
         ElseIf allowFirst Then
             paragraph = Document.Paragraphs.First.Range.Duplicate
         Else
-            Throw New System.InvalidOperationException("Select your reply.")
+            Throw New System.InvalidOperationException("Select your message.")
         End If
         If (_nativeLimit IsNot Nothing AndAlso paragraph.Start >= _nativeLimit.Start) OrElse
-            (_incoming IsNot Nothing AndAlso paragraph.Start >= _incoming.Start) Then Throw New System.InvalidOperationException("Select a paragraph in your reply.")
+            (_incoming IsNot Nothing AndAlso paragraph.Start >= _incoming.Start) Then Throw New System.InvalidOperationException("Select a paragraph in your message.")
         paragraph.SetRange(System.Math.Max(paragraph.Start, paragraph.End - 1), paragraph.End)
         _replyLimit = paragraph
+        _followDraftEnd = False
     End Sub
 
     Private Sub LimitToParagraph(sender As System.Object, e As System.EventArgs)
@@ -835,9 +994,9 @@ Partial Friend NotInheritable Class WordAutoPane
             _lastReplyEnd = -1
             RenderAfterBoundary()
             RefreshHostOptions()
-            _status.Text = "Reply boundary updated."
+            _status.Text = "Message boundary updated."
         Catch ex As System.Exception
-            _status.Text = "Click in the last paragraph of your reply first."
+            _status.Text = "Click in the last paragraph of your message first."
             System.Diagnostics.Trace.WriteLine("MailAuto.Scope: " & ex.GetType().Name)
         End Try
     End Sub
@@ -854,7 +1013,7 @@ Partial Friend NotInheritable Class WordAutoPane
         "Populate both arrays independently. Only if both are empty return {""items"":[],""points"":[]}"
 
     Private Sub ResetPoints()
-        _priorPlainText = Nothing
+        _priorDraftText = Nothing
         _pointsRevision = -1
         _originalText = Nothing
         _knownPoints = Nothing
@@ -1018,7 +1177,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function PreparePoints() As ReviewSupplement
-        If Not _answerCheck.Checked OrElse Not _rest.Checked OrElse _pointsRevision = _changeRevision Then Return Nothing
+        If Not _isReply OrElse Not _answerCheck.Checked OrElse Not _rest.Checked OrElse _pointsRevision = _changeRevision Then Return Nothing
         Try
             If _incoming Is Nothing Then
                 _pointsRevision = _changeRevision
@@ -1076,7 +1235,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub PublishPoints(extra As ReviewSupplement, result As AutoResult)
-        If Not _answerCheck.Checked OrElse Not _rest.Checked Then Return
+        If Not _isReply OrElse Not _answerCheck.Checked OrElse Not _rest.Checked Then Return
         ' One shared response failed. The review status already explains it.
         If result.Extra Is Nothing Then
             DisplayPoints("")
@@ -1137,10 +1296,22 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Function ReviewEnd() As System.Int32
         Dim finish As System.Int32 = Document.Content.End
+        If _boundaryInterior IsNot Nothing AndAlso _nativeLimit IsNot Nothing AndAlso _nativeLimit.Start = 0 AndAlso
+           _boundaryInterior.Start > 1 AndAlso Not System.String.IsNullOrWhiteSpace(_boundaryPrefix) Then
+            Dim first As System.Int32 = _boundaryInterior.Start - 1
+            If first < _nativeLimit.End AndAlso System.String.Equals(
+                Document.Range((first), (System.Math.Min(first + 96, _nativeLimit.End))).Text, _boundaryPrefix, System.StringComparison.Ordinal) Then
+                _nativeLimit.SetRange(first, _nativeLimit.End)
+                If _incoming IsNot Nothing AndAlso _incoming.Start = 0 AndAlso Not _manualOriginal AndAlso _incoming.End > first Then
+                    _incoming.SetRange(first, _incoming.End)
+                End If
+                _boundaryInterior = Nothing
+            End If
+        End If
         If _nativeLimit Is Nothing AndAlso _replyLimit Is Nothing Then Throw New System.InvalidOperationException("No reply boundary.")
         If _nativeLimit IsNot Nothing Then finish = System.Math.Min(finish, _nativeLimit.Start)
         If _incoming IsNot Nothing Then finish = System.Math.Min(finish, _incoming.Start)
-        If _replyLimit IsNot Nothing Then finish = System.Math.Min(finish, _replyLimit.End)
+        If _replyLimit IsNot Nothing AndAlso Not _followDraftEnd Then finish = System.Math.Min(finish, _replyLimit.End)
         Return finish
     End Function
 
@@ -1154,7 +1325,11 @@ Partial Friend NotInheritable Class WordAutoPane
             MarkPointsPending()
         End If
         Dim now = System.DateTime.UtcNow
-        If _lastReplyEnd >= 0 AndAlso _limitStamp = input.Stamp AndAlso now < _checkLimitAfter Then Return True
+        If _baselineReady AndAlso _lastReplyEnd >= 0 AndAlso _limitStamp = input.Stamp AndAlso now < _checkLimitAfter Then Return True
+        If _followDraftEnd AndAlso Not _manualOriginal AndAlso (Document.Bookmarks.Exists("_MailAutoSig") OrElse Document.Bookmarks.Exists("_MailOriginal")) Then
+            ' Some editors add the signature after the Inspector is visible.
+            FindReplyLimit()
+        End If
         Dim finish As System.Int32 = ReviewEnd()
         If finish <> _lastReplyEnd Then
             For Each block As Passage In _blocks.Values.Where(Function(p) p.Sample.Finish > finish).ToArray()
@@ -1163,7 +1338,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _probeAfter = System.DateTime.MinValue
             _lastReplyEnd = finish
         End If
-        If IsPlainMail() AndAlso _rest.Checked Then CheckPlainReply(finish)
+        If _rest.Checked Then CheckDraftText(finish)
         _limitStamp = input.Stamp
         _checkLimitAfter = now.AddSeconds(2)
         Return True
@@ -1273,7 +1448,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function EditableReply(hit As Microsoft.Office.Interop.Word.Range) As System.Boolean
-        _editStep = "The quoted text is outside the current reply"
+        _editStep = "The quoted text is outside the current draft"
         If hit.Document IsNot Document OrElse hit.End > ReviewEnd() OrElse hit.Start >= hit.End OrElse
             hit.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Return False
         _editStep = "This passage contains a link, field or object"

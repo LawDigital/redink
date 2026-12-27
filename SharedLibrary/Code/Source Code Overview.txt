@@ -37,12 +37,12 @@
 ' Purpose:
 '   Current architectural inventory of all hand-authored VB source files and
 '   the embedded Markdown editor in this package, with supporting project/assets
-'   described separately. Inventory check on 2026-12-25 across all five projects.
+'   described separately. Inventory check on 2026-12-27 across all five projects.
 '
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    532 hand-maintained VB source files and the embedded Markdown editor.
+' Scope:    543 hand-maintained VB source files and the embedded Markdown editor.
 '           The 22 generated or designer-maintained VB files are listed separately.
 ' Headers:  Start each new or revised hand-maintained .vb file with the product,
 '           copyright and license notice, then a delimited block containing the
@@ -51,6 +51,80 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2026-12-27 — V.271226. Swiss salutations and workflow completion.
+'   SharedMethods.TextHandling supplies Swiss correspondence guidance and a
+'   German-only salutation check for Word and Outlook. WordAutoReview and
+'   WordAutoSession share punctuation checks. The host commands and wizard
+'   describe the existing DoubleS switch. WorkflowContinuity publishes state
+'   with timings and schedules independent maintenance for both tool loops.
+'   Project membership and deployed dependencies remain unchanged.
+'
+' 2026-12-27 — V.271226. Word Chat startup and verified list responses.
+'   WordInkyChat and WordInkySurface coordinate startup availability and one
+'   cold controller retry. Form1, NativeFormatting and CommandRecovery validate
+'   list content before execution and publish results after Word verification.
+'   Word and Outlook share bounded tool detection and await WorkflowContinuity
+'   checkpoint I/O outside the Office UI thread. No new dependency or INI key.
+'
+' 2026-12-27 — V.271226. Word Chat and Inky Auto side by side.
+'   WordAutoEdits.vb owns the per-user WordPanesSideBySide setting (True) and
+'   coordinates the two native panes within one document window. WordInkyChat.vb
+'   and WordAutoEdits.vb bind both Classic controls and the matching switches
+'   in WordInky.html. Other hosts omit this option. No project or dependency changes.
+'
+' 2026-12-27 — V.271226. Inky Auto defaults and native note layout.
+'   SharedMethods.Constants, SharedContext, all three ThisAddIn.Properties bridges,
+'   SharedMethods.LoadConfig, SharedMethods.Settings and the embedded ConfigWizard.json
+'   expose InkyAutoWordDefault (False) and InkyAutoOutlookDefault (True).
+'   WordAutoPane resolves unset and explicit preferences. WordAutoEdits handles new
+'   and opened documents. OutlookAutoHost observes configuration availability and the
+'   Outlook entry point rechecks settings after reload. OutlookAutoReply and WordInky.html
+'   label the folded composer Generate. Form1.Notes snapshots same-kind paragraph layout,
+'   tabs and body typography before insertion. Project membership and dependencies unchanged.
+'
+' 2026-12-27 — V.271226. Native Word notes and outgoing Outlook messages.
+'   Form1.Notes.vb adds a Word-only chat partial. The shared parser and editor validate
+'   note commands, preserve fields and check hidden bookmark targets before edits.
+'   OutlookAutoHost.vb separates new mail, replies and forwards. OutlookAutoReply.vb
+'   captures the entire visible draft story and insertion gap for explicit generation.
+'
+' 2026-12-27 — V.271226. Outlook reply sizing and editor quotation preferences.
+'   WordAutoPane.vb compares review suggestions by word for both hosts, including native
+'   Preview and the shared WordInky.html cards. The editor mutation planners stay separate.
+'   OutlookAutoReply.vb and WordInky.html share a per-pane height through OutlookAutoHost.vb.
+'   SharedMethods.TextHandling.vb reads typing options for Word and mail separately.
+'   The formatter handles generated prose before insertion, preserving literal syntax,
+'   native run boundaries and HTML text. Optional Windows ICU data supplies locale pairs,
+'   with built-in fallbacks. No new project files, packaged libraries or configuration.
+'
+' 2026-12-27 — V.271226. Outlook Inky Auto reply composer.
+'   OutlookAutoHost.vb supplies the mail-only footer in WordInky.html and the classic pane.
+'   OutlookAutoReply.vb is compiled only by Outlook. It reuses the shared dictation input,
+'   MyStyle parser and isolated model transport. Mail content and style prompts stay out
+'   of the WebView. No new deployed dependencies or configuration files.
+'
+' 2026-12-27 — V.271226. Word chat send feedback.
+'   WordInky.html immediately displays a temporary, plain-text question in Word chat
+'   and follows the end on status and editor resizes unless the reader scrolls up.
+'   WordInkyChat.vb and Form1.vb correlate the validated history entry with the draft.
+'   WordInkySurface.vb releases a queued send discarded on a pane transition.
+'   Existing project links and dependencies are unchanged. Only Word chat opts in.
+'
+' 2026-12-27 — V.271226. Word chat, Discuss this and Inky Auto.
+'   WordInkyChat.vb, DiscussInky.Surface.vb and the classic controls expose a temporary
+'   agent model in Word. WordInky.html shows the control only for chat and discussion.
+'   Word tooling carries the latest request and live edit permissions through each turn.
+'   WordDocTools identifies direct mutations. WordChatActionGuidance in the Word host
+'   distinguishes live edits from file work with or without optional project instructions.
+'   Word and Outlook register built-in tools independently of project discovery.
+'   Form1 owns the same validation and commit path in both modes. It groups compatible
+'   list insertions and verifies native list formatting on every paragraph.
+'   WordAutoPane, WordAutoReview and WordAutoSession add optional content checks, verify
+'   contradiction evidence and rank bounded context. Outlook links these files directly
+'   in its .vbproj. Word full-document review separately schedules contradiction checks
+'   after the sweep. With APIDebug, Word records only review counters and states in
+'   RI_InkyAuto.log. Excel receives the version update. No new runtime dependencies.
 '
 ' 2026-12-25 — V.251226. Inky Auto for Word and classic Outlook.
 '   Outlook links WordAutoReview, WordAutoSession and WordAutoPane through its Directory.Build.targets.
@@ -253,11 +327,11 @@
 '
 ' Both host routing paths check the requested action and result. Shared repair guidance lists pending batch mutations from the existing failure registry.
 '
-' Project inventory (including Outlook Directory.Build.targets):
-'   SharedLibrary                  - 301 hand-maintained + 5 generated = 306 Compile entries.
-'   Red Ink for Word               - 98 hand-maintained + 6 generated = 104 Compile entries.
-'   Red Ink for Outlook            - 104 hand-maintained + 5 generated = 109 Compile entries.
-'   Red Ink for Excel              - 35 hand-maintained + 6 generated = 41 Compile entries.
+' Project inventory (including linked sources in the Outlook project):
+'   SharedLibrary                  - 305 hand-maintained + 5 generated = 310 Compile entries.
+'   Red Ink for Word               - 104 hand-maintained + 6 generated = 110 Compile entries.
+'   Red Ink for Outlook            - 107 hand-maintained + 5 generated = 112 Compile entries.
+'   Red Ink for Excel              - 36 hand-maintained + 6 generated = 42 Compile entries.
 '   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
 '   Word, Outlook and Excel link ThisAddIn.PdfFlatten.vb. It monitors rendering, validates page counts and stages complete PDFs. SharedLibrary owns Windows.Data.Pdf. Word and Outlook expose the renderer to agent tools.
 '   Word and Excel each compile the same linked file-conversion adapter from
@@ -651,6 +725,8 @@
 '   WordAutoSession.vb                           - Schedule foreground-safe incremental reading and two independent reviews.
 '   WordAutoEdits.vb                             - Own Word review windows, preferences, chat handoff and exact document edits.
 '   WordChatHistory.vb                          - Word project. Records UTC content changes and expires inactive chat settings and owned copies after a configurable period.
+'   Form1.NativeFormatting.vb                   - Word project. Parses formatted insertions, resolves native heading and paragraph boundaries, and verifies visible text and styles on live ranges. Uses existing Word interop and Newtonsoft.Json.
+'   Form1.Notes.vb                               - Bind footnotes, endnotes and NOTEREF fields to the current Word chat request.
 '   Form1.BatchSafety.vb                         - Word project. Pins original occurrences and insertion anchors as live ranges. Isolates failed writes, checks each independent target, and guards scope, cancellation and dependent actions. Uses existing Word interop and WordSearchHelper.
 '   Form1.CommandRecovery.vb                     - Word project. Validates individual v1 instructions, normalizes supported JSON variations and reports confirmed choices, alternatives, omissions and model questions with original text and protected literal values. Localizes the report after execution so runtime issues share the same language as planning issues.
 '   Form1.ReplacementPlan.vb                     - Word project. Groups original Word text spans, combines compatible deltas, resolves conflicting edits by comment date or later command, isolates unsafe edits, preserves independent hits and verifies live targets. The Form1 partials reuse the existing Word interop, DiffPlex, Newtonsoft.Json, System.Text.Json and Markdig references. No new deployment dependency.
@@ -765,6 +841,7 @@
 '   ThisAddIn.TabularReview.vb                  - Connects the shared Tabular Review interface to Excel workbooks.
 ' [Red Ink for Outlook]
 '   OutlookAutoHost.vb                         - Own the inspector or inline Word editor and apply verified mail corrections.
+'   OutlookAutoReply.vb                        - Compose and verify a single text insertion in the active draft.
 '   InkyAuto/WordAutoReview.vb                  - Linked model and finding validation from Red Ink for Word.
 '   InkyAuto/WordAutoPane.vb                    - Linked compact controls, preview and review actions.
 '   InkyAuto/WordAutoSession.vb                 - Linked input checks, scheduling and live evidence validation.
@@ -957,8 +1034,8 @@
 ' NOTES
 ' =============================================================================
 '
-' - Inventory covers 554 VB files on disk and 564 Compile entries.
-'   These entries resolve to 545 distinct source paths after deduplicating linked project entries.
+' - Inventory covers 565 VB files on disk and 578 Compile entries.
+'   These entries resolve to 563 distinct source paths after deduplicating linked project entries.
 ' - On case-sensitive hosts, Outlook project reference ThisAddIn.Tooling.vb
 '   differs in case from on-disk ThisAddin.Tooling.vb; Windows lookup is case-insensitive.
 ' - Shared logic stays independent of Office host, organization, template and model;

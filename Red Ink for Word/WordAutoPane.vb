@@ -82,6 +82,17 @@ End Class
 Partial Friend NotInheritable Class WordAutoPane
     Inherits System.Windows.Forms.UserControl
 
+    ' The user settings provider stores the existing Boolean choices as
+    ' "True"/"False". An empty string keeps an untouched key inheriting the
+    ' current INI default even when another setting causes a profile save.
+    Private Shared Function ReviewPreference(stored As System.String, inherited As System.Boolean) As System.Boolean
+        If System.String.IsNullOrWhiteSpace(stored) Then Return inherited
+        Dim choice As System.Boolean
+        If System.Boolean.TryParse(stored, choice) Then Return choice
+        System.Diagnostics.Trace.WriteLine("InkyAuto.Preference: invalid saved choice. Automatic review remains off.")
+        Return False
+    End Function
+
     Friend ReadOnly Document As Microsoft.Office.Interop.Word.Document
     Private _window As Microsoft.Office.Interop.Word.Window
     Private _hwnd As System.IntPtr
@@ -312,7 +323,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _options.Controls.Add(_content)
         _options.Controls.Add(Caption("Writing goal for this session (optional)"))
         _options.Controls.Add(_goal)
-        For Each labelText As System.String In {"Contradictions", "Arguments and counterarguments", "Logic and missing steps", "Reading flow", "Clarity and tone", "Risks", "Improve sentence wording"}
+        For Each labelText As System.String In {"Contradictions", "Arguments and counterarguments", "Logic and missing steps", "Reading flow", "Clarity and tone", "Risks", "Improve sentence wording", "Substantive improvements", "Additional aspects"}
             Dim enabledCheck = Check(labelText, True)
             _types.Add(enabledCheck)
             _options.Controls.Add(enabledCheck)
@@ -432,7 +443,7 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Function ContentChecks() As System.String
         If Not _content.Checked Then Return ""
-        Dim names As System.String() = {"contradiction", "argument", "logic", "flow", "clarity", "risk", "wording"}
+        Dim names As System.String() = {"contradiction", "argument", "logic", "flow", "clarity", "risk", "wording", "improvement", "aspect"}
         Dim selected As New System.Collections.Generic.List(Of System.String)()
         For i As System.Int32 = 0 To names.Length - 1
             If _types(i).Checked Then selected.Add(names(i))
@@ -507,6 +518,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 ' flags below. Only edit/visit-based scopes need a separate trigger.
                 _criteriaPending = Not FullDocumentReview() AndAlso ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
                 _deep.ClearRequest()
+                ResetComparisons()
                 _deep.GatherUntil = System.DateTime.MinValue
                 _deep.InvalidSample = Nothing
                 _deep.Notice = ""
@@ -517,6 +529,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 For Each block As Passage In _blocks.Values
                     block.ContentDone = False
                     block.ContentSkipped = False
+                    block.ContentBatchLimit = 20
                     block.IgnoredContent = False
                 Next
                 _deep.NextRun = System.DateTime.MinValue
@@ -640,9 +653,16 @@ Partial Friend NotInheritable Class WordAutoPane
         Inherits System.Windows.Forms.Label
 
         Private ReadOnly _runs As New System.Collections.Generic.List(Of (Value As System.String, Style As System.Drawing.FontStyle, Ink As System.Drawing.Color))()
+        Friend Property Comparison As System.Boolean
         Friend Function DisplayRuns() As System.Object
             Return _runs.Select(Function(part) New With {
-                .text = part.Value, .style = CInt(part.Style)}).ToArray()
+                .text = part.Value, .style = CInt(part.Style), .comparison = Comparison}).ToArray()
+        End Function
+
+        Private Function FaceStyle(style As System.Drawing.FontStyle) As System.Drawing.FontStyle
+            If Comparison AndAlso Not System.Windows.Forms.SystemInformation.HighContrast AndAlso
+               (style = System.Drawing.FontStyle.Strikeout OrElse style = System.Drawing.FontStyle.Underline) Then Return System.Drawing.FontStyle.Regular
+            Return style
         End Function
 
         Private ReadOnly _pieces As New System.Collections.Generic.List(Of (Value As System.String, Index As System.Int32, AtPoint As System.Drawing.PointF))()
@@ -668,9 +688,14 @@ Partial Friend NotInheritable Class WordAutoPane
                     Dim y As System.Single = 0.0F
                     For i As System.Int32 = 0 To _runs.Count - 1
                         Dim part = _runs(i)
-                        Using face As New System.Drawing.Font(Me.Font, part.Style)
-                            For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(part.Value, "\S+|\s+")
+                        Using face As New System.Drawing.Font(Me.Font, FaceStyle(part.Style))
+                            For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(part.Value, "\r\n|[\r\n]|\S+|[^\S\r\n]+")
                                 Dim value As System.String = token.Value
+                                If value(0) = Microsoft.VisualBasic.ChrW(10) OrElse value(0) = Microsoft.VisualBasic.ChrW(13) Then
+                                    x = 0.0F
+                                    y += lineHeight
+                                    Continue For
+                                End If
                                 Dim advance As System.Single = surface.MeasureString(value, face, System.Drawing.PointF.Empty, fmt).Width
                                 If x > 0 AndAlso x + advance > available Then
                                     x = 0.0F
@@ -715,7 +740,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 Dim j As System.Int32 = 0
                 For i As System.Int32 = 0 To _runs.Count - 1
                     Dim part = _runs(i)
-                    Using face As New System.Drawing.Font(Me.Font, part.Style), brush As New System.Drawing.SolidBrush(part.Ink)
+                    Using face As New System.Drawing.Font(Me.Font, FaceStyle(part.Style)), brush As New System.Drawing.SolidBrush(part.Ink)
                         While j < _pieces.Count AndAlso _pieces(j).Index = i
                             Dim piece = _pieces(j)
                             e.Graphics.DrawString(piece.Value, face, brush, piece.AtPoint, fmt)
@@ -741,6 +766,99 @@ Partial Friend NotInheritable Class WordAutoPane
         box.Append(value, style, ink)
     End Sub
 
+    ' Writes use character offsets and native formatting. Cards and Preview compare
+    ' whole words independently. Never feed these display spans into an editor.
+    Private Shared ReadOnly ReviewTokens As New System.Text.RegularExpressions.Regex(
+        "[\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*(?:['\u2019\u2010\u2011-][\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*)*|[^\s\p{L}\p{N}_]+",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
+    Private Shared Function ReviewChanges(before As System.String, after As System.String) As System.Collections.Generic.List(Of (Offset As System.Int32, OldText As System.String, NewText As System.String))
+        Dim changes As New System.Collections.Generic.List(Of (Offset As System.Int32, OldText As System.String, NewText As System.String))()
+        If System.String.Equals(before, after, System.StringComparison.Ordinal) Then Return changes
+        Dim left = ReviewTokens.Matches(before).Cast(Of System.Text.RegularExpressions.Match)().ToArray()
+        Dim right = ReviewTokens.Matches(after).Cast(Of System.Text.RegularExpressions.Match)().ToArray()
+        ' Ordinary review suggestions are at most one sentence. Bound memory even
+        ' for a larger external preview and show both complete versions on overflow.
+        If CLng(left.Length + 1) * (right.Length + 1) > 250000 Then
+            System.Diagnostics.Trace.WriteLine("InkyAuto.Markup: large comparison, showing both versions.")
+            changes.Add((0, before, after))
+            Return changes
+        End If
+        ' Weighted longest common subsequence. Prefer a shared word over incidental
+        ' punctuation. Spaces are recovered from the gaps, never used as anchors.
+        Dim scores(left.Length, right.Length) As System.Int32
+        Dim weights(left.Length) As System.Int32
+        For a As System.Int32 = left.Length - 1 To 0 Step -1
+            Dim token As System.String = left(a).Value
+            weights(a) = If(System.Char.IsLetterOrDigit(token(0)), 3 + System.Math.Min(12, token.Length), 1)
+            For b As System.Int32 = right.Length - 1 To 0 Step -1
+                scores(a, b) = If(System.String.Equals(token, right(b).Value, System.StringComparison.Ordinal),
+                    weights(a) + scores(a + 1, b + 1), System.Math.Max(scores(a + 1, b), scores(a, b + 1)))
+            Next
+        Next
+        Dim i, j, first, second As System.Int32
+        Do
+            While i < left.Length AndAlso j < right.Length AndAlso
+                  Not System.String.Equals(left(i).Value, right(j).Value, System.StringComparison.Ordinal)
+                If scores(i + 1, j) >= scores(i, j + 1) Then
+                    i += 1
+                Else
+                    j += 1
+                End If
+            End While
+            Dim tail As System.Boolean = i = left.Length OrElse j = right.Length
+            Dim last As System.Int32 = If(tail, before.Length, left(i).Index)
+            Dim finish As System.Int32 = If(tail, after.Length, right(j).Index)
+            While first < last AndAlso second < finish AndAlso System.Char.IsWhiteSpace(before(first)) AndAlso before(first) = after(second)
+                first += 1
+                second += 1
+            End While
+            While first < last AndAlso second < finish AndAlso System.Char.IsWhiteSpace(before(last - 1)) AndAlso before(last - 1) = after(finish - 1)
+                last -= 1
+                finish -= 1
+            End While
+            If first < last OrElse second < finish Then changes.Add((first, before.Substring(first, last - first), after.Substring(second, finish - second)))
+            If tail Then Exit Do
+            first = left(i).Index + left(i).Length
+            second = right(j).Index + right(j).Length
+            i += 1
+            j += 1
+        Loop
+        Return changes
+    End Function
+
+    Private Shared Sub ReviewMarkup(box As HintHeading, original As System.String, proposal As System.String)
+        Dim changes = ReviewChanges(original, proposal)
+        Dim extent As System.Int32 = changes.Sum(Function(item) item.OldText.Length + item.NewText.Length)
+        box.Comparison = changes.Count >= 3 OrElse (extent >= 44 AndAlso
+            (extent * 3 >= original.Length + proposal.Length OrElse extent >= 100))
+        ' Small edits stay inline. Rewrites get two continuous readings with only
+        ' the differing words highlighted. Both views receive these same runs.
+        For pass As System.Int32 = 0 To If(box.Comparison, 1, 0)
+            If box.Comparison Then AddRun(box, If(pass = 0, "Original", vbLf & "Suggestion") & vbLf, System.Drawing.FontStyle.Bold)
+            Dim cursor As System.Int32 = 0
+            For Each change In changes
+                AddRun(box, original.Substring(cursor, change.Offset - cursor))
+                Dim oldPart As System.String = change.OldText
+                Dim newPart As System.String = change.NewText
+                If Not box.Comparison AndAlso System.String.IsNullOrWhiteSpace(oldPart) AndAlso System.String.IsNullOrWhiteSpace(newPart) Then
+                    oldPart = VisibleSpacing(oldPart)
+                    newPart = VisibleSpacing(newPart)
+                End If
+                If pass = 0 Then AddRun(box, oldPart, System.Drawing.FontStyle.Strikeout)
+                If Not box.Comparison AndAlso oldPart.Length > 0 AndAlso newPart.Length > 0 Then AddRun(box, " ")
+                If Not box.Comparison OrElse pass = 1 Then AddRun(box, newPart, System.Drawing.FontStyle.Underline)
+                cursor = change.Offset + change.OldText.Length
+            Next
+            AddRun(box, original.Substring(cursor))
+        Next
+    End Sub
+
+    Private Shared Function VisibleSpacing(value As System.String) As System.String
+        Return value.Replace(vbTab, "⇥").Replace(vbCrLf, "↵").Replace(vbCr, "↵").Replace(vbLf, "↵").
+            Replace(Microsoft.VisualBasic.ChrW(160), "⍽"c).Replace(" "c, "·"c)
+    End Function
+
     Private Function MarkupHeading(h As AutoSuggestion) As System.Windows.Forms.Control
         Dim box As New HintHeading With {.Font = Me.Font, .AutoSize = False, .UseMnemonic = False,
             .Margin = New System.Windows.Forms.Padding(3, 1, 3, 0),
@@ -750,17 +868,9 @@ Partial Friend NotInheritable Class WordAutoPane
             AddRun(box, h.Message)
         Else
             Try
-                Dim cursor As System.Int32 = 0
-                For Each change In ThisAddIn.PlanExactChatDeltas(h.Quote, h.Replacement)
-                    AddRun(box, h.Quote.Substring(cursor, change.Offset - cursor))
-                    AddRun(box, change.OldText, System.Drawing.FontStyle.Strikeout)
-                    If change.OldText.Length > 0 AndAlso change.NewText.Length > 0 Then AddRun(box, " ")
-                    AddRun(box, change.NewText, System.Drawing.FontStyle.Underline)
-                    cursor = change.Offset + change.OldText.Length
-                Next
-                AddRun(box, h.Quote.Substring(cursor))
+                ReviewMarkup(box, h.Quote, h.Replacement)
             Catch ex As System.Exception
-                System.Diagnostics.Trace.WriteLine("WordAuto.Markup: " & ex.GetType().Name)
+                System.Diagnostics.Trace.WriteLine("InkyAuto.Markup: plain comparison fallback. " & ex.GetType().Name)
                 box.Dispose()
                 Dim plain = Caption(h.Kind.ToUpperInvariant() & "  " & h.Quote & " → " & h.Replacement)
                 If Not System.Windows.Forms.SystemInformation.HighContrast Then plain.ForeColor = System.Drawing.Color.Black
@@ -1060,6 +1170,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _blocks(source.First).ProofSkipped = False
             _blocks(source.First).ContentSkipped = False
             _blocks(source.First).ProofBatchLimit = 20
+            _blocks(source.First).ContentBatchLimit = 20
         End If
         _suppressed.RemoveAll(Function(item) item.Source Is source OrElse item.Other Is source)
         _anchors.Remove(source)
@@ -1178,6 +1289,7 @@ Partial Friend NotInheritable Class WordAutoPane
             block.ProofSkipped = False
             block.ContentSkipped = False
             block.ProofBatchLimit = 20
+            block.ContentBatchLimit = 20
         End If
         _changeRevision += 1
         block.Revision = _changeRevision

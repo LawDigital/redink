@@ -190,9 +190,8 @@ Partial Public Class ThisAddIn
 
         tools.AddRange(SharedLibrary.SharedLibrary.M365ToolService.GetTools(_context, InternalToolSuffix))
 
-        ' Agent layer: session memory, skill loader, and discovered skills/agents (lazy registry-backed).
+        ' Register built-in capabilities independently of optional project resources.
         Try
-            SharedLibrary.Agents.AgentResources.EnsureFresh()
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.WorkspaceTools.BuildAll())
@@ -213,12 +212,18 @@ Partial Public Class ThisAddIn
             tools.Add(SharedLibrary.Agents.ContextCompactTool.Build())
             tools.Add(SharedLibrary.Agents.AskUserTool.Build())
 
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Built-in tool registration failed.", ex:=ex)
+        End Try
+
+        Try
+            SharedLibrary.Agents.AgentResources.EnsureFresh()
             Dim __agentReg As New SharedLibrary.Agents.ToolRegistry()
             SharedLibrary.Agents.ToolRegistryBuilder.AddSkills(__agentReg, SharedLibrary.Agents.AgentResources.Skills)
             SharedLibrary.Agents.ToolRegistryBuilder.AddAgents(__agentReg, SharedLibrary.Agents.AgentResources.Agents)
             tools.AddRange(__agentReg.MaterializeAll())
-        Catch ex As Exception
-            ToolingFileLogger.LogWarn("Agent layer registration failed.", ex:=ex)
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Optional skill and agent discovery failed. Keeping the built-in tools.", ex:=ex)
         End Try
 
         __perfAvailableTools.Stop()

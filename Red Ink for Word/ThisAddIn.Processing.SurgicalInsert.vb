@@ -1468,7 +1468,7 @@ Partial Public Class ThisAddIn
                     If edit.A < mark.Finish AndAlso edit.B > mark.First Then Throw New System.InvalidOperationException("Edit touches a native reference.")
                 Next
                 Dim part As Microsoft.Office.Interop.Word.Range = doc.Range(edit.A, edit.B)
-                If part.Fields.Count > 0 OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("A planned text span is not safely editable.")
+                If TouchesReferenceField(part) OrElse ChatBookmarkAtRisk(part) OrElse part.Fields.Count > 0 OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("A planned text span is not safely editable.")
             Next
             If controls IsNot Nothing Then
                 phase = "control-preflight"

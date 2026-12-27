@@ -3155,17 +3155,32 @@ Namespace SharedLibrary
             Return rtfHeader & rtfContent & rtfFooter
         End Function
 
+        ' Repair typographic delimiters only for malformed attribute values.
+        ' Keep visible prose, code and correctly quoted attribute values intact.
+        Private Shared Function RepairHtmlAttributeQuotes(value As System.String) As System.String
+            If value.IndexOfAny({Microsoft.VisualBasic.ChrW(&H201C), Microsoft.VisualBasic.ChrW(&H201D),
+                                 Microsoft.VisualBasic.ChrW(&H201E)}) < 0 Then Return value
+            Dim attributes As New System.Text.RegularExpressions.Regex(
+                "\u0022[^\u0022]*\u0022|\u0027[^\u0027]*\u0027|(?<start>=\s*)[\u201C-\u201E](?<text>[^\u0022\u201C-\u201E]*)[\u201C-\u201E](?=\s|/?>)",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromSeconds(2))
+            Return System.Text.RegularExpressions.Regex.Replace(value, "<[a-zA-Z][^<>]*>",
+                Function(tag As System.Text.RegularExpressions.Match) As System.String
+                    Return attributes.Replace(tag.Value,
+                        Function(m As System.Text.RegularExpressions.Match) As System.String
+                            If Not m.Groups("start").Success Then Return m.Value
+                            Return m.Groups("start").Value & """" & m.Groups("text").Value & """"
+                        End Function)
+                End Function)
+        End Function
+
         ''' <summary>
         ''' Normalizes HTML by ensuring required elements exist, encoding text nodes, and removing <c>&lt;TEXTTOPROCESS&gt;</c> wrappers.
         ''' </summary>
         ''' <param name="inputHtml">The input HTML.</param>
         ''' <returns>The normalized HTML.</returns>
         Public Shared Function CreateProperHtml(inputHtml As String) As String
-            ' 0) Normalize typographic quotes
-            inputHtml = inputHtml _
-                .Replace("„"c, """"c) _
-                .Replace(ChrW(&H201C), """"c) _
-                .Replace(ChrW(&H201D), """"c)
+            ' Visible text already carries the target editor's quotation marks.
+            inputHtml = RepairHtmlAttributeQuotes(inputHtml)
 
             ' 1) Mask entities: store all &...; sequences and replace with placeholders
             Dim entityPattern As New System.Text.RegularExpressions.Regex("(&#\d+;|&[A-Za-z]+;)")
@@ -3641,21 +3656,255 @@ Namespace SharedLibrary
             End Try
         End Function
 
-        ' <summary>
-        ' Normalizes typography in newly generated prose. Callers must never use this
-        ' for search anchors, unmodified source content or protocol payloads.
-        ' </summary>
+        ' One immutable snapshot per Office target. Reading the option must never change
+        ' the user's AutoCorrect settings, selection, undo history or document content.
+        Public NotInheritable Class TypingQuotes
+            Private ReadOnly _marks As System.String
+            Public Shared ReadOnly Straight As New TypingQuotes(System.String.Empty)
+
+            Private Sub New(marks As System.String)
+                _marks = marks
+            End Sub
+
+            Public Shared Function ForRange(target As Microsoft.Office.Interop.Word.Range, mail As System.Boolean) As TypingQuotes
+                If target Is Nothing Then Return Straight
+                Dim app As Microsoft.Office.Interop.Word.Application = Nothing
+                Try
+                    app = target.Application
+                    Dim smart As System.Boolean = If(mail, app.EmailOptions.AutoFormatAsYouTypeReplaceQuotes,
+                        app.Options.AutoFormatAsYouTypeReplaceQuotes)
+                    If Not smart Then Return Straight
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("TypingQuotes: option unavailable, using straight marks. " & ex.GetType().Name)
+                    Return Straight
+                End Try
+                Dim culture As System.Globalization.CultureInfo = System.Globalization.CultureInfo.CurrentCulture
+                Try
+                    Dim point As Microsoft.Office.Interop.Word.Range = target.Duplicate
+                    point.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
+                    culture = System.Globalization.CultureInfo.GetCultureInfo(CInt(point.LanguageID))
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("TypingQuotes: no proofing language, using " & culture.Name)
+                End Try
+                Return ForLanguage(culture.Name)
+            End Function
+
+            ' Windows ICU supplies the primary and alternate quotation pairs for the
+            ' proofing locale. Never load a private DLL from an Office working directory.
+            <System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32),
+             System.Runtime.InteropServices.DllImport("icu.dll", ExactSpelling:=True, CallingConvention:=System.Runtime.InteropServices.CallingConvention.Cdecl,
+                CharSet:=System.Runtime.InteropServices.CharSet.Ansi)>
+            Private Shared Function ulocdata_open(locale As System.String, ByRef status As System.Int32) As System.IntPtr
+            End Function
+
+            <System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32),
+             System.Runtime.InteropServices.DllImport("icu.dll", ExactSpelling:=True, CallingConvention:=System.Runtime.InteropServices.CallingConvention.Cdecl,
+                CharSet:=System.Runtime.InteropServices.CharSet.Unicode)>
+            Private Shared Function ulocdata_getDelimiter(data As System.IntPtr, kind As System.Int32, buffer As System.Text.StringBuilder,
+                                                          size As System.Int32, ByRef status As System.Int32) As System.Int32
+            End Function
+
+            <System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32),
+             System.Runtime.InteropServices.DllImport("icu.dll", ExactSpelling:=True, CallingConvention:=System.Runtime.InteropServices.CallingConvention.Cdecl)>
+            Private Shared Sub ulocdata_close(data As System.IntPtr)
+            End Sub
+
+            Private Shared Function ForLanguage(name As System.String) As TypingQuotes
+                Try
+                    Dim status As System.Int32 = 0
+                    Dim data As System.IntPtr = ulocdata_open(name.Replace("-"c, "_"c), status)
+                    If data <> System.IntPtr.Zero Then
+                        Try
+                            Dim marks As New System.Text.StringBuilder(4)
+                            For kind As System.Int32 = 0 To 3
+                                If status > 0 Then Exit For
+                                Dim buffer As New System.Text.StringBuilder(16)
+                                Dim count As System.Int32 = ulocdata_getDelimiter(data, kind, buffer, buffer.Capacity, status)
+                                ' Keep one code unit per mark so all native formatting offsets survive.
+                                If status > 0 OrElse count <> 1 OrElse buffer.Length <> 1 Then Exit For
+                                marks.Append(buffer(0))
+                            Next
+                            If marks.Length = 4 Then Return New TypingQuotes(marks.ToString())
+                        Finally
+                            ulocdata_close(data)
+                        End Try
+                    End If
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("TypingQuotes: Windows locale data unavailable. " & ex.GetType().Name)
+                End Try
+                System.Diagnostics.Trace.WriteLine("TypingQuotes: using fallback quotation pairs for " & name)
+                Return FallbackPairs(name)
+            End Function
+
+            Private Shared Function FallbackPairs(name As System.String) As TypingQuotes
+                Dim locale As System.String = name.ToLowerInvariant()
+                Select Case locale
+                    Case "de-ch", "de-li", "fr-ch", "it-ch", "rm-ch"
+                        Return New TypingQuotes("«»‹›")
+                End Select
+                Select Case locale.Split("-"c)(0)
+                    Case "de", "cs", "sk", "is"
+                        Return New TypingQuotes(Microsoft.VisualBasic.ChrW(&H201E) & Microsoft.VisualBasic.ChrW(&H201C) &
+                            Microsoft.VisualBasic.ChrW(&H201A) & Microsoft.VisualBasic.ChrW(&H2018))
+                    Case "fr", "es", "it", "pt", "ru", "el"
+                        Return New TypingQuotes("«»" & Microsoft.VisualBasic.ChrW(&H201C) & Microsoft.VisualBasic.ChrW(&H201D))
+                    Case Else
+                        Return New TypingQuotes(Microsoft.VisualBasic.ChrW(&H201C) & Microsoft.VisualBasic.ChrW(&H201D) &
+                            Microsoft.VisualBasic.ChrW(&H2018) & Microsoft.VisualBasic.ChrW(&H2019))
+                End Select
+            End Function
+
+            Private Shared ReadOnly Marks As New System.Text.RegularExpressions.Regex(
+                "[\u0022\u0027\u2018-\u201F\u00AB\u00BB\u2039\u203A\uFF02\uFF07]",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            ' Do not reinterpret syntax as prose. Only decoded document fields and
+            ' visible text enter the formatter, never search keys or protocol envelopes.
+            Private Shared ReadOnly Markup As New System.Text.RegularExpressions.Regex(
+                "(?<literal>^`{3,}[^\r\n]*[\s\S]*?(?:^`{3,}|\z)|^~{3,}[^\r\n]*[\s\S]*?(?:^~{3,}|\z)|`+[^`\r\n]*`+|" &
+                "<(?:pre|code|script|style)\b[^>]*>[\s\S]*?</(?:pre|code|script|style)>|<!--[\s\S]*?-->|" &
+                "</?[a-z][\w:.-]*(?:\s+(?:[^<>\u0022\u0027]|\u0022[^\u0022]*\u0022|\u0027[^\u0027]*\u0027)*)?/?>|" &
+                "\]\([^\r\n)]*\)|(?:https?|mailto):[^\s<>\u0022\u2018-\u201F\u00AB\u00BB\u2039\u203A]+|^[ \t]*[\{\[][^\r\n]*[\}\]][ \t]*\r?$)|" &
+                "(?<entity>&(?:ldquo|rdquo|bdquo|lsquo|rsquo|sbquo|laquo|raquo|lsaquo|rsaquo|quot|apos|#(?:x[0-9a-f]{1,6}|\d{1,7}));)|" &
+                Marks.ToString(), System.Text.RegularExpressions.RegexOptions.IgnoreCase Or
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant Or System.Text.RegularExpressions.RegexOptions.Multiline,
+                    System.TimeSpan.FromSeconds(2))
+
+            Private Function ConvertMark(value As System.String, m As System.Text.RegularExpressions.Match,
+                                         rich As System.Boolean, markers As System.String) As System.String
+                Dim mark As System.Char = value(m.Index)
+                If rich AndAlso m.Length > 1 Then
+                    Dim decoded As System.String = System.Net.WebUtility.HtmlDecode(m.Value)
+                    If decoded.Length <> 1 OrElse Not Marks.IsMatch(decoded) Then Return m.Value
+                    mark = decoded(0)
+                End If
+                Dim singleMark As System.Boolean = mark = "'"c OrElse
+                    (Microsoft.VisualBasic.AscW(mark) >= &H2018 AndAlso Microsoft.VisualBasic.AscW(mark) <= &H201B) OrElse
+                    mark = "‹"c OrElse mark = "›"c OrElse mark = Microsoft.VisualBasic.ChrW(&HFF07)
+                If _marks.Length = 0 Then Return If(singleMark, "'", """")
+                Dim prior As System.Int32 = m.Index - 1
+                Dim following As System.Int32 = m.Index + m.Length
+                If Not System.String.IsNullOrEmpty(markers) Then
+                    While prior >= 0 AndAlso markers.IndexOf(value(prior)) >= 0
+                        prior -= 1
+                    End While
+                    While following < value.Length AndAlso markers.IndexOf(value(following)) >= 0
+                        following += 1
+                    End While
+                End If
+                If singleMark AndAlso prior >= 0 AndAlso following < value.Length AndAlso
+                   System.Char.IsLetterOrDigit(value(prior)) AndAlso System.Char.IsLetterOrDigit(value(following)) Then
+                    Return Microsoft.VisualBasic.ChrW(&H2019).ToString()
+                End If
+                Dim opening As System.Boolean = prior < 0 OrElse System.Char.IsWhiteSpace(value(prior)) OrElse
+                    "([{:–—".IndexOf(value(prior)) >= 0 OrElse (rich AndAlso value(prior) = ">"c)
+                If following >= value.Length OrElse System.Char.IsWhiteSpace(value(following)) Then opening = False
+                Return _marks(If(singleMark, 2, 0) + If(opening, 0, 1)).ToString()
+            End Function
+
+            Public Function FormatProse(value As System.String, Optional rich As System.Boolean = False,
+                                        Optional original As System.String = Nothing,
+                                        Optional markers As System.String = Nothing) As System.String
+                If rich Then markers = "*_~" & markers
+                If System.String.IsNullOrEmpty(value) Then Return If(value, "")
+                If Not Marks.IsMatch(value) AndAlso (Not rich OrElse Not value.Contains("&")) Then Return value
+                Dim lineEnd As System.Int32 = -1
+                Dim unchanged As System.Boolean = False
+                Return Markup.Replace(value,
+                    Function(m As System.Text.RegularExpressions.Match) As System.String
+                        If m.Groups("literal").Success OrElse (Not rich AndAlso m.Length > 1) Then Return m.Value
+                        If Not System.String.IsNullOrEmpty(original) AndAlso m.Index >= lineEnd Then
+                            Dim first As System.Int32 = value.LastIndexOfAny({Microsoft.VisualBasic.ChrW(10), Microsoft.VisualBasic.ChrW(13)}, m.Index) + 1
+                            lineEnd = value.IndexOfAny({Microsoft.VisualBasic.ChrW(10), Microsoft.VisualBasic.ChrW(13)}, m.Index)
+                            If lineEnd < 0 Then lineEnd = value.Length
+                            unchanged = original.IndexOf(value.Substring(first, lineEnd - first), System.StringComparison.Ordinal) >= 0
+                        End If
+                        If unchanged Then Return m.Value
+                        Return ConvertMark(value, m, rich, markers)
+                    End Function)
+            End Function
+        End Class
+
+        ' Keep instructions for correspondence separate from transport cleanup.
+        ' A review must keep verbatim evidence even when it proposes a correction.
+        Public Const SwissSalutationGuidance As System.String =
+            " Apply Swiss correspondence punctuation ONLY to German-language salutations. " &
+            "In German, end a standalone opening salutation without a comma. Do not add a colon instead. " &
+            "For every other language use its own conventions. Do not remove commas from non-German salutations under this rule, even in a multilingual message. " &
+            "Keep internal commas, ordinary sentence punctuation, quoted correspondence, literal examples, search anchors and verbatim evidence intact."
+
+        ' Recognize only a standalone German salutation. The host never strips commas
+        ' from arbitrary lines, closing formulas, code, quoted mail or JSON.
+        Private Shared ReadOnly GermanSalutationLine As New System.Text.RegularExpressions.Regex(
+            "\A(?:(?:sehr\s+(?:geehrte|verehrte)[rns]?|geschätzte[rns]?|werte[rns]?|liebe[rns]?)\s+|" &
+            "(?:hallo|guten\s+(?:morgen|tag|abend)|grüezi|grüss\s+gott|salü|hoi\s+(?:zäme|zusammen|miteinander)|(?:hi|hey)\s+zusammen)(?:,?\s+|(?=,\z)))" &
+            "(?:[\p{L}\p{M}][\p{L}\p{M}.'’\-]*(?:,?\s+|(?=,\z))){0,15},\z",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant Or System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+            System.TimeSpan.FromMilliseconds(50))
+
+        Public Shared Function SwissSalutationComma(value As System.String, Optional rich As System.Boolean = False) As System.Int32
+            If System.String.IsNullOrEmpty(value) Then Return -1
+            Dim first As System.Int32 = 0
+            While first < value.Length AndAlso System.Char.IsWhiteSpace(value(first))
+                first += 1
+            End While
+            If first >= value.Length Then Return -1
+            Dim length As System.Int32 = 0
+            While first + length < value.Length AndAlso length < 512 AndAlso
+                  Microsoft.VisualBasic.ControlChars.Cr <> value(first + length) AndAlso
+                  Microsoft.VisualBasic.ControlChars.Lf <> value(first + length) AndAlso
+                  Microsoft.VisualBasic.ChrW(11) <> value(first + length)
+                length += 1
+            End While
+            If length = 512 Then Return -1
+            Dim line = value.Substring(first, length)
+            If line.IndexOf(","c) < 0 Then Return -1
+            Try
+                If rich Then
+                    ' Mask simple inline tags in place to preserve the exact source index.
+                    Dim boundary = System.Text.RegularExpressions.Regex.Match(line, "<(?:br\s*/?|/(?:p|div))\s*>",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                        System.TimeSpan.FromMilliseconds(50))
+                    If boundary.Success Then line = line.Substring(0, boundary.Index)
+                    line = System.Text.RegularExpressions.Regex.Replace(line, "</?(?:p|div|strong|b|i|em|span|u)(?:\s+[^<>]*)?>",
+                        Function(m As System.Text.RegularExpressions.Match) New System.String(" "c, m.Length),
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                        System.TimeSpan.FromMilliseconds(50))
+                    line = line.Replace("*"c, " "c).Replace("_"c, " "c)
+                End If
+                line = line.TrimEnd()
+                If Not line.EndsWith(",", System.StringComparison.Ordinal) Then Return -1
+                Dim words = line.Substring(0, line.Length - 1).Trim()
+                If words.Length = 0 OrElse words.Length > 158 OrElse Not GermanSalutationLine.IsMatch(words & ",") Then Return -1
+                Dim internalMark As System.Int32 = words.IndexOf(","c)
+                If internalMark >= 0 Then
+                    Dim tail As System.String = words.Substring(internalMark + 1).TrimStart()
+                    If tail.Length = 0 OrElse (System.Char.IsLower(tail(0)) AndAlso tail.Contains(" ")) Then Return -1
+                End If
+                If System.Text.RegularExpressions.Regex.IsMatch(words, "\A(?i:liebe|werte)\s+\p{Ll}\S*\s",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromMilliseconds(50)) Then Return -1
+                Return first + line.Length - 1
+            Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+                System.Diagnostics.Trace.WriteLine("Swiss salutation check timed out. Preserving original punctuation.")
+                Return -1
+            End Try
+        End Function
+
+        Public Shared Function SwissDraft(value As System.String, Optional rich As System.Boolean = False) As System.String
+            Dim comma As System.Int32 = SwissSalutationComma(value, rich)
+            Return If(comma < 0, value, value.Remove(comma, 1))
+        End Function
+
+        ' Keep the existing one-argument contract for non-Office callers.
         Public Shared Function NormalizeGeneratedProseTypography(value As System.String) As System.String
-            If value Is Nothing Then Return System.String.Empty
-            Dim normalized As System.String = value
-            For Each mark As System.Char In New System.Char() {
-                    ChrW(&H201C), ChrW(&H201D), ChrW(&H201E), ChrW(&H201F), ChrW(&HAB), ChrW(&HBB)}
-                normalized = normalized.Replace(mark, """"c)
-            Next
-            For Each mark As System.Char In New System.Char() {
-                    ChrW(&H2018), ChrW(&H2019), ChrW(&H201A), ChrW(&H201B), ChrW(&H2039), ChrW(&H203A)}
-                normalized = normalized.Replace(mark, "'"c)
-            Next
+            Return NormalizeGeneratedProseTypography(value, TypingQuotes.Straight)
+        End Function
+
+        Public Shared Function NormalizeGeneratedProseTypography(value As System.String, quotes As TypingQuotes) As System.String
+            Return NormalizeGeneratedAbbreviations(If(quotes, TypingQuotes.Straight).FormatProse(value))
+        End Function
+
+        Public Shared Function NormalizeGeneratedAbbreviations(value As System.String) As System.String
+            Dim normalized As System.String = If(value, "")
             Return System.Text.RegularExpressions.Regex.Replace(
                 normalized,
                 "(?<![\p{L}\p{N}])z\.[ \t\u00A0\u202F]*B\.(?![\p{L}\p{N}])",

@@ -71,6 +71,23 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend ProofDone As System.Boolean
         Friend ProofBatchLimit As System.Int32 = 20
         Friend ContentDone As System.Boolean
+        Friend ComparedSource As AutoSource
+        Friend ContentBatchLimit As System.Int32 = 20
+        Private _indexedSample As AutoSource
+        Private _terms As System.String()
+
+        Friend Function Terms() As System.String()
+            If _indexedSample IsNot Sample Then
+                Dim unique As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+                For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(
+                        Sample.Text, "[\p{L}\p{M}\p{Nd}]+")
+                    If token.Length >= 3 OrElse System.Char.IsDigit(token.Value(0)) Then unique.Add(token.Value)
+                Next
+                _terms = unique.ToArray()
+                _indexedSample = Sample
+            End If
+            Return _terms
+        End Function
         Friend ProofSkipped As System.Boolean
         Friend ContentSkipped As System.Boolean
         Friend IgnoredProof As System.Boolean
@@ -95,6 +112,8 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend Stopper As System.Threading.CancellationTokenSource
         Friend Samples As AutoSource()
         Friend FocusCount As System.Int32
+        Friend Comparison As ComparisonPlan
+        Friend Window As ComparisonWindow
         Friend Supplement As ReviewSupplement
         Friend SentRevision As System.Int64
         Friend SentVisit As System.Int64
@@ -122,6 +141,8 @@ Partial Friend NotInheritable Class WordAutoPane
             Pending = Nothing
             Supplement = Nothing
             Samples = Nothing
+            Comparison = Nothing
+            Window = Nothing
             Validation = Nothing
             Verified.Clear()
             If previous Is Nothing Then Return
@@ -290,6 +311,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If _resetSupplement IsNot Nothing Then _resetSupplement.Invoke()
         _anchors.Clear()
         _blocks.Clear()
+        _comparisons = Nothing
         _suppressed.Clear()
         _hints.Clear()
         _pendingReviewPosition = -1
@@ -514,7 +536,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub CheckLocalMarks(sample As AutoSource, area As Microsoft.Office.Interop.Word.Range)
-        Dim findings = WordAutoReview.LocalPunctuation(sample)
+        Dim findings = WordAutoReview.LocalPunctuation(sample, ThisAddIn._context.INI_DoubleS)
         If findings.Count = 0 Then Return
         ' The range was just read on this thread. Reuse it, without another
         ' Word call. Keep the overlap for recognition, not duplicate cards.
@@ -572,6 +594,7 @@ Partial Friend NotInheritable Class WordAutoPane
         _localEnd = 0
         _restAt = 0
         If FullDocumentReview() Then
+            ResetComparisons()
             _limited = False
             _proof.Failures = 0
             _deep.Failures = 0
@@ -1035,6 +1058,159 @@ Partial Friend NotInheritable Class WordAutoPane
         If _restAt >= _length AndAlso _sweepAfter = System.DateTime.MinValue Then _sweepAfter = now.AddMinutes(1)
     End Sub
 
+    ' A local content result says nothing about consistency with passages that
+    ' Word had not read yet. Keep a separate finite queue for each full snapshot.
+    Private NotInheritable Class ComparisonWindow
+        Friend ReadOnly Focus As AutoSource()
+        Friend ReadOnly Context As AutoSource()
+        Friend Attempts As System.Int32
+
+        Friend Sub New(targets As AutoSource(), Optional others As AutoSource() = Nothing)
+            Focus = targets
+            Context = If(others, New AutoSource() {})
+        End Sub
+
+        Friend Function AllSources() As AutoSource()
+            Return Focus.Concat(Context).ToArray()
+        End Function
+    End Class
+
+    Private NotInheritable Class ComparisonPlan
+        Friend ReadOnly Revision As System.Int64
+        Friend ReadOnly Sequence As System.Int64
+        Friend ReadOnly Windows As New System.Collections.Generic.Queue(Of ComparisonWindow)()
+        Friend ReadOnly Ordered As Passage()
+        Friend ReadOnly Selective As System.Boolean
+        Friend Completed As System.Int32
+        Friend Incomplete As System.Boolean
+        Friend YieldToContent As System.Boolean
+
+        Friend Sub New(current As Passage(), revisionNumber As System.Int64, sequenceNumber As System.Int64)
+            Revision = revisionNumber
+            Sequence = sequenceNumber
+            Ordered = current.OrderBy(Function(p) p.Sample.First).ToArray()
+            If Ordered.Length = 0 Then Return
+            If Ordered.Length <= 40 AndAlso Ordered.Sum(Function(p) CLng(p.Sample.Text.Length)) <= 8000 Then
+                Windows.Enqueue(New ComparisonWindow(Ordered.Select(Function(p) p.Sample).ToArray()))
+                Return
+            End If
+            ' A pair of groups fits the existing 8000 character / 40 passage limit.
+            Dim groups As New System.Collections.Generic.List(Of AutoSource())()
+            Dim group As New System.Collections.Generic.List(Of AutoSource)()
+            Dim size As System.Int32 = 0
+            For Each block As Passage In Ordered
+                If block.Sample.Text.Length > 4000 Then
+                    Incomplete = True
+                    Continue For
+                End If
+                If group.Count >= 20 OrElse size + block.Sample.Text.Length > 4000 Then
+                    groups.Add(group.ToArray())
+                    group.Clear()
+                    size = 0
+                End If
+                group.Add(block.Sample)
+                size += block.Sample.Text.Length
+            Next
+            If group.Count > 0 Then groups.Add(group.ToArray())
+            Selective = groups.Count > 4
+            If Not Selective AndAlso groups.Count > 1 Then
+                For i As System.Int32 = 0 To groups.Count - 2
+                    For j As System.Int32 = i + 1 To groups.Count - 1
+                        Windows.Enqueue(New ComparisonWindow(groups(i).Concat(groups(j)).ToArray()))
+                    Next
+                Next
+            Else
+                ' Bound the number of requests for long documents. After an edit
+                ' compare changed groups and finish any outstanding work.
+                Dim pending As New System.Collections.Generic.HashSet(Of AutoSource)(
+                    Ordered.Where(Function(p) p.ComparedSource IsNot p.Sample).Select(Function(p) p.Sample))
+                For Each targets As AutoSource() In groups
+                    If Not Selective OrElse targets.Any(Function(s) pending.Contains(s)) Then Windows.Enqueue(New ComparisonWindow(targets))
+                Next
+            End If
+        End Sub
+
+        Friend Function Current(revisionNumber As System.Int64, sequenceNumber As System.Int64) As System.Boolean
+            Return Revision = revisionNumber AndAlso Sequence = sequenceNumber
+        End Function
+
+        Friend Function NextWindow() As ComparisonWindow
+            Dim window As ComparisonWindow = Windows.Peek()
+            If Not Selective OrElse window.Context.Length > 0 OrElse window.Attempts <> 0 Then Return window
+            Dim targets = window.Focus.ToList()
+            Dim size As System.Int32 = 8000 - targets.Sum(Function(s) s.Text.Length)
+            Dim others As New System.Collections.Generic.List(Of AutoSource)()
+            Dim center As System.Int32 = targets(0).First
+            Dim nearby = Ordered.OrderBy(Function(p) System.Math.Abs(p.Sample.First - center))
+            For Each p As Passage In RelatedContext(targets, Ordered).Concat(Ordered.Take(1)).
+                    Concat(Ordered.Skip(Ordered.Length - 1)).Concat(nearby)
+                If targets.Contains(p.Sample) OrElse others.Contains(p.Sample) OrElse p.Sample.Text.Length > size Then Continue For
+                others.Add(p.Sample)
+                size -= p.Sample.Text.Length
+                If targets.Count + others.Count >= 40 OrElse size <= 0 Then Exit For
+            Next
+            Return New ComparisonWindow(window.Focus, others.ToArray())
+        End Function
+
+        Friend Sub Finish(window As ComparisonWindow, invalid As System.Boolean, saturated As System.Boolean)
+            Windows.Dequeue()
+            If invalid AndAlso window.Attempts = 0 Then
+                window.Attempts += 1
+                Windows.Enqueue(window)
+                Return
+            End If
+            If Not invalid AndAlso saturated AndAlso window.Focus.Length > 1 Then
+                ' Split the focus but retain BOTH sides as evidence for each retry.
+                Dim middle As System.Int32 = window.Focus.Length \ 2
+                Dim left = window.Focus.Take(middle).ToArray()
+                Dim right = window.Focus.Skip(middle).ToArray()
+                Windows.Enqueue(New ComparisonWindow(left, right.Concat(window.Context).ToArray()))
+                Windows.Enqueue(New ComparisonWindow(right, left.Concat(window.Context).ToArray()))
+                Return
+            End If
+            If invalid OrElse saturated Then
+                Incomplete = True
+            ElseIf Selective Then
+                For Each block As Passage In Ordered
+                    If window.Focus.Contains(block.Sample) Then block.ComparedSource = block.Sample
+                Next
+            End If
+            Completed += 1
+            YieldToContent = True
+        End Sub
+    End Class
+
+    Private _comparisons As ComparisonPlan
+
+    Private Function WantsComparison() As System.Boolean
+        Return FullDocumentReview() AndAlso ("," & ContentChecks() & ",").Contains(",contradiction,")
+    End Function
+
+    Private Function OtherChecks() As System.String
+        Return System.String.Join(",", ContentChecks().Split(","c).Where(Function(kind) kind <> "contradiction"))
+    End Function
+
+    Private Function CurrentComparisons() As ComparisonPlan
+        If Not WantsComparison() OrElse _comparisons Is Nothing OrElse Not _comparisons.Current(_changeRevision, _sequence) Then Return Nothing
+        Return _comparisons
+    End Function
+
+    Private Sub PrepareComparisons()
+        If Not WantsComparison() OrElse _deep.Unavailable OrElse _restAt < _length OrElse
+           Not _baselineReady OrElse CurrentComparisons() IsNot Nothing Then Return
+        Dim current = _blocks.Values.Where(Function(p) p.LayoutVersion = _layoutVersion AndAlso InReviewScope(p.Sample)).ToArray()
+        _comparisons = New ComparisonPlan(current, _changeRevision, _sequence)
+        ReviewTrace("Plan revision=" & _changeRevision.ToString() & " passages=" & current.Length.ToString() &
+            " windows=" & _comparisons.Windows.Count.ToString() & " selective=" & _comparisons.Selective.ToString())
+    End Sub
+
+    Private Sub ResetComparisons()
+        _comparisons = Nothing
+        For Each block As Passage In _blocks.Values
+            block.ComparedSource = Nothing
+        Next
+    End Sub
+
     Private Shared Function ReviewDue(runner As Lane) As System.DateTime
         Dim intervalEnd As System.DateTime = runner.LastStart.AddSeconds(If(runner.Deep, _contentSeconds, _proofSeconds))
         Return If(runner.NextRun > intervalEnd, runner.NextRun, intervalEnd)
@@ -1047,6 +1223,11 @@ Partial Friend NotInheritable Class WordAutoPane
             ' its focus passages, not all text captured in the same revision.
             If runner.Deep AndAlso ContentChecks() = "" Then Return False
             If runner.Failures >= 2 AndAlso runner.SentRevision = _changeRevision Then Return False
+            If runner.Deep AndAlso WantsComparison() Then
+                Dim plan As ComparisonPlan = CurrentComparisons()
+                If plan IsNot Nothing AndAlso plan.Windows.Count > 0 Then Return True
+                If OtherChecks() = "" Then Return False
+            End If
             Return _blocks.Values.Any(Function(p) p.LayoutVersion = _layoutVersion AndAlso p.NeedsReview(runner.Deep))
         End If
         ' Keep the existing edit trigger for mail and visit trigger for a paragraph.
@@ -1060,7 +1241,62 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _publishSupplement As System.Action(Of ReviewSupplement, AutoResult)
     Private _resetSupplement As System.Action
 
+    ' Persist only scheduling metadata when API diagnostics are already enabled.
+    ' Never include prompts, model output, paths, document text or identities.
+    Private ReadOnly _reviewId As System.String = System.Guid.NewGuid().ToString("N").Substring(0, 12)
+    Private Shared ReadOnly ReviewLogGate As New System.Object()
+
+    Private Sub ReviewTrace(detail As System.String)
+        System.Diagnostics.Trace.WriteLine("WordAuto." & detail)
+        Try
+            If Not _reviewExistingText OrElse Not ThisAddIn._context.INI_APIDebug Then Return
+            Dim folder As System.String = System.IO.Path.Combine(
+                System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "RedInk")
+            Dim path As System.String = System.IO.Path.Combine(folder, "RI_InkyAuto.log")
+            Dim entry As System.String = System.DateTimeOffset.Now.ToString("o", System.Globalization.CultureInfo.InvariantCulture) &
+                " session=" & _reviewId & " " & detail & System.Environment.NewLine
+            SyncLock ReviewLogGate
+                System.IO.Directory.CreateDirectory(folder)
+                If System.IO.File.Exists(path) AndAlso New System.IO.FileInfo(path).Length > 524288 Then
+                    Dim prior As System.String = path & ".previous"
+                    If System.IO.File.Exists(prior) Then System.IO.File.Delete(prior)
+                    System.IO.File.Move(path, prior)
+                End If
+                System.IO.File.AppendAllText(path, entry, System.Text.Encoding.UTF8)
+            End SyncLock
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.Log " & ex.GetType().Name)
+        End Try
+    End Sub
+
     Private _contentNext As System.Boolean
+
+    ' Compare only snapshots from the permitted scope. Weight shared identifiers and
+    ' terms by their rarity in this document. Never make a finding from a score.
+    Private Shared Function RelatedContext(focus As System.Collections.Generic.List(Of AutoSource),
+            candidates As Passage()) As Passage()
+        Dim frequency As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)(System.StringComparer.OrdinalIgnoreCase)
+        For Each p As Passage In candidates
+            If focus.Contains(p.Sample) Then
+                For Each term As System.String In p.Terms()
+                    frequency(term) = 0
+                Next
+            End If
+        Next
+        Dim sharedTerms As New System.Collections.Generic.Dictionary(Of Passage, System.String())()
+        For Each p As Passage In candidates
+            If focus.Contains(p.Sample) Then Continue For
+            Dim overlap = p.Terms().Where(Function(key) frequency.ContainsKey(key)).ToArray()
+            If overlap.Length = 0 Then Continue For
+            sharedTerms.Add(p, overlap)
+            For Each term As System.String In overlap
+                frequency(term) += 1
+            Next
+        Next
+        Return sharedTerms.Keys.OrderByDescending(Function(p) sharedTerms(p).Sum(
+            Function(key) System.Math.Min(key.Length, 12) / CDbl(frequency(key))) / System.Math.Sqrt(8.0R + p.Terms().Length)).
+            ThenBy(Function(p) p.Sample.First).Take(4).ToArray()
+    End Function
 
     Private Sub StartReview(runner As Lane, now As System.DateTime, stamp As System.UInt32)
         ' Serialise requests per editor only. A waiting lane never advances
@@ -1073,6 +1309,25 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim checks As System.String = If(runner.Deep, ContentChecks(), "spelling,grammar,punctuation,style")
         If checks = "" Then Return
         Dim complete As System.Boolean = FullDocumentReview()
+        If runner.Deep AndAlso WantsComparison() Then
+            Dim plan As ComparisonPlan = CurrentComparisons()
+            checks = OtherChecks()
+            Dim localPending As System.Boolean = checks.Length > 0 AndAlso
+                _blocks.Values.Any(Function(p) p.LayoutVersion = _layoutVersion AndAlso p.NeedsReview(True))
+            If plan Is Nothing Then
+                ' Give a short document time to finish its first sweep. For long
+                ' documents keep incremental feedback during the initial read.
+                If runner.GatherUntil = System.DateTime.MinValue Then runner.GatherUntil = now.AddSeconds(30)
+                If now < runner.GatherUntil Then Return
+            ElseIf plan.Windows.Count > 0 AndAlso (Not plan.YieldToContent OrElse Not localPending) Then
+                runner.Comparison = plan
+                runner.Window = plan.NextWindow()
+                DispatchReview(runner, now, stamp, runner.Window.AllSources(), runner.Window.Focus.Length,
+                               "contradiction", Nothing)
+                Return
+            End If
+            If Not localPending Then Return
+        End If
         Dim capacity As System.Int32 = If(runner.Deep, 8000, 4000)
         Dim size As System.Int32 = capacity
         Dim maxPassages As System.Int32 = 20
@@ -1103,9 +1358,10 @@ Partial Friend NotInheritable Class WordAutoPane
                 System.Diagnostics.Trace.WriteLine("InkyAuto." & runner.Caption & ": projected passage exceeds the request limit.")
                 Continue For
             End If
-            If complete AndAlso Not runner.Deep Then
-                If batch.Count >= p.ProofBatchLimit Then Continue For
-                If p.Sample.Text.Length <= size Then maxPassages = System.Math.Min(maxPassages, p.ProofBatchLimit)
+            If complete Then
+                Dim batchLimit As System.Int32 = If(runner.Deep, p.ContentBatchLimit, p.ProofBatchLimit)
+                If batch.Count >= batchLimit Then Continue For
+                If p.Sample.Text.Length <= size Then maxPassages = System.Math.Min(maxPassages, batchLimit)
             End If
             If batch.Count >= maxPassages Then Exit For
             If p.Sample.Text.Length > size Then Continue For
@@ -1136,21 +1392,31 @@ Partial Friend NotInheritable Class WordAutoPane
             End If
         End If
         If batch.Count = 0 Then Return
-        runner.Supplement = extra
         Dim count As System.Int32 = batch.Count
         If runner.Deep AndAlso runner.InvalidSample IsNot batch(0) Then
             Dim center As System.Int32 = batch(0).First
-            Dim nearby = eligible.OrderBy(Function(p) System.Math.Abs(p.Sample.First - center)).ToArray()
-            ' Include all available passages when they fit, otherwise combine
-            ' adjacent and distant evidence without starving either end.
-            Dim ordered = eligible.OrderBy(Function(p) p.Sample.First).ToArray()
-            For Each p As Passage In nearby.Take(2).Concat(ordered.Take(1)).Concat(ordered.Skip(ordered.Length - 1)).Concat(nearby)
+            Dim ordered = eligible.Where(Function(p) p.LayoutVersion = _layoutVersion).OrderBy(Function(p) p.Sample.First).ToArray()
+            Dim nearby = ordered.Where(Function(p) Not batch.Contains(p.Sample)).OrderBy(Function(p) System.Math.Abs(p.Sample.First - center)).ToArray()
+            Dim related As Passage() = New Passage() {}
+            If nearby.Length + count > 40 OrElse nearby.Sum(Function(p) CLng(p.Sample.Text.Length)) > size Then
+                related = RelatedContext(batch, ordered)
+            End If
+            ' Keep the best cross-reference, a neighbour, both ends and more related evidence as space allows.
+            For Each p As Passage In related.Take(1).Concat(nearby.Take(1)).Concat(ordered.Take(1)).
+                    Concat(ordered.Skip(System.Math.Max(0, ordered.Length - 1))).Concat(related).Concat(nearby)
                 If batch.Contains(p.Sample) OrElse p.Sample.Text.Length > size Then Continue For
                 batch.Add(p.Sample)
                 size -= p.Sample.Text.Length
                 If batch.Count >= 40 Then Exit For
             Next
         End If
+        DispatchReview(runner, now, stamp, batch.ToArray(), count, checks, extra)
+    End Sub
+
+    Private Sub DispatchReview(runner As Lane, now As System.DateTime, stamp As System.UInt32,
+            samples As AutoSource(), count As System.Int32, checks As System.String, extra As ReviewSupplement)
+        Dim complete As System.Boolean = FullDocumentReview()
+        runner.Supplement = extra
         Dim chosen = runner.Model
         ' The model snapshot can outlive a settings change. Read the current Location
         ' before dispatch and respect an explicitly cleared setting.
@@ -1158,7 +1424,6 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim deep As System.Boolean = runner.Deep
         Dim guide As System.String = If(deep, _guidance.Text.Trim(), "")
         Dim goal As System.String = If(deep, _goal.Text.Trim(), "")
-        Dim samples As AutoSource() = batch.ToArray()
         runner.Samples = samples
         runner.FocusCount = count
         runner.Stopper = New System.Threading.CancellationTokenSource()
@@ -1168,14 +1433,19 @@ Partial Friend NotInheritable Class WordAutoPane
             Return
         End If
         _contentNext = Not runner.Deep
-        If runner.Deep Then _criteriaPending = False
+        If runner.Deep Then
+            _criteriaPending = False
+            If runner.Comparison Is Nothing AndAlso _comparisons IsNot Nothing Then _comparisons.YieldToContent = False
+        End If
         runner.LastStart = now
         If complete AndAlso runner.SentRevision <> _changeRevision Then runner.Failures = 0
         runner.SentRevision = _changeRevision
         If Not _rest.Checked Then runner.SentVisit = _localVisit
         runner.Notice = ""
         _status.Text = "Checking… · " & If(deep, "Content", "Spelling")
-        System.Diagnostics.Trace.WriteLine("WordAuto.Start deep=" & deep.ToString() & " focus=" & count.ToString() &
+        ReviewTrace("Start deep=" & deep.ToString() & " focus=" & count.ToString() &
+            " comparison=" & (runner.Comparison IsNot Nothing).ToString() & " supplied=" & samples.Length.ToString() &
+            " full=" & complete.ToString() & " characters=" & samples.Sum(Function(sample) sample.Text.Length).ToString() &
             " revision=" & _changeRevision.ToString() & " cursorFirst=" & (samples(0).First = _cursor).ToString() &
             " idleSeconds=" & _idleSeconds.ToString() & " intervalSeconds=" & If(deep, _contentSeconds, _proofSeconds).ToString())
         runner.Pending = System.Threading.Tasks.Task.Run(Of AutoResult)(
@@ -1187,7 +1457,15 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Function Collect(runner As Lane, now As System.DateTime) As System.Boolean
         Dim work = runner.Pending
         If work Is Nothing OrElse Not work.IsCompleted Then Return False
+        If runner.Comparison IsNot Nothing AndAlso (runner.Comparison IsNot CurrentComparisons() OrElse
+            Not runner.Samples.All(Function(sample) Live(sample) AndAlso InReviewScope(sample))) Then
+            ReviewTrace("Discard comparison after document or scope change")
+            runner.ClearRequest()
+            _comparisons = Nothing
+            Return True
+        End If
         If work.IsCanceled OrElse work.IsFaulted Then
+            ReviewTrace("Interrupted cancelled=" & work.IsCanceled.ToString())
             runner.ClearRequest()
             runner.NextRun = now.AddMinutes(1)
             runner.Notice = "Review interrupted. Waiting for changes."
@@ -1204,7 +1482,10 @@ Partial Friend NotInheritable Class WordAutoPane
             If runner.SentRevision = _changeRevision Then _publishSupplement.Invoke(extra, reply)
         End If
         If runner.Validation Is Nothing Then
-            System.Diagnostics.Trace.WriteLine("WordAuto.Response deep=" & runner.Deep.ToString() &
+            ReviewTrace("Response deep=" & runner.Deep.ToString() &
+                " comparison=" & (runner.Comparison IsNot Nothing).ToString() &
+                " contradictions=" & reply.Items.Where(Function(h) h.Kind = "contradiction").Count().ToString() &
+                " capped=" & (reply.ContentAtLimit OrElse reply.ProofAtLimit).ToString() &
                 " focus=" & runner.FocusCount.ToString() & " valid=" & reply.Items.Count.ToString() &
                 " rejected=" & reply.Rejected.ToString() & " invalid=" & reply.InvalidResponse.ToString())
         End If
@@ -1213,6 +1494,14 @@ Partial Friend NotInheritable Class WordAutoPane
             Return True
         End If
         If reply.InvalidResponse Then
+            If runner.Comparison IsNot Nothing Then
+                runner.Comparison.Finish(runner.Window, True, False)
+                runner.Notice = reply.Notice
+                If runner.NextRun < now.AddSeconds(4) Then runner.NextRun = now.AddSeconds(4)
+                ReviewTrace("Invalid comparison attempt=" & runner.Window.Attempts.ToString())
+                runner.ClearRequest()
+                Return True
+            End If
             Dim failed = runner.Samples(0)
             runner.Notice = reply.Notice
             If runner.InvalidSample IsNot failed Then
@@ -1239,10 +1528,11 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.Unavailable = True
             runner.Notice = If(runner.Deep, "Content", "Spelling") & " unavailable. " & reply.Notice
             runner.ClearRequest()
-            System.Diagnostics.Trace.WriteLine("WordAuto.Disabled deep=" & runner.Deep.ToString())
+            ReviewTrace("Disabled deep=" & runner.Deep.ToString())
             Return True
         End If
         If reply.RetrySeconds > 0 Then
+            ReviewTrace("Retry seconds=" & reply.RetrySeconds.ToString())
             runner.Notice = reply.Notice.Replace("Retrying…", "Waiting for changes.")
             runner.Failures += 1
             If FullDocumentReview() AndAlso runner.Failures >= 2 Then
@@ -1253,7 +1543,7 @@ Partial Friend NotInheritable Class WordAutoPane
             runner.ClearRequest()
             Return True
         End If
-        runner.InvalidSample = Nothing
+        If runner.Comparison Is Nothing Then runner.InvalidSample = Nothing
         If runner.Validation Is Nothing Then
             Dim cited As New System.Collections.Generic.HashSet(Of AutoSource)()
             For Each h As AutoSuggestion In reply.Items
@@ -1282,7 +1572,9 @@ Partial Friend NotInheritable Class WordAutoPane
                     ' lane's already verified cards or the entire review.
                     reply.Rejected += 1
                     If FullDocumentReview() AndAlso Live(sample) Then
-                        If Not runner.Deep Then
+                        If runner.Comparison IsNot Nothing Then
+                            runner.Comparison.Incomplete = True
+                        ElseIf Not runner.Deep Then
                             _blocks(sample.First).ProofSkipped = True
                         ElseIf runner.Samples.Take(runner.FocusCount).Contains(sample) Then
                             _blocks(sample.First).ContentSkipped = True
@@ -1290,6 +1582,10 @@ Partial Friend NotInheritable Class WordAutoPane
                     End If
                     System.Diagnostics.Trace.WriteLine("WordAuto.Citation: " & ex.HResult.ToString("X8"))
                 End Try
+                If runner.Comparison IsNot Nothing AndAlso runner.Comparison IsNot CurrentComparisons() Then
+                    runner.ClearRequest()
+                    Return True
+                End If
                 If runner.Verified.Contains(sample) Then
                     For Each h As AutoSuggestion In reply.Items
                         If h.Source IsNot sample AndAlso h.Other IsNot sample Then Continue For
@@ -1302,11 +1598,42 @@ Partial Friend NotInheritable Class WordAutoPane
             End If
             If runner.Validation.Count > 0 Then Return True
         End If
+        If runner.Comparison IsNot Nothing Then
+            If reply.Rejected > 0 Then runner.Comparison.Incomplete = True
+            runner.Comparison.Finish(runner.Window, False, reply.ContentAtLimit)
+            ReviewTrace("Comparison completed=" & runner.Comparison.Completed.ToString() &
+                " pending=" & runner.Comparison.Windows.Count.ToString() & " incomplete=" & runner.Comparison.Incomplete.ToString())
+        Else
+            CompletePassages(runner, reply)
+        End If
+        ReviewTrace("Published deep=" & runner.Deep.ToString() &
+            " verifiedSources=" & runner.Verified.Count.ToString() & " hints=" & _hints.Count.ToString())
+        runner.Failures = 0
+        runner.ClearRequest()
+        TrimAnchors()
+        UpdateHintCount()
+        runner.Notice = If(reply.Rejected > 0 AndAlso reply.Notice = "", reply.Rejected.ToString() & " unverified suggestions skipped.", reply.Notice)
+        Return True
+    End Function
+
+    Private Sub CompletePassages(runner As Lane, reply As AutoResult)
         For i As System.Int32 = 0 To runner.FocusCount - 1
             Dim sample = runner.Samples(i)
             If Not Live(sample) Then Continue For
             If runner.Deep Then
-                If Not _blocks(sample.First).ContentSkipped Then _blocks(sample.First).ContentDone = True
+                Dim contentBlock As Passage = _blocks(sample.First)
+                If contentBlock.ContentSkipped Then Continue For
+                If FullDocumentReview() AndAlso reply.ContentAtLimit Then
+                    ' Preserve verified cards and split saturated batches. Bound retries by halving.
+                    If runner.FocusCount > 1 Then
+                        contentBlock.ContentBatchLimit = runner.FocusCount \ 2
+                    Else
+                        contentBlock.ContentSkipped = True
+                    End If
+                    System.Diagnostics.Trace.WriteLine("InkyAuto.Content: result limit, focus=" & runner.FocusCount.ToString())
+                Else
+                    contentBlock.ContentDone = True
+                End If
             ElseIf FullDocumentReview() AndAlso _blocks(sample.First).ProofSkipped Then
                 Continue For
             ElseIf FullDocumentReview() AndAlso reply.ProofAtLimit Then
@@ -1323,15 +1650,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 _blocks(sample.First).ProofDone = True
             End If
         Next
-        System.Diagnostics.Trace.WriteLine("WordAuto.Published deep=" & runner.Deep.ToString() &
-            " verifiedSources=" & runner.Verified.Count.ToString() & " hints=" & _hints.Count.ToString())
-        runner.Failures = 0
-        runner.ClearRequest()
-        TrimAnchors()
-        UpdateHintCount()
-        runner.Notice = If(reply.Rejected > 0 AndAlso reply.Notice = "", reply.Rejected.ToString() & " unverified suggestions skipped.", reply.Notice)
-        Return True
-    End Function
+    End Sub
 
     Private _hostIdleStatus As System.Func(Of System.String)
     Private _hostReadFailure As System.Action(Of System.Exception)
@@ -1363,7 +1682,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim reviewing As System.Boolean = full AndAlso (reading OrElse proofWaiting OrElse contentWaiting)
         If (_proof.Pending IsNot Nothing AndAlso Not _proof.Pending.IsCompleted) OrElse
             (_deep.Pending IsNot Nothing AndAlso Not _deep.Pending.IsCompleted) Then
-            state = "Checking… · " & If(_proof.Pending IsNot Nothing, "Spelling", "Content")
+            state = "Checking… · " & If(_proof.Pending IsNot Nothing, "Spelling", If(_deep.Comparison IsNot Nothing, "Contradictions", "Content"))
         ElseIf _proof.Pending IsNot Nothing OrElse _deep.Pending IsNot Nothing Then
             state = "Verifying hints…"
             If full Then state &= " · " & If(_proof.Pending IsNot Nothing, _proof.Caption, _deep.Caption)
@@ -1398,7 +1717,7 @@ Partial Friend NotInheritable Class WordAutoPane
         ElseIf full AndAlso eligible.Any(Function(p) p.ProofSkipped) Then
             state = "Spelling incomplete · some passages skipped or at the result limit"
         ElseIf full AndAlso includeContent AndAlso eligible.Any(Function(p) p.ContentSkipped) Then
-            state = "Content incomplete · some passages skipped"
+            state = "Content incomplete · some passages skipped or at the result limit"
         ElseIf eligible.Any(Function(p) p.ProofSkipped OrElse p.ContentSkipped) Then
             state = "Some passages skipped"
         ElseIf _hostIdleStatus IsNot Nothing Then
@@ -1414,7 +1733,16 @@ Partial Friend NotInheritable Class WordAutoPane
             Dim total As System.String = If(reading, "", "/" & eligible.Count().ToString())
             Dim progress As System.String = System.Environment.NewLine & "Passages · " & _proof.Caption & " " &
                 eligible.Count(Function(p) p.ProofDone).ToString() & total
-            If includeContent Then progress &= " · " & _deep.Caption & " " & eligible.Count(Function(p) p.ContentDone).ToString() & total
+            If includeContent AndAlso (Not WantsComparison() OrElse OtherChecks().Length > 0) Then
+                progress &= " · " & _deep.Caption & " " & eligible.Count(Function(p) p.ContentDone).ToString() & total
+            End If
+            Dim plan As ComparisonPlan = CurrentComparisons()
+            If plan IsNot Nothing Then
+                progress &= System.Environment.NewLine & "Contradiction checks " & plan.Completed.ToString() & "/" &
+                    (plan.Completed + plan.Windows.Count).ToString()
+                If plan.Selective Then progress &= " · Selected comparisons"
+                If plan.Incomplete Then progress &= " · Incomplete"
+            End If
             state &= progress
             If _countdownDue <> System.DateTime.MinValue Then _countdownKind &= progress
         End If
@@ -1479,6 +1807,7 @@ Partial Friend NotInheritable Class WordAutoPane
             If GetForegroundWindow() <> foreground OrElse YieldToChat() Then Return
             If _renderNeeded AndAlso now >= _freeze AndAlso Not WaitingInput() Then Render()
             If _configuring OrElse _closing OrElse Not _accepted OrElse InputChanged(stamp) OrElse YieldToChat() Then Return
+            PrepareComparisons()
             If Not _contentNext Then
                 StartReview(_proof, now, stamp)
                 StartReview(_deep, now, stamp)

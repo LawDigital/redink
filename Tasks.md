@@ -1,5 +1,72 @@
 # Tasks
 
+## 2026-12-27 — Swiss salutations and workflow completion (V.271226)
+
+- With DoubleS on, omit the trailing comma only for a standalone German salutation in Word and Outlook. Keep English and other languages unaffected. Preserve sentence punctuation, evidence, anchors, formatting and the off setting.
+- Keep historical artifact cleanup out of the final commit. Log text processing, scheduling, lock, write and resume intervals in the two agent hosts.
+- Repeat B02 in Word with the tooling log enabled. Check timing with one and several windows. Confirm a blocked Outlook run can resume. Check English and German greetings in both compose modes.
+
+## 2026-12-27 — Word Chat test follow-up (V.271226)
+
+- Defer modern Chat startup until host availability, allow one isolated retry and preserve the chosen view and conversation per window.
+- Validate missing list content before writing. Keep verified results separate from the preliminary caption. Time model return, execution and persistence. Bound response detection and move final workflow checkpoint I/O off the Office UI thread for Word and Outlook.
+- Retest B01 and B02 on Windows with two Word windows, a slow startup, tracked changes and both model modes. Include a blank document and compare the phase timestamps with the tooling log. Check the paused and completed continuation paths in Outlook and Word.
+
+## 2026-12-27 — Word Chat and Inky Auto side by side (V.271226)
+
+- Keep both docked panes visible by default. Let the user choose a single visible tab from either pane in the modern and Classic views. Remember the choice independently of automatic opening and review.
+- On Windows, open each pane first in turn, change the option from both views and restart Word. Check automatic startup, closing, undocking, redocking and a second document. Keep the chat draft and review state intact.
+
+## 2026-12-27 — Inky Auto defaults and note layout (V.271226)
+
+- Read InkyAutoOutlookDefault (True) and InkyAutoWordDefault (False) through the shared configuration and wizard. Keep each saved choice ahead of the administrative default, including separate Outlook choices. Start Word review on automatic opening unless the user previously chose Off. Keep manual activation independent of these defaults.
+- Show Generate on the collapsed Outlook composer in both views. Copy paragraph styles, spacing, tabs, indents and uniform body font information from the closest note of the same kind. Apply requested character changes last.
+- On Windows check new and existing profiles across a restart, Word creation and opening, and the three Outlook message types. Compare a new note with its neighbour in the paragraph dialog and verify native references before and after saving.
+
+## 2026-12-27 — Outlook compose contexts and native notes in Word Chat (V.271226)
+
+- Three independent Outlook opening preferences cover new mail, replies and forwards. Inspectors and inline drafts use the same editor checks. Only replies request coverage of the preceding message. Generate reads the full current draft story, including older correspondence, and verifies the captured gap again before inserting.
+- Word Chat binds the current note catalogue to native anchors. Both chat modes use the same bounded body edits, native note creation, reference protection and NOTEREF field operations.
+- Verify in Office with multiple windows, plain text, HTML and RTF, delayed signatures and modified threads during generation. In Word test tracked edits, native note numbering, hidden bookmarks, note selections and dynamic fields after saving and reopening.
+
+## 2026-12-27 — Inky Auto review cards (V.271226)
+
+- The Outlook formatting planner supplies character edits to the mail writer. Reusing them in the review pane mixed letters from different words. Word and Outlook now share a display-only comparison for cards and Preview. It marks whole words inline or shows two complete readings for rewrites.
+- Check narrow, docked and floating views, high contrast and large fonts. In both editors compare the full suggestion with the resulting text after Apply. Confirm formatting, fields, Undo and the untouched original after Cancel.
+
+## 2026-12-27 — Resize the Outlook reply area and respect typing preferences (V.271226)
+
+- The Outlook Inky Auto footer has a draggable, keyboard-accessible grip in Classic and WebView2. The pane retains draft text and style on collapse. Its height is local to the open pane.
+- Reply, Inky Auto composition, Word chat actions, discussion insertion and Freestyle take a read-only snapshot of the editor's typing preference. Keep search terms, protocol keys, formatting boundaries and unchanged source lines intact. File Freestyle uses the initiating Word editor across batches. Preserve the selected marks through HTML import.
+- Exercise both settings with opposite Word and Outlook preferences on Windows. Compare typed and inserted examples for each proofing language, including mixed styles, HTML, plain text, document batches and different DPI settings. Verify inline drafts and Inspector windows, native focus, real dictation and the full VSTO build.
+
+## 2026-12-27 — Outlook Inky Auto reply composer (V.271226)
+
+- A small editor in both Outlook review views accepts instructions or notes, optional dictation and applicable MyStyle entries. An empty request drafts a response to the detected previous message. An unavailable original requires notes or an explicit selection in Settings.
+- Generate captures the reply location and revalidates the original unsent item and editor before a single insertion. A selection is never replaced. Missing or out-of-scope cursors use the top. Cancellation, changes and uncertain writes do not retry or send the message.
+- Browser and simulated-host tests cover the UI and the native insertion contract. Verify the Visual Studio 2022 build, real Outlook inline and Inspector editors, dictation, model responses, signatures, manual boundaries, visibility and cancellation on Windows.
+
+## 2026-12-27 — Word chat send feedback (V.271226)
+
+- The modern Word chat shows a temporary question and status on submission. Only the validated user fragment is saved. Preflight rejection removes the preview, retaining any newer input. Classic chat paints its native status before document activation.
+- Test Enter, the Word accelerator, Send and Shift+Enter in a narrow dock and a floating chat with a long history. Check multiline progress, manual scrolling, cancellation, model failure, validation dialogs and a second draft. Reopen the document and verify a single saved turn without transient status.
+- Verify the Windows/VSTO build, real WebView2 paint timing, classic controls and Word focus on the target machine.
+
+## 2026-12-27 — Native lists, independent chat and cross-passage checks (V.271226)
+
+- Based on the preceding Word chat checkpoint. The project file exception duplicated host logic. Restore all three original .inky files. Word now keeps the live edit rule in its host prompt. Word and Outlook register built-ins before optional skills. Exercise clean, empty and populated resource paths.
+- A three-insert chat example left an item without bullets. Form1 previously collapsed each selection to the start and called a Word list toggle. The parser groups compatible list inserts, preserves repeated entries and mixed character runs, applies native formatting once and verifies each paragraph. Check the three-item case in Word with tracked changes, inherited numbering, an existing list and a heading on both sides of the edit.
+- Local review completion did not prove that a later passage had ever reached the model together with an earlier one. The full Word review now builds a separate consistency queue after reading the snapshot. It preserves spelling, paragraph-only scope, mail triggers, cancellation and existing intervals. Verify counts with APIDebug and compare the seven contradiction pairs against live model output. Large snapshots use selected comparisons.
+- Offline regression uses actual VB routines with simulated Word and model boundaries. Check the release with Visual Studio 2022, Word and the installed models. Keep the agent fixtures and feedback outside the product tree.
+
+## 2026-12-27 — Word chat, Discuss this and Inky Auto (V.271226)
+
+- Starting point RI_Gen2_261227_0718. WordInkyChat, DiscussInky, their views and the classic panes now share the temporary AgentDefaultModel switch. The previous UI exposed only separate tool controls. Keep draft, user tool exclusions, model preferences and edit permissions independent. Check two simultaneous windows, docking and a cancelled turn in Word.
+- Word chat previously lost its live edit contract when tooling rebuilt the prompt. Form1, WordDocTools and the Word tooling loop now separate current instructions from context and reserve live writes for the validated chat response after completion. Compare identical requests with Agentic Mode on and off, including a tool call, a blocked response, selection changes and read-only mode.
+- Text matches alone did not identify a heading boundary, and separate formatting could lose the intended insertion range. Form1.NativeFormatting and the Form1 command and batch paths now resolve native paragraphs, apply character runs and check the original title. Verify real Word ranges, named styles, automatic numbering, notes, mixed formatting, tracked changes, undo and the last paragraph in Word. Preserve plain inserts, Markdown and tables.
+- WordAutoPane, WordAutoSession and WordAutoReview now offer explicit substantive checks and compare related passages beyond the nearest neighbours. Check two-source contradictions, optional criteria, full-document result limits, paragraph isolation and excluded mail content. Outlook now links these sources directly in its project.
+- Offline checks cover VB syntax, compiled source excerpts with range and configuration doubles, Chromium with a simulated host and project inventory. Build all hosts in Visual Studio 2022 and run the live Office and model scenarios above before deployment.
+
 ## 2026-12-25 — Inky Auto for classic Outlook, Word preferences and change-based review (V.251226)
 
 - In Word, test the separate automatic pane and last successful On settings across restarts, different documents, manual close, setup failure, protected view and shutdown. Verify the Red Ink settings checkbox, Cancel and the corresponding pane setting.

@@ -16,7 +16,7 @@ Option Explicit On
 Option Infer On
 
 Partial Public Class frmAIChat
-    Private Const WordUnconfirmedEdit As System.String = "Word could not confirm the exact text and native references after writing. Check this passage for partial changes before retrying. Word did not repeat the edit."
+    Private Const WordUnconfirmedEdit As System.String = "Word could not confirm the exact text, formatting or native references after writing. Check this passage for partial changes before retrying. Word did not repeat the edit."
     Private Const WordStaleHit As System.String = "Word could not bind the planned change to its original text."
     Private Const WordChangedHit As System.String = "Word found the original text, but it changed before this action. Word left this occurrence untouched."
     Private Const WordOutsideHit As System.String = "The original range is now outside the permitted document or selection."
@@ -106,7 +106,8 @@ Partial Public Class frmAIChat
                                 Dim b As System.Int32 = candidate.End
                                 If a < area.Start OrElse a >= b OrElse b > area.End Then Throw New System.IO.InvalidDataException()
                                 area.SetRange(b, area.End)
-                                If IsInsideToc(candidate, doc) OrElse Not RangeMatchesFormatSpec(candidate, pc.MatchFormatSpec) Then Continue While
+                                If IsInsideToc(candidate, doc) OrElse Not RangeMatchesFormatSpec(candidate, pc.MatchFormatSpec) OrElse
+                                   Not MatchesInsertionScope(candidate, pc) Then Continue While
                                 ordinal += 1
                                 If ordinal > 5000 Then Throw New System.IO.InvalidDataException("Original hit limit exceeded.")
                                 If Not IsMatchOrdinalSelected(ordinal, pc.MatchSpec, System.Int32.MaxValue) Then Continue While
@@ -203,7 +204,9 @@ Partial Public Class frmAIChat
             If (hit.First < prior.Finish AndAlso prior.First < hit.Finish) OrElse
                (r.Start < prior.Live.End AndAlso prior.Live.Start < r.End) Then Return WordLinkedHit
         Next
-        If r.Fields.Count > 0 Then Return "The target contains a Word field. Use an anchor outside the field."
+        If ThisAddIn.TouchesReferenceField(r) OrElse (pc.Command = "replace" AndAlso ThisAddIn.ChatBookmarkAtRisk(r)) Then
+            Return "The target contains a protected field or bookmark. Use an anchor outside it."
+        End If
         If ThisAddIn.HasChatInlineObject(r) Then Return WordObjectHit
         If IsInsideToc(r, doc) Then Return WordTocHit
         Dim current As ThisAddIn.ChatNoteProjection = ThisAddIn.ReadChatNoteProjection(r)
@@ -215,7 +218,7 @@ Partial Public Class frmAIChat
             If offset <> current.Text.LastIndexOf(hit.Original, System.StringComparison.Ordinal) Then Return "The original range now contains more than one matching anchor."
             If Not NarrowInsertionAnchor(hit, doc, current) Then Return "The range expanded and Word could not verify the original insertion anchor inside it."
         End If
-        If Not RangeMatchesFormatSpec(r, pc.MatchFormatSpec) Then Return WordFormatHit
+        If Not RangeMatchesFormatSpec(r, pc.MatchFormatSpec) OrElse Not MatchesInsertionScope(r, pc) Then Return WordFormatHit
         Return System.String.Empty
     End Function
 
@@ -272,7 +275,7 @@ Partial Public Class frmAIChat
                             Using ThisAddIn.BeginMarkupAuthorScope(doc.Application)
                                 Dim afterBoundary As System.Int32
                                 WriteChatAnchoredInsertion(doc, If(pc.Command = "insertbefore", hit.Live.Start, hit.Live.End),
-                                    pc.Argument2, pc.JoinBefore, pc.JoinAfter, lower, upper, afterBoundary)
+                                    pc.Argument2, pc.JoinBefore, pc.JoinAfter, lower, upper, afterBoundary, pc, hit.Live)
                             End Using
                         Finally
                             doc.TrackRevisions = tracked
@@ -282,7 +285,7 @@ Partial Public Class frmAIChat
             Catch ex As System.Exception
                 If TypeOf ex Is System.OperationCanceledException Then _chatBatchCancelled = True
                 issue = If(pc.Command = "replace", WordFailedHit, If(_insertionIssue.Length > 0, _insertionIssue, WordInsertionFailed))
-                TraceWordPlan($"Bound edit #{pc.PlanNumber} failed ({ex.GetType().Name}, hresult={ex.HResult:X8}).")
+                TraceWordPlan($"Bound edit #{pc.PlanNumber} failed ({ex.GetType().Name}, hresult={ex.HResult:X8}). " & ex.Message)
             End Try
             If issue.Length = 0 Then Continue For
             If _lastReplaceMayHavePartialChanges OrElse _chatInsertWriteAttempted Then
@@ -300,7 +303,8 @@ Partial Public Class frmAIChat
 
     Private Function WriteChatAnchoredInsertion(doc As Microsoft.Office.Interop.Word.Document, insertPosition As System.Int32,
         newText As System.String, joinBefore As System.String, joinAfter As System.String, lower As System.Int32, upper As System.Int32,
-        ByRef replacementEnd As System.Int32) As System.Int32
+        ByRef replacementEnd As System.Int32, command As ParsedCommand, anchor As Microsoft.Office.Interop.Word.Range) As System.Int32
+        Dim paragraph As InsertionParagraph = ResolveInsertionParagraph(doc, anchor, command, insertPosition, lower, upper)
         Dim docContentEnd As System.Int32 = doc.Content.End
         insertPosition = System.Math.Max(doc.Content.Start, System.Math.Min(insertPosition, docContentEnd - 1))
 
@@ -313,6 +317,12 @@ Partial Public Class frmAIChat
             _insertionIssue = WordOutsideHit
             Throw New System.InvalidOperationException(_insertionIssue)
         End If
+        If paragraph IsNot Nothing AndAlso (replacementStart <> insertPosition OrElse replacementEnd <> insertPosition OrElse
+            System.String.IsNullOrWhiteSpace(actualText)) Then
+            _insertionIssue = "Word cannot keep the original paragraph intact at this boundary."
+            Throw New System.InvalidOperationException(_insertionIssue)
+        End If
+        ValidateNativeInsertion(doc, command, actualText)
         Dim beforeInsertDocEnd As System.Int32 = doc.Content.End
         Dim insertRange As Microsoft.Office.Interop.Word.Range = Nothing
         Dim selectionFallback As Microsoft.Office.Interop.Word.Selection = Nothing
@@ -337,6 +347,10 @@ Partial Public Class frmAIChat
                     Throw New System.InvalidOperationException(_insertionIssue)
                 End If
             End If
+            If ThisAddIn.TouchesReferenceField(insertRange) OrElse ThisAddIn.ChatBookmarkAtRisk(insertRange) Then
+                _insertionIssue = "Word cannot insert inside a protected field or replace a bookmark."
+                Throw New System.InvalidOperationException(_insertionIssue)
+            End If
             _chatInsertWriteAttempted = True
             If selectionFallback Is Nothing Then
                 insertRange.Text = actualText
@@ -358,10 +372,7 @@ Partial Public Class frmAIChat
         Finally
             ReleaseWordRange(inserted)
         End Try
-        RememberLastActionRange(replacementStart, insertedEnd)
-        If chkConvertMarkdown.Checked AndAlso actualText.Length > 0 Then
-            ConvertChatMarkdown(doc, replacementStart, insertedEnd, actualText)
-        End If
+        FinishChatInsertion(doc, replacementStart, insertedEnd, actualText, command, paragraph)
         Return doc.Content.End - beforeInsertDocEnd
     End Function
 End Class

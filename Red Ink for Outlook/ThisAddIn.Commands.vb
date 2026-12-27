@@ -1963,7 +1963,7 @@ Partial Public Class ThisAddIn
                 End If
 
                 ' Call LLM function with selected text
-                LLMResult = Await AwaitOutlookModelRequestAsync(Function() LLM(InterpolateAtRuntime(SP_MailReply) & If(DoMyStyle, " " & MyStyleInsert, "") & archiveReplyContext, "<MAILCHAIN>" & selectedText & "</MAILCHAIN>", "", "", 0))
+                LLMResult = Await AwaitOutlookModelRequestAsync(Function() LLM(InterpolateAtRuntime(SP_MailReply) & If(DoMyStyle, " " & MyStyleInsert, "") & If(INI_DoubleS, Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance, "") & archiveReplyContext, "<MAILCHAIN>" & selectedText & "</MAILCHAIN>", "", "", 0))
                 Await EnsureUIThread()
             Else
                 LLMResult = Await AwaitOutlookModelRequestAsync(Function() LLM(InterpolateAtRuntime(SP_MailSumup), "<MAILCHAIN>" & selectedText & "</MAILCHAIN>", "", "", 0))
@@ -1980,7 +1980,10 @@ Partial Public Class ThisAddIn
                 Return
             End If
 
-            'LLMResult = LLMResult.Replace("**", "")  ' Remove bold markers
+            ' Use the same authored text for the HTML and plain/RTF paths.
+            Dim replyQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(wordEditor.Range((0), (0)), mail:=True)
+            If AskForPrompt AndAlso INI_DoubleS Then LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
+            LLMResult = replyQuotes.FormatProse(LLMResult, rich:=True)
 
             ' Convert Markdown to HTML using Markdig
             ' Dim markdownPipeline As MarkdownPipeline = New MarkdownPipelineBuilder().Build()
@@ -2011,7 +2014,7 @@ Partial Public Class ThisAddIn
                 ' Convert HTML to plain text for non-HTML formats (optional)
                 Dim doc As New HtmlAgilityPack.HtmlDocument()
                 doc.LoadHtml(convertedHtml)
-                Dim plainTextResult As String = doc.DocumentNode.InnerText
+                Dim plainTextResult As System.String = System.Net.WebUtility.HtmlDecode(doc.DocumentNode.InnerText)
 
                 ' Standard handling for Plain Text and Rich Text
                 mailItem.Body = plainTextResult & vbCrLf & vbCrLf & mailItem.Body
@@ -2148,6 +2151,7 @@ Partial Public Class ThisAddIn
             End If
 
             ' Call LLM function with selected text
+            If NativeCorrection AndAlso INI_DoubleS Then SysCommand &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
             Dim LLMResult As String = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
             Await EnsureUIThread()
 
@@ -2167,6 +2171,7 @@ Partial Public Class ThisAddIn
                 Await EnsureUIThread()
             End If
 
+            If NativeCorrection AndAlso INI_DoubleS Then LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
             ' Remove horizontal whitespace (incl. NBSP) between real newline tokens (CRLF/CR/LF)
             If Not NativeCorrection Then LLMResult = System.Text.RegularExpressions.Regex.Replace(LLMResult, "(\r\n|\r|\n)[^\S\r\n]+(\r\n|\r|\n)", "$1$2")
 
@@ -3143,6 +3148,7 @@ SkipPromptWin:
             Dim LLMResult As String
             Dim SystemPrompt As String =
                 InterpolateAtRuntime(If(NoText, SP_FreestyleNoText, SP_FreestyleText)) &
+                If(INI_DoubleS, Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance, "") &
                 If(DoMyStyle, " " & MyStyleInsert, "") &
                 If(DoAddMail,
                    " You may additionally receive the full surrounding e-mail chain (including a draft response) between the tags <MAILCHAIN> and </MAILCHAIN>. Use it only as additional context for chronology, participants, tone, prior statements, and unanswered points. If <TEXTTOPROCESS> is present, this is the text selected by the user, perform the requested task on <TEXTTOPROCESS>; use <MAILCHAIN> only to understand the context better.",
@@ -3174,6 +3180,12 @@ SkipPromptWin:
             If INI_PostCorrection <> "" Then
                 LLMResult = Await AwaitOutlookModelRequestAsync(Function() PostCorrection(LLMResult))
                 Await EnsureUIThread()
+            End If
+
+            If INI_DoubleS Then LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
+            If Not DoNewDoc AndAlso Not DoClipboard Then
+                Dim mailQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=True)
+                LLMResult = mailQuotes.FormatProse(LLMResult, rich:=True, original:=textToProcess)
             End If
 
             If DoMarkup AndAlso MarkupMethod = 4 AndAlso Not NoText Then
@@ -3212,7 +3224,8 @@ SkipPromptWin:
 
                     ' Insert text at beginning
                     Dim docSelection As Microsoft.Office.Interop.Word.Selection = wordApp.Selection
-                    InsertTextWithMarkdown(docSelection, LLMResult, True)
+                    Dim docQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(docSelection.Range, mail:=False)
+                    InsertTextWithMarkdown(docSelection, docQuotes.FormatProse(LLMResult, rich:=True, original:=textToProcess), True)
 
                 Catch Ex As System.Exception
                     Dim FinalText As String = SLib.ShowCustomWindow("The Word document could not be created or the LLM output not inserted. Here is the result of the LLM (you can edit it):", LLMResult, "You can choose whether you want to have the original text put into the clipboard or your text with any changes you have made. If you select Cancel, nothing will be put into the clipboard (without formatting).", AN, False)
@@ -3765,7 +3778,7 @@ SkipPromptWin:
                         {"Temperature_2", "Temperature of {model2}"},
                         {"Timeout_2", "Timeout of {model2}"},
                         {"RestrictedModelAccessCode", "Restricted model access code(s)"},
-                        {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'"},
+                        {"DoubleS", "Swiss spelling and German salutations"},
                         {"Clean", "Clean the LLM response"},
                         {"NoEmDash", "Convert em to en dash"},
                         {"Ignore", "Activate 'Ignore' prompt (for 'prompt injection' protection)"},
@@ -3811,7 +3824,7 @@ SkipPromptWin:
                         {"Temperature_2", "The higher, the more creative the LLM will be (0.0-2.0)"},
                         {"Timeout_2", "In milliseconds"},
                         {"RestrictedModelAccessCode", "Optional personal access code list for restricted alternate models. Use commas or semicolons to separate multiple codes. A restricted model is only shown when one stored code matches the model's 'RestrictedAccess' value."},
-                        {"DoubleS", "For Switzerland"},
+                        {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'. In Word and Outlook, omit the final comma only after a German opening salutation. Other languages keep their own punctuation."},
                         {"Clean", "To remove double-spaces and hidden markers that may have been inserted by the LLM"},
                         {"NoEmDash", "This will convert long dashes typically generated by LLMs but that are not commonly used (thus suggesting that the text has been AI generated)"},
                         {"Ignore", "Allow system prompts to use {Ignore} as a placeholder for text to ignore, such as malicious prompt injections; Freestyle and some other commands use {Ignore}; the chatbots have an independent protection"},

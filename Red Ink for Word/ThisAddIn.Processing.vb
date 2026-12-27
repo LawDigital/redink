@@ -1240,6 +1240,10 @@ Partial Public Class ThisAddIn
                 End If
 
                 Dim LLMResult As String = ""
+                Dim swissFreestyle As System.Boolean = INI_DoubleS AndAlso
+                    SysCommand.IndexOf("RED_INK_FREESTYLE_TYPOGRAPHY_R22", System.StringComparison.Ordinal) >= 0
+                If swissFreestyle Then SysCommand &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
+                Dim swissProse As System.Boolean = INI_DoubleS AndAlso SysCommand.Contains(Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance)
 
                 Dim MarkdownInstruction As String = ""
                 If MarkupMethod = 2 Then MarkdownInstruction = " " & SP_Add_NoMarkdown
@@ -1356,19 +1360,25 @@ Partial Public Class ThisAddIn
                     Await EnsureUIThread()
                 End If
 
+                If swissProse AndAlso Not DoTPMarkup AndAlso System.String.IsNullOrEmpty(SlideDeck) AndAlso DoChart = 0 AndAlso Not CreatePodcast Then
+                    LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
+                End If
+
                 ' Freestyle prose policy is scoped by a runtime marker, not by model/provider.
                 ' Keep intact source lines byte-identical when a chunk is returned unchanged.
                 If SysCommand.IndexOf("RED_INK_FREESTYLE_TYPOGRAPHY_R22", System.StringComparison.Ordinal) >= 0 AndAlso
                    Not System.String.IsNullOrEmpty(LLMResult) AndAlso
-                   Not DoMarkup AndAlso Not DoTPMarkup AndAlso
+                   Not DoTPMarkup AndAlso
                    System.String.IsNullOrEmpty(SlideDeck) AndAlso DoChart = 0 AndAlso Not CreatePodcast Then
+                    Dim typingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(rng, mail:=False)
+                    LLMResult = typingQuotes.FormatProse(LLMResult, rich:=True, original:=SelectedText)
                     Dim generatedLines As System.String() = System.Text.RegularExpressions.Regex.Split(LLMResult, "(?<=\n)|(?<=\r)(?!\n)")
                     For lineNumber As Integer = 0 To generatedLines.Length - 1
                         Dim originalLine As System.String = generatedLines(lineNumber).TrimEnd(ChrW(13), ChrW(10))
-                        If Not System.String.IsNullOrEmpty(originalLine) AndAlso
+                        If Not DoMarkup AndAlso Not System.String.IsNullOrEmpty(originalLine) AndAlso
                            (System.String.IsNullOrEmpty(SelectedText) OrElse
                             SelectedText.IndexOf(originalLine, System.StringComparison.Ordinal) < 0) Then
-                            generatedLines(lineNumber) = Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeGeneratedProseTypography(generatedLines(lineNumber))
+                            generatedLines(lineNumber) = Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeGeneratedAbbreviations(generatedLines(lineNumber))
                         End If
                     Next
                     LLMResult = System.String.Concat(generatedLines)
@@ -2407,7 +2417,8 @@ Partial Public Class ThisAddIn
     ''' into the reinsertable TEXTTOPROCESS.
     ''' </summary>
     Public Shared Function BuildParagraphNumberingContext(ByVal rng As Word.Range,
-                                                         Optional ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String) = Nothing) As String
+                                                         Optional ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String) = Nothing,
+                                                         Optional includeHeadings As System.Boolean = False) As String
         Try
             If rng Is Nothing Then Return ""
 
@@ -2428,6 +2439,17 @@ Partial Public Class ThisAddIn
             Dim rangeEnd As System.Int32 = rng.End
             Dim sbList As New System.Text.StringBuilder()
             Dim sbMargin As New System.Text.StringBuilder()
+            Dim headings As New System.Text.StringBuilder()
+            Dim titles As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            If includeHeadings Then
+                Try
+                    titles.Add(rng.Document.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleTitle).NameLocal)
+                    titles.Add(rng.Document.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleSubtitle).NameLocal)
+                Catch ex As System.Exception
+                    SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Title styles unavailable - " & ex.Message)
+                End Try
+            End If
+            Dim headingLimit As System.Boolean = False
 
             ' Assign a stable, deterministic stream id to each distinct numbering source.
             ' Every automatic number is generated by a specific Word list (and SEQ
@@ -2455,6 +2477,25 @@ Partial Public Class ThisAddIn
                     If first >= finish Then Continue For
                     excerpt.SetRange(first, finish)
                     Dim snippet As System.String = Nothing
+
+                    ' Use the same clipped excerpt and final text as the numbering metadata.
+                    If includeHeadings AndAlso Not headingLimit Then
+                        Try
+                            Dim level As System.Int32 = CInt(p.OutlineLevel)
+                            Dim nativeStyle As Microsoft.Office.Interop.Word.Style = TryCast(p.Style, Microsoft.Office.Interop.Word.Style)
+                            Dim styleLabel As System.String = If(nativeStyle?.NameLocal, System.String.Empty)
+                            If (level >= 1 AndAlso level <= 9) OrElse titles.Contains(styleLabel) Then
+                                Dim headingText As System.String = MakeSnippet(If(ReadRangeText Is Nothing, excerpt.Text, ReadRangeText(excerpt)))
+                                If headingText.Length > 0 Then headings.Append(styleLabel).Append(vbTab).AppendLine(headingText)
+                                If headings.Length >= 12000 Then
+                                    headingLimit = True
+                                    SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Heading context reached the metadata limit.")
+                                End If
+                            End If
+                        Catch ex As System.Exception
+                            SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Heading metadata unavailable - " & ex.Message)
+                        End Try
+                    End If
 
                     ' ── Automatic list numbering: keep only numbered elements in PARAGRAPHNUMBERS ──
                     Dim lf As Word.ListFormat = pr.ListFormat
@@ -2610,6 +2651,11 @@ Partial Public Class ThisAddIn
             If result.Length > 0 Then
                 result.AppendLine().Append("For internal cross-references, match the cited label to the paragraph snippet in this document. Check the target text and relative order for above/below references. Use both numbering blocks. Report ambiguity or a target outside the supplied excerpt as unverified.")
             End If
+            If headings.Length > 0 Then
+                result.AppendLine().AppendLine("Read-only native heading styles and opening snippets in order. Use exact anchors from the original text only.").
+                    Append(headings.ToString())
+                If headingLimit Then result.AppendLine("This heading list is partial.")
+            End If
             If incomplete Then result.AppendLine().Append("Word could not read all numbering metadata for this range. Treat unmatched references as unverified.")
             Return result.ToString()
 
@@ -2692,17 +2738,37 @@ Partial Public Class ThisAddIn
         Return ReadVisibleProjection(src, Nothing, chatSource:=True)
     End Function
 
+    ' Project a single note body in its own story. Field envelopes are atomic
+    ' tokens, including their codes, results, separators and end markers.
+    Friend Shared Function ReadChatBodyProjection(src As Microsoft.Office.Interop.Word.Range) As ChatNoteProjection
+        If src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory AndAlso
+           src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then Throw New System.InvalidOperationException("Expected a note body.")
+        Dim result As New ChatNoteProjection()
+        result.Text = ReadVisibleProjection(src, result, chatSource:=True, maskFields:=True)
+        Return result
+    End Function
+
     ' Apply exclusions in Word positions BEFORE reading any strings. A tracked deletion,
     ' a field code or an object need not contribute its physical length to Range.Text.
     Private Shared Function ReadVisibleProjection(src As Microsoft.Office.Interop.Word.Range, map As ChatNoteProjection,
-                                                  Optional chatSource As System.Boolean = False) As System.String
+                                                  Optional chatSource As System.Boolean = False, Optional maskFields As System.Boolean = False) As System.String
         If src Is Nothing OrElse src.Start >= src.End Then Return System.String.Empty
         Dim first As System.Int32 = src.Start
         Dim finish As System.Int32 = src.End
         Dim excluded = BuildSurgicalTrackedDeletionSpans(src)
         For Each field As Microsoft.Office.Interop.Word.Field In src.Fields
-            excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Code.Start - 1, .EndPos = field.Result.Start})
-            excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Result.End, .EndPos = field.Result.End + 1})
+            If maskFields Then
+                Dim start As System.Int32 = field.Code.Start - 1
+                Dim last As System.Int32 = field.Result.End + 1
+                If start < first OrElse last > finish OrElse start >= last OrElse
+                   map.References.Any(Function(item) item.First < last AndAlso start < item.Finish) Then
+                    Throw New System.InvalidOperationException("This note contains a partial or nested field.")
+                End If
+                map.References.Add((start, last, "[[RI-XR:" & (map.References.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & "]]"))
+            Else
+                excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Code.Start - 1, .EndPos = field.Result.Start})
+                excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Result.End, .EndPos = field.Result.End + 1})
+            End If
         Next
         excluded.Sort(Function(a, b) a.StartPos.CompareTo(b.StartPos))
 

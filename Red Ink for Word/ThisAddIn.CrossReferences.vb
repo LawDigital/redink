@@ -481,17 +481,41 @@ Partial Public Class ThisAddIn
         Return True
     End Function
 
-    Private Shared Function TouchesReferenceField(area As Microsoft.Office.Interop.Word.Range) As Boolean
+    ' Word does not include a field in Range.Fields when a search finds only
+    ' part of its result. Check both endpoints, including a collapsed caret.
+    Friend Shared Function TouchesReferenceField(area As Microsoft.Office.Interop.Word.Range) As Boolean
         If area.Fields.Count > 0 Then Return True
         For Each field As Microsoft.Office.Interop.Word.Field In area.Paragraphs(1).Range.Fields
             If area.Start < field.Result.End + 1 AndAlso field.Code.Start - 1 < area.End Then Return True
         Next
-        For Each position In {area.Start, area.End - 1}
+        For Each position In {area.Start, System.Math.Max(area.Start, area.End - 1)}
             Dim probe = area.Duplicate
             probe.SetRange(position, position)
             If CBool(probe.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldCode)) OrElse CBool(probe.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldResult)) Then Return True
         Next
         Return False
+    End Function
+
+    ' Existing hidden _Ref bookmarks are not enumerated by default. Restore
+    ' the collection option even if Word refuses to read a particular bookmark.
+    Friend Shared Function ChatBookmarkAtRisk(area As Microsoft.Office.Interop.Word.Range) As System.Boolean
+        If area.Start >= area.End Then Return False
+        Dim bookmarks As Microsoft.Office.Interop.Word.Bookmarks = area.Document.Bookmarks
+        Dim hidden As System.Boolean = bookmarks.ShowHidden
+        Try
+            If Not hidden Then bookmarks.ShowHidden = True
+            For Each target As Microsoft.Office.Interop.Word.Bookmark In bookmarks
+                If System.String.Equals(target.Name, "_GoBack", System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                Dim anchor = target.Range
+                If Not anchor.InStory(area) Then Continue For
+                If anchor.Start >= area.Start AndAlso anchor.End <= area.End Then Return True
+                If anchor.Start < area.End AndAlso area.Start < anchor.End AndAlso
+                    (area.Start < anchor.Start OrElse area.End > anchor.End) Then Return True
+            Next
+            Return False
+        Finally
+            If Not hidden Then bookmarks.ShowHidden = False
+        End Try
     End Function
 
     Private Shared Sub ResolveReferenceMention(part As ReferenceText, token As Newtonsoft.Json.Linq.JToken, targets As System.Collections.Generic.Dictionary(Of String, System.Collections.Generic.List(Of ReferenceTarget)),

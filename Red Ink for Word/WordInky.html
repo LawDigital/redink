@@ -1,4 +1,8 @@
 <!doctype html>
+<!-- Part of Red Ink for Word. Copyright (c) LawDigital Ltd., Switzerland. License https://redink.ai.
+     File: WordInky.html
+     Purpose: Render the shared Inky surface.
+     Architecture: The host supplies capabilities and state. Controls post actions to the host. -->
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'nonce-RI_NONCE'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Red Ink</title>
@@ -35,6 +39,8 @@ svg.icon{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.65;
 .file:before{content:"";position:absolute;right:0;top:0;width:12px;height:16px;border-radius:2px;background:linear-gradient(#83b5ed 33%,#447bcd 33% 65%,#2856a0 65%)}
 .file:after{content:"W";position:absolute;top:3px;background:#2252a0;color:white;left:0;font:bold 9px/13px Arial;width:13px;text-align:center;border-radius:2px}
 #conversation{flex:1;overflow:auto;overscroll-behavior:contain;min-height:0;padding:18px var(--gap) 10px;scrollbar-width:thin;scrollbar-color:#c9c9cd transparent}
+#pane.wordChat{overflow:auto}
+.wordChat #conversation{min-height:min(95px,22vh)}
 .thread{display:flex;flex-direction:column;gap:14px;max-width:700px;margin:auto}
 .question{align-self:flex-end;min-width:0;max-width:87%;background:#fceced;border:1px solid #f4d9dc;color:#35252a;padding:10px 13px;border-radius:14px 14px 3px 14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.46}
 .answer,.card{background:#fff;border-radius:12px;border:1px solid var(--edge);box-shadow:var(--shadow);overflow-wrap:anywhere}
@@ -62,6 +68,7 @@ textarea{border:0;display:block;resize:none;border-radius:13px 13px 0 0;width:10
 textarea::placeholder{color:#818087}
 .composebar{display:flex;align-items:center;gap:2px;padding:3px 8px 8px}
 #model{font-size:calc(12px * var(--text-scale,.95));gap:4px;color:#59595f;padding:0 6px;min-width:0}
+#agentModelBtn[aria-pressed="true"]{background:#d4e6f1;color:#1a5276;box-shadow:inset 0 0 0 1px #2980b9}
 #model span{overflow:hidden;text-overflow:ellipsis}
 #model svg{width:14px;height:14px}
 #mic{margin-left:auto}
@@ -170,6 +177,12 @@ textarea::placeholder{color:#818087}
 #cards p{margin:0 0 8px}#cards p+p{color:var(--muted)}
 #cards p b:first-child{font-size:calc(12.5px * var(--text-scale,.95));letter-spacing:.4px;color:var(--red)}
 #cards del{color:#ac1721;background:#fff1f1}#cards ins{color:#194f95;background:#eff5ff}
+#cards p{overflow-wrap:anywhere}
+#cards .comparison b:not(:first-child){font-size:.9em;color:#625b60}
+#cards .comparison :is(del,ins){text-decoration:none;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+#cards .comparison ins{background:#e6f1ff;color:#134a82}
+#cards .comparison del{background:#ffebed;color:#941c2b}
+@media(forced-colors:active){#cards .comparison del{text-decoration:line-through}#cards .comparison ins{text-decoration:underline}}
 .buttons{padding-top:4px;gap:5px}
 .buttons button:first-child,#apply{background:var(--light);border-color:#ebc1c4;color:var(--red);font-weight:600}
 #empty{margin:14% auto 0;text-align:center;max-width:280px;padding:14px}
@@ -185,6 +198,30 @@ textarea::placeholder{color:#818087}
 #mailOptions .note{margin-bottom:3px}
 #retry{align-self:flex-start;margin:0 var(--gap) 5px}
 .mail #reviewScope .switch{white-space:normal}
+.mail #reviewFoot{flex:none;padding-block:7px 11px}
+.mail #reviewScope{gap:4px 12px}
+#replyGrip{display:flex;align-items:center;justify-content:center;gap:8px;max-width:700px;margin:0 auto;height:15px;cursor:ns-resize;touch-action:none;user-select:none;color:var(--muted);font-size:.9em}
+#replyGrip:before{content:"";width:44px;height:4px;border-radius:5px;background:#c7c4c6}
+#replyGrip:is(:hover,:focus-visible,[data-drag]):before{background:var(--red)}
+#replyGrip:focus-visible{outline:2px solid var(--red);border-radius:5px}
+#replyGrip[data-folded]{height:26px}
+#replyGrip[data-folded]:after{content:"▲  Generate";font-weight:600}
+#replyGrip[data-folded]~#replyNote{display:none}
+#replyGrip[aria-disabled=true]{cursor:default}
+#replyBox{max-width:700px;margin:0 auto;border-radius:13px;border:1px solid #d6d2d4;background:white;box-shadow:0 1px 3px #22111908}
+#replyBox:focus-within{border-color:var(--red);box-shadow:0 0 0 2px #ae182411}
+#replyInput{height:52px;min-height:38px;max-height:min(125px,21vh);padding:9px 11px 4px;line-height:1.4}
+#replyActions{display:flex;align-items:center;gap:4px;padding:3px 7px 7px;min-width:0}
+#replyStyle{background:var(--pale);color:#444149;min-width:0;max-width:65%;border:0;border-radius:7px;padding:5px;font-size:.93em;text-overflow:ellipsis}
+#replyMic{margin-left:auto;flex:none}
+#replyMic[hidden]+#replyGenerate{margin-left:auto}
+#replyGenerate{border-radius:9px;min-height:32px;flex:none;padding:0 10px;gap:5px}
+#replyGenerate .icon{width:15px;height:15px}
+#replyNote{margin:5px auto 0;max-width:700px;font-size:.88em;color:var(--muted);overflow-wrap:anywhere}
+#replyBox[data-busy=true]+#replyNote{color:var(--red)}
+#replyNote:empty{display:none}
+@container (max-width:285px){#replyGenerate{padding:0 8px}#replyGenerate .icon{display:none}#replyActions{padding-inline:4px}#replyStyle{font-size:.87em}}
+@media(max-height:540px){.mail #replyInput{height:38px}.mail #reviewFoot{padding-block:4px}.mail #replyBox{margin-top:3px}.mail #reviewList{min-height:70px}.mail#pane{overflow:auto}}
 #discussTabs{display:flex;flex-wrap:wrap;align-items:center;gap:3px;padding:3px 0}
 #discussTabs button{max-width:28vw;display:block;overflow:hidden;text-overflow:ellipsis}
 #discussionActions{margin:0 auto 9px;gap:6px}
@@ -269,6 +306,7 @@ textarea::placeholder{color:#818087}
 <div id="scope"><button id="selection" aria-pressed="true" title="Include the current selection"><i data-icon="select"></i>Selection</button><button id="document" aria-pressed="false" title="Include the active document"><i data-icon="file"></i>Document</button><label class="switch"><input type="checkbox" id="write" role="switch">Allow edits</label></div>
 <div id="box"><div id="contextList" hidden></div><textarea id="input" rows="2" spellcheck="true" aria-label="Message" placeholder="Ask Inky…" title="Enter to send · Shift + Enter for a new line"></textarea>
 <div class="composebar"><button id="attach" title="Load context" class="iconbtn"><i data-icon="clip"></i></button><button id="model" title="Switch model"><span></span><i data-icon="down"></i></button>
+<button id="agentModelBtn" class="iconbtn" type="button" aria-label="Agentic Mode" aria-pressed="false" hidden disabled><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="7" y1="20" x2="17" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="10" r="1"/></svg></button>
 <button id="mic" class="iconbtn" title="Dictate"><i data-icon="mic"></i></button>
 <button id="send" class="iconbtn" title="Send" disabled><i data-icon="arrow"></i></button>
 <button id="cancelRequest" class="primary" type="button" hidden>Cancel</button></div></div>
@@ -306,7 +344,7 @@ textarea::placeholder{color:#818087}
   <h3>Review</h3>
   <div class="card" id="reviewFlags"><label class="item">Typing pause (s)<input id="idle" type="number" required min="0" max="300"></label></div>
   <div id="mailOptions" hidden>
-   <h3>Reply area and original email</h3>
+   <h3>Message area and original email</h3>
    <div class="card"><p class="note" id="scopeNote"></p><button id="chooseText"></button><div id="textOptions"></div></div>
   </div>
   <h3>Minimum seconds between checks</h3>
@@ -329,6 +367,16 @@ textarea::placeholder{color:#818087}
 </section>
 <div id="reviewFoot" hidden>
  <div class="reviewRow" id="reviewScope"><button id="pause"></button></div>
+ <div id="replyGrip" hidden tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Generate area height" aria-controls="replyBox" aria-valuemin="0" aria-valuemax="300" title="Drag down for more review space or up to enlarge the input area. Click to fold or reopen."></div>
+ <div id="replyBox" hidden>
+  <textarea id="replyInput" rows="2" maxlength="8000" spellcheck="true" aria-label="Mail instructions or notes" placeholder="Add notes or leave blank for a reply…" title="Enter for a new line · Ctrl+Enter to generate"></textarea>
+  <div id="replyActions">
+   <select id="replyStyle" aria-label="Writing style" title="Writing style" hidden></select>
+   <button id="replyMic" class="iconbtn" title="Dictate instructions" hidden><i data-icon="mic"></i></button>
+   <button id="replyGenerate" class="primary" title="Use the subject, draft and full quoted thread · Insert at the cursor or at the top · Ctrl+Enter"><i data-icon="spark"></i><span>Generate</span></button>
+  </div>
+ </div>
+ <div id="replyNote" role="status"></div>
 </div>
 <div id="moreMenu" class="popup" hidden>
  <button id="copylast"><i data-icon="copy"></i>Copy last answer</button>
@@ -501,11 +549,12 @@ function layout(){
  $('finish').textContent=review?'Done':discuss?'Back to discussion':'Back to chat'
 }
 function initFlags(){
- const groups=review?{reviewFlags:mail?['always','answers']:['always'],criteria:['content',...Object.keys(flags).filter(k=>k.startsWith('type'))],reviewScope:mail?['rest']:['track','rest']}:
+ const paneLayout=flags.sideBySide?['sideBySide']:[]
+ const groups=review?{reviewFlags:mail?['autoNew','always','autoForward','answers'].filter(k=>flags[k]):['always',...paneLayout],criteria:['content',...Object.keys(flags).filter(k=>k.startsWith('type'))],reviewScope:mail?['rest']:['track','rest']}:
  helpMode?{preferences:['top']}:
  excel?{contextFlags:['persist'],preferences:['memory','top']}:
  discuss?{contextFlags:['persist'],agentFlags:['agents','advanced','log'],preferences:['memory']}:
- {contextFlags:['others','persist'],agentFlags:['agents','advanced','log'],preferences:['format','memory','top']}
+ {contextFlags:['others','persist'],agentFlags:['agents','advanced','log'],preferences:['format','memory','top',...paneLayout]}
  for(const [group,keys] of Object.entries(groups)){
   const root=$(group),end=root.firstElementChild
   for(const key of keys){
@@ -527,10 +576,138 @@ function initFlags(){
   else box.onchange=()=>post(key,{value:box.checked})
  }
 }
+// The Outlook host owns insertion, styles and the only copy of each style prompt.
+// Keep an unsent draft intact while unrelated review cards are being refreshed.
+const replyInput=$('replyInput'),replyStyle=$('replyStyle'),replyGenerate=$('replyGenerate')
+let replyVersion=-1,replyStyleList='',replyStarting=false
+const replyGrip=$('replyGrip')
+let replyHeight=-1,replyDrag=null
+function fitReply(){
+ if(!mail?.reply||options)return
+ const folded=replyHeight===0
+ replyGrip.toggleAttribute('data-folded',folded)
+ visible('replyBox',!folded)
+ if(!folded){
+  const limit=Math.max(32,Math.min(300,innerHeight*.48,$('reviewList').clientHeight+replyInput.offsetHeight-78))
+  replyInput.style.maxHeight=replyHeight<0?'':limit+'px'
+  replyInput.style.minHeight=replyHeight<0?'':'32px'
+  replyInput.style.height=replyHeight<0?'':Math.min(replyHeight,limit)+'px'
+  if(replyHeight<0&&replyInput.value)replyInput.style.height=Math.max(replyInput.offsetHeight,replyInput.scrollHeight+1)+'px'
+ }
+ const h=folded?0:replyInput.offsetHeight
+ replyGrip.setAttribute('aria-valuenow',String(h))
+ replyGrip.setAttribute('aria-valuetext',folded?'Generate, folded':h+' pixels')
+}
+function setReplyHeight(h,save){
+ replyHeight=h<0?-1:h<24?0:Math.max(32,Math.min(300,Math.round(h)))
+ fitReply()
+ if(save)post('replyHeight',{value:replyHeight})
+}
+replyGrip.onpointerdown=e=>{
+ if(e.button!==0||replyDrag||mail?.reply?.busy||replyStarting)return
+ replyDrag={id:e.pointerId,y:e.clientY,height:replyInput.offsetHeight,old:replyHeight}
+ replyGrip.setPointerCapture(e.pointerId)
+ replyGrip.setAttribute('data-drag','')
+}
+replyGrip.onpointermove=e=>{
+ if(replyDrag?.id!==e.pointerId)return
+ const dy=replyDrag.y-e.clientY
+ if(!replyDrag.moved&&Math.abs(dy)<4)return
+ replyDrag.moved=true
+ setReplyHeight(Math.max(0,replyDrag.height+dy),false)
+}
+function endReplyResize(e){
+ if(replyDrag?.id!==e.pointerId)return
+ const drag=replyDrag
+ replyDrag=null
+ replyGrip.removeAttribute('data-drag')
+ if(e.type==='pointerup')setReplyHeight(drag.moved?replyHeight:drag.old===0?-1:0,true)
+ else setReplyHeight(drag.old,false)
+}
+replyGrip.onpointerup=replyGrip.onpointercancel=replyGrip.onlostpointercapture=endReplyResize
+replyGrip.onkeydown=e=>{
+ if(mail?.reply?.busy||replyStarting||replyDrag)return
+ const sizes={ArrowUp:replyInput.offsetHeight+32,ArrowDown:Math.max(0,replyInput.offsetHeight-32),Home:0,End:300,Enter:replyHeight===0?-1:0,' ':replyHeight===0?-1:0}
+ if(!Object.hasOwn(sizes,e.key))return
+ e.preventDefault()
+ setReplyHeight(sizes[e.key],true)
+}
+window.addEventListener('resize',()=>{if(mail?.reply)fitReply()})
+function replyPayload(){
+ const crlf=t=>t.replace(/\n/g,'\r\n')
+ const caret=crlf(replyInput.value.slice(0,replyInput.selectionStart)).length
+ return {text:crlf(replyInput.value),version:replyVersion,style:Math.max(0,replyStyle.selectedIndex),styleName:replyStyle.selectedOptions[0]?.textContent||'',caret,
+  length:crlf(replyInput.value.slice(replyInput.selectionStart,replyInput.selectionEnd)).length}
+}
+function replyEdit(){
+ if(!mail?.reply||mail.reply.busy)return
+ replyVersion++
+ $('replyNote').textContent=''
+ fitReply()
+ post('draft',replyPayload())
+}
+function renderReply(r){
+ visible('replyGrip',!!r)
+ if(!r){visible('replyBox',false);return}
+ replyGrip.setAttribute('aria-disabled',String(!!r.busy))
+ if(!replyDrag)replyHeight=r.height??-1
+ const names=JSON.stringify(r.styles)
+ if(names!==replyStyleList){
+  replyStyleList=names
+  replyStyle.replaceChildren(...r.styles.map(title=>elem('option',title)))
+  visible('replyStyle',r.styles.length>1)
+ }
+ if(r.version>=replyVersion){
+  replyStarting=false
+  replyVersion=r.version
+  const text=r.text.replace(/\r\n?/g,'\n')
+  if(replyInput.value!==text)replyInput.value=text
+  replyStyle.selectedIndex=r.style
+  $('replyNote').textContent=r.note
+ }
+ fitReply()
+ visible('replyMic',r.mic)
+ replyStyle.disabled=$('replyMic').disabled=replyInput.readOnly=replyStarting||!r.enabled||r.busy
+ replyGenerate.disabled=replyStarting||(!r.enabled&&!r.busy)
+ replyGenerate.querySelector('span').textContent=r.busy?'Cancel':'Generate'
+ replyGenerate.querySelector('svg').toggleAttribute('hidden',r.busy)
+ $('replyBox').dataset.busy=String(r.busy)
+ setTitle(replyGenerate,r.busy?'Cancel generation':'Use the subject, draft and full quoted thread · Insert at the cursor or at the top · Ctrl+Enter')
+}
+replyInput.oninput=replyStyle.onchange=replyEdit
+replyInput.onkeydown=e=>{
+ if(e.key==='Enter'&&e.ctrlKey&&!e.isComposing&&e.keyCode!==229){
+  e.preventDefault()
+  e.stopPropagation()
+  if(!e.repeat&&!mail?.reply?.busy)replyGenerate.click()
+ }
+}
+replyGenerate.onclick=()=>{
+ if(!mail?.reply||options||replyStarting||replyGenerate.disabled)return
+ if(mail.reply.busy){post('replyCancel');return}
+ replyStarting=true
+ replyVersion++
+ replyStyle.disabled=$('replyMic').disabled=replyInput.readOnly=replyGenerate.disabled=true
+ $('replyNote').textContent='Preparing reply…'
+ const submitted=replyVersion
+ post('replyGenerate',replyPayload())
+ // Query the host if a simultaneous pane transition discarded the action.
+ // Never retry a write, even if the model is still running.
+ setTimeout(()=>{if(replyStarting&&submitted===replyVersion)post('replyStatus',{version:submitted})},2500)
+}
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&replyStarting&&mail?.reply)post('replyStatus',{version:replyVersion})
+})
+$('replyMic').onclick=()=>{
+ if(mail?.reply?.mic&&!options&&!replyStarting&&!$('replyMic').disabled)post('replyDictate',replyPayload())
+}
 let lastCoverage,lastOptions
 function renderMail(){
+ renderReply(mail.reply)
+ $('replyInput').placeholder=mail.isReply===false?'Add notes or draft from context…':'Add notes or leave blank for a reply…'
  $('rest').parentElement.title=mail.scopeTip
  $('answers').parentElement.title=mail.answersTip
+ $('answers').parentElement.hidden=mail.isReply===false
  visible('retry',mail.retry);$('retry').disabled=!mail.canRetry
  $('scopeNote').textContent=mail.scopeNote;visible('scopeNote',!!mail.scopeNote)
  $('chooseText').textContent=mail.choose;$('chooseText').disabled=!mail.canChoose
@@ -605,7 +782,19 @@ function renderDiscussion(s){
  visible('editmem',s.canEditMemory&&flags.memory.value)
  $('help').textContent='Enter to send · Shift+Enter for a new line · Ctrl+P for the last prompt · Ctrl+wheel to resize input text'
 }
+$('agentModelBtn').onclick=()=>post('agentModel')
 function renderRequest(s){
+ const agent=$('agentModelBtn')
+ visible('agentModelBtn',!!s.agentAvailable)
+ agent.disabled=!s.agentAvailable||!s.canSend||!!s.requestId
+ agent.setAttribute('aria-pressed',String(!!s.agentActive))
+ setTitle(agent,s.agentActive?'Turn off Agentic Mode and restore the previous model':'Agentic Mode · Use AgentDefaultModel and enabled tools, including advanced tools')
+ if(s.agentActive){
+  $('model').firstElementChild.textContent=s.agentName
+  $('model').disabled=true
+  setTitle($('model'),s.agentName)
+  for(const key of ['agents','advanced']){$(key).checked=true;$(key).disabled=true}
+ }
  const active=!!s.requestId,stop=$('cancelRequest')
  visible('send',!active)
  visible('cancelRequest',active)
@@ -623,6 +812,10 @@ function render(s,f){
  if(excel||helpMode)s={...s,...s.details}
  state=s;flags=f;review=s.mode==='review';discuss=s.mode==='discuss';mail=s.mail
  if(first){
+  if(s.mode==='chat'){
+   version=s.draftVersion||0 // A restarted controller resumes the host's current draft.
+   initWordScrolling()
+  }
   $('pane').classList.toggle('mail',!!mail)
   $('pane').classList.toggle('discuss',discuss)
   if(discuss)$('talk').textContent='Discuss This'
@@ -701,7 +894,7 @@ function renderOffice(s,opening){
   if(opening)for(const key of fields)$(key).value=s[key]
  }else{
   $('help').textContent=s.help+'  Shift+Enter: new line. Ctrl+P: last prompt.'
-  if(!excel)$('thinking').textContent=s.status
+  if(!excel)$('thinking').textContent=s.status||wordPendingStatus()
   $('model').firstElementChild.textContent=s.model||s.modelAction
   $('model').disabled=!s.switchable
   setTitle($('model'),[s.model,s.modelAction].filter(Boolean).join(' · '))
@@ -717,35 +910,101 @@ function renderOffice(s,opening){
   visible('mic',s.dictate)
   $('importChat').disabled=!s.canSend||!s.canLoad
   $('clearNow').disabled=$('clear').disabled=!s.canClear
-  $('send').disabled=!s.canSend||!input.value.trim()
+  $('send').disabled=!!wordSend||!s.canSend||!input.value.trim()
  }
 }
 let version=0,manualHeight=0
 function fit(){
  input.style.height=''
  input.style.height=Math.max(manualHeight,input.offsetHeight,input.scrollHeight+2)+'px'
- $('send').disabled=!state?.canSend||!input.value.trim()
+ $('send').disabled=!!wordSend||!state?.canSend||!input.value.trim()
 }
 input.onpointerdown=e=>{if(e.offsetY>input.clientHeight-16)input.onpointerup=()=>{manualHeight=input.offsetHeight;input.onpointerup=null}}
-function draft(key){
+function draftData(){
  const crlf=t=>t.replace(/\n/g,'\r\n')
  const caret=crlf(input.value.slice(0,input.selectionStart)).length
  const length=crlf(input.value.slice(input.selectionStart,input.selectionEnd)).length
- post(key,{version,text:crlf(input.value),caret,length})
+ return {version,text:crlf(input.value),caret,length}
+}
+function draft(key){
+ // A host edit (dictation, slash or recall) can start the next draft before Word replies.
+ if(wordSend&&version===wordSend.version)version++
+ post(key,draftData())
 }
 input.oninput=()=>{version++;fit();draft('draft')}
 // Word may deliver Return as an accelerator, a DOM key or a text edit.
 let composing=false,softBreak=false,sentVersion=-1
+// A change in status, composer height or pane width can move the last line
+// outside the viewport after an append. Keep following only while at the end.
+let followWordEnd=true,wordScrollTop=0,wordSend=null
+function scrollWordEnd(){
+ const view=$('conversation')
+ if(!followWordEnd||options||!view.clientHeight)return
+ view.scrollTop=view.scrollHeight
+ wordScrollTop=view.scrollTop
+}
+function initWordScrolling(){
+ $('pane').classList.add('wordChat')
+ const view=$('conversation')
+ view.addEventListener('scroll',()=>{
+  if(options||!view.clientHeight)return
+  // A queued scroll event can arrive after status growth but before resize.
+  // Losing viewport height alone does not mean the reader moved up.
+  if(view.scrollHeight-view.scrollTop-view.clientHeight<=3)followWordEnd=true
+  else if(view.scrollTop<wordScrollTop)followWordEnd=false
+  wordScrollTop=view.scrollTop
+ })
+ const resize=new ResizeObserver(scrollWordEnd)
+ resize.observe(view)
+ resize.observe($('thread'))
+}
+function wordPendingStatus(){
+ return wordSend?(state.thinkingCaption||'Thinking…'):''
+}
+// This paint belongs exclusively to the editor. Word still validates the
+// document and creates the sole serializable user fragment, including tool rules.
+function previewWordDraft(){
+ const entry=elem('div',null,'question')
+ entry.append(elem('div',input.value.trim(),'text'))
+ wordSend={version,entry,value:input.value,start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection}
+ input.value=''
+ fit()
+ $('thinking').textContent=wordPendingStatus()
+ $('thread').append(entry)
+ followWordEnd=true
+ scrollWordEnd()
+}
+function finishWordDraft(id){
+ if(!wordSend||id!==wordSend.version)return
+ const pending=wordSend
+ wordSend=null
+ sentVersion=-1
+ if(pending.entry){
+  pending.entry.remove()
+  // Preflight was declined. Keep any more recent draft, even a deliberate deletion.
+  if(version===id){
+   input.value=pending.value
+   input.setSelectionRange(pending.start,pending.end,pending.direction)
+  }
+ }
+ $('thinking').textContent=state.status||''
+ fit()
+}
 function submitDraft(){
- if(review||options||composing||!state?.canSend||!input.value.trim()||sentVersion===version)return
+ if(review||options||composing||wordSend||!state?.canSend||!input.value.trim()||sentVersion===version)return
+ const word=state.mode==='chat'
+ if(word)version++ // A retry of the same text must have its own acknowledgement.
  sentVersion=version
- draft('send')
+ const data=draftData()
+ if(word)previewWordDraft()
+ try{post('send',data)}
+ catch(error){if(word)finishWordDraft(data.version);throw error}
  input.focus()
 }
 input.onfocus=()=>post('editor',{value:true})
 input.onblur=()=>{softBreak=false;composing=false;post('editor',{value:false})}
-input.oncompositionstart=()=>{composing=true;post('editor',{value:false})}
-input.oncompositionend=()=>{composing=false;post('editor',{value:document.activeElement===input})}
+input.addEventListener('compositionstart',()=>{composing=true;post('editor',{value:false})})
+input.addEventListener('compositionend',()=>{composing=false;post('editor',{value:document.activeElement===input})})
 input.onkeyup=()=>{softBreak=false}
 input.onbeforeinput=e=>{
  if(composing||e.isComposing||softBreak||!e.cancelable)return
@@ -886,7 +1145,7 @@ function clean(node,editReport=false){
  for(const child of node.childNodes)out.append(clean(child,editReport))
  return out
 }
-function appendTranscript(html){
+function appendTranscript(html,userDraftVersion){
  const inert=elem('template')
  inert.innerHTML=html
  const batch=document.createDocumentFragment()
@@ -930,8 +1189,14 @@ function appendTranscript(html){
   entry.append(text)
   batch.append(entry)
  }
+ // Replace only the matching preview, in the same paint as the real message.
+ if(wordSend&&wordSend.version===userDraftVersion&&batch.querySelector('.question')){
+  wordSend.entry?.remove()
+  wordSend.entry=null
+ }
  $('thread').append(batch)
- requestAnimationFrame(()=>$('conversation').scrollTop=$('conversation').scrollHeight)
+ if(state?.mode==='chat')scrollWordEnd()
+ else requestAnimationFrame(()=>$('conversation').scrollTop=$('conversation').scrollHeight)
 }
 function renderCards(data){
  const root=$('cards'),list=$('reviewList')
@@ -946,7 +1211,7 @@ function renderCards(data){
    if(!tile){
     tile=elem('article',null,'card');tile.dataset.id=card.id
     for(const runs of card.lines){
-     const line=elem('p')
+     const line=elem('p',null,runs[0]?.comparison?'comparison':'')
      for(const run of runs)line.append(elem(({1:'b',4:'ins',8:'del'})[run.style]||'span',run.text))
      tile.append(line)
     }
@@ -980,7 +1245,25 @@ window.chrome.webview.addEventListener('message',({data})=>{
   else if(!review&&!options)fit()
  }else if(data.resumed){options=false;menu(false)}
  else if(data.enterKey&&document.activeElement===input&&!composing)submitDraft()
- else if(data.sendHandled){sentVersion=-1}
+ else if(data.replyState&&replyStarting&&mail?.reply&&data.requested===replyVersion){
+  replyStarting=false
+  renderReply(data.replyState)
+  if(data.replyState.version<replyVersion)$('replyNote').textContent='Check the active draft. The request was not started.'
+ }
+ else if(data.replyDictation!=null&&mail?.reply&&data.version>=replyVersion){
+  replyVersion=data.version
+  const pos=n=>data.replyDictation.slice(0,n).replace(/\r\n/g,'\n').length
+  replyInput.value=data.replyDictation
+  replyInput.setSelectionRange(pos(data.caret),pos(data.caret+data.length))
+  fitReply()
+  if(!options)replyInput.focus()
+ }
+ else if(data.wordSendFinished!=null)finishWordDraft(data.wordSendFinished)
+ else if(data.sendHandled){
+  // The dispatcher returns before an asynchronous Word request has completed.
+  if(wordSend)finishWordDraft(data.rejectedVersion)
+  else sentVersion=-1
+ }
  else if(data.clear){lastSelectedParts='';$('thread').replaceChildren()}
  else if(excel&&data.progress!=null)$('thinking').textContent=data.progress
  else if((discuss||helpMode)&&data.indicator){
@@ -990,8 +1273,9 @@ window.chrome.webview.addEventListener('message',({data})=>{
    else entry.querySelector('.text').textContent=data.caption
   }
  }
- else if(data.fragment)appendTranscript(data.fragment)
+ else if(data.fragment)appendTranscript(data.fragment,data.userDraftVersion)
  else if(data.draft!=null&&data.version===version){
+  if(wordSend?.entry&&wordSend.version===version)return
   input.value=data.draft
   const pos=n=>data.draft.slice(0,n).replace(/\r\n/g,'\n').length
   input.setSelectionRange(pos(data.caret),pos(data.caret+data.length));fit()

@@ -4288,13 +4288,13 @@ SkipPromptInput:
                 Try
                     If archivePrepared Is Nothing Then
                         Await CorrectWordDocuments(SP_Freestyle_Document & " " & MyStyleInsert & " " & InsertDocs &
-                                " Newly authored prose: use straight ASCII quotation marks and write z.B. without spaces; preserve unchanged source paragraphs character for character.",
+                                " In newly authored prose write z.B. without spaces. Preserve unchanged source paragraphs character for character.",
                                 "_freestyle", UseSecondAPI, True)
                         Await EnsureUIThread()
                     Else
                         Using Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.Push(archivePrepared)
                             Await CorrectWordDocuments(SP_Freestyle_Document & " " & MyStyleInsert & " " & InsertDocs &
-                                " Newly authored prose: use straight ASCII quotation marks and write z.B. without spaces; preserve unchanged source paragraphs character for character.",
+                                " In newly authored prose write z.B. without spaces. Preserve unchanged source paragraphs character for character.",
                                 "_freestyle", UseSecondAPI, True)
                             Await EnsureUIThread()
                         End Using
@@ -4425,8 +4425,7 @@ SkipPromptInput:
 
             ' Invoke ProcessSelectedText with all configured options
             Dim processingPrompt As System.String = InterpolateAtRuntime(SysPrompt) &
-                " RED_INK_FREESTYLE_TYPOGRAPHY_R22: In newly drafted or rewritten prose, use only straight double/single quotation marks (" &
-                "ASCII 34/39), not typographic quotation marks. Always write the German abbreviation z.B. without spaces. " &
+                " RED_INK_FREESTYLE_TYPOGRAPHY_R22: In newly drafted or rewritten prose, write the German abbreviation z.B. without spaces. " &
                 "Do not modify paragraphs or source excerpts that the task does not call for changing."
             If archivePrepared IsNot Nothing AndAlso archivePrepared.HasTrigger Then
                 processingPrompt &= System.Environment.NewLine & archivePrepared.ContextText

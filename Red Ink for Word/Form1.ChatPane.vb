@@ -331,6 +331,7 @@ Partial Public Class frmAIChat
                     chkIncludeselection, chkIncludeDocText, chkPermitCommands})
                 _clearWindowIndex = pnlButtons.Controls.GetChildIndex(btnClear)
                 _paneHost.SendButtons.Controls.AddRange(New System.Windows.Forms.Control() {btnSend, _turn.StopButton, btnClear})
+                If _agentMode.ToggleButton.Parent IsNot Nothing Then _paneHost.SendButtons.Controls.Add(_agentMode.ToggleButton)
                 _paneHost.Actions.Controls.AddRange(New System.Windows.Forms.Control() {_paneHost.SendButtons, _more, _paneHost.HostButtons})
                 _paneHost.HostButtons.Controls.AddRange(New System.Windows.Forms.Control() {_switchHost, _paneHost.AutoButton})
             Else
@@ -346,6 +347,7 @@ Partial Public Class frmAIChat
                 pnlButtons.Controls.SetChildIndex(_switchHost, 1)
                 pnlButtons.Controls.Add(_turn.StopButton)
                 pnlButtons.Controls.SetChildIndex(_turn.StopButton, 1)
+                If _agentMode.ToggleButton.Parent IsNot Nothing Then pnlButtons.Controls.Add(_agentMode.ToggleButton)
                 pnlButtons.Controls.Add(btnClear)
                 pnlButtons.Controls.SetChildIndex(btnClear, _clearWindowIndex)
             End If

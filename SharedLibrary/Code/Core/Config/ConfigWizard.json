@@ -700,10 +700,10 @@
             "fields": [
                 {
                     "key": "DoubleS",
-                    "label": "Convert Sharp S to ss",
+                    "label": "Swiss spelling and German salutations",
                     "type": "boolean",
                     "default": "True",
-                    "description": "Enable this if German sharp S (ß) should automatically be converted to ss in the model output. This is especially common for Swiss usage. Example: True. [DoubleS]"
+                    "description": "Convert German sharp S (ß) to ss in model output. In Word and Outlook, omit the final comma only after a German opening salutation. Other languages keep their own punctuation. Example: True. [DoubleS]"
                 },
                 {
                     "key": "Clean",
@@ -1193,6 +1193,20 @@
                     "type": "boolean",
                     "default": "False",
                     "description": "When True, Red Ink copies the selected configured Playwright runtime (and an optional sibling browsers folder) to %LOCALAPPDATA%\\RedInk\\Playwright before use. This is recommended for central/UNC runtime locations. Example: True. [PlayWrightUseLocalCache]"
+                },
+                {
+                    "key": "InkyAutoOutlookDefault",
+                    "label": "Open Inky Auto by Default in Outlook",
+                    "type": "boolean",
+                    "default": "True",
+                    "description": "Open and start Inky Auto when composing new mail, replying or forwarding. Users can override this default separately for each message type. False keeps automatic opening off until the user enables it. [InkyAutoOutlookDefault]"
+                },
+                {
+                    "key": "InkyAutoWordDefault",
+                    "label": "Open Inky Auto by Default in Word",
+                    "type": "boolean",
+                    "default": "False",
+                    "description": "Open and start Inky Auto for new and opened Word documents by default. Word respects the user's saved choices for automatic opening and review. [InkyAutoWordDefault]"
                 },
                 {
                     "key": "InkyMemoryCap",

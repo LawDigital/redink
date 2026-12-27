@@ -282,7 +282,10 @@ Partial Public Class ThisAddIn
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
         Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
         Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing,
-        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing,
+        Optional wordChatRequest As System.String = Nothing,
+        Optional wordChatAllowsEdits As System.Boolean = False,
+        Optional acceptHostActions As System.Action = Nothing) As System.Threading.Tasks.Task(Of String)
 
 
         ' Capture the original host input before archive cleanup, prompt enrichment,
@@ -486,11 +489,12 @@ Partial Public Class ThisAddIn
                userLanguage.Trim(),
                "")
 
-        context.LatestUserRequestRaw =
-            ResolveLatestUserRequestRaw(
-                userText,
-                otherPrompt,
-                fullPromptOverride)
+        ' The chat supplies the exact current turn separately. Its assembled prompt
+        ' also contains untrusted document text and prior messages.
+        Dim chatTurn As System.Boolean = Not subAgentMode AndAlso wordChatRequest IsNot Nothing
+        Dim routingPrompt As System.String = If(chatTurn, wordChatRequest, fullPromptOverride)
+        context.LatestUserRequestRaw = If(chatTurn, wordChatRequest,
+            ResolveLatestUserRequestRaw(userText, otherPrompt, fullPromptOverride))
         If Not subAgentMode AndAlso preparedArchive IsNot Nothing AndAlso preparedArchive.HasTrigger Then
             context.LatestUserRequestRaw = preparedArchive.AuthoritativeRequest
         End If
@@ -498,7 +502,7 @@ Partial Public Class ThisAddIn
         ' Created-deliverable enforcement is metadata-driven only.
         ' Do not classify the user's text to decide whether an artifact is required.
 
-        context.HostTaskSummary =
+        context.HostTaskSummary = If(chatTurn, System.String.Empty,
             ResolveOptionalHostTaskSummary(
                 context.LatestUserRequestRaw,
                 userText,
@@ -506,15 +510,10 @@ Partial Public Class ThisAddIn
                 fullPromptOverride,
                 insertDocs,
                 slideInsert,
-                bubblesText)
+                bubblesText))
 
-        Dim toolSelectionHintText As String = BuildToolSelectionHintText(
-            userText,
-            fullPromptOverride,
-            otherPrompt,
-            insertDocs,
-            slideInsert,
-            bubblesText)
+        Dim toolSelectionHintText As System.String = If(chatTurn, context.LatestUserRequestRaw,
+            BuildToolSelectionHintText(userText, fullPromptOverride, otherPrompt, insertDocs, slideInsert, bubblesText))
 
         Try
             SharedLibrary.Agents.AgentResources.SetPaths(INI_AgentResourcesPath, INI_AgentResourcesPathLocal)
@@ -949,7 +948,7 @@ Partial Public Class ThisAddIn
                 context.SequencingState.UserLanguage = Await ResolveToolingUserLanguageAsync(
                     userText,
                     otherPrompt,
-                    fullPromptOverride,
+                    routingPrompt,
                     useSecondAPI,
                     hideSplash)
                 context.Log("Fallback response-language resolution applied after bootstrap did not provide a usable language.", "diag")
@@ -960,7 +959,7 @@ Partial Public Class ThisAddIn
                     context,
                     userText,
                     otherPrompt,
-                    fullPromptOverride,
+                    routingPrompt,
                     useSecondAPI,
                     hideSplash,
                     memoryGroundingMode,
@@ -1084,30 +1083,9 @@ Partial Public Class ThisAddIn
                            userLanguage))
             End If
 
-            Dim enhancedSysPrompt As String =
-                baseSysPrompt & Environment.NewLine & Environment.NewLine &
-                BuildToolInstructionsPromptForSession(
-                    context.SelectedTools,
-                    subAgentMode,
-                    context.FinalResponseContract)
-
-            ' Word-chat host actions are a final-response transport, not native tool calls.
-            ' The generic tooling contract is intentionally strict about raw JSON, so when the
-            ' Word command protocol is active we restate this host-specific exception AFTER the
-            ' generic tooling instructions. This prevents the tooling loop from suppressing valid
-            ' redInkWordCommands output while preserving TASK_STATUS as the literal final line.
-            If Not subAgentMode AndAlso
-               baseSysPrompt.IndexOf(SharedMethods.ChatWordCommandProtocolMarker, StringComparison.OrdinalIgnoreCase) >= 0 Then
-
-                enhancedSysPrompt &= Environment.NewLine & Environment.NewLine &
-                    "WORD CHAT HOST-ACTION OVERRIDE: The redInkWordCommands JSON object expressly authorized elsewhere in this system prompt is a host document-action envelope, not raw internal JSON and not a native tool call. It is allowed only in the final user-facing turn after all native tool work is complete. Keep normal user-facing prose before it. When TASK_STATUS is required, place redInkWordCommands immediately before the TASK_STATUS footer so TASK_STATUS remains the literal final line. Never place redInkWordCommands in an intermediate tool-call turn and never serialize a native tool call inside it."
-            End If
-
-            If Not String.IsNullOrWhiteSpace(languageContractFragment) Then
-                enhancedSysPrompt = enhancedSysPrompt & Environment.NewLine & Environment.NewLine &
-                                    languageContractFragment
-            End If
-
+            ' Reapply this suffix after every tool exposure change, including recovery.
+            Dim enhancedSysPrompt As System.String = System.String.Empty
+            Dim hostContract As System.String = WordChatActionGuidance(chatTurn, wordChatAllowsEdits)
 
             Dim toolDefinitions = BuildToolInstructionsForModel(context.SelectedTools, context.ToolingModel)
             INI_APICall_ToolInstructions_2 = toolDefinitions
@@ -1208,6 +1186,8 @@ Partial Public Class ThisAddIn
                     enhancedSysPrompt = enhancedSysPrompt & Environment.NewLine & Environment.NewLine &
                                         languageContractFragment
                 End If
+
+                If hostContract.Length > 0 Then enhancedSysPrompt &= System.Environment.NewLine & System.Environment.NewLine & hostContract
 
                 Dim currentExposedToolSignature As String =
                     If(context.SelectedTools Is Nothing, "",
@@ -4248,15 +4228,23 @@ Partial Public Class ThisAddIn
                                                     SharedLibrary.Agents.ToolCallSequencing.ToolNotExposedInCurrentTurnCode,
                                                     StringComparison.OrdinalIgnoreCase)).Count()
             context.Log($"Successful: {successCount}", If(failedCount = 0, "success", "step"))
+            Dim egressClock = System.Diagnostics.Stopwatch.StartNew()
             context.Log($"Failed: {failedCount}", If(failedCount = 0, "step", "warn"))
+            Dim summaryMs As System.Int64 = egressClock.ElapsedMilliseconds
+            Dim stripMs As System.Int64 = 0
+            Dim validationMs As System.Int64 = 0
+            Dim localizationMs As System.Int64 = 0
+            Dim scrubMs As System.Int64 = 0
+            Dim sourcesMs As System.Int64 = 0
             If deferredCount > 0 Then
                 context.Log($"Deferred (lazy-loaded, re-issued next turn): {deferredCount}", "diag")
             End If
 
             If SharedLibrary.Agents.ToolingFinalResponseContractHelpers.RequiresTaskStatusFooter(context.FinalResponseContract) Then
-                currentResponse =
-                    SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                        StripTaskStatus(currentResponse))
+                egressClock.Restart()
+                currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
+                stripMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
 
                 If Not context.FinalizationBlocked AndAlso
                    Not String.IsNullOrWhiteSpace(acceptedFinalStatus) AndAlso
@@ -4288,6 +4276,8 @@ Partial Public Class ThisAddIn
                         details:=$"host={context.HostKind}; previousFinalStatus={previousAcceptedFinalStatus}")
                 End If
 
+                validationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Post-egress localization of final prose when it does not match the
                 ' detected user language. Sub-agents never localize.
                 If Not subAgentMode Then
@@ -4323,16 +4313,18 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+                localizationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Defensive egress scrub: BuildBlockedToolingResultAsync may be invoked after the
                 ' earlier status-strip stage. Parent/user-facing responses must never expose the
                 ' internal TASK_STATUS protocol even in such late host-generated fallback paths.
                 If Not subAgentMode Then
-                    currentResponse =
-                        SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                            StripTaskStatus(currentResponse))
+                    currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
                 End If
-
+                scrubMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 currentResponse = AppendM365SourcesFooter(currentResponse, context.AllToolResponses)
+                sourcesMs = egressClock.ElapsedMilliseconds
             Else
                 context.Log("Returning raw caller-defined final response without user-facing post-processing.", "diag")
             End If
@@ -4343,8 +4335,12 @@ Partial Public Class ThisAddIn
                     context.EmptyMainModelResponse OrElse
                     String.Equals(acceptedFinalStatus, "blocked", StringComparison.OrdinalIgnoreCase)
 
+                Dim checkpointOnUi As System.Boolean = Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread
+                Dim checkpointTimer = System.Diagnostics.Stopwatch.StartNew()
+                context.Log($"Workflow final checkpoint started. summaryMs={summaryMs} stripMs={stripMs} validationMs={validationMs} localizationMs={localizationMs} scrubMs={scrubMs} sourcesMs={sourcesMs}", "diag")
+                Dim finalTiming As New SharedLibrary.Agents.WorkflowContinuity.FinalCheckpointTiming()
                 Dim finalCheckpointWritten As Boolean =
-                    SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatus(
+                    Await SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatusAsync(
                         context.WorkflowId,
                         context.HostKind,
                         isBlockedFinal,
@@ -4353,9 +4349,13 @@ Partial Public Class ThisAddIn
                         currentResponse,
                         workflowContinuationKey,
                         workflowContinuationRetentionDays,
-                        blockedReason:=context.FinalizationBlockedReason)
+                        blockedReason:=context.FinalizationBlockedReason, timing:=finalTiming)
 
-                context.RuntimeState = SharedLibrary.Agents.WorkflowContinuity.GetState(context.WorkflowId)
+                If checkpointOnUi AndAlso Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
+                    Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                End If
+                context.Log($"Workflow final checkpoint finished in {checkpointTimer.ElapsedMilliseconds} ms. {finalTiming.Details()}", "diag")
+                context.RuntimeState = finalTiming.RuntimeState
                 context.Log($"Workflow final status recorded: {If(isBlockedFinal, "blocked", "complete")}; checkpointWritten={If(finalCheckpointWritten, "true", "false")}", "diag")
             End If
 
@@ -4385,6 +4385,10 @@ Partial Public Class ThisAddIn
                 If(deferredCount > 0, $", Deferred: {deferredCount}", "") &
                 If(sessionSucceeded AndAlso completionDetail.Length > 0, "; " & completionDetail, System.String.Empty))
 
+            If chatTurn AndAlso sessionSucceeded AndAlso Not cancellationToken.IsCancellationRequested AndAlso
+               System.String.Equals(acceptedFinalStatus, "complete", System.StringComparison.OrdinalIgnoreCase) Then
+                acceptHostActions?.Invoke()
+            End If
             Return currentResponse
 
         Catch ex As Global.SharedLibrary.SharedLibrary.LlmTransientTransportException
@@ -7043,6 +7047,23 @@ Partial Public Class ThisAddIn
         Return sb.ToString()
     End Function
 
+    ' Keep the active-document channel independent of installed skills and
+    ' optional project guidance. Reapply this contract after each prompt rebuild.
+    Private Shared Function WordChatActionGuidance(chatTurn As System.Boolean, allowEdits As System.Boolean) As System.String
+        If Not chatTurn Then Return System.String.Empty
+        If Not allowEdits Then
+            Return "Word chat has no live write permission for this turn. Give a read-only answer. Never edit an open document or emit host commands."
+        End If
+        Return "WORD CHAT HOST-ACTION OVERRIDE. For requested edits of the supplied active text use only the authorized redInkWordCommands v1 protocol, including formatting, paragraph insertions and multiple edits. " &
+            "For the open document this host instruction takes priority over project guidance about delegation or file workflows. " &
+            "Keep exact anchors, comments, formatting and paragraph boundaries together, including after research. No external editor, skill or project file is required. " &
+            "Plan against the original editable scope. Do not delegate these live writes or create a file in their place. Use tools only for required supporting work. " &
+            "After any tool work supply finished content, including concrete arguments even on a blank page. Use a coherent illustrative topic if the user leaves it open. Never substitute an outline or bracketed instructions. " &
+            "Use a short neutral topic heading without a promise, proposal or success claim. For list insertions use Word alone as the heading. Put any requested explanation in a separate paragraph. Provide exactly one complete host envelope immediately before the required TASK_STATUS footer. " &
+            "The generic ban on internal JSON excludes this final host envelope. Keep exact anchors and escapes intact. Never put host commands in tool calls, intermediate turns or a blocked answer. " &
+            "Only the host can apply and verify the plan. Never claim that edits have already succeeded."
+    End Function
+
     ''' <summary>
     ''' Returns True only when the complete final text is the internal Word host-action
     ''' JSON envelope (optionally inside a JSON Markdown fence) and therefore contains no
@@ -7091,7 +7112,6 @@ Partial Public Class ThisAddIn
         detectionPattern As String,
         extractionMap As String) As Boolean
 
-        If Not ContainsToolCalls(response, detectionPattern) Then Return False
         If String.IsNullOrWhiteSpace(response) OrElse String.IsNullOrWhiteSpace(extractionMap) Then Return False
 
         ' IMPORTANT: this is deliberately a side-effect-free confirmation probe. Do not call
@@ -7117,9 +7137,13 @@ Partial Public Class ThisAddIn
                 Dim toolNameToken As Newtonsoft.Json.Linq.JToken = candidate.SelectToken(namePath)
                 If toolNameToken IsNot Nothing AndAlso
                    Not String.IsNullOrWhiteSpace(toolNameToken.ToString()) Then
-                    Return True
+                    ' A provider regex cannot turn ordinary mixed prose and
+                    ' host JSON into a tool call. Match only extractable candidates.
+                    Return ContainsToolCalls(response, detectionPattern)
                 End If
             Next
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            Throw
         Catch ex As System.Exception
             ' Not a response that can be extracted as a native provider tool call. This is
             ' an expected outcome for user-facing prose, TASK_STATUS, and Word command JSON.
@@ -7147,8 +7171,11 @@ Partial Public Class ThisAddIn
         If String.IsNullOrWhiteSpace(pattern) Then Return False
 
         Try
-            Return Regex.IsMatch(response, pattern, RegexOptions.Singleline Or RegexOptions.CultureInvariant)
-        Catch ex As Exception
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.MatchesToolResponse(response, pattern)
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            ToolingFileLogger.LogError("Tool response detection timed out. Stopping before dispatch.")
+            Throw
+        Catch ex As System.Exception
             ToolingFileLogger.LogError("Regex match error.", details:=$"pattern='{pattern}'", ex:=ex)
             Return False
         End Try
@@ -7847,7 +7874,7 @@ Partial Public Class ThisAddIn
             "IMPORTANT: A successful tool step already completed, but the model then repeated an invalid non-final response. " &
             "Do NOT call any more tools in this turn. " &
             "Do NOT repeat the previous invalid response format. " &
-            "Do NOT output internal protocol content, intermediate control text, raw structured data, or non-final status text. " &
+            "Do NOT output internal protocol content, intermediate control text, raw structured data, or non-final status text. Preserve any expressly authorized final host-action envelope. " &
             "Based only on the tool results already gathered, produce a concise user-facing answer now and append exactly one valid TASK_STATUS footer with status 'complete' or 'blocked'."
 
         context.LogWarn(

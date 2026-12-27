@@ -415,6 +415,8 @@ Namespace SharedLibrary
         ' InkyMemory — persistent cross-chatbot learning file
         Public Const InkyMemoryFolder As String = AN2      ' "redink" → %AppData%\redink\
         Public Const InkyMemoryFileName As String = "RI_memory.txt"
+        Public Const DEFAULT_INKY_AUTO_OUTLOOK As System.Boolean = True
+        Public Const DEFAULT_INKY_AUTO_WORD As System.Boolean = False
         Public Const DEFAULT_INKY_MEMORY_CAP As Integer = 50
 
         ' Document Assembly defaults

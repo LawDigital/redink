@@ -101,6 +101,7 @@ Friend NotInheritable Class AutoResult
     Friend Disable As System.Boolean
     Friend InvalidResponse As System.Boolean
     Friend ProofAtLimit As System.Boolean
+    Friend ContentAtLimit As System.Boolean
 End Class
 
 Friend NotInheritable Class WordAutoReview
@@ -148,11 +149,27 @@ Friend NotInheritable Class WordAutoReview
         "Give the exact minimal replacement for the quote, maximum 160 characters, preserving unrelated whitespace. " &
         "For spelling, quote only the individual misspelled word. Report a repeated misspelling once only when the correction fits every occurrence in the focus passages. Otherwise give unique context. No rewrites or deletion of words. Do not change names, numbers, dates, citations, URLs or identifiers."
 
+    Private Const CompareClaims As System.String =
+        " Perform only a consistency check. Look across the entire supplied text, including distant passages and claims within the same passage. Order by position. " &
+        "Compare each focus claim with all relevant claims, including other focus passages, context and summaries. Check every independent fact in a compound sentence separately. " &
+        "Check actors, definitions, thresholds, quantities, units, dates, conditions, permissions, negations, obligations and decisions. " &
+        "Report only incompatible assertions about the same subject under the same conditions and time. Exclude alternative cases, exceptions and explicit updates. " &
+        "Do not report style, missing detail or speculative conflicts. Return up to ten distinct conflicts. Do not stop at the first conflict for a passage. " &
+        "Use kind contradiction. Give id and a verbatim quote from a focus passage, otherId and a verbatim otherQuote from the conflicting passage. " &
+        "Each quote must uniquely identify the claim in that passage and contain at most 160 characters. Use two disjoint spans. " &
+        "Include a short message and explain both claims and their incompatibility in reason. Leave replacement empty. Do not decide which version is true."
+
     Private Const Review As System.String =
         " Use position for document order. Compare focus passages with the other supplied passages. Review the substance and readability. Up to 10 useful findings across the focus passages, no quota. Use only the enabled kinds. " &
-        "contradiction requires two incompatible statements about the same subject in the same circumstances. " &
-        "Specify integer otherId and exact unique string otherQuote from another passage or another disjoint location. Name both claims. " &
-        "argument: propose a concrete additional argument AND a counterargument or limitation. " &
+        "For EACH focus passage check every enabled content kind before considering wording. Prioritize substantive findings over polish. " &
+        "For contradiction compare claims within the passage and across ALL supplied passages, including non-focus context. " &
+        "Compare definitions, parties, quantities, units, dates, duties, exceptions and conclusions. Require incompatible claims about the same subject, period and conditions. " &
+        "Distinguish changes over time, alternative scenarios, different speakers and explicit exceptions. Give otherId and a unique verbatim otherQuote (1 to 160 characters) from a disjoint location. " &
+        "Explain both claims and the conflict in reason. Suggest what to reconcile without deciding which claim is correct. " &
+        "For improvement identify a specific weakness in the substance, such as an unsubstantiated premise or a conclusion broader than its support. Propose a concrete qualification, evidence or reasoning step and explain its effect. " &
+        "For aspect identify a material missing perspective, dependency, exception, consequence or practical step relevant to the passage and the writing goal. Check whether the supplied text already covers it. " &
+        "Frame uncertain gaps as questions. For improvement and aspect anchor at the affected claim, state what to add or change and why in reason. Avoid generic checklists, speculative facts and duplicate findings. " &
+        "For argument propose a concrete argument and a counterargument or limitation when relevant. " &
         "logic: unsupported claims, gaps, missing reasoning or conclusion. flow: awkward transitions, long sentences, repetition. " &
         "clarity: ambiguous references, definitions, tone or structure. risk: material implications for the stated perspective. " &
         "question: address a custom check. Respect exclusions above all. Do not invent facts, sources or authority. " &
@@ -194,7 +211,8 @@ Friend NotInheritable Class WordAutoReview
                 request.Add("location", New Newtonsoft.Json.Linq.JValue(reviewLocation.Trim()))
             End If
             If deep AndAlso goal.Length > 0 Then request.Add("goal", New Newtonsoft.Json.Linq.JValue(goal))
-            Dim prompt As System.String = Common & CalendarContext(System.DateTime.Today) & If(deep, Review, Proof)
+            Dim prompt As System.String = Common & CalendarContext(System.DateTime.Today) &
+                If(deep, If(checks = "contradiction", CompareClaims, Review), Proof)
             If extra IsNot Nothing Then
                 request.Add("supplement", extra.Data)
                 prompt &= extra.Instructions
@@ -204,7 +222,9 @@ Friend NotInheritable Class WordAutoReview
             If doubleS Then
                 prompt &= " Apply Swiss German spelling to German suggestions. Use ss and SS instead of ß and ẞ. " &
                     "Never flag Swiss ss as an error or recommend replacing it with sharp S. " &
-                    "Copy quote and otherQuote verbatim, including any original ß or ẞ."
+                    "Copy quote and otherQuote verbatim, including any original ß or ẞ." &
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance &
+                    " Only for German salutations, never suggest adding a trailing comma and flag an existing one during punctuation checks. Leave other languages unaffected by this rule."
             End If
             prompt &= ExplanationLanguage
             Dim payload As System.String = request.ToString(Newtonsoft.Json.Formatting.None)
@@ -319,10 +339,20 @@ Friend NotInheritable Class WordAutoReview
         {"ru", New System.String() {"После запятой пропущен пробел.", "Знак препинания повторяется.", "Перед знаком препинания лишний пробел."}}
     }
 
-    Friend Shared Function LocalPunctuation(source As AutoSource) As System.Collections.Generic.List(Of AutoSuggestion)
+    Friend Shared Function LocalPunctuation(source As AutoSource, Optional doubleS As System.Boolean = False) As System.Collections.Generic.List(Of AutoSuggestion)
         Dim findings As New System.Collections.Generic.List(Of AutoSuggestion)()
+        Dim comma As System.Int32 = If(doubleS, Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationComma(source.Text), -1)
+        If comma >= 0 Then
+            Dim quote As System.String = source.Text.Substring(0, comma + 1).TrimStart()
+            Dim replacement As System.String = quote.Substring(0, quote.Length - 1).TrimEnd()
+            findings.Add(New AutoSuggestion With {
+                .Source = source, .Offset = comma + 1 - quote.Length, .Kind = "punctuation", .Quote = quote,
+                .Replacement = replacement, .Evidence = "", .Reason = "", .Deep = False, .Direct = False,
+                .LocalMark = True, .Message = quote & " → " & replacement})
+        End If
         Try
             For Each hit As System.Text.RegularExpressions.Match In MechanicalMarks.Matches(source.Text)
+                If comma >= hit.Index AndAlso comma < hit.Index + hit.Length Then Continue For
                 Dim pair As System.String = hit.Groups("pair").Value
                 Dim mark As System.String = If(pair.Length > 0, pair.Substring(0, 1), hit.Groups("mark").Value)
                 Dim following As System.String = hit.Groups("following").Value
@@ -509,6 +539,22 @@ Friend NotInheritable Class WordAutoReview
         Dim verbatim As System.String = Field(item, "quote")
         Dim kind As System.String = Field(item, "kind").Trim().ToLowerInvariant()
         If Not deep AndAlso (kind = "punctuation_error" OrElse kind = "punctuation error") Then kind = "punctuation"
+        ' A conflict is symmetric. If both IDs and quotes match exactly but
+        ' the model put the focus side second, bind the card to that side.
+        If deep AndAlso kind = "contradiction" AndAlso id >= count AndAlso id < samples.Length Then
+            Dim focusId As System.Int32 = Index(item, "otherId")
+            Dim focusText As System.String = Field(item, "otherQuote")
+            If focusId >= 0 AndAlso focusId < count AndAlso Locate(samples(focusId).Text, focusText) >= 0 AndAlso
+               Locate(samples(id).Text, verbatim) >= 0 Then
+                item = DirectCast(item.DeepClone(), Newtonsoft.Json.Linq.JObject)
+                item.GetValue("id", System.StringComparison.OrdinalIgnoreCase).Replace(New Newtonsoft.Json.Linq.JValue(focusId))
+                item.GetValue("otherId", System.StringComparison.OrdinalIgnoreCase).Replace(New Newtonsoft.Json.Linq.JValue(id))
+                item.GetValue("quote", System.StringComparison.OrdinalIgnoreCase).Replace(New Newtonsoft.Json.Linq.JValue(focusText))
+                item.GetValue("otherQuote", System.StringComparison.OrdinalIgnoreCase).Replace(New Newtonsoft.Json.Linq.JValue(verbatim))
+                id = focusId
+                verbatim = focusText
+            End If
+        End If
         Dim sentence As System.Boolean = deep AndAlso (kind = "wording" OrElse kind = "goal")
         Dim limit As System.Int32 = If(sentence, SentenceLimit, 160)
         If System.String.IsNullOrWhiteSpace(verbatim) OrElse verbatim.Length > limit Then Return Nothing
@@ -540,11 +586,19 @@ Friend NotInheritable Class WordAutoReview
         If pos < 0 Then Return Nothing
         h.Offset = pos
         If deep AndAlso h.Message.Length = 0 Then Return Nothing
+        If deep AndAlso (h.Kind = "improvement" OrElse h.Kind = "aspect" OrElse h.Kind = "contradiction") AndAlso
+            h.Reason.Length = 0 Then Return Nothing
         Dim second As System.Int32 = Index(item, "otherId")
         h.Evidence = Field(item, "otherQuote")
         If System.String.IsNullOrWhiteSpace(h.Evidence) Then h.Evidence = ""
         If h.Kind = "contradiction" OrElse h.Evidence.Length > 0 Then
-            If second < 0 OrElse second >= samples.Length OrElse h.Evidence.Length > 160 Then Return Nothing
+            If h.Evidence.Length = 0 OrElse h.Evidence.Length > 160 Then Return Nothing
+            If second < 0 OrElse second >= samples.Length OrElse Not samples(second).Text.Contains(h.Evidence) Then
+                ' Only a unique, verbatim second quotation can repair an inconsistent id.
+                Dim matches = samples.Where(Function(s) s.Text.Contains(h.Evidence)).Take(2).ToArray()
+                If matches.Length <> 1 Then Return Nothing
+                second = System.Array.IndexOf(samples, matches(0))
+            End If
             If positions IsNot Nothing AndAlso positions.Count > 1 Then Return Nothing
             h.Other = samples(second)
             Dim otherPosition As System.Int32 = Locate(h.Other.Text, h.Evidence)
@@ -562,6 +616,19 @@ Friend NotInheritable Class WordAutoReview
                 Return Nothing
             End If
             If doubleS Then
+                ' A suggestion may quote just the addressee. Inspect the result in
+                ' context, and change only punctuation inside its own replacement.
+                If value.IndexOf(","c) >= 0 Then
+                    Dim proposed = h.Source.Text.Remove(pos, h.Quote.Length).Insert(pos, value)
+                    Dim comma = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationComma(proposed)
+                    If comma >= pos AndAlso comma < pos + value.Length Then
+                        value = value.Remove(comma - pos, 1)
+                        If System.String.IsNullOrWhiteSpace(value) OrElse value.TrimEnd() = h.Quote.TrimEnd() Then
+                            filteredTypography = True
+                            Return Nothing
+                        End If
+                    End If
+                End If
                 ' Punctuation-only edits must also preserve the spelling already in the source.
                 ' The existing punctuation guard below rejects every change to letters.
                 If h.Kind <> "punctuation" OrElse Not SameTextIgnoringPunctuation(h.Quote, value) Then
@@ -715,6 +782,7 @@ Friend NotInheritable Class WordAutoReview
         ' The proof prompt allows twelve findings across all focus passages.
         ' Count model entries before expanding repeated words into occurrences.
         result.ProofAtLimit = Not deep AndAlso items.Count >= 12
+        result.ContentAtLimit = deep AndAlso items.Count >= 10
         Dim processed As System.Int32 = 0
         For Each token As Newtonsoft.Json.Linq.JToken In items
             If processed >= 24 Then

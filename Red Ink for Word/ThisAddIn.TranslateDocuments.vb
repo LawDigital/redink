@@ -446,7 +446,12 @@ Partial Public Class ThisAddIn
     Private _correctPromptOverride As String = Nothing
     Private _correctSuffixOverride As String = Nothing
     Private _useSecondAPI As Boolean = False
-    Private _isFreestyle As Boolean = False
+    Private _fileTypingQuotes As Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes
+    Private ReadOnly Property _isFreestyle As System.Boolean
+        Get
+            Return _fileTypingQuotes IsNot Nothing
+        End Get
+    End Property
 
     ''' <summary>
     ''' Whether to use formatting-aware marker mode for the current processing run.
@@ -493,7 +498,6 @@ Partial Public Class ThisAddIn
 
         _correctPromptOverride = If(String.IsNullOrWhiteSpace(promptOverride), Nothing, promptOverride)
         _useSecondAPI = UseSecondAPI
-        _isFreestyle = IsFreestyle
 
         If String.IsNullOrWhiteSpace(correctedSuffixOverride) Then
             _correctSuffixOverride = Nothing
@@ -503,18 +507,29 @@ Partial Public Class ThisAddIn
             _correctSuffixOverride = s
         End If
 
-        Await ProcessWordDocuments(DocumentProcessMode.Correct)
-
-        ' reset so subsequent runs go back to defaults
-        _correctPromptOverride = Nothing
-        _correctSuffixOverride = Nothing
-        _useSecondAPI = False
-        _isFreestyle = False
-
-        If UseSecondAPI And originalConfigLoaded Then
-            RestoreDefaults(_context, originalConfig)
-            originalConfigLoaded = False
-        End If
+        Try
+            ' File operations process XML, without a live Word range for each paragraph.
+            ' Snapshot the initiating Word editor on the UI thread once for the whole run.
+            If IsFreestyle Then
+                _fileTypingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.Straight
+                Try
+                    _fileTypingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(
+                        Globals.ThisAddIn.Application.Selection.Range, mail:=False)
+                Catch ex As System.Exception
+                    LogWordCommandDiagnostic("Freestyle", "No editor for quotation settings, using straight quotes. " & ex.GetType().Name)
+                End Try
+            End If
+            Await ProcessWordDocuments(DocumentProcessMode.Correct)
+        Finally
+            _correctPromptOverride = Nothing
+            _correctSuffixOverride = Nothing
+            _useSecondAPI = False
+            _fileTypingQuotes = Nothing
+            If UseSecondAPI AndAlso originalConfigLoaded Then
+                RestoreDefaults(_context, originalConfig)
+                originalConfigLoaded = False
+            End If
+        End Try
 
 
     End Function
@@ -2034,7 +2049,6 @@ Partial Public Class ThisAddIn
                     _context, systemPrompt, promptBuilder.ToString(),
                     "", "", 0, _useSecondAPI, True)
                 End If
-                _isFreestyle = False
 
                 If String.IsNullOrWhiteSpace(Response) Then
                     Dim modeNoun As String = If(mode = DocumentProcessMode.Translate, "Translation", "Correction")
@@ -2050,6 +2064,13 @@ Partial Public Class ThisAddIn
                     If processableParagraphs(j).TranslatedText IsNot Nothing AndAlso nbspRecords.ContainsKey(j) Then
                         processableParagraphs(j).TranslatedText = RestoreNonBreakingSpaces(
                             processableParagraphs(j).TranslatedText, nbspRecords(j))
+                    End If
+                    Dim changedParagraph As TranslateParagraphInfo = processableParagraphs(j)
+                    If mode = DocumentProcessMode.Correct AndAlso _fileTypingQuotes IsNot Nothing AndAlso
+                       changedParagraph.TranslatedText IsNot Nothing AndAlso
+                       Not IsParagraphTextVisiblyUnchanged(changedParagraph, changedParagraph.TranslatedText) Then
+                        Dim markers As System.String = If(changedParagraph.MarkerText IsNot Nothing, RunBoundaryMarker, "") & NoteRefMarker
+                        changedParagraph.TranslatedText = _fileTypingQuotes.FormatProse(changedParagraph.TranslatedText, markers:=markers)
                     End If
                 Next
 

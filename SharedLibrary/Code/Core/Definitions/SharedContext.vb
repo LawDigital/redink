@@ -442,6 +442,8 @@ Namespace SharedLibrary
             Property INI_HttpStack As String
 
             ' InkyMemory settings
+            Property INI_InkyAutoOutlookDefault As System.Boolean
+            Property INI_InkyAutoWordDefault As System.Boolean
             Property INI_InkyMemoryCap As Integer
             Property SP_Add_InkyMemory As String
 
@@ -466,6 +468,8 @@ Namespace SharedLibrary
             ' Initialize the PromptTitles and PromptLibrary properties
             PromptTitles = New List(Of String)()
             PromptLibrary = New List(Of String)()
+            INI_InkyAutoOutlookDefault = SharedMethods.DEFAULT_INKY_AUTO_OUTLOOK
+            INI_InkyAutoWordDefault = SharedMethods.DEFAULT_INKY_AUTO_WORD
             INI_AutoPilotLogDiagnosticsMaxInputChars = SharedMethods.DEFAULT_AUTO_PILOT_LOG_DIAGNOSTICS_MAX_INPUT_CHARS
             INI_TextAnalyzeMaxSourceChars = SharedMethods.DEFAULT_TEXT_ANALYZE_MAX_SOURCE_CHARS
             INI_TextAnalyzeMaxInstructionChars = SharedMethods.DEFAULT_TEXT_ANALYZE_MAX_INSTRUCTION_CHARS
@@ -879,6 +883,8 @@ Namespace SharedLibrary
 
         Public Property INI_HttpStack As String Implements ISharedContext.INI_HttpStack
 
+        Public Property INI_InkyAutoOutlookDefault As System.Boolean Implements ISharedContext.INI_InkyAutoOutlookDefault
+        Public Property INI_InkyAutoWordDefault As System.Boolean Implements ISharedContext.INI_InkyAutoWordDefault
         Public Property INI_InkyMemoryCap As Integer Implements ISharedContext.INI_InkyMemoryCap
         Public Property SP_Add_InkyMemory As String Implements ISharedContext.SP_Add_InkyMemory
 

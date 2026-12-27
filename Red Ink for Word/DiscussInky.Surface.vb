@@ -1,5 +1,11 @@
 ﻿' Part of "Red Ink for Word"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: DiscussInky.Surface.vb
+' Purpose: Present Discuss this and its native controls.
+' Architecture: Dispatch WebView actions through the discussion host and its dialog owner.
+' =============================================================================
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -19,6 +25,20 @@ Namespace My
 End Namespace
 
 Partial Public Class DiscussInky
+    Private ReadOnly _agentMode As New WordAgentMode()
+
+    Private Sub ToggleAgentMode(sender As System.Object, e As System.EventArgs)
+        If FormLifetimeEnded OrElse Not _btnSend.Enabled OrElse Not _txtInput.Enabled OrElse _turn.RequestId.Length > 0 Then Return
+        If Not _agentMode.Toggle(_context, Sub(message As System.String) AppendSystemError(message)) Then Return
+        _selectedToolsForChat = Nothing
+        _chkEnableTooling.Visible = Not _agentMode.Active
+        _chkAdvancedTools.Visible = Not _agentMode.Active
+        _btnAlternateModel.Enabled = Not _agentMode.Active
+        UpdateWindowTitle()
+        UpdateToolingControlsState()
+        _discussionView?.RefreshView()
+    End Sub
+
     Private _discussionView As WordInkySurface
     Private ReadOnly _discussionFrame As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill}
     Private _discussionTable As System.Windows.Forms.TableLayoutPanel
@@ -191,6 +211,8 @@ Partial Public Class DiscussInky
         Next
         Return New With {
             .mode = "discuss", .floating = Not _discussionHost.Docked, .actions = buttons, .persona = _currentPersonaName, .mission = _currentMissionName,
+            .agentAvailable = _agentMode.ToggleButton.Parent IsNot Nothing, .agentActive = _agentMode.Active,
+            .agentName = _agentMode.Caption,
             .requestId = _turn.RequestId, .cancelling = _turn.Cancelling,
             .library = _context.INI_PromptLib, .canSend = _btnSend.Enabled AndAlso _txtInput.Enabled,
             .canClear = _btnClear.Enabled AndAlso _btnSend.Enabled, .inputEnabled = _txtInput.Enabled,
@@ -242,6 +264,9 @@ Partial Public Class DiscussInky
 
     Private Sub DispatchDiscussion(key As System.String, data As Newtonsoft.Json.Linq.JObject)
         Select Case key
+            Case "agentModel"
+                ToggleAgentMode(Nothing, System.EventArgs.Empty)
+                Return
             Case "cancelRequest"
                 _turn.Cancel(CStr(data("requestId")))
                 Return

@@ -2804,6 +2804,14 @@ PostProcess:
             End If
         End Sub
 
+        ' Apply the same bound to raw response extraction and both hosts.
+        ' A timeout must never promote an unclassified response to final prose.
+        Public Shared Function MatchesToolResponse(response As System.String, pattern As System.String) As System.Boolean
+            Return System.Text.RegularExpressions.Regex.IsMatch(response, pattern,
+                System.Text.RegularExpressions.RegexOptions.Singleline Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                System.TimeSpan.FromMilliseconds(500))
+        End Function
+
         ''' <summary>
         ''' Extracts response content from a JSON object using the configured response key/template and handles error payloads.
         ''' </summary>
@@ -2837,7 +2845,7 @@ PostProcess:
 
                 If ResponseKey = "JSON" OrElse
                   (Not String.IsNullOrWhiteSpace(DetectToolCall) AndAlso
-                   Regex.IsMatch(ResponseText, DetectToolCall, RegexOptions.Singleline Or RegexOptions.CultureInvariant)) Then
+                   MatchesToolResponse(ResponseText, DetectToolCall)) Then
 
                     text = ResponseText
                 Else

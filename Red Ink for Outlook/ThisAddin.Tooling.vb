@@ -5099,15 +5099,23 @@ Partial Public Class ThisAddIn
                                                     SharedLibrary.Agents.ToolCallSequencing.ToolNotExposedInCurrentTurnCode,
                                                     StringComparison.OrdinalIgnoreCase)).Count()
             context.Log($"Successful: {successCount}", If(failedCount = 0, "success", "step"))
+            Dim egressClock = System.Diagnostics.Stopwatch.StartNew()
             context.Log($"Failed: {failedCount}", If(failedCount = 0, "step", "warn"))
+            Dim summaryMs As System.Int64 = egressClock.ElapsedMilliseconds
+            Dim stripMs As System.Int64 = 0
+            Dim validationMs As System.Int64 = 0
+            Dim localizationMs As System.Int64 = 0
+            Dim scrubMs As System.Int64 = 0
+            Dim sourcesMs As System.Int64 = 0
             If deferredCount > 0 Then
                 context.Log($"Deferred (lazy-loaded, re-issued next turn): {deferredCount}", "diag")
             End If
 
             If SharedLibrary.Agents.ToolingFinalResponseContractHelpers.RequiresTaskStatusFooter(context.FinalResponseContract) Then
-                currentResponse =
-                    SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                        StripTaskStatus(currentResponse))
+                egressClock.Restart()
+                currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
+                stripMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
 
                 If Not context.FinalizationBlocked AndAlso
                    Not String.IsNullOrWhiteSpace(acceptedFinalStatus) AndAlso
@@ -5138,6 +5146,8 @@ Partial Public Class ThisAddIn
                         details:=$"host={context.HostKind}; previousFinalStatus={previousAcceptedFinalStatus}")
                 End If
 
+                validationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Post-egress localization of final prose when it does not match the
                 ' detected user language. Sub-agents never localize.
                 If Not subAgentMode Then
@@ -5164,16 +5174,18 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+                localizationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Defensive egress scrub: BuildBlockedToolingResultAsync may be invoked after the
                 ' earlier status-strip stage. Parent/user-facing responses must never expose the
                 ' internal TASK_STATUS protocol even in such late host-generated fallback paths.
                 If Not subAgentMode Then
-                    currentResponse =
-                        SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                            StripTaskStatus(currentResponse))
+                    currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
                 End If
-
+                scrubMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 currentResponse = AppendM365SourcesFooter(currentResponse, context.AllToolResponses)
+                sourcesMs = egressClock.ElapsedMilliseconds
             Else
                 context.Log("Returning raw caller-defined final response without user-facing post-processing.", "diag")
             End If
@@ -5185,8 +5197,12 @@ Partial Public Class ThisAddIn
                     context.EmptyMainModelResponse OrElse
                     String.Equals(acceptedFinalStatus, "blocked", StringComparison.OrdinalIgnoreCase)
 
+                Dim checkpointOnUi As System.Boolean = Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread
+                Dim checkpointTimer = System.Diagnostics.Stopwatch.StartNew()
+                context.Log($"Workflow final checkpoint started. summaryMs={summaryMs} stripMs={stripMs} validationMs={validationMs} localizationMs={localizationMs} scrubMs={scrubMs} sourcesMs={sourcesMs}", "diag")
+                Dim finalTiming As New SharedLibrary.Agents.WorkflowContinuity.FinalCheckpointTiming()
                 Dim finalCheckpointWritten As Boolean =
-                    SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatus(
+                    Await SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatusAsync(
                         context.WorkflowId,
                         context.HostKind,
                         isBlockedFinal,
@@ -5195,9 +5211,13 @@ Partial Public Class ThisAddIn
                         currentResponse,
                         workflowContinuationKey,
                         workflowContinuationRetentionDays,
-                        blockedReason:=context.FinalizationBlockedReason)
+                        blockedReason:=context.FinalizationBlockedReason, timing:=finalTiming)
 
-                context.RuntimeState = SharedLibrary.Agents.WorkflowContinuity.GetState(context.WorkflowId)
+                If checkpointOnUi AndAlso Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
+                    Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                End If
+                context.Log($"Workflow final checkpoint finished in {checkpointTimer.ElapsedMilliseconds} ms. {finalTiming.Details()}", "diag")
+                context.RuntimeState = finalTiming.RuntimeState
                 context.Log($"Workflow final status recorded: {If(isBlockedFinal, "blocked", "complete")}; checkpointWritten={If(finalCheckpointWritten, "true", "false")}", "diag")
             End If
 
@@ -8536,9 +8556,8 @@ __AfterDispatch:
             tools.AddRange(SharedLibrary.SharedLibrary.M365ToolService.GetTools(_context, InternalToolSuffix))
         End If
 
-        ' Agent layer: session memory, skill loader, and discovered skills/agents (lazy registry-backed).
+        ' Register built-in capabilities independently of optional project resources.
         Try
-            SharedLibrary.Agents.AgentResources.EnsureFresh()
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
             tools.Add(SharedLibrary.Agents.FileTools.BuildInspection())
@@ -8557,12 +8576,18 @@ __AfterDispatch:
             tools.Add(SharedLibrary.Agents.ContextCompactTool.Build())
             If Not _apActive Then tools.Add(SharedLibrary.Agents.AskUserTool.Build())
 
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Built-in tool registration failed.", ex:=ex)
+        End Try
+
+        Try
+            SharedLibrary.Agents.AgentResources.EnsureFresh()
             Dim __agentReg As New SharedLibrary.Agents.ToolRegistry()
             SharedLibrary.Agents.ToolRegistryBuilder.AddSkills(__agentReg, SharedLibrary.Agents.AgentResources.Skills)
             SharedLibrary.Agents.ToolRegistryBuilder.AddAgents(__agentReg, SharedLibrary.Agents.AgentResources.Agents)
             tools.AddRange(__agentReg.MaterializeAll())
-        Catch ex As Exception
-            ToolingFileLogger.LogWarn("Agent layer registration failed.", ex:=ex)
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Optional skill and agent discovery failed. Keeping the built-in tools.", ex:=ex)
         End Try
 
         __perfAvailableTools.Stop()

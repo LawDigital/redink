@@ -520,6 +520,7 @@ Public Class DiscussInky
             pnlButtons.Controls.Add(_btnAlternateModel)
         End If
 
+        _agentMode.Attach(_context, pnlButtons, AddressOf ToggleAgentMode)
         pnlButtons.Controls.Add(_btnClear)
         pnlButtons.Controls.Add(_btnSendToDoc)
         pnlButtons.Controls.Add(_btnInsertSelectionToDoc)
@@ -736,7 +737,9 @@ Public Class DiscussInky
         End If
 
         ' Show current model in title if alternate is selected
-        If _alternateModelSelected AndAlso Not String.IsNullOrWhiteSpace(_alternateModelDisplayName) Then
+        If _agentMode.Active Then
+            title &= $" (using {_agentMode.Caption})"
+        ElseIf _alternateModelSelected AndAlso Not String.IsNullOrWhiteSpace(_alternateModelDisplayName) Then
             title &= $" (using {_alternateModelDisplayName})"
         End If
 
@@ -966,11 +969,15 @@ Public Class DiscussInky
     Private Shared Sub WriteDiscussionProse(selection As Microsoft.Office.Interop.Word.Selection, prose As System.String,
                                              exportDocument As Microsoft.Office.Interop.Word.Document)
         If exportDocument Is Nothing Then
-            If prose.Length > 0 Then selection.TypeText(prose.Replace(vbCrLf, vbCr))
+            If prose.Length > 0 Then
+                Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=False)
+                selection.TypeText(quotes.FormatProse(prose, rich:=True).Replace(vbCrLf, vbCr))
+            End If
             Return
         End If
         If System.String.IsNullOrWhiteSpace(prose) Then Return
-        InsertTextWithMarkdown(selection, prose, True)
+        Dim exportQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=False)
+        InsertTextWithMarkdown(selection, exportQuotes.FormatProse(prose, rich:=True), True)
         ' Send to Doc owns this newly created document. Use its actual end after
         ' Word imports headings, tables or lists, irrespective of the selection.
         Dim tail As Microsoft.Office.Interop.Word.Range = exportDocument.Content
@@ -2233,8 +2240,13 @@ Public Class DiscussInky
         requestToken.ThrowIfCancellationRequested()
         ' Capture UI state before leaving the UI thread
         Dim hideLog As Boolean = Not _chkShowToolingLog.Checked
-        Dim shouldUseTool As Boolean = ShouldUseTooling()
-        Dim toolsReady As Boolean = If(shouldUseTool, EnsureToolsSelected(), False)
+        Dim selectedModel As Global.SharedLibrary.SharedLibrary.ModelConfig = If(_alternateModelSelected, _alternateModelConfig, Nothing)
+        Dim sessionTools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig) = Nothing
+        If _agentMode.Active Then
+            selectedModel = _agentMode.Resolve(_context, sessionTools)
+        ElseIf ShouldUseTooling() AndAlso EnsureToolsSelected() Then
+            sessionTools = _selectedToolsForChat
+        End If
 
         Await _modelSemaphore.WaitAsync(requestToken).ConfigureAwait(False)
         Dim backupConfig As ModelConfig = Nothing
@@ -2244,12 +2256,12 @@ Public Class DiscussInky
         Try
             requestToken.ThrowIfCancellationRequested()
             ' If the user selected an alternate model, apply it to the context as the "second model" just for this call.
-            If _alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing Then
+            If selectedModel IsNot Nothing Then
                 ' Back up current config (the "original state at rest")
                 backupConfig = SharedMethods.GetCurrentConfig(_context)
 
                 ' Apply the selected alternate config
-                SharedMethods.ApplyModelConfig(_context, _alternateModelConfig)
+                SharedMethods.ApplyModelConfig(_context, selectedModel)
                 appliedAlternate = True
 
                 ' Enforce second API usage for alternate models
@@ -2260,12 +2272,12 @@ Public Class DiscussInky
             End If
 
             ' Check if tooling should be used
-            If shouldUseTool AndAlso toolsReady Then
+            If sessionTools IsNot Nothing AndAlso sessionTools.Count > 0 Then
                 ' Execute via tooling loop
                 Return Await Globals.ThisAddIn.ExecuteToolingLoop(
                     systemPrompt,
                     "",
-                    _selectedToolsForChat,
+                    sessionTools,
                     useSecondApi,
                     fullPromptOverride:=userPrompt,
                     hideSplash:=True,
@@ -2339,9 +2351,9 @@ Public Class DiscussInky
         Dim toolingUiAvailable As Boolean = supportsCurrentModelTooling OrElse supportsToolTrigger
 
         _chkEnableTooling.Enabled = toolingUiAvailable
-        _btnTools.Enabled = toolingUiAvailable
+        _btnTools.Enabled = toolingUiAvailable OrElse _agentMode.Active
         _chkAdvancedTools.Enabled = toolingUiAvailable AndAlso _chkEnableTooling.Checked
-        _chkShowToolingLog.Enabled = toolingUiAvailable
+        _chkShowToolingLog.Enabled = toolingUiAvailable OrElse _agentMode.Active
 
         If Not toolingUiAvailable Then
             _chkEnableTooling.Checked = False
@@ -2391,7 +2403,9 @@ Public Class DiscussInky
     ''' </summary>
     Private Sub OnToolsClick(sender As Object, e As EventArgs)
         Try
-            Dim selectedTools = Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=True)
+            Dim selectedTools = If(_agentMode.Active,
+                Globals.ThisAddIn.SelectToolsForSession(forceDialog:=True, advancedOverride:=True),
+                Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=True))
 
             If selectedTools IsNot Nothing Then
                 _selectedToolsForChat = selectedTools
@@ -5311,7 +5325,8 @@ Public Class DiscussInky
             End If
 
             If diagrams.Count = 0 Then
-                sel.TypeText(selectedChatText)
+                Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(sel.Range, mail:=False)
+                sel.TypeText(quotes.FormatProse(selectedChatText, rich:=True))
                 AppendSystemMessage("Selected chat text inserted into the active document.")
                 Return
             End If
@@ -5434,7 +5449,8 @@ Public Class DiscussInky
             sel.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
             Dim diagramNeedsMoreWidth As System.Boolean = False
             If diagrams.Count = 0 Then
-                InsertTextWithMarkdown(sel, mdBuilder.ToString(), True)
+                Dim exportQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(sel.Range, mail:=False)
+                InsertTextWithMarkdown(sel, exportQuotes.FormatProse(mdBuilder.ToString(), rich:=True), True)
             Else
                 diagramNeedsMoreWidth = WriteDiscussionWithDiagrams(sel, mdBuilder.ToString(), diagrams, newDoc)
             End If
@@ -5728,7 +5744,7 @@ Public Class DiscussInky
                 SharedMethods.HasToolingCapableSpecialTaskModel(_context, _context.INI_AlternateModelPath, "ToolDefaultModel")
 
             Dim autoToolTriggerFromCheckbox As Boolean =
-                _chkEnableTooling.Checked AndAlso
+                Not _agentMode.Active AndAlso _chkEnableTooling.Checked AndAlso
                 Not supportsCurrentModelTooling AndAlso
                 supportsToolTrigger
 
@@ -5957,8 +5973,11 @@ Public Class DiscussInky
                     Return
                 End If
 
-                ' Ensure tools are selected
-                If _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
+                ' Keep an explicit one-shot model override, including in Agentic Mode.
+                Dim triggerTools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig) = Nothing
+                If _agentMode.Active Then
+                    _agentMode.Resolve(_context, triggerTools)
+                ElseIf _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
                     _selectedToolsForChat = Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=False)
 
                     If _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
@@ -5968,6 +5987,8 @@ Public Class DiscussInky
                         Return
                     End If
                 End If
+
+                If triggerTools Is Nothing Then triggerTools = _selectedToolsForChat
 
                 ' Execute via tooling loop with one-shot ToolDefaultModel config
                 Dim hideLog As Boolean = Not _chkShowToolingLog.Checked
@@ -5981,7 +6002,7 @@ Public Class DiscussInky
                     answer = Await Globals.ThisAddIn.ExecuteToolingLoop(
                         systemPrompt,
                         userText,
-                        _selectedToolsForChat,
+                        triggerTools,
                         True,
                         fullPromptOverride:=sb.ToString(),
                         hideSplash:=True,

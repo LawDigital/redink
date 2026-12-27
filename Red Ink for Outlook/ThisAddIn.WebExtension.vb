@@ -4311,6 +4311,8 @@ Partial Public Class ThisAddIn
                         SaveInkyState(st)
                         ' ------------------ (D) Prepare system prompt (same logic) ------------------
                         Dim sysPromptBase As System.String = BuildLocalChatSystemPrompt(advancedToolsForRequest)
+                        Dim swissDrafting As System.Boolean = _context.INI_DoubleS
+                        If swissDrafting Then sysPromptBase &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
 
                         Dim useSecondApiLocal As Boolean = If(isLocalChatRetry, st.PendingContinuationUseSecondApi, st.UseSecondApi)
                         Dim selectedModelKeyLocal As String = If(isLocalChatRetry, If(st.PendingContinuationSelectedModelKey, System.String.Empty), st.SelectedModelKey)
@@ -4765,6 +4767,7 @@ Partial Public Class ThisAddIn
                                         localOutput = ProcessInkyMemoryResponse(localOutput, _context.INI_InkyMemoryCap)
                                     End If
 
+                                    If swissDrafting Then localOutput = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(localOutput, rich:=True)
                                     ' (3) Build assistant turn or error turn
                                     Dim assistantText As String = localOutput
                                     Dim wasCanceled As Boolean = jobCts.IsCancellationRequested
@@ -5701,7 +5704,8 @@ Partial Public Class ThisAddIn
                     wordApp.Visible = True
                     Dim newDoc As Microsoft.Office.Interop.Word.Document = wordApp.Documents.Add()
                     Dim docSelection As Microsoft.Office.Interop.Word.Selection = wordApp.Selection
-                    InsertTextWithMarkdown(docSelection, markdown, True)
+                    Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(docSelection.Range, mail:=False)
+                    InsertTextWithMarkdown(docSelection, quotes.FormatProse(markdown, rich:=True), True)
                     ShowCustomMessageBox("Your Word document has been created. It may be hidden behind the other windows.")
                     Return True
                 End Function).ConfigureAwait(False)
