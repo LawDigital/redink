@@ -57,6 +57,20 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 ''' Provides tooling support helpers for model-agnostic tool/function calling in LLM interactions.
 ''' </summary>
 Partial Public Class ThisAddIn
+    ' Only the prompt transport may run off the Office thread. In particular
+    ' tool invocation, selection reads and progress windows stay on the host.
+    Private Shared Async Function InvokeToolingModelAsync(callModel As System.Func(Of System.Threading.Tasks.Task(Of System.String)),
+                                                           quiet As System.Boolean, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+        token.ThrowIfCancellationRequested()
+        If Not quiet OrElse Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Return Await callModel()
+        Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
+        Try
+            Return Await System.Threading.Tasks.Task.Run(Of System.String)(callModel, token)
+        Finally
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("Tooling", "Background model transport ms=" & elapsed.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        End Try
+    End Function
+
 
 
     Private _activeToolingContext As ToolExecutionContext = Nothing
@@ -975,6 +989,7 @@ Partial Public Class ThisAddIn
             context.ReportProgress(If(subAgentMode, "Request prepared. Starting subagent workflow...", "Request prepared. Starting workflow..."))
 
             If Not subAgentMode Then
+                If chatTurn Then context.ReportProgress("Checking context…")
                 Await TryPrimeRecentMemoryStubsAsync(context, cancellationToken)
                 Await TryForceRequiredMemoryGetsAsync(context, cancellationToken)
 
@@ -1282,7 +1297,8 @@ Partial Public Class ThisAddIn
                         context.Log($"Heavy LLM timeout policy applied: timeoutMs={perCallTimeoutMs}.", "diag")
                     End If
 
-                    currentResponse = Await LLM(
+                    If chatTurn Then context.ReportProgress("Waiting for the model…")
+                    currentResponse = Await InvokeToolingModelAsync(Function() LLM(
                         sysPromptForThisCall,
                         userPromptForThisCall,
                         "", "", perCallTimeoutMs,
@@ -1292,7 +1308,7 @@ Partial Public Class ThisAddIn
                         fileObject,
                         ToolExecution:=True,
                         cancellationToken:=cancellationToken,
-                        EnsureUI:=True)
+                        EnsureUI:=True), hideSplash, cancellationToken)
 
                     cancellationToken.ThrowIfCancellationRequested()
                     modelPhaseStopwatch.Stop()
@@ -7059,7 +7075,7 @@ Partial Public Class ThisAddIn
             "Keep exact anchors, comments, formatting and paragraph boundaries together, including after research. No external editor, skill or project file is required. " &
             "Plan against the original editable scope. Do not delegate these live writes or create a file in their place. Use tools only for required supporting work. " &
             "After any tool work supply finished content, including concrete arguments even on a blank page. Use a coherent illustrative topic if the user leaves it open. Never substitute an outline or bracketed instructions. " &
-            "Use a short neutral topic heading without a promise, proposal or success claim. For list insertions use Word alone as the heading. Put any requested explanation in a separate paragraph. Provide exactly one complete host envelope immediately before the required TASK_STATUS footer. " &
+            frmAIChat.WordReplyGuidance & " Provide exactly one complete host envelope immediately before the required TASK_STATUS footer. " &
             "The generic ban on internal JSON excludes this final host envelope. Keep exact anchors and escapes intact. Never put host commands in tool calls, intermediate turns or a blocked answer. " &
             "Only the host can apply and verify the plan. Never claim that edits have already succeeded."
     End Function

@@ -1072,6 +1072,11 @@ Partial Public Class ThisAddIn
     ''' Shows or creates the chat form (frmAIChat) and restores size/location from My.Settings; brings form to front.
     ''' </summary>
     Public Sub ShowChatForm()
+        ShowChatInWindow(Nothing)
+    End Sub
+
+    Private Sub ShowChatInWindow(window As Microsoft.Office.Interop.Excel.Window,
+                                 Optional finding As System.Func(Of Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
         If chatForm Is Nothing OrElse chatForm.IsDisposed Then
             chatForm = New frmAIChat(_context)
             ' Set the location and size before showing the form
@@ -1088,7 +1093,7 @@ Partial Public Class ThisAddIn
             End If
         End If
         ' Show and bring the form to the front
-        chatForm.ShowExcelChat(RegisterHostModelessForm(chatForm))
+        chatForm.ShowExcelChat(RegisterHostModelessForm(chatForm), window, finding)
     End Sub
 
     ''' <summary>

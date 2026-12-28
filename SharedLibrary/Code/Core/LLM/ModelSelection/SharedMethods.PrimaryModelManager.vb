@@ -47,6 +47,13 @@ Namespace SharedLibrary
 
         ''' <summary>Maximum allowed model index when parsing numbered INI keys.</summary>
         Private Const MaxModelNumber As Integer = 100
+        Private Shared _secondaryWindowTokens As System.Int32
+
+        ' Read-only budget lookup, independent of model selection and the current API key.
+        Public Shared Function ConfiguredContextWindowTokens(useSecondApi As System.Boolean) As System.Int32
+            If useSecondApi Then Return _secondaryWindowTokens
+            Return ReviewModelSetting(GetCurrentModelNumber(), "ContextWindowTokens")
+        End Function
 
         ''' <summary>
         ''' Required model keys used for validation; must match `SharedMethods.LoadConfig.INIValuesMissing`.
@@ -67,6 +74,10 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="configDict">INI key/value pairs parsed from `redink.ini`.</param>
         Public Shared Sub DetectAndStoreModels(configDict As Dictionary(Of String, String))
+            Dim secondary As System.String = Nothing
+            Dim window As System.Int32
+            configDict.TryGetValue("ContextWindowTokens_2", secondary)
+            _secondaryWindowTokens = If(System.Int32.TryParse(secondary, window), System.Math.Max(0, window), 0)
             _availableModels.Clear()
             _modelDisplayNames.Clear()
 

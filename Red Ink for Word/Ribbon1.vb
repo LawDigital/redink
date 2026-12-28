@@ -492,6 +492,8 @@ Public Class Ribbon1
         End If
 
         Dim normalizedControlName As String = controlName.Trim()
+        ' Keep the previous menu label usable in existing administrative blocks.
+        If normalizedControlName.Equals("Word Chatbot", System.StringComparison.OrdinalIgnoreCase) Then Return RI_Chat2
         Dim flags As System.Reflection.BindingFlags =
             System.Reflection.BindingFlags.Instance Or
             System.Reflection.BindingFlags.NonPublic Or
@@ -609,6 +611,9 @@ Public Class Ribbon1
         End If
 
         RibbonControlsHiddenByConfiguration.Clear()
+        ' Inky commands are part of both layouts. MenuBlock is still applied last.
+        SetRibbonControlVisibleByConfiguration(RI_Chat2, True)
+        SetRibbonControlVisibleByConfiguration(RI_InkyAuto, True)
 
         For Each rawName As String In names
             Dim controlName As String = rawName.Trim()
@@ -626,6 +631,7 @@ Public Class Ribbon1
                     Continue For
                 End If
 
+                If ribbonControl Is RI_Chat2 OrElse ribbonControl Is RI_InkyAuto Then Continue For
                 If simpleMode Then
                     ribbonControl.Visible = False
                 Else

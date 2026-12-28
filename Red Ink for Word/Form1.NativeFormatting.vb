@@ -16,6 +16,15 @@ Partial Public Class frmAIChat
     Private Const NativeFormattingGuidance As System.String =
         " WORD NATIVE FORMATTING EXTENSION V1. This extends and supersedes earlier field lists and insertion formatting advice. " &
         "For existing text use op=format with exact search and occurrence, or target=selection for the entire nonempty editable selection, or a valid recent change. Never retype unchanged text just to restyle it. " &
+        "For removing highlighting from ALL plain-text numbered cross-references, issue ONE format command per literal label in the editable text. " &
+        "Use reference_label instead of search, target, part or occurrence. Supply the exact label WITHOUT the number. " &
+        "Example for all yellow references labelled Section followed by a number: {""op"":""format"",""reference_label"":""Section"",""match_format"":{""highlight"":""yellow""},""format"":{""highlight"":""none""}}. " &
+        "This selector covers all repetitions, including wrapped and split highlights, in body text outside headings and protected fields. Never enumerate each number for such requests. " &
+        "Only use it for a requested full series with the same label. For a particular reference or other text use the exact search phrase and occurrence or max_matches. " &
+        "Highlight colours are absent from plain document text. Always put the requested colour in match_format.highlight, or true only for any colour. Never replace the text to clear a highlight. " &
+        "To style part of an expression set search to the full exact expression, and part to the exact unique substring to style inside that match. " &
+        "Use a separate scoped command per expression. Never count isolated repeated characters across the document. For a repeated part use a shorter unambiguous enclosing search. " &
+        "Use only character properties with part. Do not emit empty format or match_format objects. " &
         "For format and match_format also accept boolean strikethrough, superscript and subscript and builtin_style title, subtitle, bodytext or heading1 through heading9. Use false to remove a character attribute. Keep unrelated properties absent. Use paragraph properties only on paragraphs fully inside the editable scope. " &
         "For insert, insert_before and insert_after put the desired format directly on the command. It applies only to the new content at every matched location. Use plain text with native formatting, without Markdown markers. " &
         "For a bullet or numbered list use ONE insertion with items (one plain string per paragraph) and format.list_type bullet or number. Never send separate inserts per item, Markdown markers or a literal bullet. " &
@@ -28,6 +37,251 @@ Partial Public Class frmAIChat
         "Count occurrence among matching headings only, excluding generated tables of contents. For a visually styled title without a native heading level use anchor_scope=paragraph and an exact unique anchor. Both scopes imply as_paragraph=true. " &
         "Example {""op"":""insert_after"",""search"":""Scope"",""anchor_scope"":""heading"",""occurrence"":1,""text"":""New paragraph."",""format"":{""italic"":true}}. " &
         "For inline edits keep ordinary text anchors. Preserve existing command, scope and note safeguards."
+
+    ' A visible reference is a phrase, not necessarily one Word highlight run.
+    ' A screen wrap adds no character. Keep manual line breaks inside a phrase
+    ' but never cross a paragraph, cell, field, note, or inline object.
+    Private Const InlineSpace As System.String = "[\p{Zs}\t\x0B]+"
+
+    Private Shared Function HighlightOnly(spec As ParsedCommandFormat) As System.Boolean
+        If spec Is Nothing OrElse System.String.IsNullOrEmpty(spec.Highlight) Then Return False
+        Dim singleSetting As New ParsedCommandFormat With {.Highlight = spec.Highlight}
+        Return System.String.Equals(spec.GetDuplicateKey(), singleSetting.GetDuplicateKey(), System.StringComparison.Ordinal)
+    End Function
+
+    Private Shared Function ClearsTextHighlight(pc As ParsedCommand) As System.Boolean
+        Return pc.Command = "format" AndAlso Not pc.IsLegacyCommand AndAlso
+            System.String.IsNullOrEmpty(pc.Target) AndAlso System.String.IsNullOrEmpty(pc.FormatPart) AndAlso
+            Not System.String.IsNullOrWhiteSpace(pc.Argument1) AndAlso Not HasNoteSyntax(pc.Argument1) AndAlso
+            Not HasChatCellToken(pc.Argument1) AndAlso Not ThisAddIn.ContainsChatWordStructure(pc.Argument1) AndAlso
+            Not pc.Argument1.Contains(Microsoft.VisualBasic.vbCr) AndAlso Not pc.Argument1.Contains(Microsoft.VisualBasic.vbLf) AndAlso
+            HighlightOnly(pc.FormatSpec) AndAlso pc.FormatSpec.Highlight = "none" AndAlso
+            (pc.MatchFormatSpec Is Nothing OrElse (HighlightOnly(pc.MatchFormatSpec) AndAlso pc.MatchFormatSpec.Highlight <> "none"))
+    End Function
+
+    Private Function ParseReferenceHighlight(item As Newtonsoft.Json.Linq.JObject, ordinal As System.Int32) As ParsedCommand
+        ValidateJsonProperties(item, $"Word command #{ordinal}", "op", "reference_label", "referenceLabel", "format", "match_format")
+        Dim snake = item.GetValue("reference_label", System.StringComparison.OrdinalIgnoreCase)
+        Dim camel = item.GetValue("referenceLabel", System.StringComparison.OrdinalIgnoreCase)
+        If snake IsNot Nothing AndAlso camel IsNot Nothing Then Throw New System.InvalidOperationException("Conflicting reference labels.")
+        Dim name As System.String = GetRequiredJsonString(item, If(snake Is Nothing, "referenceLabel", "reference_label"), ordinal).Trim()
+        Dim pc As New ParsedCommand With {.Command = "format", .NumberedReferences = True, .Argument1 = name,
+            .FormatSpec = ParseJsonFormatSpec(item, ordinal), .MatchFormatSpec = ParseJsonMatchFormatSpec(item, ordinal)}
+        If name.Length > 100 OrElse Not System.Text.RegularExpressions.Regex.IsMatch(name, "\A[\p{L}§¶][\p{L}\p{M}\p{Zs}.’'§¶\-]*\z") OrElse
+           pc.MatchFormatSpec Is Nothing OrElse Not ClearsTextHighlight(pc) Then
+            Throw New System.InvalidOperationException("Numbered references require a literal label, a highlight filter and highlight removal only.")
+        End If
+        Return pc
+    End Function
+
+    Private Shared Function HighlightExpression(pc As ParsedCommand) As System.Text.RegularExpressions.Regex
+        Dim words As System.String() = System.Text.RegularExpressions.Regex.Split(pc.Argument1, InlineSpace)
+        For i As System.Int32 = 0 To words.Length - 1
+            words(i) = System.Text.RegularExpressions.Regex.Escape(words(i))
+        Next
+        Dim expression As System.String = System.String.Join(InlineSpace, words)
+        ' Use complete identifiers. A short decimal must not select the
+        ' start of a longer number or of a dotted subsection.
+        Const boundary As System.String = "(?![\p{L}\p{M}\p{Nd}_]|[.,/]\p{Nd})"
+        If pc.NumberedReferences Then
+            expression = "(?<![\p{L}\p{M}\p{Nd}_])" & expression & InlineSpace &
+                "(?>\p{Nd}+(?:\.\p{Nd}+)*\p{L}?)" & boundary
+        Else
+            If System.Char.IsDigit(pc.Argument1, 0) Then expression = "(?<!\p{Nd})(?<!\p{Nd}[.,/])" & expression
+            If System.Char.IsDigit(pc.Argument1, pc.Argument1.Length - 1) Then
+                If System.Char.IsLetter(pc.Argument1, 0) Then expression = "(?<![\p{L}\p{M}\p{Nd}_])" & expression
+                expression &= boundary
+            End If
+        End If
+        Return New System.Text.RegularExpressions.Regex(expression, System.Text.RegularExpressions.RegexOptions.IgnoreCase Or
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromSeconds(2))
+    End Function
+
+    Private NotInheritable Class HighlightHit
+        Friend First As System.Int32
+        Friend Finish As System.Int32
+        Friend Original As System.String
+        Friend ReadOnly Runs As New System.Collections.Generic.List(Of (First As System.Int32, Finish As System.Int32, Color As System.Int32))()
+    End Class
+
+    Private NotInheritable Class HighlightPlan
+        Friend ReadOnly Hits As New System.Collections.Generic.List(Of HighlightHit)()
+        Friend Eligible As System.Int32
+        Friend Excluded As System.Int32
+        Friend Issue As System.String
+    End Class
+
+    ' Split mixed ranges only. Coalesce adjacent fragments so a single
+    ' uncoloured space requires two writes, independent of the word lengths.
+    Private Shared Sub ReadHighlightRuns(probe As Microsoft.Office.Interop.Word.Range, hit As HighlightHit,
+        first As System.Int32, finish As System.Int32, wanted As System.Int32)
+        probe.SetRange((first), (finish))
+        If probe.Start <> first OrElse probe.End <> finish Then Throw New System.IO.InvalidDataException()
+        Dim actual As System.Int32 = CInt(probe.HighlightColorIndex)
+        If actual = CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined) Then
+            Dim cut As System.Int32 = first + (finish - first) \ 2
+            If System.Char.IsLowSurrogate(hit.Original(cut - hit.First)) Then cut = If(cut + 1 < finish, cut + 1, cut - 1)
+            If cut <= first Then Throw New System.IO.InvalidDataException()
+            ReadHighlightRuns(probe, hit, first, cut, wanted)
+            ReadHighlightRuns(probe, hit, cut, finish, wanted)
+        ElseIf actual <> CInt(Microsoft.Office.Interop.Word.WdColorIndex.wdNoHighlight) AndAlso (wanted = -1 OrElse wanted = actual) Then
+            Dim i As System.Int32 = hit.Runs.Count - 1
+            If i >= 0 AndAlso hit.Runs(i).Finish = first AndAlso hit.Runs(i).Color = actual Then
+                ' Do not merge back into a range which Word itself reports as mixed.
+                Dim mergedStart As System.Int32 = hit.Runs(i).First
+                probe.SetRange((mergedStart), (finish))
+                If probe.Start = mergedStart AndAlso probe.End = finish AndAlso CInt(probe.HighlightColorIndex) = actual Then
+                    hit.Runs(i) = (mergedStart, finish, actual)
+                    Return
+                End If
+            End If
+            hit.Runs.Add((first, finish, actual))
+        End If
+    End Sub
+
+    Private Function PlainHighlightHit(r As Microsoft.Office.Interop.Word.Range, doc As Microsoft.Office.Interop.Word.Document,
+            hit As HighlightHit, numbered As System.Boolean) As System.Boolean
+        If r.Start <> hit.First OrElse r.End <> hit.Finish OrElse r.End - r.Start <> hit.Original.Length OrElse
+           r.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+           Not System.String.Equals(r.Text, hit.Original, System.StringComparison.Ordinal) OrElse
+           IsInsideToc(r, doc) OrElse ThisAddIn.TouchesReferenceField(r) OrElse
+           ThisAddIn.HasChatInlineObject(r) OrElse HasNativeNote(r) Then Return False
+        If numbered AndAlso IsHeadingParagraph(r.Paragraphs(1)) Then Return False
+        Dim control As Microsoft.Office.Interop.Word.ContentControl = r.ParentContentControl
+        Return control Is Nothing OrElse Not control.LockContents
+    End Function
+
+    Private Function PlanHighlightRemoval(pc As ParsedCommand, area As Microsoft.Office.Interop.Word.Range,
+        map As ThisAddIn.ChatNoteProjection) As HighlightPlan
+        Dim plan As New HighlightPlan()
+        Dim wanted As System.Int32 = -1
+        If pc.MatchFormatSpec IsNot Nothing AndAlso pc.MatchFormatSpec.Highlight <> "any" Then
+            Dim color As Microsoft.Office.Interop.Word.WdColorIndex
+            If Not TryGetHighlightColorIndex(pc.MatchFormatSpec.Highlight, color) Then Throw New System.IO.InvalidDataException()
+            wanted = CInt(color)
+        End If
+        Dim doc As Microsoft.Office.Interop.Word.Document = area.Document
+        Dim limit As System.Int32 = If(pc.NumberedReferences, System.Int32.MaxValue, 1)
+        Dim probe As Microsoft.Office.Interop.Word.Range = area.Duplicate
+        Try
+            For Each occurrence As System.Text.RegularExpressions.Match In HighlightExpression(pc).Matches(map.Text)
+                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
+                    _chatBatchCancelled = True
+                    Throw New System.OperationCanceledException()
+                End If
+                Dim hit As New HighlightHit With {.First = map.Starts(occurrence.Index),
+                    .Finish = map.Finishes(occurrence.Index + occurrence.Length - 1), .Original = occurrence.Value}
+                If hit.First < area.Start OrElse hit.Finish > area.End OrElse hit.Finish - hit.First <> hit.Original.Length Then
+                    plan.Excluded += 1
+                    Continue For
+                End If
+                probe.SetRange((hit.First), (hit.Finish))
+                If Not PlainHighlightHit(probe, doc, hit, pc.NumberedReferences) Then
+                    plan.Excluded += 1
+                    Continue For
+                End If
+                ReadHighlightRuns(probe, hit, hit.First, hit.Finish, wanted)
+                If hit.Runs.Count = 0 AndAlso pc.MatchFormatSpec IsNot Nothing Then Continue For
+                plan.Eligible += 1
+                If Not IsMatchOrdinalSelected(plan.Eligible, pc.MatchSpec, limit) Then Continue For
+                plan.Hits.Add(hit)
+                If HasReachedSelectedMatchLimit(plan.Hits.Count, pc.MatchSpec, limit) Then Exit For
+            Next
+        Finally
+            ReleaseWordRange(probe)
+        End Try
+        Return plan
+    End Function
+
+    ' Count each occurrence against the same pre-edit colours. Recounting
+    ' after the first removal would skip the next highlighted occurrence.
+    Private Sub PrepareHighlightPlans(plans As System.Collections.Generic.Dictionary(Of ParsedCommand, HighlightPlan),
+            commands As System.Collections.Generic.List(Of ParsedCommand), index As System.Int32,
+            doc As Microsoft.Office.Interop.Word.Document, lower As System.Int32, upper As System.Int32)
+        Dim area As Microsoft.Office.Interop.Word.Range = Nothing
+        Try
+            area = doc.Range((lower), (upper))
+            If area.Start <> lower OrElse area.End <> upper OrElse lower >= upper Then Throw New System.IO.InvalidDataException()
+            Dim map As ThisAddIn.ChatNoteProjection = ThisAddIn.ReadChatNoteProjection(area)
+            For i As System.Int32 = index To commands.Count - 1
+                Dim pc As ParsedCommand = commands(i)
+                If Not ClearsTextHighlight(pc) OrElse _chatBatchCancelled Then Exit For
+                Try
+                    plans(pc) = PlanHighlightRemoval(pc, area, map)
+                Catch ex As System.Exception
+                    TraceWordPlan($"Could not bind highlight removal #{pc.PlanNumber} - " & ex.GetType().Name)
+                    plans(pc) = New HighlightPlan With {.Issue = "Word could not identify the original highlighted text safely."}
+                End Try
+            Next
+        Finally
+            ReleaseWordRange(area)
+        End Try
+    End Sub
+
+    Private Function RemovePlannedHighlights(plans As System.Collections.Generic.Dictionary(Of ParsedCommand, HighlightPlan),
+            commands As System.Collections.Generic.List(Of ParsedCommand), index As System.Int32,
+            doc As Microsoft.Office.Interop.Word.Document, lower As System.Int32, upper As System.Int32) As System.Boolean
+        _formatTargetIssue = ""
+        Dim pc As ParsedCommand = commands(index)
+        Dim changed As System.Int32 = 0
+        Dim cleared As System.Int32 = 0
+        Dim plan As HighlightPlan = Nothing
+        Dim probe As Microsoft.Office.Interop.Word.Range = Nothing
+        Try
+            If Not plans.TryGetValue(pc, plan) Then
+                PrepareHighlightPlans(plans, commands, index, doc, lower, upper)
+                plan = plans(pc)
+            End If
+            If _chatBatchCancelled Then Return False
+            If plan.Hits.Count = 0 Then
+                _formatTargetIssue = If(plan.Issue, If(plan.Excluded > 0,
+                    "The matching text is protected or outside the editable text. No highlighting was changed.",
+                    "No matching highlighted text was found in the permitted range."))
+                Return False
+            End If
+            probe = doc.Range((lower), (upper))
+            For Each hit As HighlightHit In plan.Hits
+                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
+                    _chatBatchCancelled = True
+                    _formatTargetIssue = "Highlight removal stopped. Check the remaining matches."
+                    Return False
+                End If
+                If Not IsSameChatWordDocument(doc.Application.ActiveDocument, doc) OrElse hit.First < lower OrElse hit.Finish > upper Then
+                    Throw New System.IO.InvalidDataException()
+                End If
+                probe.SetRange((hit.First), (hit.Finish))
+                If Not PlainHighlightHit(probe, doc, hit, pc.NumberedReferences) Then Throw New System.IO.InvalidDataException()
+                Dim prior As System.Int32 = cleared
+                For Each run As (First As System.Int32, Finish As System.Int32, Color As System.Int32) In hit.Runs
+                    probe.SetRange((run.First), (run.Finish))
+                    Dim text As System.String = hit.Original.Substring(run.First - hit.First, run.Finish - run.First)
+                    If probe.Start <> run.First OrElse probe.End <> run.Finish OrElse
+                       Not System.String.Equals(probe.Text, text, System.StringComparison.Ordinal) Then Throw New System.IO.InvalidDataException()
+                    Dim current As System.Int32 = CInt(probe.HighlightColorIndex)
+                    If current = CInt(Microsoft.Office.Interop.Word.WdColorIndex.wdNoHighlight) Then Continue For
+                    If current <> run.Color Then Throw New System.IO.InvalidDataException()
+                    _chatFormatWriteAttempted = True
+                    probe.HighlightColorIndex = Microsoft.Office.Interop.Word.WdColorIndex.wdNoHighlight
+                    If probe.Start <> run.First OrElse probe.End <> run.Finish OrElse
+                       probe.HighlightColorIndex <> Microsoft.Office.Interop.Word.WdColorIndex.wdNoHighlight OrElse
+                       Not System.String.Equals(probe.Text, text, System.StringComparison.Ordinal) Then Throw New System.IO.InvalidDataException()
+                    cleared += 1
+                Next
+                If cleared > prior Then
+                    changed += 1
+                    RememberLastActionRange(hit.First, hit.Finish)
+                End If
+            Next
+            Return True
+        Catch ex As System.Exception
+            TraceWordPlan($"Highlight removal #{pc.PlanNumber} stopped - " & ex.GetType().Name)
+            _formatTargetIssue = "Word could not verify the original text and highlight colour. Check the affected passage."
+            Return False
+        Finally
+            ReleaseWordRange(probe)
+            TraceWordPlan($"Highlight removal #{pc.PlanNumber} numbered={pc.NumberedReferences} eligible={If(plan Is Nothing, 0, plan.Eligible)} excluded={If(plan Is Nothing, 0, plan.Excluded)} changed={changed} runs={cleared}")
+        End Try
+    End Function
 
     Public NotInheritable Class WordTextRun
         Public Property Text As System.String
@@ -50,6 +304,25 @@ Partial Public Class frmAIChat
             If left(i).Text <> right(i).Text OrElse left(i).Format?.GetDuplicateKey() <> right(i).Format?.GetDuplicateKey() Then Return False
         Next
         Return True
+    End Function
+
+    Private Shared Function UniqueFormatPart(text As System.String, part As System.String) As System.Int32
+        If System.String.IsNullOrWhiteSpace(text) OrElse System.String.IsNullOrWhiteSpace(part) OrElse
+            part.Contains(Microsoft.VisualBasic.vbCr) OrElse part.Contains(Microsoft.VisualBasic.vbLf) Then Return -1
+        Dim start As System.Int32 = text.IndexOf(part, System.StringComparison.Ordinal)
+        If start < 0 OrElse start <> text.LastIndexOf(part, System.StringComparison.Ordinal) Then Return -1
+        If System.Char.IsLowSurrogate(text(start)) OrElse System.Char.IsHighSurrogate(text(start + part.Length - 1)) Then Return -1
+        Return start
+    End Function
+
+    Private Shared Function NarrowFormatRange(area As Microsoft.Office.Interop.Word.Range, enclosing As System.String, part As System.String) As System.Boolean
+        Dim offset = UniqueFormatPart(enclosing, part)
+        If offset < 0 OrElse area.End - area.Start <> enclosing.Length OrElse
+            Not System.String.Equals(ThisAddIn.GetChatVisibleText(area), enclosing, System.StringComparison.Ordinal) Then Return False
+        Dim first = area.Start + offset
+        area.SetRange(first, first + part.Length)
+        Return System.String.Equals(ThisAddIn.GetChatVisibleText(area), part, System.StringComparison.Ordinal) AndAlso
+            Not ThisAddIn.TouchesReferenceField(area)
     End Function
 
     Private Shared Function ParagraphSettings(spec As ParsedCommandFormat, Optional includeNamedStyle As System.Boolean = True) As System.Boolean
@@ -162,17 +435,6 @@ Partial Public Class frmAIChat
             End If
         Next
         Return True
-    End Function
-
-    Private Shared Function VerifiedListItems(commands As System.Collections.Generic.List(Of ParsedCommand), completed As System.Int32,
-                                              total As System.Int32, clean As System.Boolean) As System.String()
-        If Not clean OrElse completed <> total OrElse total <> commands.Count OrElse total = 0 OrElse
-           Not commands.TrueForAll(Function(pc) CreatesList(pc) AndAlso pc.FormatSpec.ListType = commands(0).FormatSpec.ListType) Then Return Nothing
-        Dim lines As New System.Collections.Generic.List(Of System.String)()
-        For Each pc In commands
-            lines.AddRange(PayloadText(pc).Trim(Microsoft.VisualBasic.ChrW(13)).Split(Microsoft.VisualBasic.ChrW(13)))
-        Next
-        Return lines.ToArray()
     End Function
 
     Private Sub ExpandListItems(item As Newtonsoft.Json.Linq.JObject)
@@ -346,11 +608,20 @@ Partial Public Class frmAIChat
             ' Determine opening and closing marks across run boundaries. Plain quote
             ' substitution is one UTF-16 unit per mark, so formatting spans stay exact.
             content = _chatTypingQuotes.FormatProse(builder.ToString())
+            ' Map the original run boundaries through any change in dash spacing.
+            Dim ends(pc.Runs.Count - 1) As System.Int32
             Dim runOffset As System.Int32 = 0
-            For Each run As WordTextRun In pc.Runs
-                run.Text = content.Substring(runOffset, run.Text.Length)
-                runOffset += run.Text.Length
+            For i As System.Int32 = 0 To pc.Runs.Count - 1
+                runOffset += pc.Runs(i).Text.Length
+                ends(i) = runOffset
             Next
+            content = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.FormatDashes(content, _chatNoEmDash, ends)
+            runOffset = 0
+            For i As System.Int32 = 0 To pc.Runs.Count - 1
+                pc.Runs(i).Text = content.Substring(runOffset, ends(i) - runOffset)
+                runOffset = ends(i)
+            Next
+            pc.Runs.RemoveAll(Function(run) run.Text.Length = 0)
             If item.GetValue("text", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing AndAlso
                Not System.String.Equals(content, CleanJsonGeneratedWordText(GetRequiredJsonString(item, "text", number)), System.StringComparison.Ordinal) Then
                 Throw New System.InvalidOperationException("The text differs from its runs.")

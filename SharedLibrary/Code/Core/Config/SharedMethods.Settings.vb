@@ -136,6 +136,16 @@ Namespace SharedLibrary
             Dim originalOcrPreference As System.Boolean = PreferWindowsOcr()
             Dim windowsOcrCheck As System.Windows.Forms.CheckBox = Nothing
 
+            ' Include the optional host preference in the normal layout pass.
+            ' Its callback owns persistence, so it must stay out of the INI controls.
+            Const hostPreferenceKey As System.String = "HostLocalPreference"
+            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
+            If persistLocal IsNot Nothing Then
+                Dim menuIndex As System.Int32 = rows.FindIndex(Function(row) row.Key = "SimpleMenuOverride")
+                rows.Insert(menuIndex + 1,
+                    New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(hostPreferenceKey, localTitle))
+            End If
+
             Dim maxLabelWidth As Integer = 0
             For Each setting In rows
                 Dim textSize As System.Drawing.Size
@@ -164,15 +174,8 @@ Namespace SharedLibrary
             settingsForm.Controls.Add(scrollPanel)
 
             Dim yPos As Integer = 0
-            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
-            If persistLocal IsNot Nothing Then
-                localToggle = New System.Windows.Forms.CheckBox With {.Text = localTitle, .AutoSize = True, .Checked = localInitial,
-                    .Location = New System.Drawing.Point(0, yPos), .UseMnemonic = False}
-                scrollPanel.Controls.Add(localToggle)
-                yPos += lineSpacing
-            End If
-
             For Each setting In rows
+                Dim isHostPreference As System.Boolean = (persistLocal IsNot Nothing AndAlso setting.Key = hostPreferenceKey)
                 Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
                 Dim label As New System.Windows.Forms.Label()
                 Dim ToolTip As New System.Windows.Forms.ToolTip()
@@ -185,15 +188,24 @@ Namespace SharedLibrary
                 label.Font = standardFont
                 label.Location = New System.Drawing.Point(0, yPos)
                 scrollPanel.Controls.Add(label)
-                labelControls.Add(setting.Key, label)
-                Dim ToolTipText As String = If(isLocalOcr,
-                    "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
-                    SettingsTips(setting.Key))
+                Dim ToolTipText As System.String
+                If isHostPreference Then
+                    label.UseMnemonic = False
+                    ToolTipText = "Your personal choice takes precedence over the administrator's default."
+                Else
+                    labelControls.Add(setting.Key, label)
+                    ToolTipText = If(isLocalOcr,
+                        "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
+                        SettingsTips(setting.Key))
+                End If
                 ToolTip.SetToolTip(label, ToolTipText)
 
-                If isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
+                If isHostPreference OrElse isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
                     Dim checkBox As New System.Windows.Forms.CheckBox()
-                    If isLocalOcr Then
+                    If isHostPreference Then
+                        localToggle = checkBox
+                        checkBox.Checked = localInitial
+                    ElseIf isLocalOcr Then
                         windowsOcrCheck = checkBox
                         checkBox.Checked = originalOcrPreference
                     Else

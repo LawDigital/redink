@@ -1,5 +1,66 @@
 # Tasks
 
+## 2026-12-27 — Nested mail lists and word formatting (V.271226, R18)
+
+- Compare with R14. Keep the original Local Chat and AutoPilot workflows. Add only the requested collision check to Local Chat Send and Pure, preserving the draft and pending file. Keep scheduler and AutoPilot sources unchanged.
+- Reject concurrent Outlook mail turns through the end of review. Protect both directions during Local Chat preparation and execution. Leave cancellation and polling available. Verify the R14 hashes and run the concurrent tests twice.
+- Separate mail chat agent selection, workspace copies and generated files from Load context. Deliver registered output files in Desktop\Inky. Never import a Local Chat workspace.
+- Keep text context with chat history for three days. Add a mail memory switch, editor and larger floating pane. Continue active review behind the open chat only.
+- Resolve repeated Word findings using surrounding text. Minimise pointer changes during background reads. Preserve inline emphasis during Word replacement.
+- Preserve mixed formatting across paragraph changes in Outlook and support explicit font, size, colour, highlight and script changes. Verify fresh and existing content in both modes.
+- Support mixed multilevel numbered and bulleted lists in Outlook chat. Convert complete existing paragraphs and preserve native levels when switching marker types.
+- Apply and remove bold, italic, underline and strikethrough on specified words or phrases. Validate distinct occurrences, combinations and overlapping ranges before changing the draft.
+- Use the same structured layout in both chat modes and in the Outlook change review. Keep plain mail in its original format with explicit list labels and indentation.
+- Verify native WordEditor numbering, selection and saved HTML / RTF using the Windows cases in the R18 test matrix.
+
+## 2026-12-27 — Chat progress and change review (V.271226, R17)
+
+- Show Outlook workflow progress in the same status area as Word. Keep the model's user-facing answer separate from mail operations.
+- Persist Outlook chat switches per user. Start with editing enabled unless the user has saved a different choice.
+- Review each proposed chat change in the existing Outlook dialog before writing. Recheck the editor after the dialog and write only approved content. This supersedes R16's live Word comparison.
+- Protect the Word selection across both timers and stop polling a settled view. Resume reading when the user continues editing or scrolling.
+- Check real Office focus and window activation with the R17 test matrix on Windows.
+
+## 2026-12-27 — Outlook compose and Word review (V.271226, R16)
+
+- Offer Inky Chat directly in the compose group and in the task menu. Start each mail chat with Allow edits enabled. Restrict writes to the captured draft or a new unsent item.
+- Use the configured main and advanced agent tools with opt-outs. Route using the current instruction and pass the mail evidence to the model separately.
+- Track changes to editable text from activation in an independent Word window. Keep one live window per draft. Never overwrite a saved or manually edited copy.
+- Preserve the Word review preference on tab switches, follow actual scrolling, show more cards on demand and merge duplicate evidence. Check exception clauses.
+- Use exact anchors for partial formatting, count rejected commands, preserve comment text and insert tables at paragraph boundaries.
+- Verify Windows Word and Outlook with the R16 test matrix, including real models, tracked edits and Outlook inline drafts.
+
+## 2026-12-27 — Outlook mail chat and review navigation (V.271226, R15)
+
+- Use the Word Inky Chat renderer in Outlook. Bind the conversation to one inspector or inline editor. Allow questions, cursor inserts, targeted draft edits, subject changes and native unsent drafts. Require explicit edit access and verify the live target. Give normal and agent turns the same action contract.
+- Switch between Inky Auto and Inky Chat by default in Outlook. Save the optional paired layout separately from Word. Keep feedback, draft input, cancellation and Classic mode available on the same host.
+- Expose unresolved review passages through the counters, with navigation, cause and individual or grouped retries. Keep the rest of the review intact.
+- Follow document scrolling, protect Show selections and suspend a hidden or minimised review pane.
+
+## 2026-12-27 — Inky Auto verification and clear command (V.271226, R14)
+
+- Separate invalid citations from output truncation. Preserve verified coverage, recheck affected passages together and report remaining gaps. Respect model capacity and bound malformed, stalled and over-limit responses.
+- Give completed workers a validation turn during typing. Read comment threads and populate cards in short slices. Retry a temporarily unavailable citation locally. Keep checking other passages when one does not fit.
+- Clear Inky Auto hints in both views of Word and Outlook. Cancel pending results and clear only the active text's entries, including Word's temporary history and Outlook's coverage summary. Preserve document text, chat, composer, preferences and ignored findings.
+
+## 2026-12-27 — Inky Auto review size and change tracking (V.271226, R13)
+
+- Apply TextAnalyzeMaxSourceChars to both asynchronous review lanes in Word and Outlook. Respect each model's configured window and response allowance. Verify the final serialized request when a window is known.
+- Cover all enabled content criteria in one pass when possible. For larger sources, check each section and compare original evidence across sections. Report partial coverage and outstanding checks explicitly.
+- Recheck changed text. Keep prior content coverage only for narrow typo or spacing corrections confirmed in the spelling response. Coalesce overall rechecks after substantive or uncertain changes. Offer Review all on both main panels.
+
+## 2026-12-27 — Word Inky Auto background review and finding history (V.271226)
+
+- Keep the initial language and content passes moving during typing. Preserve the read frontier across ordinary edits and Enter. Accept only live sources and verify both ends of a finding. Run every enabled content check on each section and combine distant evidence in a separate overview for long documents.
+- Use separate, read-only comment threads as review context. Exclude tracked deletions from the visible text and preserve native source coordinates. Exercise replacements, moves, footnotes, real punctuation errors and invalid mappings.
+- Restore verified Word findings for saved documents using the Word Chat retention period. Protect temporary history for the current Windows user. Test close, reopen, Save As, changed sources and expiry. Confirm real Office events and DPAPI on Windows.
+
+## 2026-12-27 — Complete Inky Auto checks and Word Chat dashes (V.271226)
+
+- Check every enabled content criterion against each focus passage after reading the permitted text in Word and Outlook. Keep dedicated consistency checks for documents and long drafts. Include open questions only on replies. Keep paragraph mode local and exclude mail outside the editor boundary.
+- Retain proof results through offset changes by matching exact text and proofing language once per occurrence. Verify pinned corrections at their native ranges. Split saturated proof results and show incomplete checks. Test long documents, long drafts, delayed responses, changes during a scan, repeated paragraphs, deletion, corrections and changes of language or criteria.
+- Apply NoEmDash after parsing Word Chat commands. With the option off, align parenthetical dashes with the first one in each generated paragraph. Verify exact searches, mixed-format runs, lists, numeric ranges, code and concurrent model requests.
+
 ## 2026-12-27 — Swiss salutations and workflow completion (V.271226)
 
 - With DoubleS on, omit the trailing comma only for a standalone German salutation in Word and Outlook. Keep English and other languages unaffected. Preserve sentence punctuation, evidence, anchors, formatting and the off setting.

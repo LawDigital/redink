@@ -195,7 +195,12 @@ Partial Public Class frmAIChat
             Dim r = Whole()
             ' Different Word editors may include the native leading mark, its
             ' separator, or the final story paragraph in the returned range.
-            Dim raw As System.String = If(r.Text, "")
+            ' Read the physical note delimiters with the same retrieval setting
+            ' as the mapped projection. Word can hide the leading reference in
+            ' the current view even though it still occupies a story position.
+            Dim bounds = r.Duplicate
+            bounds.ShowAll = True
+            Dim raw As System.String = If(bounds.Text, "")
             Dim first As System.Int32 = If(raw.StartsWith(Microsoft.VisualBasic.ChrW(2).ToString(), System.StringComparison.Ordinal), 1, 0)
             If first < raw.Length AndAlso (raw(first) = " "c OrElse raw(first) = Microsoft.VisualBasic.ChrW(9)) Then first += 1
             Dim last As System.Int32 = r.End - If(raw.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal), 1, 0)
@@ -208,6 +213,7 @@ Partial Public Class frmAIChat
     End Class
 
     Private Shared Function NoteCodes(body As Microsoft.Office.Interop.Word.Range) As System.String
+        If body.Fields.Count = 0 Then Return ""
         Dim result As New System.Text.StringBuilder()
         For Each field As Microsoft.Office.Interop.Word.Field In body.Fields
             Dim code As System.String = If(field.Code.Text, "")
@@ -219,8 +225,11 @@ Partial Public Class frmAIChat
     Private Shared Function CurrentNote(turn As NoteTurn, key As System.String, doc As Microsoft.Office.Interop.Word.Document,
                                          Optional write As System.Boolean = True) As NoteBinding
         Dim entry As NoteBinding = Nothing
-        If Not turn.Entries.TryGetValue(key, entry) OrElse (write AndAlso Not entry.Writable) Then
-            Throw New System.InvalidOperationException("This note was not supplied in the permitted scope.")
+        If Not turn.Entries.TryGetValue(key, entry) Then
+            Throw New System.InvalidOperationException("This note was not available when Word read the document. Check the note number or place the cursor inside the note and retry.")
+        End If
+        If write AndAlso Not entry.Writable Then
+            Throw New System.InvalidOperationException("The note reference is outside the selected text. Clear the selection and choose Document, or select the note itself.")
         End If
         Dim mark = entry.Mark()
         Dim body = entry.Body()
@@ -241,62 +250,81 @@ Partial Public Class frmAIChat
     Private Sub BuildNoteContext(turn As NoteTurn, doc As Microsoft.Office.Interop.Word.Document,
                                  selected As Microsoft.Office.Interop.Word.Range, includeDocument As System.Boolean)
         turn.Direct = IsNoteStory(selected)
-        turn.SelectionOnly = Not includeDocument OrElse turn.Direct OrElse selected.Start <> selected.End
-        If Not turn.Direct Then turn.Cursor = selected.Duplicate
+        If selected Is Nothing AndAlso Not includeDocument Then Throw New ChatSelectionException("The selected note range is unavailable.")
+        Dim selectedStart As System.Int32 = If(selected Is Nothing, -1, selected.Start)
+        Dim selectedEnd As System.Int32 = If(selected Is Nothing, -1, selected.End)
+        turn.SelectionOnly = Not includeDocument OrElse turn.Direct OrElse selectedStart <> selectedEnd
+        If Not turn.Direct AndAlso selected IsNot Nothing Then turn.Cursor = selected.Duplicate
         Dim lines As New System.Text.StringBuilder()
         Dim incomplete As System.Boolean = False
         Dim collect As System.Action(Of NoteBinding, System.String) =
             Sub(entry, key)
-                Try
-                    Dim mark = entry.Mark()
-                    Dim allowed As System.Boolean = Not turn.SelectionOnly OrElse
-                        (Not turn.Direct AndAlso mark.Start >= selected.Start AndAlso mark.End <= selected.End)
-                    If Not turn.Direct AndAlso Not includeDocument AndAlso Not allowed Then Return
-                    If turn.Direct Then
-                        Dim whole = entry.Whole()
-                        If Not selected.InStory(whole) OrElse selected.End < whole.Start OrElse selected.Start > whole.End Then Return
-                        Dim body = entry.Body(False)
-                        If selected.Start <> selected.End Then
-                            If selected.End <= body.Start OrElse selected.Start >= body.End Then Return
-                            entry.Before = System.Math.Max(0, selected.Start - body.Start)
-                            entry.After = System.Math.Max(0, body.End - selected.End)
+                ' Retry the read only, before the model has seen any note IDs.
+                ' Never reconstruct a missing binding by number after an edit.
+                For attempt As System.Int32 = 1 To 2
+                    Try
+                        Dim mark = entry.Mark()
+                        If mark.Document IsNot doc OrElse mark.End <= mark.Start Then Throw New System.IO.InvalidDataException("Missing native reference.")
+                        Dim allowed As System.Boolean = Not turn.SelectionOnly OrElse
+                            (Not turn.Direct AndAlso mark.Start >= selectedStart AndAlso mark.End <= selectedEnd)
+                        If Not turn.Direct AndAlso Not includeDocument AndAlso Not allowed Then Return
+                        If turn.Direct Then
+                            Dim whole = entry.Whole()
+                            If Not selected.InStory(whole) OrElse selectedEnd < whole.Start OrElse selectedStart > whole.End Then Return
+                            Dim body = entry.Body(False)
+                            If selectedStart <> selectedEnd Then
+                                If selectedEnd <= body.Start OrElse selectedStart >= body.End Then Return
+                                entry.Before = System.Math.Max(0, selectedStart - body.Start)
+                                entry.After = System.Math.Max(0, body.End - selectedEnd)
+                            End If
+                            allowed = True
+                            turn.Current = key
                         End If
-                        allowed = True
-                        turn.Current = key
-                    End If
-                    If lines.Length >= 96000 Then
+                        If lines.Length >= 96000 Then
+                            incomplete = True
+                            Return
+                        End If
+                        Dim scope = entry.Body()
+                        Dim view = ThisAddIn.ReadChatBodyProjection(scope)
+                        If view.Text.Length > 32000 Then
+                            incomplete = True
+                            Return
+                        End If
+                        entry.Pin = mark.Duplicate
+                        entry.Expected = view.Text
+                        entry.Codes = NoteCodes(scope)
+                        entry.Writable = allowed
+                        Dim fields As New System.Collections.Generic.List(Of System.Object)()
+                        If scope.Fields.Count > 0 Then
+                            For Each field As Microsoft.Office.Interop.Word.Field In scope.Fields
+                                fields.Add(New With {.id = "[[RI-XR:" & (fields.Count + 1).ToString() & "]]",
+                                          .kind = field.Type.ToString(), .result = ThisAddIn.GetChatVisibleText(field.Result)})
+                            Next
+                        End If
+                        Dim custom As System.String = ""
+                        Try
+                            custom = If(mark.Text, "").Replace(Microsoft.VisualBasic.ChrW(2).ToString(), "")
+                        Catch ex As System.Runtime.InteropServices.COMException
+                            ' An optional printed label is never the identity of a note.
+                            TraceWordPlan("Note label unavailable " & key & " " & ex.HResult.ToString("X8"))
+                        End Try
+                        Dim record As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(New With {
+                            .note = key, .mark = custom, .text = view.Text, .fields = fields, .inScope = allowed,
+                            .excerpt = entry.Before <> 0 OrElse entry.After <> 0})
+                        If lines.Length + record.Length > 96000 Then
+                            incomplete = True
+                            Return
+                        End If
+                        turn.Entries.Add(key, entry)
+                        lines.AppendLine(record)
+                        Return
+                    Catch ex As System.Exception
+                        TraceWordPlan("Note context " & key & " attempt " & attempt.ToString() & " " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+                        If attempt = 1 AndAlso (TypeOf ex Is System.Runtime.InteropServices.COMException OrElse TypeOf ex Is System.IO.InvalidDataException) Then Continue For
                         incomplete = True
                         Return
-                    End If
-                    Dim scope = entry.Body()
-                    Dim view = ThisAddIn.ReadChatBodyProjection(scope)
-                    If view.Text.Length > 32000 Then
-                        incomplete = True
-                        Return
-                    End If
-                    entry.Pin = mark.Duplicate
-                    entry.Expected = view.Text
-                    entry.Codes = NoteCodes(scope)
-                    entry.Writable = allowed
-                    Dim fields As New System.Collections.Generic.List(Of System.Object)()
-                    For Each field As Microsoft.Office.Interop.Word.Field In scope.Fields
-                        fields.Add(New With {.id = "[[RI-XR:" & (fields.Count + 1).ToString() & "]]",
-                                  .kind = field.Type.ToString(), .result = ThisAddIn.GetChatVisibleText(field.Result)})
-                    Next
-                    Dim custom As System.String = If(mark.Text, "").Replace(Microsoft.VisualBasic.ChrW(2).ToString(), "")
-                    Dim record As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(New With {
-                        .note = key, .mark = custom, .text = view.Text, .fields = fields, .inScope = allowed,
-                        .excerpt = entry.Before <> 0 OrElse entry.After <> 0})
-                    If lines.Length + record.Length > 96000 Then
-                        incomplete = True
-                        Return
-                    End If
-                    lines.AppendLine(record)
-                    turn.Entries.Add(key, entry)
-                Catch ex As System.Exception
-                    incomplete = True
-                    TraceWordPlan("Note context omitted: " & ex.GetType().Name)
-                End Try
+                    End Try
+                Next
             End Sub
         For Each n As Microsoft.Office.Interop.Word.Footnote In doc.Footnotes
             collect(New NoteBinding With {.Foot = n}, "[[RI-FN:" & n.Index.ToString(System.Globalization.CultureInfo.InvariantCulture) & "]]")
@@ -309,6 +337,8 @@ Partial Public Class frmAIChat
         End If
         If incomplete Then lines.AppendLine("Some notes were too large or unavailable. Do not infer missing text or report a complete review.")
         turn.Text = lines.ToString()
+        TraceWordPlan("Note snapshot. Document=" & includeDocument.ToString() & " selection=" & turn.SelectionOnly.ToString() &
+            " count=" & turn.Entries.Count.ToString() & " incomplete=" & incomplete.ToString())
     End Sub
 
     Private Shared Function NoteSpan(body As Microsoft.Office.Interop.Word.Range, map As ThisAddIn.ChatNoteProjection,

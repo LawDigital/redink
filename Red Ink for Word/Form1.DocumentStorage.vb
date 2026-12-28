@@ -17,6 +17,7 @@ Partial Public Class frmAIChat
     ' Keep the existing settings provider and history format. A path is used only
     ' for persistence, never to authorize edits or identify a live COM document.
     Private _chatSettings As Global.Red_Ink_for_Word.My.MySettings
+    Private _contextRestoreFailed As System.Boolean
     Private _documentName As System.String
     Private _storageKey As System.String
     Private _temporaryStorage As System.Boolean
@@ -39,6 +40,14 @@ Partial Public Class frmAIChat
         End If
         _hasConversation = HasChatData(_chatSettings)
         If _hasConversation AndAlso _chatSettings.WordChatModifiedUtc <= 0 Then RecordFirstSeen(_chatSettings, System.DateTime.UtcNow)
+        If _hasConversation Then
+            Try
+                _snapshot = ReadChatText(_storageKey)
+            Catch ex As System.Exception
+                TraceWordPlan("Cannot read chat context: " & ex.GetType().Name)
+                _contextRestoreFailed = True
+            End Try
+        End If
         ' Keep the source document's preferences only on its own settings key.
         Dim canWrite As System.Boolean = _chatSettings.DoCommands
         If _chatSettings.PropertyValues("DoCommands").UsingDefaultValue Then
@@ -97,8 +106,10 @@ Partial Public Class frmAIChat
                     System.IO.File.Delete(destination)
                 End If
             Next
+            WriteChatText(key, _snapshot)
             If nextSettings.WordChatModifiedUtc <= 0 Then nextSettings.WordChatModifiedUtc = System.DateTime.UtcNow.Ticks
             nextSettings.Save()
+            If _temporaryStorage Then System.IO.File.Delete(SnapshotPath(_storageKey))
             CleanDraftStorage()
             _chatSettings = nextSettings
             _storagePath = path
@@ -135,6 +146,8 @@ Partial Public Class frmAIChat
     ' Only copy conversation data. A source chat cannot supply a target document,
     ' tool selection, write permission, undo state or other live Word objects.
     Friend NotInheritable Class ChatCopy
+        Friend ReadOnly Key As System.String
+        Friend ReadOnly LiveContext As ChatText
         Friend ReadOnly Title As System.String
         Friend ReadOnly Transcript As System.String
         Friend ReadOnly Html As System.String
@@ -145,7 +158,9 @@ Partial Public Class frmAIChat
 
         Friend Sub New(settings As Global.Red_Ink_for_Word.My.MySettings, origin As System.String,
                        caption As System.String, previousVersion As System.Boolean,
-                       Optional liveText As System.String = Nothing)
+                       Optional liveText As System.String = Nothing, Optional context As ChatText = Nothing)
+            Key = settings.SettingsKey
+            LiveContext = context
             Modified = settings.WordChatModifiedUtc
             Legacy = previousVersion
             IsOpen = liveText IsNot Nothing
@@ -168,13 +183,14 @@ Partial Public Class frmAIChat
     End Class
 
     Private Sub OfferPreviousChat()
-        Dim importButton As New System.Windows.Forms.Button() With {.Text = "Import chat ...", .AutoSize = True, .Enabled = btnSend.Enabled}
-        AddHandler importButton.Click, AddressOf ImportPreviousChat
-        AddHandler btnSend.EnabledChanged, Sub() importButton.Enabled = btnSend.Enabled
-        _contextToolTip.SetToolTip(importButton, "Copy an open or earlier conversation, or change how long Word keeps chats.")
+        _recentButton = New System.Windows.Forms.Button() With {.Text = "Recent chats · " & HistoryPeriod(), .AutoSize = True, .Enabled = btnSend.Enabled}
+        AddHandler _recentButton.Click, Sub() ShowRecentWordChats()
+        AddHandler btnSend.EnabledChanged, Sub() _recentButton.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
+        AddHandler btnLoadContext.EnabledChanged, Sub() _recentButton.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
+        _contextToolTip.SetToolTip(_recentButton, "Continue, import or delete chats and change how long Word keeps them.")
         _contextToolTip.SetToolTip(btnExit, "Hide this view. Open Chat in this document to resume. Pending requests continue.")
         _contextToolTip.SetToolTip(btnClear, "Clear this document's conversation.")
-        pnlButtons.Controls.Add(importButton)
+        pnlButtons.Controls.Add(_recentButton)
     End Sub
 
     Private Sub ChangeRetentionDays()
@@ -182,7 +198,7 @@ Partial Public Class frmAIChat
         Dim answer As System.String
         Using ownerScope As System.IDisposable = ChatDialogScope()
             answer = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomInputBox(
-                "Keep inactive Word chats for how many days after the last change? This applies to all documents, including the previous shared chat. Default 3.",
+                "How many days should Word keep inactive chats and saved Inky Auto hints? Chats expire after their last change and hints after creation. Applies to all documents and the previous shared chat. Default 3.",
                 "Word chat history", True, current.ToString(System.Globalization.CultureInfo.InvariantCulture))
         End Using
         If System.String.IsNullOrWhiteSpace(answer) Then Return
@@ -193,7 +209,7 @@ Partial Public Class frmAIChat
         End If
         If days = current Then Return
         If days < current AndAlso ChatConfirmation(
-            "Delete inactive chats and their saved context copies that have not changed in " & days.ToString() & " days or more?",
+            "Delete inactive chats, saved context copies and Inky Auto hints aged " & days.ToString() & " days or more?",
             "Shorten and delete", "Cancel") <> 1 Then Return
         Try
             My.Settings.WordChatRetentionDays = days
@@ -202,33 +218,378 @@ Partial Public Class frmAIChat
             My.Settings.WordChatRetentionDays = current
             Throw
         End Try
+        WordHintStore.Cleanup(days)
+        For Each chat In Globals.ThisAddIn.DocumentChatSessions()
+            If chat.ChatLifetimeEnded Then Continue For
+            If chat._recentButton IsNot Nothing Then chat._recentButton.Text = "Recent chats · " & chat.HistoryPeriod()
+            chat._chatView?.RefreshView()
+        Next
     End Sub
+
+    Private _continuedKey As System.String
+    Private _continuedStamp As System.Int64
+    Private _recentButton As System.Windows.Forms.Button
+
+    Private Function HistoryPeriod() As System.String
+        Dim days = RetentionDays
+        Return days.ToString() & If(days = 1, " day", " days")
+    End Function
+
+    Private Function ReadyForHistory() As System.Boolean
+        Return Not ChatLifetimeEnded AndAlso Not _endingDocumentChat AndAlso Not _changingHost AndAlso
+            Not _changingContext AndAlso btnSend.Enabled AndAlso btnLoadContext.Enabled AndAlso Not _chatStarting
+    End Function
+
+    Private Function AvailableWordChats(Optional includeCurrent As System.Boolean = False) As System.Collections.Generic.List(Of ChatCopy)
+        Dim sessions = Globals.ThisAddIn.DocumentChatSessions()
+        Dim earlier As New System.Collections.Generic.List(Of ChatCopy)()
+        If Not CollectChatHistory(sessions, earlier) Then Throw New System.IO.IOException("Word chat history is unavailable.")
+        Dim copies As New System.Collections.Generic.List(Of ChatCopy)()
+        For Each chat As frmAIChat In sessions
+            If (chat Is Me AndAlso Not includeCurrent) OrElse chat.ChatLifetimeEnded OrElse Not chat._hasConversation Then Continue For
+            copies.Add(New ChatCopy(chat._chatSettings, If(chat Is Me, "Current", "Open"), chat._documentName, False, chat.txtChatHistory.Text, chat._snapshot))
+        Next
+        copies.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
+        earlier.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
+        copies.AddRange(earlier)
+        Return copies
+    End Function
+
+    Private Sub ShowRecentWordChats()
+        If Not ReadyForHistory() Then Return
+        Dim menu As New System.Windows.Forms.ContextMenuStrip()
+        Try
+            Dim copies = AvailableWordChats(includeCurrent:=True)
+            If Not ReadyForHistory() Then
+                menu.Dispose()
+                Return
+            End If
+            copies.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
+            menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("Word chats and text context · " & HistoryPeriod()) With {.Enabled = False})
+            For Each copy In copies
+                Dim source As ChatCopy = copy
+                Dim current = source.IsOpen AndAlso source.Key = _storageKey
+                Dim row As New System.Windows.Forms.ToolStripMenuItem(source.Description().Replace("&", "&&")) With {
+                    .Checked = current}
+                If Not current AndAlso Not source.Legacy AndAlso Not IsExpired(source.Modified, System.DateTime.UtcNow, RetentionDays) AndAlso
+                   Not System.String.IsNullOrWhiteSpace(source.Transcript) Then
+                    If If(source.IsOpen, source.LiveContext IsNot Nothing AndAlso source.LiveContext.Sources().Count > 0,
+                          HasEarlierText(source.Key)) Then
+                        Dim withText As New System.Windows.Forms.ToolStripMenuItem("Continue with saved text context")
+                        AddHandler withText.Click, Sub() ContinueWordChat(source, True)
+                        row.DropDownItems.Add(withText)
+                    End If
+                    Dim only As New System.Windows.Forms.ToolStripMenuItem("Continue with chat only")
+                    AddHandler only.Click, Sub() ContinueWordChat(source, False)
+                    row.DropDownItems.Add(only)
+                    row.DropDownItems.Add(New System.Windows.Forms.ToolStripSeparator())
+                End If
+                Dim remove As New System.Windows.Forms.ToolStripMenuItem("Delete saved chat…")
+                AddHandler remove.Click, Sub() DeleteWordChats({source}, False)
+                row.DropDownItems.Add(remove)
+                menu.Items.Add(row)
+            Next
+            If copies.Count = 0 Then menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("No recent chats") With {.Enabled = False})
+            menu.Items.Add(New System.Windows.Forms.ToolStripSeparator())
+            Dim deleteAll As New System.Windows.Forms.ToolStripMenuItem("Delete all Word chats…") With {.Enabled = copies.Count > 0}
+            AddHandler deleteAll.Click, Sub() DeleteWordChats(copies.ToArray(), True)
+            menu.Items.Add(deleteAll)
+            menu.Items.Add(New System.Windows.Forms.ToolStripSeparator())
+            Dim append As New System.Windows.Forms.ToolStripMenuItem("Import chat…")
+            AddHandler append.Click, AddressOf ImportPreviousChat
+            menu.Items.Add(append)
+            Dim retain As New System.Windows.Forms.ToolStripMenuItem("Keep for " & HistoryPeriod() & "…")
+            AddHandler retain.Click, Sub() EditHistoryPeriod()
+            menu.Items.Add(retain)
+            ' A submenu click can be dispatched after the parent has closed.
+            AddHandler menu.Closed, Sub() ReleaseHistoryMenu(menu)
+            Using scope As System.IDisposable = ChatDialogScope()
+                menu.Show(_chatFrame, New System.Drawing.Point(4, _chatFrame.Font.Height * 3),
+                          System.Windows.Forms.ToolStripDropDownDirection.BelowRight)
+            End Using
+        Catch ex As System.Exception
+            menu.Dispose()
+            TraceWordPlan("Recent chats: " & ex.GetType().Name)
+            ChatMessage("Word could not open recent chats. Please try again.")
+        End Try
+    End Sub
+
+    Private Shared Function SameWordCopy(left As ChatCopy, right As ChatCopy) As System.Boolean
+        Return left.Key = right.Key AndAlso left.Legacy = right.Legacy AndAlso left.IsOpen = right.IsOpen AndAlso
+            left.Modified = right.Modified AndAlso SameHistoryText(left.Transcript, right.Transcript) AndAlso
+            SameHistoryText(left.Prompt, right.Prompt) AndAlso SameHistoryText(left.Html, right.Html)
+    End Function
+
+    Private Sub DeleteWordChats(targets As ChatCopy(), all As System.Boolean)
+        If targets.Length = 0 OrElse Not ReadyForHistory() Then Return
+        Try
+            Dim question = If(all, "Delete all listed Word conversations (" & targets.Length.ToString() & "), including open chats?",
+                              "Delete this Word chat?" & System.Environment.NewLine & targets(0).Description())
+            If ChatConfirmation(question & System.Environment.NewLine &
+                "This permanently removes the history and its saved context copies. Original files and unsent drafts are kept.",
+                If(all, "Delete all", "Delete"), "Cancel") <> 1 Then Return
+            If Not ReadyForHistory() Then Return
+
+            ' A modal confirmation pumps Office events. Recheck identities after it,
+            ' including Save As, recently opened documents and in-flight requests.
+            Dim fresh = AvailableWordChats(includeCurrent:=True)
+            Dim sessions = Globals.ThisAddIn.DocumentChatSessions()
+            For Each target In targets
+                Dim expected = target
+                If Not fresh.Exists(Function(item) SameWordCopy(expected, item)) Then
+                    ChatMessage("The chat list changed. Open Recent chats again before deleting.")
+                    Return
+                End If
+                For Each chat In sessions
+                    If chat.ChatLifetimeEnded OrElse chat._storageKey <> target.Key Then Continue For
+                    If Not target.IsOpen OrElse Not chat.ReadyForHistory() OrElse Not chat._hasConversation Then
+                        ChatMessage("A Word chat is busy or has changed. Please try again when it is ready.")
+                        Return
+                    End If
+                Next
+            Next
+
+            Dim failures As System.Int32 = 0
+            For Each target In targets
+                Try
+                    If target.IsOpen Then
+                        For Each chat In sessions
+                            If chat.ChatLifetimeEnded OrElse chat._storageKey <> target.Key Then Continue For
+                            ClearWordStorage(chat._chatSettings, False, chat._temporaryStorage)
+                            chat.ResetWordTranscript()
+                            chat.ClearLoadedContextOnly()
+                            chat.ClearLoadedIndexOnly()
+                            chat._contextRestoreFailed = False
+                            chat.UpdateLoadContextButtonText()
+                            chat.UpdatePersistContextTooltip()
+                        Next
+                    Else
+                        Dim settings = If(target.Legacy, My.Settings,
+                            New Global.Red_Ink_for_Word.My.MySettings() With {.SettingsKey = target.Key})
+                        ClearWordStorage(settings, target.Legacy, False)
+                    End If
+                Catch ex As System.Exception
+                    failures += 1
+                    TraceWordPlan("Word chat deletion: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+                End Try
+            Next
+            If failures > 0 Then ChatMessage("Word could not fully delete " & failures.ToString() &
+                " chat(s) and their saved context. Check Recent chats and try again.")
+        Catch ex As System.Exception
+            TraceWordPlan("Word chat selection: " & ex.GetType().Name)
+            ChatMessage("Word could not verify the chat list. Please reopen Recent chats.")
+        End Try
+    End Sub
+
+    Private Function HasEarlierText(key As System.String) As System.Boolean
+        ' Avoid opening every protected text file to populate a menu.
+        Return System.IO.File.Exists(SnapshotPath(key))
+    End Function
+
+    Private Sub ReleaseHistoryMenu(menu As System.Windows.Forms.ContextMenuStrip)
+        If _chatFrame.IsHandleCreated AndAlso Not _chatFrame.IsDisposed Then
+            Try
+                _chatFrame.BeginInvoke(New System.Action(Sub() menu.Dispose()))
+                Return
+            Catch ex As System.InvalidOperationException
+                TraceWordPlan("Chat menu closing: " & ex.GetType().Name)
+            End Try
+        End If
+        menu.Dispose()
+    End Sub
+
+    Private Sub EditHistoryPeriod()
+        If Not ReadyForHistory() Then Return
+        Try
+            ChangeRetentionDays()
+        Catch ex As System.Exception
+            TraceWordPlan("Chat retention: " & ex.GetType().Name)
+            ChatMessage("Word could not update the retention period.")
+        End Try
+    End Sub
+
+    ' Settings can normalise XML line endings. Preserve other whitespace exactly.
+    Private Shared Function SameHistoryText(a As System.String, b As System.String) As System.Boolean
+        Return System.String.Equals(If(a, "").Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf),
+                                    If(b, "").Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf), System.StringComparison.Ordinal)
+    End Function
+
+    ' The active document's key will be reused, so flushing it alone would lose
+    ' the previous conversation. Publish a separate key before touching the UI.
+    Private Function SaveCurrentWordChat() As System.Boolean
+        If Not _hasConversation Then Return True
+        Try
+            Dim stamp = _chatSettings.WordChatModifiedUtc
+            Dim now = System.DateTime.UtcNow
+            If stamp <= 0 OrElse stamp > now.Ticks OrElse IsExpired(stamp, now, RetentionDays) Then stamp = now.Ticks
+            Dim transcript = txtChatHistory.Text
+            Dim html = If(_modernTranscript AndAlso _htmlQueue.Count > 0, System.String.Concat(_htmlQueue), _chatSettings.LastChatHistoryHtml)
+            Dim prompt = _chatSettings.LastPromptChat
+            If System.String.IsNullOrWhiteSpace(transcript) AndAlso System.String.IsNullOrWhiteSpace(html) Then Return True
+            If _contextRestoreFailed Then
+                _snapshot = ReadChatText(_storageKey)
+                _contextRestoreFailed = False
+            End If
+            If _continuedKey IsNot Nothing AndAlso stamp = _continuedStamp AndAlso _continuedKey <> _storageKey Then
+                Dim prior As New Global.Red_Ink_for_Word.My.MySettings() With {.SettingsKey = _continuedKey}
+                If prior.WordChatModifiedUtc = stamp AndAlso SameHistoryText(prior.LastChatHistory, transcript) AndAlso
+                   SameHistoryText(prior.LastPromptChat, prompt) AndAlso SameHistoryText(prior.LastChatHistoryHtml, html) Then
+                    If _snapshot.Sources().Count = 0 OrElse SameTextSources(ReadChatText(_continuedKey), _snapshot) Then Return True
+                End If
+            End If
+            Dim key = "Draft_" & System.Guid.NewGuid().ToString("N")
+            Dim saved As New Global.Red_Ink_for_Word.My.MySettings() With {
+                .SettingsKey = key, .WordChatCaption = _documentName, .WordChatModifiedUtc = stamp,
+                .LastChatHistory = transcript, .LastChatHistoryHtml = html, .LastPromptChat = prompt}
+            WriteChatText(key, _snapshot)
+            saved.Save()
+            Dim check As New Global.Red_Ink_for_Word.My.MySettings() With {.SettingsKey = key}
+            If check.WordChatModifiedUtc <> stamp OrElse Not SameHistoryText(check.LastChatHistory, transcript) OrElse
+               Not SameHistoryText(check.LastChatHistoryHtml, html) OrElse Not SameHistoryText(check.LastPromptChat, prompt) OrElse
+               Not SameTextSources(ReadChatText(key), _snapshot) Then Throw New System.IO.InvalidDataException("Chat save verification.")
+            _continuedKey = key
+            _continuedStamp = stamp
+            Return True
+        Catch ex As System.Exception
+            TraceWordPlan("Word chat switch save: " & ex.GetType().Name)
+            ChatMessage("Word could not save the current chat and its text context. This chat is still open. Please try again.")
+            Return False
+        End Try
+    End Function
+
+    Private Shared Function SameTextSources(a As ChatText, b As ChatText) As System.Boolean
+        Dim first = a.Sources()
+        Dim second = b.Sources()
+        If first.Count <> second.Count Then Return False
+        For i As System.Int32 = 0 To first.Count - 1
+            If Not System.String.Equals(first(i).Name, second(i).Name, System.StringComparison.Ordinal) OrElse
+               Not System.String.Equals(first(i).Body, second(i).Body, System.StringComparison.Ordinal) Then Return False
+        Next
+        Return True
+    End Function
+
+    Private Sub ContinueWordChat(source As ChatCopy, includeContext As System.Boolean)
+        If Not ReadyForHistory() OrElse source Is Nothing OrElse source.Legacy Then Return
+        btnSend.Enabled = False
+        btnClear.Enabled = False
+        btnLoadContext.Enabled = False
+        Try
+            If IsExpired(source.Modified, System.DateTime.UtcNow, RetentionDays) OrElse Not SourceStillAvailable(source) Then
+                ChatMessage("This conversation has changed or expired. Open Recent chats again.")
+                Return
+            End If
+            Dim attached As New System.Collections.Generic.List(Of TextSource)()
+            If includeContext Then
+                attached = If(source.LiveContext, ReadChatText(source.Key)).Sources()
+                If attached.Count = 0 Then
+                    ChatMessage("The saved text is no longer available. You can still choose Continue with chat only.")
+                    Return
+                End If
+            End If
+            If Not SaveCurrentWordChat() OrElse ChatLifetimeEnded Then Return
+
+            ' Only copy historical text. Document identity, permission switches,
+            ' agent files and the unsent input stay local. Never delete a persisted index.
+            Dim text = source.Transcript
+            Dim fragment = source.Html
+            If System.String.IsNullOrWhiteSpace(fragment) Then
+                fragment = "<div class='msg system'><span class='content' style='white-space:pre-wrap'>" & HtmlEncode(text) & "</span></div>"
+            End If
+            Dim nextContext As New ChatText With {.OwnSources = True, .Files = attached.ToArray()}
+            Dim previous As New ChatCopy(_chatSettings, "Open", _documentName, False)
+            Try
+                WriteChatText(_storageKey, nextContext)
+                _chatSettings.WordChatModifiedUtc = source.Modified
+                _chatSettings.WordChatCaption = _documentName
+                _chatSettings.LastChatHistory = text
+                _chatSettings.LastChatHistoryHtml = fragment
+                _chatSettings.LastPromptChat = source.Prompt
+                If Not _temporaryStorage Then _chatSettings.Save()
+            Catch ex As System.Exception
+                _chatSettings.WordChatModifiedUtc = previous.Modified
+                _chatSettings.LastChatHistory = previous.Transcript
+                _chatSettings.LastChatHistoryHtml = previous.Html
+                _chatSettings.LastPromptChat = previous.Prompt
+                Try
+                    WriteChatText(_storageKey, _snapshot)
+                    If Not _temporaryStorage Then _chatSettings.Save()
+                Catch rollback As System.Exception
+                    TraceWordPlan("Chat storage rollback: " & rollback.GetType().Name)
+                End Try
+                Throw
+            End Try
+            _chatHistory.Clear()
+            _chatHistory.Add(("history", text))
+            txtChatHistory.Text = text
+            _lastFailureText = Nothing
+            _missedOccurrences = Nothing
+            ClearRecentWordChangeHistory()
+            _lastActionStart = -1
+            _lastActionEnd = -1
+            PreceedingNewline = System.Environment.NewLine
+            _hasConversation = True
+            _continuedKey = If(source.IsOpen, Nothing, source.Key)
+            _continuedStamp = source.Modified
+            If _modernTranscript AndAlso _chatView.Active Then
+                _htmlQueue.Clear()
+                _htmlQueue.Add(fragment)
+                _chatView.Post(New With {.wordTranscript = fragment})
+            Else
+                ClearChatHtml()
+                AppendHtml(fragment)
+            End If
+            If _loadedContextDocuments.Count > 0 OrElse Not System.String.IsNullOrEmpty(_loadedContextContent) Then
+                _loadedContextDocuments.Clear()
+                RebuildLoadedContextContent()
+                _loadedContextPath = Nothing
+                _cachedLoadedContextPath = Nothing
+            End If
+            _loadedIndexSourcePath = Nothing
+            _loadedIndexDisplayName = Nothing
+            _cachedLoadedIndexPath = Nothing
+            _cachedLoadedIndexDisplayName = Nothing
+            _snapshot = nextContext
+            _contextRestoreFailed = False
+            If attached.Count > 0 Then AttachChatSources(attached)
+            UpdateLoadContextButtonText()
+        Catch ex As System.Exception
+            TraceWordPlan("Word chat switch: " & ex.GetType().Name)
+            ChatMessage("Word could not finish restoring this conversation and its text context. Check Recent chats before continuing.")
+        Finally
+            If Not ChatLifetimeEnded Then
+                btnSend.Enabled = True
+                btnClear.Enabled = True
+                btnLoadContext.Enabled = True
+            End If
+        End Try
+    End Sub
+
+    Private Function SourceStillAvailable(source As ChatCopy) As System.Boolean
+        If source.IsOpen Then
+            For Each chat In Globals.ThisAddIn.DocumentChatSessions()
+                If chat IsNot Me AndAlso Not chat.ChatLifetimeEnded AndAlso chat._storageKey = source.Key AndAlso
+                   chat._hasConversation AndAlso chat._chatSettings.WordChatModifiedUtc = source.Modified AndAlso
+                   SameHistoryText(chat.txtChatHistory.Text, source.Transcript) Then Return True
+            Next
+            Return False
+        End If
+        If source.Legacy Then Return My.Settings.WordChatModifiedUtc = source.Modified
+        Dim stored As New Global.Red_Ink_for_Word.My.MySettings() With {.SettingsKey = source.Key}
+        Return stored.WordChatModifiedUtc = source.Modified AndAlso HasChatData(stored)
+    End Function
 
     Private Function ChooseChat() As ChatCopy
         Do
-            Dim sessions As frmAIChat() = Globals.ThisAddIn.DocumentChatSessions()
-            Dim earlier As New System.Collections.Generic.List(Of ChatCopy)()
-            If Not CollectChatHistory(sessions, earlier) Then
-                ChatMessage("Word could not read or maintain all chat history. Please try again.")
-                Return Nothing
-            End If
-            Dim copies As New System.Collections.Generic.List(Of ChatCopy)()
-            For Each chat As frmAIChat In sessions
-                If chat Is Me OrElse chat.ChatLifetimeEnded OrElse Not chat._hasConversation Then Continue For
-                copies.Add(New ChatCopy(chat._chatSettings, "Open", chat._documentName, False, chat.txtChatHistory.Text))
-            Next
-            copies.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
-            earlier.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
-            copies.AddRange(earlier)
+            Dim copies = AvailableWordChats()
             Dim items As New System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.SharedMethods.SelectionItem)()
             For i As System.Int32 = 0 To copies.Count - 1
                 items.Add(New Global.SharedLibrary.SharedLibrary.SharedMethods.SelectionItem(copies(i).Description(), i + 1))
             Next
             If items.Count = 0 Then items.Add(New Global.SharedLibrary.SharedLibrary.SharedMethods.SelectionItem("No other chats available.", 0))
-            Dim selected As System.Int32 = Global.SharedLibrary.SharedLibrary.SharedMethods.SelectValue(
-                items, 0, "Copy a conversation into " & _documentName & ". The original stays unchanged.", "Import chat ...",
+            Dim selected As System.Int32 = Global.SharedLibrary.SharedLibrary.SharedMethods.SelectValueWithButtons(
+                items, 0, "Choose a chat to append to " & _documentName & ". You can include its saved text context. The original stays unchanged.", "Import chat…",
                 ChatDialogOwner(),
-                "Keep for " & RetentionDays.ToString() & If(RetentionDays = 1, " day…", " days…"), -1)
+                "Keep for " & RetentionDays.ToString() & If(RetentionDays = 1, " day…", " days…"), -1, "Select")
             If ChatLifetimeEnded Then Return Nothing
             If selected = -1 Then
                 ChangeRetentionDays()
@@ -309,10 +670,28 @@ Partial Public Class frmAIChat
                 ChatMessage("The selected chat has expired.")
                 Return
             End If
+            Dim attached As New System.Collections.Generic.List(Of TextSource)()
+            If Not source.Legacy Then
+                Try
+                    attached = If(source.LiveContext, ReadChatText(source.Key)).Sources()
+                Catch ex As System.Exception
+                    TraceWordPlan("Cannot import chat context: " & ex.GetType().Name)
+                    If ChatConfirmation("Text context is unavailable. Import only the chat?", "Chat only", "Cancel") <> 1 Then Return
+                End Try
+                If attached.Count > 0 AndAlso ChatConfirmation(
+                    "Also include the saved text as read-only context for future messages? The active document remains the editing target.",
+                    "Include text context", "Chat only") <> 1 Then attached.Clear()
+                If ChatLifetimeEnded Then Return
+            End If
+            If Not SourceStillAvailable(source) Then
+                ChatMessage("This conversation has changed or is no longer available. Open Import chat again.")
+                Return
+            End If
             If source.Transcript.Length = 0 AndAlso source.Html.Length = 0 AndAlso source.Prompt.Length = 0 AndAlso Not includeContext Then
                 ChatMessage("This entry contains only context. No conversation was copied.")
                 Return
             End If
+            If Not SaveCurrentWordChat() OrElse ChatLifetimeEnded Then Return
             If source.Transcript.Length > 0 OrElse source.Html.Length > 0 Then
                 Dim previousHtml As System.String = If(_hasConversation, _chatSettings.LastChatHistoryHtml, "")
                 If Not _hasConversation Then
@@ -335,6 +714,10 @@ Partial Public Class frmAIChat
             If _hasConversation Then _chatSettings.LastChatHistory = BoundedTranscript()
             SaveDocumentChat()
             PersistChatHtml()
+            If attached.Count > 0 Then
+                AttachChatSources(attached)
+                CaptureChatText()
+            End If
             If includeContext Then Await ImportLegacyContextAsync()
         Catch ex As System.Exception
             If Not ChatLifetimeEnded Then ShowWordChatOperationError("Import", ex, "Could not finish the import. Check the conversation and attached context.")

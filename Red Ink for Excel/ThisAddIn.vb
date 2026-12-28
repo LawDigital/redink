@@ -138,6 +138,10 @@ Partial Public Class ThisAddIn
         Public OldNumberFormat As System.String
         Public HadFormula As Boolean
         Public OldFormula As String
+        Friend Layout As ChatLayout
+        Friend ChatSheet As Microsoft.Office.Interop.Excel.Worksheet
+        Friend OldHorizontal As System.Object
+        Friend OldVertical As System.Object
     End Structure
 
     Public Shared undoStates As New List(Of CellState)

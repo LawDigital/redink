@@ -3036,7 +3036,12 @@ Partial Public Class ThisAddIn
         End If
 
         Try
-            For Each revision As Microsoft.Office.Interop.Word.Revision In targetRange.Revisions
+            Dim source = targetRange.Duplicate
+            source.ShowAll = True
+            Dim checkMarkup As System.Boolean = False
+            Dim hasNewSide As System.Boolean = False
+            Dim fullInsertion As System.Boolean = False
+            For Each revision As Microsoft.Office.Interop.Word.Revision In source.Revisions
                 Dim kind As Microsoft.Office.Interop.Word.WdRevisionType = revision.Type
                 If kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionDelete OrElse
                    kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionMovedFrom OrElse
@@ -3050,10 +3055,36 @@ Partial Public Class ThisAddIn
                         .StartPos = spanStart,
                         .EndPos = spanEnd
                     })
+                    Else
+                        checkMarkup = True
+                    End If
+                ElseIf kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionReplace OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionConflict Then
+                    checkMarkup = True
+                ElseIf kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionInsert OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionMovedTo OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionConflictInsert Then
+                    hasNewSide = True
+                    If Not fullInsertion Then
+                        Dim added = revision.Range
+                        If added.Start <= source.Start Then
+                            If added.End >= source.End Then
+                                fullInsertion = True
+                            ElseIf added.End = source.End - 1 Then
+                                Dim tail = source.Duplicate
+                                tail.SetRange(added.End, source.End)
+                                fullInsertion = tail.Text = Microsoft.VisualBasic.vbCr
+                            End If
+                        End If
                     End If
                 End If
             Next
+            If checkMarkup OrElse (hasNewSide AndAlso Not fullInsertion AndAlso spans.Count = 0) Then
+                Dim remaining As System.Int32 = 15
+                CheckRevisionMarkup(source, spans, remaining)
+            End If
         Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("Word.RevisionProjection: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
             Throw New System.IO.InvalidDataException("Cannot read existing tracked deletions; surgical source mapping was stopped.", ex)
         End Try
 
@@ -3078,6 +3109,106 @@ Partial Public Class ThisAddIn
         merged.Add(current)
         Return merged
     End Function
+
+    ' A replacement is not a deletion of its whole Range. Word can expose
+    ' only the new side in Revisions while ShowAll returns both sides. Read
+    ' that fragment's revision markup and use only verified physical spans.
+    Private Shared Sub CheckRevisionMarkup(area As Microsoft.Office.Interop.Word.Range,
+            spans As System.Collections.Generic.List(Of SurgicalPositionSpan), ByRef remaining As System.Int32)
+        If area.End <= area.Start Then Return
+        If remaining <= 0 Then Throw New System.IO.InvalidDataException("Ambiguous Word revision coordinates.")
+        remaining -= 1
+        Dim xml As System.String = area.WordOpenXML
+        ' A pure insertion needs no XML tree. Unexpected or empty package
+        ' formats must still go through the strict reader below.
+        If xml IsNot Nothing AndAlso xml.IndexOf("</w:body>", System.StringComparison.Ordinal) >= 0 AndAlso
+            xml.IndexOf(":del", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf(":moveFrom", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf("<del", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf("<moveFrom", System.StringComparison.Ordinal) < 0 Then Return
+        Dim settings As New System.Xml.XmlReaderSettings With {
+            .DtdProcessing = System.Xml.DtdProcessing.Prohibit, .XmlResolver = Nothing}
+        Dim body As System.Xml.XmlElement = Nothing
+        Const wordNs As System.String = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        Const pkg As System.String = "http://schemas.microsoft.com/office/2006/xmlPackage"
+        Using reader As System.Xml.XmlReader = System.Xml.XmlReader.Create(New System.IO.StringReader(xml), settings)
+            Dim main As System.Boolean = True
+            While reader.Read()
+                If reader.NodeType <> System.Xml.XmlNodeType.Element Then Continue While
+                If reader.LocalName = "part" AndAlso reader.NamespaceURI = pkg Then main = reader.GetAttribute("name", pkg) = "/word/document.xml"
+                If Not main OrElse reader.LocalName <> "body" OrElse reader.NamespaceURI <> wordNs Then Continue While
+                Dim fragment As New System.Xml.XmlDocument With {.XmlResolver = Nothing, .PreserveWhitespace = True}
+                body = DirectCast(fragment.ReadNode(reader), System.Xml.XmlElement)
+                Exit While
+            End While
+        End Using
+        If body Is Nothing Then Throw New System.IO.InvalidDataException("Missing revision body in the Word range.")
+        Dim ns As New System.Xml.XmlNamespaceManager(body.OwnerDocument.NameTable)
+        ns.AddNamespace("w", wordNs)
+        If body.SelectSingleNode(".//w:delText|.//w:delInstrText|.//w:del|.//w:moveFrom", ns) Is Nothing Then Return
+        Dim raw As New System.Text.StringBuilder()
+        Dim removed As New System.Collections.Generic.List(Of SurgicalPositionSpan)()
+        For Each node As System.Xml.XmlNode In body.SelectNodes(".//w:p[not(ancestor::w:txbxContent)]", ns)
+            For Each part As System.Xml.XmlNode In node.SelectNodes(".//w:r/*[not(ancestor::w:txbxContent)]", ns)
+                If part.NamespaceURI <> wordNs Then Continue For
+                Dim fromPos As System.Int32 = raw.Length
+                Select Case part.LocalName
+                    Case "t", "delText", "instrText", "delInstrText"
+                        raw.Append(part.InnerText)
+                    Case "tab"
+                        raw.Append(Microsoft.VisualBasic.ChrW(9))
+                    Case "br", "cr"
+                        raw.Append(Microsoft.VisualBasic.ChrW(If(DirectCast(part, System.Xml.XmlElement).GetAttribute("type", wordNs) = "page", 12, 11)))
+                    Case "footnoteReference", "endnoteReference", "footnoteRef", "endnoteRef"
+                        raw.Append(Microsoft.VisualBasic.ChrW(2))
+                    Case "commentReference"
+                        raw.Append(Microsoft.VisualBasic.ChrW(5))
+                    Case "drawing", "object", "pict"
+                        raw.Append(Microsoft.VisualBasic.ChrW(1))
+                    Case "fldChar"
+                        Dim role As System.String = DirectCast(part, System.Xml.XmlElement).GetAttribute("fldCharType", wordNs)
+                        raw.Append(Microsoft.VisualBasic.ChrW(If(role = "begin", 19, If(role = "separate", 20, 21))))
+                    Case Else
+                        Continue For
+                End Select
+                If part.LocalName = "delText" OrElse part.LocalName = "delInstrText" OrElse
+                   part.SelectSingleNode("ancestor::w:del|ancestor::w:moveFrom", ns) IsNot Nothing Then
+                    removed.Add(New SurgicalPositionSpan With {.StartPos = fromPos, .EndPos = raw.Length})
+                End If
+            Next
+            If node.SelectSingleNode("w:pPr/w:rPr/w:del|w:pPr/w:rPr/w:moveFrom", ns) IsNot Nothing Then
+                removed.Add(New SurgicalPositionSpan With {.StartPos = raw.Length, .EndPos = raw.Length + 1})
+            End If
+            raw.Append(Microsoft.VisualBasic.ChrW(13))
+        Next
+        If removed.Count = 0 Then Return
+        Dim first As System.Int32 = area.Start
+        Dim width As System.Int32 = area.End - first
+        Dim physical = area.Duplicate
+        physical.ShowAll = True
+        physical.TextRetrievalMode.IncludeHiddenText = True
+        physical.TextRetrievalMode.IncludeFieldCodes = True
+        Dim actual As System.String = If(physical.Text, "")
+        ' Word can add a synthetic final paragraph to the exported fragment.
+        ' Never locate duplicate text using a string search or infer CPs from
+        ' visible string lengths when fields, controls or surrogates intervene.
+        If actual.Length = width AndAlso (raw.Length = width OrElse raw.Length = width + 1) AndAlso
+           System.String.Equals(actual, raw.ToString(0, width), System.StringComparison.Ordinal) Then
+            For Each run As SurgicalPositionSpan In removed
+                If run.StartPos >= width OrElse run.StartPos >= run.EndPos Then Continue For
+                spans.Add(New SurgicalPositionSpan With {.StartPos = first + run.StartPos, .EndPos = first + System.Math.Min(width, run.EndPos)})
+            Next
+            Return
+        End If
+        ' A partial field or table can make the XML longer than the native
+        ' range. Narrow the verification to smaller physical fragments only.
+        If width <= 1 Then Throw New System.IO.InvalidDataException("Unverified single-position revision.")
+        Dim split As System.Int32 = first + width \ 2
+        physical.SetRange(first, split)
+        CheckRevisionMarkup(physical, spans, remaining)
+        physical.SetRange(split, first + width)
+        CheckRevisionMarkup(physical, spans, remaining)
+    End Sub
 
     Private Shared Function SurgicalPositionIsInsideSpan(
     ByVal position As Integer,

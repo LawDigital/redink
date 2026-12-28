@@ -999,7 +999,7 @@
                     "label": "Text Analyze Max Source Chars",
                     "type": "integer",
                     "default": "400000",
-                    "description": "Full file analysis source limit (UTF-16 characters). Oversized sources are refused intact; use complete range analyses and synthesis, never a prefix. This is not the total model request/token limit. [TextAnalyzeMaxSourceChars]",
+                    "description": "Source limit in UTF-16 characters. File analysis rejects oversized files intact. Word and Outlook Inky Auto group spelling and content checks up to this limit and split longer text into sections. A configured model context window can further reduce the request size. [TextAnalyzeMaxSourceChars]",
                     "validation": "1-2147483647"
                 },
                 {
@@ -1198,8 +1198,8 @@
                     "key": "InkyAutoOutlookDefault",
                     "label": "Open Inky Auto by Default in Outlook",
                     "type": "boolean",
-                    "default": "True",
-                    "description": "Open and start Inky Auto when composing new mail, replying or forwarding. Users can override this default separately for each message type. False keeps automatic opening off until the user enables it. [InkyAutoOutlookDefault]"
+                    "default": "False",
+                    "description": "Automatic opening is off by default for new messages, replies and forwards. Set True to open and start Inky Auto for message types for which the user has not saved a choice. Users can override this setting separately for each type. [InkyAutoOutlookDefault]"
                 },
                 {
                     "key": "InkyAutoWordDefault",

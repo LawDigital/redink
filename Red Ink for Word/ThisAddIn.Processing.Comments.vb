@@ -1193,10 +1193,47 @@ Partial Public Class ThisAddIn
         Return ReplyToScopedWordComment(wordId, pseudoHashId, replyText, formatted, Nothing)
     End Function
 
+    ' Apply the host marker to the rendered comment, not the Markdown source.
+    ' Prefixing a heading, list or HTML fragment before parsing can change its structure.
+    Private Shared Function ChatMarkerLength(text As System.String, marker As System.String) As System.Int32
+        Dim at As System.Int32 = 0
+        While at < text.Length
+            While at < text.Length AndAlso (System.Char.IsWhiteSpace(text(at)) OrElse text(at) = Microsoft.VisualBasic.ChrW(&HFEFF))
+                at += 1
+            End While
+            If at + marker.Length > text.Length OrElse System.String.Compare(text, at, marker, 0, marker.Length, System.StringComparison.OrdinalIgnoreCase) <> 0 Then Exit While
+            at += marker.Length
+        End While
+        Return at
+    End Function
+
+    Friend Shared Sub WriteChatComment(note As Microsoft.Office.Interop.Word.Comment, body As System.String,
+                                      formatted As System.Boolean, prefix As System.String)
+        Dim marker = prefix & ":"
+        If formatted Then
+            Dim content = note.Range.Duplicate
+            InsertMarkdownToComment(content, body)
+        Else
+            note.Range.Text = marker & " " & body.Substring(ChatMarkerLength(body, marker))
+        End If
+        Dim output = note.Range.Duplicate
+        Dim text = If(output.Text, "")
+        Dim offset = ChatMarkerLength(text, marker)
+        If Not text.StartsWith(marker, System.StringComparison.Ordinal) OrElse offset <> marker.Length + 1 Then
+            ' Preserve the native formatting and links of the rest of the comment.
+            output.SetRange(output.Start, output.Start + offset)
+            output.Text = marker & " "
+        End If
+        If Not If(note.Range.Text, "").StartsWith(marker, System.StringComparison.Ordinal) Then
+            Throw New System.IO.InvalidDataException("Word did not confirm the comment prefix.")
+        End If
+    End Sub
+
     Friend Shared Function ReplyToScopedWordComment(ByVal wordId As System.Nullable(Of System.Int32),
                                               ByVal pseudoHashId As System.String,
                                               ByVal replyText As System.String,
-                                              ByVal formatted As System.Boolean, scope As Microsoft.Office.Interop.Word.Range) As System.Boolean
+                                              ByVal formatted As System.Boolean, scope As Microsoft.Office.Interop.Word.Range,
+                                              Optional chatPrefix As System.String = Nothing) As System.Boolean
         Dim app As Microsoft.Office.Interop.Word.Application = Nothing
         Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
 
@@ -1292,6 +1329,16 @@ Partial Public Class ThisAddIn
                 End Try
 
                 If newReply IsNot Nothing Then
+                    If Not System.String.IsNullOrEmpty(chatPrefix) Then
+                        Try
+                            WriteChatComment(newReply, replyText, formatted, chatPrefix)
+                            Return True
+                        Catch ex As System.Exception
+                            ' The reply already exists. Never append a second copy on verification failure.
+                            System.Diagnostics.Trace.WriteLine("WordChat.Reply " & ex.GetType().Name)
+                            Return False
+                        End Try
+                    End If
                     If formatted Then
                         ' Use provided formatter
                         InsertMarkdownToComment(newReply.Range, replyText)
@@ -1308,6 +1355,21 @@ Partial Public Class ThisAddIn
         ' 4) Fallback: append "reply" inside the original comment content (non-threaded Word)
         Try
             Dim sep As System.String = System.Environment.NewLine & System.Environment.NewLine & "--- Reply ---" & System.Environment.NewLine
+            If Not System.String.IsNullOrEmpty(chatPrefix) Then
+                ' Append only to the end of the existing comment. Never rewrite its author’s text.
+                Dim tail = target.Range.Duplicate
+                tail.Collapse(Word.WdCollapseDirection.wdCollapseEnd)
+                Dim marker = chatPrefix & ":"
+                tail.InsertAfter(sep & marker & " ")
+                tail.Collapse(Word.WdCollapseDirection.wdCollapseEnd)
+                Dim body = replyText.Substring(ChatMarkerLength(replyText, marker))
+                If formatted Then
+                    InsertMarkdownToComment(tail, body)
+                Else
+                    tail.InsertAfter(body)
+                End If
+                Return If(target.Range.Text, "").Contains(marker & " ")
+            End If
             If formatted Then
                 ' Insert separator as plain, then formatted content after it
                 target.Range.Collapse(Word.WdCollapseDirection.wdCollapseEnd)

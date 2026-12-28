@@ -126,13 +126,15 @@ Friend NotInheritable Class WordAgentMode
     End Sub
 
     Friend Function Resolve(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext,
-            ByRef tools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig)) As Global.SharedLibrary.SharedLibrary.ModelConfig
+            ByRef tools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig),
+            Optional modelOnly As System.Boolean = False) As Global.SharedLibrary.SharedLibrary.ModelConfig
         Dim candidate As Global.SharedLibrary.SharedLibrary.ModelConfig = Nothing
         If Not Global.SharedLibrary.SharedLibrary.SharedMethods.TryGetSpecialTaskModelConfig(
             context, context.INI_AlternateModelPath, "AgentDefaultModel", candidate) OrElse candidate.Tool OrElse
             Not Global.SharedLibrary.SharedLibrary.SharedMethods.ModelSupportsTooling(candidate) Then
             Throw New System.InvalidOperationException("Choose a model that supports tools as AgentDefaultModel or turn off Agentic Mode.")
         End If
+        If modelOnly Then Return candidate
         tools = Globals.ThisAddIn.GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True, advancedOverride:=True)
         If tools Is Nothing OrElse tools.Count = 0 Then
             Throw New System.InvalidOperationException("Choose at least one tool under Settings or turn off Agentic Mode.")
@@ -149,7 +151,7 @@ Friend NotInheritable Class WordAgentMode
         Else
             Try
                 Dim tools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig) = Nothing
-                _model = Resolve(context, tools)
+                _model = Resolve(context, tools, modelOnly:=True)
             Catch ex As System.Exception
                 Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("WORD_AGENT_MODE", ex.ToString())
                 report(If(TypeOf ex Is System.InvalidOperationException, ex.Message, "Check the agent model and selected tools."))
@@ -163,15 +165,14 @@ Friend NotInheritable Class WordAgentMode
 End Class
 
 Partial Public Class frmAIChat
+    Private _chatStarting As System.Boolean
     Private ReadOnly _agentMode As New WordAgentMode()
 
     Private Sub ToggleAgentMode(sender As System.Object, e As System.EventArgs)
-        If ChatLifetimeEnded OrElse Not btnSend.Enabled OrElse _turn.RequestId.Length > 0 Then Return
+        If ChatLifetimeEnded OrElse (Not btnSend.Enabled AndAlso Not _chatStarting) OrElse _turn.RequestId.Length > 0 Then Return
         If Not _agentMode.Toggle(_context, AddressOf ChatMessage) Then Return
         _selectedToolsForChat = Nothing
-        chkEnableTooling.Visible = Not _agentMode.Active
-        chkAdvancedTools.Visible = Not _agentMode.Active
-        btnSwitchModel.Enabled = Not _agentMode.Active
+        btnSwitchModel.Enabled = Not _chatStarting AndAlso Not _agentMode.Active
         UpdateTitle()
         UpdateToolingControlsState()
         _chatView?.RefreshView()
@@ -252,8 +253,6 @@ Partial Public Class frmAIChat
                 .Bind("write", chkPermitCommands, AddressOf chkPermitCommands_Click)
                 .Bind("others", chkIncludeOtherDocs, AddressOf chkIncludeOtherDocs_Click)
                 .Bind("persist", chkPersistContext)
-                .Bind("agents", chkEnableTooling, AddressOf chkEnableTooling_Click)
-                .Bind("advanced", chkAdvancedTools, AddressOf chkAdvancedTools_Click)
                 .Bind("log", chkShowToolingLog)
                 .Bind("format", chkConvertMarkdown, AddressOf chkConvertMarkdown_Click)
                 .Bind("memory", chkInkyMemory, AddressOf chkInkyMemory_Click)
@@ -293,7 +292,9 @@ Partial Public Class frmAIChat
             SendDraft()
         End If
         SyncChatHost()
-        If Not _chatView.Active AndAlso ChatVisible Then txtUserInput.Focus()
+        ' A delayed fallback can finish after the user has moved to Find
+        ' or another pane. Only transfer focus within our own active chat.
+        If Not _chatView.Active AndAlso ChatHasFocus Then txtUserInput.Focus()
     End Sub
 
     Private Sub SyncChatHost()
@@ -317,13 +318,13 @@ Partial Public Class frmAIChat
 
     Private Function ChatPresentation() As System.Object
         Return New With {
-            .mode = "chat", .name = _documentName, .floating = _taskPane Is Nothing,
+            .mode = "chat", .wordHistoryDays = RetentionDays, .name = _documentName, .floating = _taskPane Is Nothing,
             .model = _currentChatModel, .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
             .agentAvailable = _agentMode.ToggleButton.Parent IsNot Nothing, .agentActive = _agentMode.Active,
             .agentName = _agentMode.Caption,
             .requestId = _turn.RequestId, .cancelling = _turn.Cancelling,
-            .canSend = btnSend.Enabled, .canClear = btnClear.Enabled,
+            .canSwitchAgent = _chatStarting OrElse btnSend.Enabled, .canSend = btnSend.Enabled, .canClear = btnClear.Enabled,
             .thinkingCaption = AN5 & ": Thinking...", .draftVersion = _draftVersion,
             .loaded = Not System.String.IsNullOrWhiteSpace(_loadedContextContent) OrElse HasLoadedIndex(),
             .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
@@ -420,6 +421,8 @@ Partial Public Class frmAIChat
                 If btnTools.Enabled Then btnTools_Click(btnTools, System.EventArgs.Empty)
             Case "editmem"
                 If chkInkyMemory.Checked Then lnkEditMemory_LinkClicked(lnkEditMemory, Nothing)
+            Case "recentChats"
+                ShowRecentWordChats()
             Case "importChat"
                 ImportPreviousChat(Me, System.EventArgs.Empty)
             Case "copyall"

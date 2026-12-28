@@ -331,7 +331,12 @@ Friend NotInheritable Class WordInkySurface
         FocusView()
     End Sub
 
+    ' Only the Word review pane opts in. The owner of keyboard input can
+    ' change between the native Enter event and its queued WebView callback.
+    Friend Property DeferViewFocus As System.Func(Of System.Boolean)
+
     Private Sub RedirectFocus(sender As System.Object, e As System.EventArgs)
+        If DeferViewFocus IsNot Nothing AndAlso DeferViewFocus.Invoke() Then Return
         If Active AndAlso _web.IsHandleCreated Then
             _web.BeginInvoke(New System.Action(Sub()
                                                   If _native.ContainsFocus Then FocusView()
@@ -635,6 +640,7 @@ Friend NotInheritable Class WordInkySurface
 
     Friend Sub FocusView()
         If Not Active OrElse Not _web.Visible Then Return
+        If DeferViewFocus IsNot Nothing AndAlso DeferViewFocus.Invoke() Then Return
         _web.Focus()
         Post(New With {.focus = True})
     End Sub

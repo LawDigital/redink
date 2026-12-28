@@ -96,6 +96,7 @@ Partial Class Ribbon1
         Me.RI_Regex = Me.Factory.CreateRibbonButton
         Me.RI_RIRemove = Me.Factory.CreateRibbonButton
         Me.RI_Chat = Me.Factory.CreateRibbonButton
+        Me.RI_InkyAuto = Me.Factory.CreateRibbonButton
         Me.RI_HelpMe = Me.Factory.CreateRibbonButton
         Me.Menu4 = Me.Factory.CreateRibbonMenu
         Me.RI_Model1 = Me.Factory.CreateRibbonButton
@@ -151,6 +152,7 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_Undo)
         Me.Menu1.Items.Add(Me.Menu2)
         Me.Menu1.Items.Add(Me.RI_Chat)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_HelpMe)
         Me.Menu1.Items.Add(Me.Menu4)
         Me.Menu1.Items.Add(Me.Settings)
@@ -326,10 +328,10 @@ Partial Class Ribbon1
         'RI_Undo
         '
         Me.RI_Undo.Enabled = False
-        Me.RI_Undo.Label = "Undo Last Insert"
+        Me.RI_Undo.Label = "Undo Red Ink Edit"
         Me.RI_Undo.Name = "RI_Undo"
         Me.RI_Undo.OfficeImageId = "Undo"
-        Me.RI_Undo.ScreenTip = "Undo the last AI insertion (the insertion cannot be repeated)"
+        Me.RI_Undo.ScreenTip = "Undo the last Red Ink edit. Chat edits can be undone one request at a time on the original sheet."
         Me.RI_Undo.ShowImage = True
         '
         'Menu2
@@ -390,11 +392,16 @@ Partial Class Ribbon1
         '
         'RI_Chat
         '
-        Me.RI_Chat.Label = "Chatbot"
+        Me.RI_Chat.Label = "Inky Chat"
         Me.RI_Chat.Name = "RI_Chat"
         Me.RI_Chat.OfficeImageId = "ContactUs"
         Me.RI_Chat.ScreenTip = "Will open a window where you can chat with the LLM"
         Me.RI_Chat.ShowImage = True
+        Me.RI_InkyAuto.Name = "RI_InkyAuto"
+        Me.RI_InkyAuto.Label = "Inky Auto"
+        Me.RI_InkyAuto.OfficeImageId = "SpellingAndGrammar"
+        Me.RI_InkyAuto.ScreenTip = "Review cell text, data and formulas on this worksheet"
+        Me.RI_InkyAuto.ShowImage = True
         '
         'RI_HelpMe
         '
@@ -608,7 +615,7 @@ Partial Class Ribbon1
     End Function
 
     Public Async Function UpdateUndoButton() As Task
-        If ThisAddIn.undoStates Is Nothing OrElse ThisAddIn.undoStates.Count = 0 Then
+        If (ThisAddIn.undoStates Is Nothing OrElse ThisAddIn.undoStates.Count = 0) AndAlso Not Globals.ThisAddIn.HasChatUndo Then
             Me.RI_Undo.Enabled = False
         Else
             Me.RI_Undo.Enabled = True
@@ -641,6 +648,7 @@ Partial Class Ribbon1
     Friend WithEvents RI_FreestyleNM2 As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_Undo As RibbonButton
     Friend WithEvents RI_Chat As RibbonButton
+    Friend WithEvents RI_InkyAuto As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_SplitPdf As Microsoft.Office.Tools.Ribbon.RibbonButton
     Friend WithEvents RI_CSVAnalyze As RibbonButton
     Friend WithEvents RI_HelpMe As RibbonButton

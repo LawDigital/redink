@@ -260,6 +260,32 @@ Namespace SharedLibrary
             Return ""
         End Function
 
+        ' A structured editor formats only the generated fields after parsing.
+        ' A logical call scope also covers asynchronous model switches and retries
+        ' without changing the host settings or another concurrent request.
+        Private Shared ReadOnly DeferDashConversion As New System.Threading.AsyncLocal(Of System.Boolean)()
+
+        Public Shared Function BeginDeferredDashConversion() As System.IDisposable
+            Return New DashConversionScope()
+        End Function
+
+        Private NotInheritable Class DashConversionScope
+            Implements System.IDisposable
+            Private ReadOnly _previous As System.Boolean
+            Private _disposed As System.Boolean
+
+            Friend Sub New()
+                _previous = DeferDashConversion.Value
+                DeferDashConversion.Value = True
+            End Sub
+
+            Public Sub Dispose() Implements System.IDisposable.Dispose
+                If _disposed Then Return
+                _disposed = True
+                DeferDashConversion.Value = _previous
+            End Sub
+        End Class
+
         ''' <summary>
         ''' Applies the Swiss orthography display preference only to ordinary presentation prose.
         ''' Markdig owns Markdown structure recognition; only proven LiteralInline source spans are
@@ -819,9 +845,30 @@ Namespace SharedLibrary
         Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
                 systemText As System.String, data As System.String, timeoutMs As System.Int32,
                 cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases) As System.Threading.Tasks.Task(Of System.String)
+            Return RequestIsolatedReviewAsync(model, systemText, data, timeoutMs, cancellation, aliases, 0, 0)
+        End Function
+
+        ' Resolve once when the host accepts its two models. A special-task
+        ' assignment must never inherit the active primary's context window.
+        Public Shared Function ReviewWindowTokens(model As IsolatedSpecialTaskModel) As System.Int32
+            If model.UsesSecondApi OrElse model.ContextWindowTokens > 0 Then Return model.ContextWindowTokens
+            Return PrimaryModelManager.ReviewModelSetting(PrimaryModelManager.GetCurrentModelNumber(), "ContextWindowTokens")
+        End Function
+
+        Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
+                systemText As System.String, data As System.String, timeoutMs As System.Int32,
+                cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases,
+                windowTokens As System.Int32, reservedTokens As System.Int32) As System.Threading.Tasks.Task(Of System.String)
             cancellation.ThrowIfCancellationRequested()
             If aliases Is Nothing Then Throw New System.ArgumentNullException(NameOf(aliases))
             Dim isolated As ISharedContext = CreateIsolatedModelCallContext(model.Context)
+            If windowTokens > 0 Then
+                ' Enforce the window against the final serialized request, including
+                ' aliases, the provider template, instructions and response allowance.
+                Dim bounded = DirectCast(isolated, IsolatedModelCallContext)
+                bounded.RequestBudgetTokens = windowTokens
+                bounded.ReservedResponseTokens = reservedTokens
+            End If
             Dim endpoint As System.String = If(model.UsesSecondApi, isolated.INI_Endpoint_2, isolated.INI_Endpoint)
             If System.Text.RegularExpressions.Regex.IsMatch(endpoint, "\{(?:promptuser|promptsystem|userinstruction)\}", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
                 Throw New System.NotSupportedException("Review data requires a request body.")
@@ -2048,7 +2095,7 @@ PostProcess:
                     If context.INI_DoubleS Then
                         Returnvalue = ApplyDoubleSForPresentation(Returnvalue)
                     End If
-                    If context.INI_NoDash Then
+                    If context.INI_NoDash AndAlso Not DeferDashConversion.Value Then
                         Returnvalue = System.Text.RegularExpressions.Regex.Replace(
                                             Returnvalue,
                                             "([A-Za-z0-9,])\s*—\s*([A-Za-z0-9])",

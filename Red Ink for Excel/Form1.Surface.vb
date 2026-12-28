@@ -18,6 +18,24 @@ End Class
 Partial Public Class frmAIChat
     Private _conversation As Global.SharedLibrary.SharedLibrary.InkyConversationHost
     Private _excelChatLoaded As System.Boolean
+    Private ReadOnly btnUndoChat As New System.Windows.Forms.Button() With {.Text = "Undo", .AutoSize = True, .Enabled = False}
+
+    Private Function WindowUndoCount() As System.Int32
+        Try
+            Dim count = Globals.ThisAddIn.CurrentChatUndoCount()
+            If count < 1 OrElse _conversation Is Nothing Then Return 0
+            Dim current = ExcelRequestWindow()
+            If Not ThisAddIn.SameExcelWindow(current, Globals.ThisAddIn.Application.ActiveWindow) OrElse current.SelectedSheets.Count <> 1 Then Return 0
+            Return count
+        Catch ex As System.Runtime.InteropServices.COMException
+            Return 0
+        End Try
+    End Function
+
+    Private Sub UpdateExcelUndoButton()
+        If ChatLifetimeEnded Then Return
+        btnUndoChat.Enabled = btnSend.Enabled AndAlso WindowUndoCount() > 0
+    End Sub
     Private _thinkingOffset As System.Int32 = -1
     Private _previousChatPrompt As System.String = ""
 
@@ -31,16 +49,84 @@ Partial Public Class frmAIChat
         _conversation.Bind("top", chkStayOnTop, AddressOf chkStayontop_Click)
         _conversation.Bind("persist", chkPersistContext)
         _conversation.Watch(btnLoadContext, btnSwitchModel, lblInstructions, lnkEditMemory)
+        Dim review As New System.Windows.Forms.Button With {.Text = "Inky Auto", .AutoSize = True}
+        AddHandler review.Click, Sub() ExcelAction("auto")
+        pnlButtons.Controls.Add(review)
         AddHandler Me.VisibleChanged, AddressOf ExcelOwnerChanged
     End Sub
 
-    Friend Sub ShowExcelChat(owner As System.Windows.Forms.IWin32Window)
-        _conversation.OpenConversation(owner, Globals.ThisAddIn.CustomTaskPanes, Function() CObj(Globals.ThisAddIn.Application.ActiveWindow),
-                           Function() Globals.ThisAddIn.IsHostModelessClosing, Sub() frmAIChat_Load(Me, System.EventArgs.Empty))
+    Private _excelDockWindow As Microsoft.Office.Interop.Excel.Window
+    Private _openingWindow As Microsoft.Office.Interop.Excel.Window
+
+    Private Function ExcelDockTarget() As System.Object
+        Dim nextWindow = If(_openingWindow, Globals.ThisAddIn.Application.ActiveWindow)
+        If Not ThisAddIn.SameExcelWindow(_excelDockWindow, nextWindow) Then _excelDockWindow = nextWindow
+        Return _excelDockWindow
+    End Function
+
+    Private Function ExcelRequestWindow() As Microsoft.Office.Interop.Excel.Window
+        Return If(_conversation.Docked, _excelDockWindow, Globals.ThisAddIn.Application.ActiveWindow)
+    End Function
+
+    ' Bind to the actual form controls, never to the title of another task pane.
+    ' The same native input stays in the frame in both Classic and Modern view.
+    Private Function ExcelChatPane() As Microsoft.Office.Tools.CustomTaskPane
+        If Not _conversation.Docked OrElse ChatLifetimeEnded Then Return Nothing
+        For Each candidate As Microsoft.Office.Tools.CustomTaskPane In Globals.ThisAddIn.CustomTaskPanes
+            If TypeOf candidate.Control Is Global.SharedLibrary.SharedLibrary.InkyConversationPane AndAlso
+               candidate.Control.Contains(txtUserInput) Then Return candidate
+        Next
+        Return Nothing
+    End Function
+
+    Friend Sub YieldToReview(window As Microsoft.Office.Interop.Excel.Window, review As Microsoft.Office.Tools.CustomTaskPane)
+        If ChatLifetimeEnded OrElse Not review.Visible Then Return
+        If Not _conversation.Docked Then
+            If Me.Visible Then Me.Hide()
+            Return
+        End If
+        If Not ThisAddIn.SameExcelWindow(_excelDockWindow, window) Then Return
+        Dim chat = ExcelChatPane()
+        If chat Is Nothing OrElse Not chat.Visible Then Return
+        ThisAddIn.MatchExcelPaneWidth(chat, review)
+        chat.Visible = False
+    End Sub
+
+    Friend Sub ShowExcelChat(owner As System.Windows.Forms.IWin32Window, requested As Microsoft.Office.Interop.Excel.Window,
+                             Optional finding As System.Func(Of Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
+        If finding IsNot Nothing Then
+            If _pendingFinding IsNot Nothing OrElse (Not _restoringChat AndAlso Not btnSend.Enabled) Then
+                ExcelChatMessage("Chat is busy. Reopen the suggestion when the current request finishes.")
+                Return
+            End If
+            _pendingFinding = finding
+        End If
+        _openingWindow = requested
+        Try
+            _conversation.OpenConversation(owner, Globals.ThisAddIn.CustomTaskPanes, AddressOf ExcelDockTarget,
+                               Function() Globals.ThisAddIn.IsHostModelessClosing, Sub() frmAIChat_Load(Me, System.EventArgs.Empty))
+        Catch
+            _pendingFinding = Nothing
+            Throw
+        Finally
+            _openingWindow = Nothing
+        End Try
+        If ChatLifetimeEnded Then Return
+        Dim pane = ExcelChatPane()
+        If pane IsNot Nothing AndAlso pane.Visible Then
+            Globals.ThisAddIn.ExcelChatShown(_excelDockWindow, pane, Nothing)
+        ElseIf Me.Visible Then
+            Globals.ThisAddIn.ExcelChatShown(If(requested, Globals.ThisAddIn.Application.ActiveWindow), Nothing, Me)
+        Else
+            _pendingFinding = Nothing
+            Return
+        End If
+        DispatchExcelFinding()
     End Sub
 
     Friend Sub RefreshExcelIdentity()
-        If _conversation IsNot Nothing AndAlso Not _conversation.Docked Then _conversation.Refresh()
+        UpdateExcelUndoButton()
+        If _conversation IsNot Nothing Then _conversation.Refresh()
     End Sub
 
     Private Sub ExcelOwnerChanged(sender As System.Object, e As System.EventArgs)
@@ -81,7 +167,8 @@ Partial Public Class frmAIChat
             End Try
         End If
         Return New With {
-            .name = title, .library = _context.INI_PromptLib, .help = lblInstructions.Text,
+            .name = title, .excelReviewAvailable = True, .library = _context.INI_PromptLib, .help = lblInstructions.Text,
+            .undoCount = WindowUndoCount(),
             .model = If(_useSecondApi, _context.INI_Model_2, _context.INI_Model), .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
             .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
@@ -92,6 +179,16 @@ Partial Public Class frmAIChat
     Private Sub ExcelAction(key As System.String)
         If ChatLifetimeEnded Then Return
         Select Case key
+            Case "auto"
+                If _conversation.Docked AndAlso _excelDockWindow Is Nothing Then
+                    ExcelChatMessage("Reopen this chat in the worksheet window.")
+                    Return
+                End If
+                Globals.ThisAddIn.ShowExcelAuto(If(_conversation.Docked, _excelDockWindow, Nothing))
+            Case "deleteSavedExcel"
+                DeleteSavedExcelChat()
+            Case "undoExcel"
+                If btnSend.Enabled AndAlso WindowUndoCount() > 0 Then Globals.ThisAddIn.UndoChatEdit()
             Case "hide"
                 btnExit_Click(btnExit, System.EventArgs.Empty)
             Case "context"

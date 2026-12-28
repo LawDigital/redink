@@ -62,16 +62,26 @@ Partial Public Class frmAIChat
 
     Private Sub CaptureBatchTargets(state As WordBatchState, commands As System.Collections.Generic.List(Of ParsedCommand),
         doc As Microsoft.Office.Interop.Word.Document, onlySelection As System.Boolean, first As System.Int32, finish As System.Int32,
-        consolidated As System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range))
+        consolidated As System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range),
+        expectedSource As System.String)
         state.InitialSerial = _lastActionSerial
-        If commands.Count < 2 OrElse Not commands.Exists(Function(pc) pc.Command = "replace" OrElse
+        If commands.Count < 2 AndAlso Not commands.Exists(Function(pc) pc.RequireOriginalHit) Then Return
+        If Not commands.Exists(Function(pc) pc.Command = "replace" OrElse
             pc.Command = "insertbefore" OrElse pc.Command = "insertafter") Then Return
         Dim scope As Microsoft.Office.Interop.Word.Range = Nothing
         Try
             scope = If(onlySelection, doc.Range((first), (finish)), doc.Content)
             Dim projection As ThisAddIn.ChatNoteProjection = ThisAddIn.ReadChatNoteProjection(scope)
             Dim search As New WordSearchHelper.ChatTextSearch(projection)
+            ' The original projection is authoritative even for a single
+            ' anchored insertion, which has no replacement overlap check.
+            Dim sameSource As System.Boolean = expectedSource IsNot Nothing AndAlso
+                System.String.Equals(expectedSource, NormalizeWordReplacementPlanText(projection.Text), System.StringComparison.Ordinal)
             For Each pc As ParsedCommand In commands
+                If pc.RequireOriginalHit AndAlso Not sameSource Then
+                    TraceWordPlan($"Source changed before binding #{pc.PlanNumber}.")
+                    Continue For
+                End If
                 If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
                     _chatBatchCancelled = True
                     Exit For

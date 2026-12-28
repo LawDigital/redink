@@ -1496,12 +1496,20 @@ Partial Public Class ThisAddIn
             Dim bootstrapDecision As SharedLibrary.Agents.ToolingBootstrapPreflight.Decision = Nothing
 
             If Not subAgentMode Then
+                ' Mail chat only (begin)
+                If MailAgentFiles.Current IsNot Nothing Then
+                    context.SequencingState.InitializeOutputContractInputs(MailAgentFiles.Current.InputNames())
+                Else
+                ' Mail chat only (end)
                 context.SequencingState.InitializeOutputContractInputs(
                     If(_apCurrentAttachments Is Nothing,
                        Global.SharedLibrary.Agents.ToolingOutputContract.CaptureInputNames(Global.SharedLibrary.Agents.PathPolicy.SessionStagingRoot),
                        _apCurrentAttachments.Where(Function(item) item IsNot Nothing).Select(
                            Function(item) If(System.String.IsNullOrWhiteSpace(item.TempFilePath),
                                              item.OriginalFileName, System.IO.Path.GetFileName(item.TempFilePath)))))
+                ' Mail chat only (begin)
+                End If
+                ' Mail chat only (end)
                 Dim bootstrapAttempt As Integer = 0
                 Do
                     bootstrapAttempt += 1
@@ -7592,6 +7600,9 @@ Partial Public Class ThisAddIn
     ''' exact successful deliverable-capable tool call that produced it.
     ''' </summary>
     Private Function GetOutlookLegacyCompatibilitySnapshotRoots() As System.Collections.Generic.List(Of String)
+        ' Mail chat only (begin)
+        If MailAgentFiles.Current IsNot Nothing Then Return New System.Collections.Generic.List(Of System.String) From {MailAgentFiles.Current.Root}
+        ' Mail chat only (end)
         Dim roots As New System.Collections.Generic.List(Of String)()
         Dim seen As New System.Collections.Generic.HashSet(Of String)(
             System.StringComparer.OrdinalIgnoreCase)
@@ -7644,6 +7655,9 @@ Partial Public Class ThisAddIn
     ''' remain excluded by the AutoPilot collector.
     ''' </summary>
     Private Function GetOutlookLegacyCompatibilityExcludedPaths() As System.Collections.Generic.List(Of String)
+        ' Mail chat only (begin)
+        If MailAgentFiles.Current IsNot Nothing Then Return MailAgentFiles.Current.InputPaths()
+        ' Mail chat only (end)
         Dim excluded As New System.Collections.Generic.List(Of String)()
 
         If _apKnowledgeSourceCopies IsNot Nothing Then
@@ -7663,6 +7677,15 @@ Partial Public Class ThisAddIn
     ''' Internal tools: <c>retrieve_web_content</c> and <c>internet_search</c> (when search is enabled).
     ''' </summary>
     Public Async Function ExecuteToolCall(toolCall As ToolCall, toolConfig As ModelConfig, context As ToolExecutionContext, Optional cancellationToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of ToolResponse)
+        ' Mail chat only (begin)
+        If MailAgentFiles.Current IsNot Nothing Then
+            If _apActive OrElse _chatAgentActive Then Throw New System.InvalidOperationException("Agent busy.")
+            MailAgentFiles.Current.VerifyScope()
+            Using mailReads As New Global.SharedLibrary.Agents.PathPolicy.StagedReadScope(MailAgentFiles.Current.Root, Nothing)
+                Return Await ExecuteToolCallCore(toolCall, toolConfig, context, cancellationToken)
+            End Using
+        End If
+        ' Mail chat only (end)
         Dim files As System.Collections.Generic.IEnumerable(Of System.Collections.Generic.KeyValuePair(Of System.String, System.String)) = Nothing
         If Not System.String.IsNullOrWhiteSpace(_apCurrentTempDir) AndAlso _apCurrentAttachments IsNot Nothing Then
             files = _apCurrentAttachments.ToArray().Where(Function(att) att IsNot Nothing AndAlso Not att.IsOverSizeLimit).

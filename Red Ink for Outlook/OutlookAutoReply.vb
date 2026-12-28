@@ -263,9 +263,10 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     ' Position is a Word story offset. Do not infer it from UTF-16 string lengths.
-    Private NotInheritable Class ReplyTarget
+    Friend NotInheritable Class ReplyTarget
         Friend Position, Limit, StoryEnd, SelectionEnd As System.Int32
-        Friend AtTop As System.Boolean
+        Friend AtTop, HasCursor As System.Boolean
+        Friend Problem As System.String = ""
         Friend Before, After, Remainder, Subject, ModelKey As System.String
         Friend HistoryStart As System.Int32
     End Class
@@ -291,6 +292,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Catch ex As System.Runtime.InteropServices.COMException
             System.Diagnostics.Trace.WriteLine("MailAuto.Generate: no accessible cursor, using top of draft.")
         End Try
+        result.HasCursor = pos >= 0
         result.AtTop = pos <= 0
         result.Position = System.Math.Max(0, pos)
         result.Before = If(Document.Range((0), (result.Position)).Text, "")
@@ -301,15 +303,20 @@ Partial Friend NotInheritable Class WordAutoPane
         Return result
     End Function
 
-    Private Function ValidReplySite(target As ReplyTarget) As System.Boolean
-        If target Is Nothing OrElse Not IsTarget() OrElse Not ReviewHostVisible() OrElse
-           Globals.ThisAddIn.AutoForegroundBusy() OrElse ModelStamp() <> target.ModelKey OrElse
-           Document.Content.End <> target.StoryEnd OrElse ReviewEnd() <> target.Limit OrElse
+    Private Function ValidReplySite(target As ReplyTarget, Optional chat As System.Boolean = False) As System.Boolean
+        If target Is Nothing Then Return False
+        target.Problem = "Return to the original draft and try again."
+        If Not ReplyOwnerMatches(chat) OrElse (Not chat AndAlso Not ReviewHostVisible()) Then Return False
+        target.Problem = "Outlook is busy. Wait for the active operation to finish."
+        If Globals.ThisAddIn.AutoForegroundBusy() Then Return False
+        target.Problem = "The draft, subject, signature or review boundary changed. Check the draft and retry."
+        If ModelStamp() <> target.ModelKey OrElse Document.Content.End <> target.StoryEnd OrElse ReviewEnd() <> target.Limit OrElse
            Not System.String.Equals(If(MailDraft.Subject, ""), target.Subject, System.StringComparison.Ordinal) OrElse
            If(_incoming Is Nothing, -1, _incoming.Start) <> target.HistoryStart OrElse
            Not System.String.Equals(If(Document.Range((target.Limit), (target.StoryEnd)).Text, ""), target.Remainder, System.StringComparison.Ordinal) OrElse
            Not System.String.Equals(If(Document.Range((0), (target.Position)).Text, ""), target.Before, System.StringComparison.Ordinal) OrElse
            Not System.String.Equals(If(Document.Range((target.Position), (target.Limit)).Text, ""), target.After, System.StringComparison.Ordinal) Then Return False
+        target.Problem = "Click in an editable paragraph outside fields, links, objects and protected revisions."
         Dim point = Document.Range((target.Position), (target.Position))
         If point.Document IsNot Document OrElse point.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
            point.Start <> target.Position OrElse point.End <> point.Start Then Return False
@@ -317,6 +324,7 @@ Partial Friend NotInheritable Class WordAutoPane
            CBool(point.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldCode)) OrElse
            CBool(point.Information(Microsoft.Office.Interop.Word.WdInformation.wdInFieldResult)) OrElse
            point.ParentContentControl IsNot Nothing OrElse Not RevisionAllowsEdit(point) Then Return False
+        target.Problem = ""
         Return True
     End Function
 
@@ -338,16 +346,16 @@ Partial Friend NotInheritable Class WordAutoPane
 
     ' Recheck after the model request, then perform exactly one collapsed range write.
     Private Function InsertReply(target As ReplyTarget, text As System.String, token As System.Threading.CancellationToken,
-                                 ByRef attempted As System.Boolean) As System.Boolean
-        If Not ValidReplySite(target) Then Return False
+                                 ByRef attempted As System.Boolean, Optional chat As System.Boolean = False) As System.Boolean
+        If Not ValidReplySite(target, chat) Then Return False
         Dim point = Document.Range((target.Position), (target.Position))
         Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(point, mail:=True)
         Dim value As System.String = InsertionText(target, quotes.FormatProse(text))
-        If point.Start <> target.Position OrElse point.End <> point.Start OrElse KeyPending() OrElse
-           Not IsTarget() OrElse token.IsCancellationRequested Then Return False
+        If point.Start <> target.Position OrElse point.End <> point.Start OrElse ReplyKeyPending(chat) OrElse
+           Not ReplyOwnerMatches(chat) OrElse token.IsCancellationRequested Then Return False
         attempted = True
         point.Text = value
-        If Not IsTarget() Then Return False
+        If Not ReplyOwnerMatches(chat) Then Return False
         Dim delta As System.Int32 = Document.Content.End - target.StoryEnd
         If delta <= 0 Then Return False
         Dim finish As System.Int32 = target.Position + delta
@@ -517,7 +525,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 If attempted Then
                     _lastReplyEnd = -1
                     _probeAfter = System.DateTime.MinValue
-                    _renderNeeded = True
+                    RequestCardRefresh()
                     If _pointStatus.Length > 0 Then MarkPointsPending()
                 End If
                 If Not _disconnected Then ViewChanged(Me, System.EventArgs.Empty)

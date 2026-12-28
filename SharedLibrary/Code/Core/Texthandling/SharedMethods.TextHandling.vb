@@ -3759,15 +3759,78 @@ Namespace SharedLibrary
                 System.Text.RegularExpressions.RegexOptions.CultureInvariant)
             ' Do not reinterpret syntax as prose. Only decoded document fields and
             ' visible text enter the formatter, never search keys or protocol envelopes.
-            Private Shared ReadOnly Markup As New System.Text.RegularExpressions.Regex(
+            Private Const LiteralPattern As System.String =
                 "(?<literal>^`{3,}[^\r\n]*[\s\S]*?(?:^`{3,}|\z)|^~{3,}[^\r\n]*[\s\S]*?(?:^~{3,}|\z)|`+[^`\r\n]*`+|" &
                 "<(?:pre|code|script|style)\b[^>]*>[\s\S]*?</(?:pre|code|script|style)>|<!--[\s\S]*?-->|" &
                 "</?[a-z][\w:.-]*(?:\s+(?:[^<>\u0022\u0027]|\u0022[^\u0022]*\u0022|\u0027[^\u0027]*\u0027)*)?/?>|" &
-                "\]\([^\r\n)]*\)|(?:https?|mailto):[^\s<>\u0022\u2018-\u201F\u00AB\u00BB\u2039\u203A]+|^[ \t]*[\{\[][^\r\n]*[\}\]][ \t]*\r?$)|" &
+                "\]\([^\r\n)]*\)|(?:https?|mailto):[^\s<>\u0022\u2018-\u201F\u00AB\u00BB\u2039\u203A]+|^[ \t]*[\{\[][^\r\n]*[\}\]][ \t]*\r?$)|"
+
+            Private Shared ReadOnly Markup As New System.Text.RegularExpressions.Regex(
+                LiteralPattern &
                 "(?<entity>&(?:ldquo|rdquo|bdquo|lsquo|rsquo|sbquo|laquo|raquo|lsaquo|rsaquo|quot|apos|#(?:x[0-9a-f]{1,6}|\d{1,7}));)|" &
                 Marks.ToString(), System.Text.RegularExpressions.RegexOptions.IgnoreCase Or
                     System.Text.RegularExpressions.RegexOptions.CultureInvariant Or System.Text.RegularExpressions.RegexOptions.Multiline,
                     System.TimeSpan.FromSeconds(2))
+
+            Private Shared ReadOnly DashMarks As New System.Text.RegularExpressions.Regex(
+                LiteralPattern & "(?<line>[\r\n\v\f\u2028\u2029])|(?<![ \u00A0\u202F])[ \u00A0\u202F]*(?<mark>[–—])[ \u00A0\u202F]*",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant Or
+                System.Text.RegularExpressions.RegexOptions.Multiline, System.TimeSpan.FromSeconds(2))
+
+            ' Only generated prose enters this method. Compact en dashes are often
+            ' ranges or compound names. Never consume a paragraph break or tab.
+            Public Shared Function FormatDashes(value As System.String, noEmDash As System.Boolean,
+                    Optional runEnds As System.Int32() = Nothing) As System.String
+                If System.String.IsNullOrEmpty(value) OrElse (Not value.Contains("—") AndAlso Not value.Contains("–")) Then Return value
+                Dim target As System.String = Nothing
+                Dim offset As System.Int32 = 0
+                Dim nextEnd As System.Int32 = 0
+                Dim result As System.String = DashMarks.Replace(value,
+                    Function(m As System.Text.RegularExpressions.Match) As System.String
+                        Dim mark As System.Text.RegularExpressions.Group = m.Groups("mark")
+                        If Not mark.Success Then
+                            If m.Groups("line").Success OrElse m.Value.IndexOfAny({Microsoft.VisualBasic.ChrW(10), Microsoft.VisualBasic.ChrW(13)}) >= 0 Then target = Nothing
+                            Return m.Value
+                        End If
+                        Dim before As System.Int32 = m.Index - 1
+                        Dim after As System.Int32 = m.Index + m.Length
+                        If before < 0 OrElse after >= value.Length Then Return m.Value
+                        Dim a As System.Char = value(before)
+                        Dim b As System.Char = value(after)
+                        If m.Length = 1 AndAlso mark.Value = "–" AndAlso ")]}»".IndexOf(a) < 0 AndAlso "([{«".IndexOf(b) < 0 Then Return m.Value
+                        If System.Char.IsWhiteSpace(a) OrElse System.Char.IsWhiteSpace(b) OrElse
+                           "-–—".IndexOf(a) >= 0 OrElse "-–—".IndexOf(b) >= 0 OrElse
+                           (System.Char.IsDigit(a) AndAlso System.Char.IsDigit(b)) Then Return m.Value
+                        If target Is Nothing Then target = If(noEmDash OrElse mark.Value = "–", " – ", If(m.Length = 1, "—", " — "))
+                        If m.Value = target Then Return m.Value
+                        ' Preserve ownership of the dash and adjacent text, including a
+                        ' separate run for spaces. Boundaries use original UTF-16 units.
+                        If runEnds IsNot Nothing Then
+                            While nextEnd < runEnds.Length AndAlso runEnds(nextEnd) <= after
+                                Dim pos As System.Int32 = runEnds(nextEnd)
+                                If pos > m.Index Then
+                                    If pos <= mark.Index Then
+                                        pos = m.Index + target.Length \ 2
+                                    ElseIf pos < after Then
+                                        pos = m.Index + target.Length \ 2 + 1
+                                    Else
+                                        pos = m.Index + target.Length
+                                    End If
+                                End If
+                                runEnds(nextEnd) = pos + offset
+                                nextEnd += 1
+                            End While
+                        End If
+                        offset += target.Length - m.Length
+                        Return target
+                    End Function)
+                If runEnds IsNot Nothing Then
+                    For i As System.Int32 = nextEnd To runEnds.Length - 1
+                        runEnds(i) += offset
+                    Next
+                End If
+                Return result
+            End Function
 
             Private Function ConvertMark(value As System.String, m As System.Text.RegularExpressions.Match,
                                          rich As System.Boolean, markers As System.String) As System.String

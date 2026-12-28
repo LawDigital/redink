@@ -89,7 +89,14 @@ Partial Public Class ThisAddIn
                 End Select
                 If kind <> CellInstructionKind.Missing Then
                     Dim value As System.String = marker.Substring(sep + 1).Trim()
-                    If kind = CellInstructionKind.Annotation Then Return AN5 & ": " & value
+                    If kind = CellInstructionKind.Annotation Then
+                        Dim commentMarker As System.String = AN5 & ":"
+                        While value.StartsWith(commentMarker, System.StringComparison.OrdinalIgnoreCase)
+                            value = value.Substring(commentMarker.Length).TrimStart()
+                        End While
+                        If value.Length = 0 Then Return System.String.Empty
+                        Return commentMarker & " " & value
+                    End If
                     Return value
                 End If
             End If
@@ -250,7 +257,11 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="instructions">List of parsed instruction blocks.</param>
     ''' <param name="DoAlsoBubbles">Flag currently unused in the conditional branch (retained for interface consistency).</param>
-    Sub ApplyLLMInstructions(ByVal instructions As List(Of String), DoAlsoBubbles As Boolean)
+    Sub ApplyLLMInstructions(ByVal instructions As List(Of String), DoAlsoBubbles As Boolean,
+                             Optional chatSheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing,
+                             Optional ByRef completed As System.Boolean = True,
+                             Optional chatUndo As ChatUndoStep = Nothing,
+                             Optional current As System.Func(Of System.Boolean) = Nothing)
 
         Dim instruction As String
         Dim cellAddress As String
@@ -260,7 +271,8 @@ Partial Public Class ThisAddIn
 
         ' Get the active Excel application and sheet
         Dim excelApp As Excel.Application = Globals.ThisAddIn.Application
-        Dim activeSheet As Worksheet = GetActiveWorksheetSafe(excelApp)
+        If (current IsNot Nothing AndAlso Not current()) OrElse (chatSheet IsNot Nothing AndAlso excelApp.ActiveSheet IsNot chatSheet) Then Throw New System.InvalidOperationException("Return to the original worksheet.")
+        Dim activeSheet As Worksheet = If(chatSheet, GetActiveWorksheetSafe(excelApp))
 
         If activeSheet Is Nothing Then
             ShowCustomMessageBox("No worksheet available to apply instructions.")
@@ -272,7 +284,7 @@ Partial Public Class ThisAddIn
 
         ii = 0
 
-        undoStates.Clear()
+        If chatUndo Is Nothing Then undoStates.Clear()
 
         Dim splash As New SplashScreen("Implementing... press 'Esc' to abort")
         splash.Show()
@@ -292,13 +304,26 @@ Partial Public Class ThisAddIn
         Try
             ' Loop through the parsed instructions and ask for confirmation before applying
             For Each instruction In instructions
+                If (current IsNot Nothing AndAlso Not current()) OrElse (chatSheet IsNot Nothing AndAlso excelApp.ActiveSheet IsNot chatSheet) Then
+                    completed = False
+                    Exit For
+                End If
 
-                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then Exit For
-                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And 1) <> 0 Then Exit For
+                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
+                    completed = False
+                    Exit For
+                End If
+                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And 1) <> 0 Then
+                    completed = False
+                    Exit For
+                End If
 
                 cellAddress = GetCellFromInstruction(instruction)
                 formulaOrValue = ParseCellDirective(instruction, actionKind)
-                If actionKind = CellInstructionKind.Missing OrElse System.String.IsNullOrWhiteSpace(formulaOrValue) Then Continue For
+                If actionKind = CellInstructionKind.Missing OrElse System.String.IsNullOrWhiteSpace(formulaOrValue) Then
+                    completed = False
+                    Continue For
+                End If
 
                 'If Not String.IsNullOrWhiteSpace(cellAddress) AndAlso Not String.IsNullOrWhiteSpace(formulaOrValue) Then
                 If Not String.IsNullOrWhiteSpace(cellAddress) Then
@@ -313,52 +338,88 @@ Partial Public Class ThisAddIn
                                     targetRange = activeSheet.Range(cellAddress)
 
                                     If targetRange.MergeCells Then targetRange = CType(targetRange.MergeArea.Cells(1, 1), Microsoft.Office.Interop.Excel.Range)
+                                    Dim priorCell As ChatCellImage = Nothing
                                     Dim quoted As System.Boolean = False
                                     If actionKind <> CellInstructionKind.Annotation Then
                                         formulaOrValue = UnwrapDirective(formulaOrValue, quoted)
                                         If actionKind = CellInstructionKind.Calculation Then
                                             formulaOrValue = CleanExcelFormulaStrings(formulaOrValue)
-                                            If Not ApproveFormula(targetRange, formulaOrValue) Then Continue For
-                                        End If
-                                        undoStates.Add(New CellState With {
-                                            .WorksheetName = targetRange.Worksheet.Name,
-                                            .CellAddress = targetRange.Address,
-                                            .OldValue = targetRange.Value2,
-                                            .OldNumberFormat = CStr(targetRange.NumberFormat),
-                                            .HadFormula = CBool(targetRange.HasFormula),
-                                            .OldFormula = If(CBool(targetRange.HasFormula), CStr(targetRange.Formula), "")})
-                                    End If
-
-                                    If actionKind = CellInstructionKind.Annotation Then
-
-                                        ' Add a comment to the cell
-                                        Dim commentText As String = formulaOrValue.Trim()
-                                        commentText = DecodeTextLiterals(commentText)
-                                        If commentText <> $"{AN5}: " Then
-                                            If targetRange.CommentThreaded Is Nothing Then
-                                                targetRange.AddCommentThreaded(Text:=$"{commentText}")
-                                            Else
-                                                targetRange.CommentThreaded.AddReply(Text:=$"{commentText}")
+                                            If Not ApproveFormula(targetRange, formulaOrValue) Then
+                                                completed = False
+                                                Continue For
+                                            End If
+                                            If current IsNot Nothing AndAlso Not current() Then
+                                                completed = False
+                                                Exit For
                                             End If
                                         End If
-
-                                    ElseIf actionKind = CellInstructionKind.Calculation Then
-                                        targetRange.NumberFormat = "General"
-                                        AssignApprovedFormula(targetRange, formulaOrValue, excelApp)
-                                    Else
-                                        Dim number As System.Double
-                                        If Not quoted AndAlso System.Double.TryParse(formulaOrValue, System.Globalization.NumberStyles.Float Or System.Globalization.NumberStyles.AllowThousands,
-                                            System.Globalization.CultureInfo.CurrentCulture, number) AndAlso Not System.Double.IsNaN(number) AndAlso Not System.Double.IsInfinity(number) Then
-                                            targetRange.Value2 = number
+                                        If chatUndo IsNot Nothing Then
+                                            priorCell = New ChatCellImage(targetRange)
                                         Else
-                                            WriteLiteralCell(targetRange, DecodeTextLiterals(formulaOrValue))
+                                            undoStates.Add(New CellState With {
+                                                .WorksheetName = targetRange.Worksheet.Name,
+                                                .ChatSheet = chatSheet,
+                                                .OldHorizontal = If(chatSheet Is Nothing, Nothing, targetRange.HorizontalAlignment),
+                                                .OldVertical = If(chatSheet Is Nothing, Nothing, targetRange.VerticalAlignment),
+                                                .CellAddress = targetRange.Address,
+                                                .OldValue = targetRange.Value2,
+                                                .OldNumberFormat = CStr(targetRange.NumberFormat),
+                                                .HadFormula = CBool(targetRange.HasFormula),
+                                                .OldFormula = If(CBool(targetRange.HasFormula), CStr(targetRange.Formula), "")})
                                         End If
-
                                     End If
+
+                                    Try
+                                        If actionKind = CellInstructionKind.Annotation Then
+
+                                            ' Add a comment to the cell
+                                            Dim commentText As String = formulaOrValue.Trim()
+                                            commentText = DecodeTextLiterals(commentText)
+                                            If commentText <> $"{AN5}: " Then
+                                                Dim commentTarget As System.Object = targetRange
+                                                Dim parentNote As System.Object = commentTarget.CommentThreaded
+                                                Dim added As System.Object
+                                                If parentNote Is Nothing Then
+                                                    added = commentTarget.AddCommentThreaded(commentText)
+                                                Else
+                                                    added = parentNote.AddReply(commentText)
+                                                End If
+                                                If chatUndo IsNot Nothing Then chatUndo.NoteAdded(added)
+                                            End If
+
+                                        ElseIf actionKind = CellInstructionKind.Calculation Then
+                                            If chatSheet Is Nothing OrElse CStr(targetRange.NumberFormat) = "@" Then targetRange.NumberFormat = "General"
+                                            AssignApprovedFormula(targetRange, formulaOrValue, excelApp)
+                                            If chatSheet IsNot Nothing AndAlso Not CBool(targetRange.HasFormula) Then
+                                                Throw New System.InvalidOperationException("Excel did not confirm the formula.")
+                                            End If
+                                        Else
+                                            Dim number As System.Double
+                                            If Not quoted AndAlso System.Double.TryParse(formulaOrValue, System.Globalization.NumberStyles.Float Or System.Globalization.NumberStyles.AllowThousands,
+                                                System.Globalization.CultureInfo.CurrentCulture, number) AndAlso Not System.Double.IsNaN(number) AndAlso Not System.Double.IsInfinity(number) Then
+                                                targetRange.Value2 = number
+                                            Else
+                                                WriteLiteralCell(targetRange, DecodeTextLiterals(formulaOrValue))
+                                                If chatSheet IsNot Nothing Then
+                                                    Dim priorFormat As System.String = If(priorCell Is Nothing, undoStates(undoStates.Count - 1).OldNumberFormat, priorCell.FormatCode)
+                                                    If priorFormat <> "General" AndAlso priorFormat <> "@" Then targetRange.NumberFormat = priorFormat
+                                                End If
+                                            End If
+
+                                        End If
+                                        If chatSheet IsNot Nothing AndAlso actionKind <> CellInstructionKind.Annotation AndAlso formulaOrValue.Length > 0 Then
+                                            targetRange.HorizontalAlignment = Microsoft.Office.Interop.Excel.XlHAlign.xlHAlignLeft
+                                            targetRange.VerticalAlignment = Microsoft.Office.Interop.Excel.XlVAlign.xlVAlignTop
+                                        End If
+                                    Finally
+                                        If priorCell IsNot Nothing Then priorCell.Record(targetRange, chatUndo)
+                                    End Try
                                 Else
+                                    completed = False
                                     Debug.WriteLine($"Invalid cell address: {cellAddress}")
                                 End If
                             Catch ex As Exception
+                                completed = False
                                 If ex.Message.Contains("HRESULT: 0x800A03EC") Then
                                     ShowCustomMessageBox($"Error: Excel rejected the formula or value '{formulaOrValue}' that {AN} tried to assign to the cell {cellAddress}.")
                                 Else
@@ -366,9 +427,11 @@ Partial Public Class ThisAddIn
                                 End If
                             End Try
                         Else
+                            completed = False
                             Debug.WriteLine($"Invalid or missing cell address: {cellAddress}")
                         End If
                     Catch ex As Exception
+                        completed = False
                         If ex.Message.Contains("HRESULT: 0x800A03EC") Then
                             ShowCustomMessageBox($"Error: Excel rejected the formula '{formulaOrValue}' that {AN} tried to assign to the cell {cellAddress}.")
                         Else
