@@ -44,6 +44,10 @@ Partial Public Class ThisAddIn
     End Class
 
     Private NotInheritable Class ChatCellImage
+        ' The Office 15 PIA does not declare Range.Formula2. Excel may still
+        ' expose it at runtime. Restore with the same property used to read it.
+        Private Const Formula2Property As System.String = "Formula2"
+
         Friend ReadOnly FormatCode As System.String
         Private ReadOnly _formula As System.String
         Private ReadOnly _modern As System.Boolean
@@ -57,10 +61,12 @@ Partial Public Class ThisAddIn
             _wrap = cell.WrapText
             If CBool(cell.HasFormula) Then
                 Try
-                    _formula = CStr(cell.Formula2)
+                    _formula = CStr(Microsoft.VisualBasic.Interaction.CallByName(
+                        cell, Formula2Property, Microsoft.VisualBasic.CallType.Get))
                     _modern = True
-                Catch ex As System.Runtime.InteropServices.COMException
-                    System.Diagnostics.Debug.WriteLine("Excel chat undo reads Formula: " & ex.Message)
+                Catch ex As System.Exception When TypeOf ex Is System.MissingMemberException OrElse
+                        TypeOf ex Is System.Runtime.InteropServices.COMException
+                    System.Diagnostics.Trace.WriteLine("Excel chat undo reads Formula: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
                     _formula = CStr(cell.Formula)
                 End Try
             Else
@@ -94,7 +100,8 @@ Partial Public Class ThisAddIn
                 If _formula IsNot Nothing Then
                     cell.NumberFormat = "General"
                     If _modern Then
-                        cell.Formula2 = _formula
+                        Microsoft.VisualBasic.Interaction.CallByName(
+                            cell, Formula2Property, Microsoft.VisualBasic.CallType.Let, _formula)
                     Else
                         cell.Formula = _formula
                     End If
