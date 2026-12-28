@@ -53,7 +53,7 @@
     <FriendlyName>Red Ink for Excel %28Develop%29</FriendlyName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Preview'">
-    <ApplicationVersion>1.9.6.200</ApplicationVersion>
+    <ApplicationVersion>1.9.7.200</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\preview\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/preview/excel/</InstallUrl>
     <ProductName>Red Ink for Excel %28Preview%29</ProductName>
@@ -364,6 +364,18 @@
     </Compile>
     <Compile Include="Form1.Designer.vb" />
     <Compile Include="Form1.Surface.vb" />
+    <Compile Include="ThisAddIn.ChatLayout.vb" />
+    <Compile Include="ThisAddIn.ChatUndo.vb" />
+    <Compile Include="ThisAddIn.ChatContext.vb" />
+    <Compile Include="ThisAddIn.InkyAuto.vb" />
+    <Compile Include="ExcelAutoReview.vb" />
+    <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
+      <Link>InkyAuto\WordInkySurface.vb</Link>
+    </Compile>
+    <EmbeddedResource Include="..\Red Ink for Word\WordInky.html">
+      <Link>InkyAuto\WordInky.html</Link>
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="Form1.vb">
       <SubType>Form</SubType>
     </Compile>

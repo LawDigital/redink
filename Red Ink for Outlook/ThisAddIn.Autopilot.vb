@@ -567,6 +567,7 @@ Partial Public Class ThisAddIn
     ' check guard serializes its accesses. Cache only scheduling metadata, never mail objects.
     Private NotInheritable Class QueueNoticeSession
         Public ReadOnly Token As System.Threading.CancellationToken
+        Public ReadOnly NoticeTranslations As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
         Public ReadOnly Categories As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
         Public ReadOnly LastAttempts As New System.Collections.Generic.Dictionary(Of System.String, System.DateTime)(System.StringComparer.OrdinalIgnoreCase)
 
@@ -2466,7 +2467,7 @@ Partial Public Class ThisAddIn
             ' Notification failures must not prevent the independent idle diagnostics launch.
             Await SendQueuePositionNotificationsAsync(session)
             If ct.IsCancellationRequested OrElse IsAutoPilotDrainRequested() Then Return
-            Await SendActiveJobProgressNotificationAsync(ct)
+            Await SendActiveJobProgressNotificationAsync(session)
         Catch ex As OperationCanceledException
             ' Expected during shutdown
         Catch ex As System.Exception
@@ -2955,7 +2956,11 @@ Partial Public Class ThisAddIn
                 Dim ahead = heavyAhead
                 session.LastAttempts(entryId) = now
                 Try
-                    Await SwitchToUi(Sub() SendQueuedNoticeOnUi(entryId, position, ahead, session.Token))
+                    Dim pending = Await SwitchToUi(Function() PrepareQueueNoticeOnUi(entryId, position, ahead, session.Token))
+                    If pending IsNot Nothing Then
+                        Dim message = Await TranslateAutoPilotStatusAsync(pending.Source, pending.Language, session.Token, session.NoticeTranslations)
+                        Await SwitchToUi(Sub() SendQueuedNoticeOnUi(entryId, pending, message, session.Token))
+                    End If
                 Catch ex As System.Exception
                     ApDashboardLog($"Queue notification error: {ex.Message}", "warn")
                 End Try
@@ -2988,15 +2993,93 @@ Partial Public Class ThisAddIn
         Next
     End Function
 
+    Private NotInheritable Class PendingQueueNotice
+        Public Source As System.String
+        Public Language As System.String
+        Public Sender As System.String
+        Public Enqueued As System.DateTime
+        Public Position As System.Int32
+        Public HeavyAhead As System.Int32
+        Public Repeated As System.Boolean
+    End Class
+
+    ' Read only a language identifier on the UI thread. A queued job may still
+    ' need approval. Never send its body or attachments for language detection.
+    Private Function StatusMailLanguage(item As Microsoft.Office.Interop.Outlook.MailItem) As System.String
+        Dim accessor As Microsoft.Office.Interop.Outlook.PropertyAccessor = Nothing
+        Try
+            accessor = item.PropertyAccessor
+            Try
+                Dim declared = System.Convert.ToString(accessor.GetProperty("http://schemas.microsoft.com/mapi/string/{00020386-0000-0000-C000-000000000046}/Content-Language"))
+                Dim tag = declared.Split(","c)(0).Trim()
+                If tag.Length > 0 Then Return System.Globalization.CultureInfo.GetCultureInfo(tag).Name
+            Catch ex As System.Exception
+                ' Native Outlook mail may supply only the MAPI message locale.
+            End Try
+            Dim locale = System.Convert.ToInt32(accessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x3FF10003"))
+            Return System.Globalization.CultureInfo.GetCultureInfo(locale).Name
+        Catch ex As System.Exception
+            ApDashboardLog("No usable mail language for status notification. Using the source wording.", "step")
+            Return ""
+        Finally
+            ReleaseAutoPilotOutlookReference(accessor)
+        End Try
+    End Function
+
+    Private Async Function TranslateAutoPilotStatusAsync(source As System.String, language As System.String,
+            ct As System.Threading.CancellationToken,
+            Optional cache As System.Collections.Generic.Dictionary(Of System.String, System.String) = Nothing) As System.Threading.Tasks.Task(Of System.String)
+        ct.ThrowIfCancellationRequested()
+        If System.String.IsNullOrWhiteSpace(language) OrElse System.String.IsNullOrWhiteSpace(source) Then Return source
+        Try
+            ' Cache the template, never the live position, monitor URL or signature.
+            Dim literals As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+            Dim pattern = "(?i)https?://[^\s<>]+|\{\{[^{}]*\}\}|\d+"
+            If Not System.String.IsNullOrWhiteSpace(AN6) Then pattern = System.Text.RegularExpressions.Regex.Escape(AN6) & "|" & pattern
+            Dim template = System.Text.RegularExpressions.Regex.Replace(source, pattern,
+                Function(m As System.Text.RegularExpressions.Match) As System.String
+                    Dim key = "{{STATUS_" & literals.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & "}}"
+                    literals.Add(key, m.Value)
+                    Return key
+                End Function)
+            Dim cacheKey = language & Microsoft.VisualBasic.vbLf & template
+            Dim localized As System.String = Nothing
+            If cache Is Nothing OrElse Not cache.TryGetValue(cacheKey, localized) Then
+                Using limit = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(ct),
+                      headless = Global.SharedLibrary.SharedLibrary.SharedMethods.BeginHeadlessExecution()
+                    limit.CancelAfter(System.TimeSpan.FromSeconds(15))
+                    localized = Await LocalizeHostMessageIfNeededAsync(template, language, _apUseSecondApi, True, limit.Token, strictTranslation:=True)
+                    limit.Token.ThrowIfCancellationRequested()
+                End Using
+                For Each key In literals.Keys
+                    VerifyAutoPilotHostNoticeToken(localized, key)
+                Next
+                Dim plain = System.Text.RegularExpressions.Regex.Replace(localized, "\{\{STATUS_\d+\}\}", "")
+                If System.Text.RegularExpressions.Regex.Matches(localized, "\{\{STATUS_\d+\}\}").Count <> literals.Count OrElse
+                   System.Text.RegularExpressions.Regex.IsMatch(plain, "(?i)https?://|\{\{|\}\}|\d") Then
+                    Throw New System.IO.InvalidDataException("Invalid status translation.")
+                End If
+                If cache IsNot Nothing AndAlso cache.Count < 128 Then cache(cacheKey) = localized
+            End If
+            Return System.Text.RegularExpressions.Regex.Replace(localized, "\{\{STATUS_\d+\}\}",
+                Function(m As System.Text.RegularExpressions.Match) literals(m.Value))
+        Catch ex As System.OperationCanceledException When ct.IsCancellationRequested
+            Throw
+        Catch ex As System.Exception
+            ApDashboardLog("Status translation unavailable. Using the source wording (" & ex.GetType().Name & ").", "warn")
+            Return source
+        End Try
+    End Function
+
     Private Function CanSendQueuedNotice(entryId As System.String, ct As System.Threading.CancellationToken) As System.Boolean
         Dim state As System.String = Nothing
         Return Not ct.IsCancellationRequested AndAlso _apActive AndAlso Not IsAutoPilotDrainRequested() AndAlso
             _apQueueStates.TryGetValue(entryId, state) AndAlso state = AP_QueueStateQueued
     End Function
 
-    Private Sub SendQueuedNoticeOnUi(entryId As System.String, position As System.Int32, heavyAhead As System.Int32,
-                                     ct As System.Threading.CancellationToken)
-        If Not CanSendQueuedNotice(entryId, ct) Then Return
+    Private Function PrepareQueueNoticeOnUi(entryId As System.String, position As System.Int32, heavyAhead As System.Int32,
+                                     ct As System.Threading.CancellationToken) As PendingQueueNotice
+        If Not CanSendQueuedNotice(entryId, ct) Then Return Nothing
         Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
         Dim obj As System.Object = Nothing
         Try
@@ -3004,18 +3087,16 @@ Partial Public Class ThisAddIn
             ns = Application.Session
             obj = ns.GetItemFromID(entryId)
             Dim mi = TryCast(obj, Microsoft.Office.Interop.Outlook.MailItem)
-            If mi Is Nothing Then Return
+            If mi Is Nothing Then Return Nothing
             Dim mailInfo = ExtractMailInfo(mi)
             If mailInfo Is Nothing OrElse Not WouldMailBeProcessed(mi, entryId, mailInfo, includeScanJobs:=False) Then
                 ApDashboardLog($"Queue notice skipped at position {position} (ineligible).", "step")
-                Return
+                Return Nothing
             End If
             Dim senderLabel = mailInfo.SenderEmail
             Dim lastNotifiedUtc, enqueued As System.DateTime
             _apQueueNotifiedEntryIds.TryGetValue(entryId, lastNotifiedUtc)
-            If Not _apQueueEnqueueTimes.TryGetValue(entryId, enqueued) Then Return
-            Dim waitedSeconds = (System.DateTime.UtcNow - enqueued).TotalSeconds
-
+            If Not _apQueueEnqueueTimes.TryGetValue(entryId, enqueued) Then Return Nothing
             ' Build position text
             Dim positionText = If(position = 1,
                 "Your request is next in line.",
@@ -3066,6 +3147,36 @@ Partial Public Class ThisAddIn
                     $"I will get back to you with a substantive reply as soon as possible. — {AN6}"
             End If
 
+            Return New PendingQueueNotice With {
+                .Source = holdingMessage, .Language = StatusMailLanguage(mi), .Sender = senderLabel,
+                .Enqueued = enqueued, .Position = position, .HeavyAhead = heavyAhead, .Repeated = isRepeat}
+        Finally
+            ReleaseAutoPilotOutlookReference(obj)
+            ReleaseAutoPilotOutlookReference(ns)
+        End Try
+    End Function
+
+    Private Sub SendQueuedNoticeOnUi(entryId As System.String, pending As PendingQueueNotice, holdingMessage As System.String,
+                                     ct As System.Threading.CancellationToken)
+        If Not CanSendQueuedNotice(entryId, ct) Then Return
+        Dim ns As Microsoft.Office.Interop.Outlook.NameSpace = Nothing
+        Dim obj As System.Object = Nothing
+        Try
+            Dim enqueued As System.DateTime
+            If Not _apQueueEnqueueTimes.TryGetValue(entryId, enqueued) OrElse enqueued <> pending.Enqueued Then Return
+            Dim position = pending.Position
+            If System.Array.IndexOf(_apMailQueue.ToArray(), entryId) + 1 <> position Then Return
+            ns = Application.Session
+            obj = ns.GetItemFromID(entryId)
+            Dim mi = TryCast(obj, Microsoft.Office.Interop.Outlook.MailItem)
+            If mi Is Nothing Then Return
+            Dim info = ExtractMailInfo(mi)
+            If info Is Nothing OrElse Not System.String.Equals(info.SenderEmail, pending.Sender, System.StringComparison.OrdinalIgnoreCase) OrElse
+               Not WouldMailBeProcessed(mi, entryId, info, includeScanJobs:=False) Then Return
+            Dim waitedSeconds = (System.DateTime.UtcNow - pending.Enqueued).TotalSeconds
+            Dim senderLabel = pending.Sender
+            Dim heavyAhead = pending.HeavyAhead
+            Dim isRepeat = pending.Repeated
             If Not CanSendQueuedNotice(entryId, ct) Then Return
             SendReplyToSender(mi, holdingMessage, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True,
                               onPrimarySubmitted:=Sub()
@@ -3087,7 +3198,8 @@ Partial Public Class ThisAddIn
     ''' This covers the case where a single job (e.g. heavy document processing) takes
     ''' a very long time — the sender is informed that their request is still active.
     ''' </summary>
-    Private Async Function SendActiveJobProgressNotificationAsync(ct As CancellationToken) As Task
+    Private Async Function SendActiveJobProgressNotificationAsync(session As QueueNoticeSession) As System.Threading.Tasks.Task
+        Dim ct = session.Token
         Dim entryId = _apCurrentProcessingEntryId
         If String.IsNullOrEmpty(entryId) Then Return
 
@@ -3137,7 +3249,15 @@ Partial Public Class ThisAddIn
                     $"If you need immediate assistance, you can also use the {AN} add-in's corresponding feature to have your tasks done right away. Use 'Help me, Inky' or the chatbot on https://redink.ai if you need instructions. {monitorStatusText}" &
                     $"— {AN6}"
 
-                Await SwitchToUi(Sub() SendReplyToSender(mi, progressMessage, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True))
+                Dim language = Await SwitchToUi(Function() StatusMailLanguage(mi))
+                progressMessage = Await TranslateAutoPilotStatusAsync(progressMessage, language, ct, session.NoticeTranslations)
+                Dim submitted = Await SwitchToUi(Function() As System.Boolean
+                                                    If ct.IsCancellationRequested OrElse Not _apActive OrElse IsAutoPilotDrainRequested() OrElse
+                                                       _apCurrentProcessingEntryId <> entryId OrElse _apCurrentProcessingStopwatch IsNot sw OrElse Not sw.IsRunning Then Return False
+                                                    SendReplyToSender(mi, progressMessage, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True)
+                                                    Return True
+                                                End Function)
+                If Not submitted Then Return
 
                 ' Track that this mail has only received holding notices so far
                 _apHoldingOnlyEntryIds.TryAdd(entryId, True)
@@ -3438,7 +3558,10 @@ Partial Public Class ThisAddIn
                     _apQueueStates(entryId) = AP_QueueStateApprovalPending
                     PersistAutoPilotQueueJournal()
                     UpdateApprovalsDashboardButton()
-                    Dim approvalNotice As System.String = BuildManualApprovalNotice()
+                    Dim approvalLanguage = Await SwitchToUi(Function() StatusMailLanguage(mi))
+                    Dim approvalNotice = Await TranslateAutoPilotStatusAsync(BuildManualApprovalNotice(), approvalLanguage, ct)
+                    ct.ThrowIfCancellationRequested()
+                    If Not _apPendingApprovals.ContainsKey(entryId) Then Return
                     Await SwitchToUi(Sub() SendReplyToSender(mi, approvalNotice, Nothing, tagAsAutoReply:=True, isHoldingOnly:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
                     outcomeHandoffEstablished = True
                     _apHoldingOnlyEntryIds.TryAdd(entryId, True)
@@ -3451,8 +3574,11 @@ Partial Public Class ThisAddIn
 
                 failureReplyAllowed = True
             If Not scanSettingsOnly AndAlso continuationRetryRequested AndAlso Not resumeBlockedWorkflow Then
-                Dim unavailableNotice As System.String =
-                    SharedLibrary.Agents.WorkflowContinuity.BuildContinuationUnavailableNotice(continuationInstructionLanguage)
+                If System.String.IsNullOrWhiteSpace(continuationInstructionLanguage) Then
+                    continuationInstructionLanguage = Await SwitchToUi(Function() StatusMailLanguage(mi))
+                End If
+                Dim unavailableNotice = Await TranslateAutoPilotStatusAsync(
+                    Global.SharedLibrary.Agents.WorkflowContinuity.BuildContinuationUnavailableNotice(""), continuationInstructionLanguage, ct)
                 Await SwitchToUi(Sub() SendReplyToSender(mi, unavailableNotice, Nothing, tagAsAutoReply:=True, onPrimarySubmitted:=Sub() primaryReplySubmitted = True))
                 outcomeHandoffEstablished = True
                 Dim continuationSourceFinalized As System.Boolean = Await SwitchToUi(Function() TryTagOriginalMailAsProcessed(mi))

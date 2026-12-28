@@ -866,12 +866,16 @@ Partial Public Class ThisAddIn
         Try
             If _apCurrentAttachments Is Nothing OrElse _apCurrentAttachments.Count = 0 Then
                 response.Success = True
-                response.Response = "No attachments in this email."
+                response.Response = If(IsLocalChatFileSession(),
+                    "No session files are loaded. Workspace files are separate. Use agent_workspace_find_files to locate workspace inputs when available.",
+                    "No attachments in this email.")
                 Return response
             End If
 
             Dim sb As New StringBuilder()
-            sb.AppendLine($"Attachments ({_apCurrentAttachments.Count}):")
+            sb.AppendLine(If(IsLocalChatFileSession(),
+                $"Local Chat session files ({_apCurrentAttachments.Count}). Workspace files are listed separately.",
+                $"Attachments ({_apCurrentAttachments.Count}):"))
             For i As Integer = 0 To _apCurrentAttachments.Count - 1
                 Dim att = _apCurrentAttachments(i)
                 Dim sizeStr = If(att.SizeBytes > 0, $"{att.SizeBytes / 1024:F0} KB", "unknown size")

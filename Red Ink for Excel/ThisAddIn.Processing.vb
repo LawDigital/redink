@@ -527,7 +527,8 @@ Partial Public Class ThisAddIn
     ''' <param name="includeActiveWorksheet">Whether to include the currently active worksheet in the selection list.</param>
     ''' <returns>String containing the selected worksheets' content wrapped in <RANGEOFCELLS> tags, or "NONE"/"ERROR" on failure.</returns>
     Public Function GatherSelectedWorksheets(
-    Optional ByVal includeActiveWorksheet As System.Boolean = False
+    Optional ByVal includeActiveWorksheet As System.Boolean = False,
+    Optional ByVal includeChatLayout As System.Boolean = False
 ) As System.String
         Try
             Dim app As Microsoft.Office.Interop.Excel.Application =
@@ -535,44 +536,9 @@ Partial Public Class ThisAddIn
             Dim activeWs As Microsoft.Office.Interop.Excel.Worksheet =
             TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
 
-            ' build list of worksheets (optionally including the active one)
-            Dim sheetList As New System.Collections.Generic.List(
-            Of Microsoft.Office.Interop.Excel.Worksheet)()
-            Dim selItems As New System.Collections.Generic.List(Of SelectionItem)()
-
-            For Each wb As Microsoft.Office.Interop.Excel.Workbook In app.Workbooks
-                For Each ws As Microsoft.Office.Interop.Excel.Worksheet In wb.Worksheets
-                    If includeActiveWorksheet OrElse ws IsNot activeWs Then
-                        sheetList.Add(ws)
-                        selItems.Add(New SelectionItem(
-                        $"{ws.Name} ({wb.FullName})",
-                        sheetList.Count))
-                    End If
-                Next
-            Next
-
-            ' if no sheets matched the filter, bail
-            If sheetList.Count = 0 Then Return "NONE"
-
-            ' add “All worksheets …” option
-            Dim allOptionIndex As System.Int32 = selItems.Count + 1
-            Dim allOptionText As System.String = If(
-            includeActiveWorksheet,
-            "Add all worksheets",
-            "Add all other worksheets")
-            selItems.Add(New SelectionItem(allOptionText, allOptionIndex))
-
-            Dim itemsArray As SelectionItem() = selItems.ToArray()
-            Dim picked As System.Int32 = SelectValue(itemsArray, allOptionIndex, "Choose worksheet to add …")
-            If picked < 1 Then Return System.String.Empty
-
-            Dim targets As New System.Collections.Generic.List(
-            Of Microsoft.Office.Interop.Excel.Worksheet)()
-            If picked = allOptionIndex Then
-                targets.AddRange(sheetList)
-            Else
-                targets.Add(sheetList(picked - 1))
-            End If
+            Dim targets = PickChatSheets(activeWs, includeActiveWorksheet)
+            If targets Is Nothing Then Return System.String.Empty
+            If targets.Count = 0 Then Return "NONE"
 
             Dim InsertedWorksheet As System.String = System.String.Empty
             Dim tagIndex As System.Int32 = 2
@@ -583,7 +549,7 @@ Partial Public Class ThisAddIn
                 CellRange:=CType(ws.UsedRange, Microsoft.Office.Interop.Excel.Range),
                 IncludeFormulas:=True,
                 DoColor:=False,
-                TargetWorksheet:=ws) & vbCrLf
+                TargetWorksheet:=ws, IncludeChatLayout:=includeChatLayout) & vbCrLf
 
                 InsertedWorksheet &= $"</RANGEOFCELLS{tagIndex}>" & vbCrLf
                 tagIndex += 1
@@ -601,6 +567,60 @@ Partial Public Class ThisAddIn
         End Try
     End Function
 
+    Friend Function PickChatSheets(activeWs As Microsoft.Office.Interop.Excel.Worksheet,
+            Optional includeActiveWorksheet As System.Boolean = False) As System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)
+        Dim app As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
+        ' build list of worksheets (optionally including the active one)
+        Dim sheetList As New System.Collections.Generic.List(
+        Of Microsoft.Office.Interop.Excel.Worksheet)()
+        Dim selItems As New System.Collections.Generic.List(Of SelectionItem)()
+
+        For Each wb As Microsoft.Office.Interop.Excel.Workbook In app.Workbooks
+            For Each ws As Microsoft.Office.Interop.Excel.Worksheet In wb.Worksheets
+                If includeActiveWorksheet OrElse ws IsNot activeWs Then
+                    sheetList.Add(ws)
+                    selItems.Add(New SelectionItem(
+                    $"{ws.Name} ({wb.FullName})",
+                    sheetList.Count))
+                End If
+            Next
+        Next
+
+        ' if no sheets matched the filter, bail
+        If sheetList.Count = 0 Then Return sheetList
+
+        ' add “All worksheets …” option
+        Dim allOptionIndex As System.Int32 = selItems.Count + 1
+        Dim allOptionText As System.String = If(
+        includeActiveWorksheet,
+        "Add all worksheets",
+        "Add all other worksheets")
+        selItems.Add(New SelectionItem(allOptionText, allOptionIndex))
+
+        Dim itemsArray As SelectionItem() = selItems.ToArray()
+        Dim picked As System.Int32 = SelectValue(itemsArray, allOptionIndex, "Choose worksheet to add …")
+        If picked < 1 Then Return Nothing
+
+        Dim targets As New System.Collections.Generic.List(
+        Of Microsoft.Office.Interop.Excel.Worksheet)()
+        If picked = allOptionIndex Then
+            targets.AddRange(sheetList)
+        Else
+            targets.Add(sheetList(picked - 1))
+        End If
+        Return targets
+    End Function
+
+    Friend Function ReadChatCells(cells As Microsoft.Office.Interop.Excel.Range,
+            Optional allowList As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Boolean) = Nothing) As System.String
+        ' Value2 on a non-contiguous selection represents only its first rectangle.
+        Dim result As New System.Text.StringBuilder()
+        For Each area As Microsoft.Office.Interop.Excel.Range In cells.Areas
+            result.AppendLine(ConvertRangeToString(area, True, IncludeChatLayout:=True, allowList:=allowList))
+        Next
+        Return result.ToString()
+    End Function
+
     ''' <summary>
     ''' Converts an Excel range to a structured string representation.
     ''' </summary>
@@ -613,15 +633,20 @@ Partial Public Class ThisAddIn
                     ByVal CellRange As Excel.Range,
                     ByVal IncludeFormulas As Boolean,
                     Optional ByVal DoColor As Boolean = False,
-                     Optional ByVal TargetWorksheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+                    Optional ByVal TargetWorksheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing,
+                    Optional ByVal IncludeChatLayout As System.Boolean = False,
+                    Optional ByVal allowList As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Boolean) = Nothing
                     ) As String
 
-        Dim splash As New SplashScreen("Gathering the content from your worksheet...")
-        splash.Show()
-        splash.Refresh()
+        Dim splash As SplashScreen = Nothing
+        If Not IncludeChatLayout Then
+            splash = New SplashScreen("Gathering the content from your worksheet...")
+            splash.Show()
+            splash.Refresh()
+        End If
 
         If CellRange Is Nothing AndAlso TargetWorksheet Is Nothing Then
-            splash.Close()
+            splash?.Close()
             Return String.Empty
         End If
 
@@ -629,7 +654,7 @@ Partial Public Class ThisAddIn
         Dim origWb As Microsoft.Office.Interop.Excel.Workbook = app.ActiveWorkbook
         Dim origWs As Microsoft.Office.Interop.Excel.Worksheet = TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
 
-        If TargetWorksheet IsNot Nothing Then
+        If Not IncludeChatLayout AndAlso TargetWorksheet IsNot Nothing Then
             Dim workbook As Microsoft.Office.Interop.Excel.Workbook = CType(TargetWorksheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
             workbook.Activate()
             TargetWorksheet.Activate()
@@ -642,7 +667,9 @@ Partial Public Class ThisAddIn
         ' Determine the worksheet being read and lift protection if a Liftlock trigger exists
         Dim readSheet As Microsoft.Office.Interop.Excel.Worksheet =
             If(TargetWorksheet, CellRange.Worksheet)
-        Dim lockInfo As LiftlockInfo = TryLiftProtection(readSheet)
+        Dim lockInfo As LiftlockInfo = Nothing
+        If Not IncludeChatLayout Then lockInfo = TryLiftProtection(readSheet)
+        Dim formats As ChatLayout.FormatMap = If(IncludeChatLayout, New ChatLayout.FormatMap(), Nothing)
 
         Dim sb As New System.Text.StringBuilder()
         If TargetWorksheet IsNot Nothing Then
@@ -651,13 +678,17 @@ Partial Public Class ThisAddIn
             sb.AppendLine($"From Worksheet {CellRange.Worksheet.Name}, File {CType(CellRange.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).FullName}")
         End If
 
-        With app
-            .ScreenUpdating = False
-            .EnableEvents = False
-            .Calculation = Excel.XlCalculation.xlCalculationManual
-        End With
+        If Not IncludeChatLayout Then
+            With app
+                .ScreenUpdating = False
+                .EnableEvents = False
+                .Calculation = Excel.XlCalculation.xlCalculationManual
+            End With
+        End If
 
         Try
+            Dim firstRow As System.Int32 = If(IncludeChatLayout, CellRange.Row, 0)
+            Dim firstColumn As System.Int32 = If(IncludeChatLayout, CellRange.Column, 0)
             Dim rawVals As Object = CellRange.Value2
             Dim vals(,) As Object
 
@@ -681,6 +712,10 @@ Partial Public Class ThisAddIn
                     Dim relativeCol As Integer = c - colLB + 1
                     Dim cell As Excel.Range = CType(CellRange.Cells(relativeRow, relativeCol), Excel.Range)
                     Dim addr As String = cell.Address(False, False)
+                    If formats IsNot Nothing Then
+                        formats.Capture(cell, addr, firstRow + relativeRow - 1, firstColumn + relativeCol - 1,
+                                        relativeRow = 1, relativeCol = 1)
+                    End If
 
                     Dim shouldProcess As Boolean = False
                     Dim hasCustomFontColor As Boolean = False
@@ -732,6 +767,14 @@ Partial Public Class ThisAddIn
                         Try
                             sb.AppendLine($"Cell {addr} has")
                             sb.AppendLine($"- Value {raw}")
+                            If IncludeChatLayout AndAlso raw IsNot Nothing Then
+                                Try
+                                    Dim shown As System.String = System.Convert.ToString(cell.Text)
+                                    If shown <> System.Convert.ToString(raw) Then sb.AppendLine("- Displayed text " & shown)
+                                Catch ex As System.Runtime.InteropServices.COMException
+                                    System.Diagnostics.Debug.WriteLine("Excel chat displayed text " & addr & ": " & ex.Message)
+                                End Try
+                            End If
 
                             If IncludeFormulas AndAlso CBool(cell.HasFormula) Then
                                 Dim f As String = String.Empty
@@ -779,7 +822,19 @@ Partial Public Class ThisAddIn
                                         Dim refRange As Excel.Range = Nothing
                                         Dim formulaResolved As Boolean = False
 
-                                        If formula1.StartsWith("="c) Then
+                                        If IncludeChatLayout Then
+                                            sb.AppendLine("- Dropdown source " & formula1 & ", arrow=" & cell.Validation.InCellDropdown.ToString())
+                                        End If
+                                        If IncludeChatLayout AndAlso formula1.StartsWith("="c) Then
+                                            ' Never clear a cell or use FormulaLocal as a translator while reading chat context.
+                                            If Not ChatLayout.LocalRange(formula1.Substring(1)) Then
+                                                Try
+                                                    refRange = DirectCast(wb.Names(formula1.Substring(1)), Microsoft.Office.Interop.Excel.Name).RefersToRange
+                                                Catch ex As System.Runtime.InteropServices.COMException
+                                                    ' A static reference is resolved by the common lookup below.
+                                                End Try
+                                            End If
+                                        ElseIf formula1.StartsWith("="c) Then
                                             ' Handle INDIRECT validations first, language-independently
                                             Dim normalizedFormulaEnglish As String = formula1
 
@@ -1034,7 +1089,9 @@ Partial Public Class ThisAddIn
                                         End If
 
                                         ' ORIGINAL: Try static range reference
-                                        If refRange Is Nothing AndAlso formula1.StartsWith("="c) AndAlso Not formulaResolved Then
+                                        If refRange Is Nothing AndAlso IncludeChatLayout AndAlso formula1.StartsWith("="c) Then
+                                            refRange = ChatLayout.ListRange(cell.Worksheet, formula1)
+                                        ElseIf refRange Is Nothing AndAlso formula1.StartsWith("="c) AndAlso Not formulaResolved Then
                                             Dim addrx As String = formula1.Substring(1)
                                             Try
                                                 refRange = cell.Worksheet.Range(addrx)
@@ -1056,14 +1113,14 @@ Partial Public Class ThisAddIn
                                         End If
 
                                         ' ORIGINAL: Extract values from resolved range
-                                        If refRange IsNot Nothing Then
+                                        If refRange IsNot Nothing AndAlso IncludeChatLayout AndAlso allowList IsNot Nothing AndAlso Not allowList(refRange) Then
+                                            sb.AppendLine("- Dropdown source outside the granted range or too large. Options not read.")
+                                        ElseIf refRange IsNot Nothing Then
                                             Dim tmp = refRange.Value2
                                             If TypeOf tmp Is Object(,) Then
                                                 Dim arr = CType(tmp, Object(,))
-                                                Dim rCount = arr.GetLength(0)
-                                                Dim cCount = arr.GetLength(1)
-                                                For rx As Integer = 1 To rCount
-                                                    For cx As Integer = 1 To cCount
+                                                For rx As System.Int32 = arr.GetLowerBound(0) To arr.GetUpperBound(0)
+                                                    For cx As System.Int32 = arr.GetLowerBound(1) To arr.GetUpperBound(1)
                                                         Dim v = arr(rx, cx)
                                                         options.Add(If(v Is Nothing, String.Empty, v.ToString()))
                                                     Next
@@ -1072,8 +1129,13 @@ Partial Public Class ThisAddIn
                                                 options.Add(tmp.ToString())
                                             End If
                                             Marshal.ReleaseComObject(refRange)
+                                        ElseIf IncludeChatLayout AndAlso formula1.StartsWith("="c) Then
+                                            sb.AppendLine("- Dropdown options unavailable without evaluating the source.")
+                                            System.Diagnostics.Debug.WriteLine("Excel chat unresolved validation source at " & addr)
+                                        ElseIf IncludeChatLayout Then
+                                            options.AddRange(ChatLayout.InlineOptions(formula1, ChatLayout.ExcelListSeparator(cell.Worksheet)))
                                         ElseIf Not formulaResolved Then
-                                            ' ORIGINAL: Fallback - split by comma
+                                            ' Keep the established non-chat export format.
                                             Dim listSeparator As String = ","
                                             Try
                                                 listSeparator = CStr(app.International(Excel.XlApplicationInternational.xlListSeparator))
@@ -1087,11 +1149,15 @@ Partial Public Class ThisAddIn
                                                         StringSplitOptions.None).Select(Function(s) s.Trim()))
                                         End If
 
-                                        sb.AppendLine($"- Dropdown options (separated by §) {String.Join("§", options)}")
+                                        If Not IncludeChatLayout Then
+                                            sb.AppendLine($"- Dropdown options (separated by §) {String.Join("§", options)}")
+                                        ElseIf options.Count > 0 Then
+                                            sb.AppendLine($"- Dropdown options ({options.Count}): " & Newtonsoft.Json.JsonConvert.SerializeObject(options))
+                                        End If
                                     End If
                                 End If
 
-                            Catch ex As Exception
+                            Catch ex As System.Exception
                                 sb.AppendLine($"- Error reading dropdown {ex.Message}")
                             End Try
 
@@ -1125,24 +1191,29 @@ Partial Public Class ThisAddIn
                         Finally
                             Marshal.ReleaseComObject(cell)
                         End Try
+                    ElseIf IncludeChatLayout Then
+                        System.Runtime.InteropServices.Marshal.ReleaseComObject(cell)
                     End If
                 Next
             Next
+            If formats IsNot Nothing Then formats.AppendTo(sb)
 
         Finally
-            With app
-                .ScreenUpdating = True
-                .EnableEvents = True
-                .Calculation = Excel.XlCalculation.xlCalculationAutomatic
-            End With
+            If Not IncludeChatLayout Then
+                With app
+                    .ScreenUpdating = True
+                    .EnableEvents = True
+                    .Calculation = Excel.XlCalculation.xlCalculationAutomatic
+                End With
 
-            ' Re-protect worksheet if it was lifted for data gathering
-            ReprotectWorksheet(readSheet, lockInfo)
+                ' Re-protect worksheet if it was lifted for data gathering
+                ReprotectWorksheet(readSheet, lockInfo)
 
-            If origWb IsNot Nothing Then origWb.Activate()
-            If origWs IsNot Nothing Then origWs.Activate()
+                If origWb IsNot Nothing Then origWb.Activate()
+                If origWs IsNot Nothing Then origWs.Activate()
+            End If
 
-            splash.Close()
+            splash?.Close()
         End Try
 
         Return sb.ToString()

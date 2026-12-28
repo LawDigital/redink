@@ -13,7 +13,7 @@
 '   analysis, panes, and file workflows are implemented in the other ThisAddIn.* files.
 ' =============================================================================
 '
-' 25.12.2026
+' 27.12.2026
 '
 ' The compiled version of Red Ink also ...
 '
@@ -73,7 +73,7 @@ Partial Public Class ThisAddIn
 
     ' Hardcoded config values
 
-    Public Shared Version As String = "V.251226" & SharedMethods.VersionQualifier
+    Public Shared Version As String = "V.271226" & SharedMethods.VersionQualifier
 
     Public Const AN As String = "Red Ink"
     Public Const AN2 As String = "redink"
@@ -138,6 +138,10 @@ Partial Public Class ThisAddIn
         Public OldNumberFormat As System.String
         Public HadFormula As Boolean
         Public OldFormula As String
+        Friend Layout As ChatLayout
+        Friend ChatSheet As Microsoft.Office.Interop.Excel.Worksheet
+        Friend OldHorizontal As System.Object
+        Friend OldVertical As System.Object
     End Structure
 
     Public Shared undoStates As New List(Of CellState)

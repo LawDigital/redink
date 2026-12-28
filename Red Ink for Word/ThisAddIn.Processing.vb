@@ -1240,6 +1240,10 @@ Partial Public Class ThisAddIn
                 End If
 
                 Dim LLMResult As String = ""
+                Dim swissFreestyle As System.Boolean = INI_DoubleS AndAlso
+                    SysCommand.IndexOf("RED_INK_FREESTYLE_TYPOGRAPHY_R22", System.StringComparison.Ordinal) >= 0
+                If swissFreestyle Then SysCommand &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
+                Dim swissProse As System.Boolean = INI_DoubleS AndAlso SysCommand.Contains(Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance)
 
                 Dim MarkdownInstruction As String = ""
                 If MarkupMethod = 2 Then MarkdownInstruction = " " & SP_Add_NoMarkdown
@@ -1356,19 +1360,25 @@ Partial Public Class ThisAddIn
                     Await EnsureUIThread()
                 End If
 
+                If swissProse AndAlso Not DoTPMarkup AndAlso System.String.IsNullOrEmpty(SlideDeck) AndAlso DoChart = 0 AndAlso Not CreatePodcast Then
+                    LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
+                End If
+
                 ' Freestyle prose policy is scoped by a runtime marker, not by model/provider.
                 ' Keep intact source lines byte-identical when a chunk is returned unchanged.
                 If SysCommand.IndexOf("RED_INK_FREESTYLE_TYPOGRAPHY_R22", System.StringComparison.Ordinal) >= 0 AndAlso
                    Not System.String.IsNullOrEmpty(LLMResult) AndAlso
-                   Not DoMarkup AndAlso Not DoTPMarkup AndAlso
+                   Not DoTPMarkup AndAlso
                    System.String.IsNullOrEmpty(SlideDeck) AndAlso DoChart = 0 AndAlso Not CreatePodcast Then
+                    Dim typingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(rng, mail:=False)
+                    LLMResult = typingQuotes.FormatProse(LLMResult, rich:=True, original:=SelectedText)
                     Dim generatedLines As System.String() = System.Text.RegularExpressions.Regex.Split(LLMResult, "(?<=\n)|(?<=\r)(?!\n)")
                     For lineNumber As Integer = 0 To generatedLines.Length - 1
                         Dim originalLine As System.String = generatedLines(lineNumber).TrimEnd(ChrW(13), ChrW(10))
-                        If Not System.String.IsNullOrEmpty(originalLine) AndAlso
+                        If Not DoMarkup AndAlso Not System.String.IsNullOrEmpty(originalLine) AndAlso
                            (System.String.IsNullOrEmpty(SelectedText) OrElse
                             SelectedText.IndexOf(originalLine, System.StringComparison.Ordinal) < 0) Then
-                            generatedLines(lineNumber) = Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeGeneratedProseTypography(generatedLines(lineNumber))
+                            generatedLines(lineNumber) = Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeGeneratedAbbreviations(generatedLines(lineNumber))
                         End If
                     Next
                     LLMResult = System.String.Concat(generatedLines)
@@ -2407,7 +2417,23 @@ Partial Public Class ThisAddIn
     ''' into the reinsertable TEXTTOPROCESS.
     ''' </summary>
     Public Shared Function BuildParagraphNumberingContext(ByVal rng As Word.Range,
-                                                         Optional ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String) = Nothing) As String
+                                                         Optional ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String) = Nothing,
+                                                         Optional includeHeadings As System.Boolean = False) As String
+        Return ParagraphNumberingData(rng, ReadRangeText, includeHeadings, False)
+    End Function
+
+    ' Word chat needs the labels actually rendered in the supplied scope.
+    ' Whether a stream identifies headings, paragraphs, captions or something
+    ' else is a question about the text, not a consequence of indentation.
+    Friend Shared Function BuildChatNumberingContext(rng As Microsoft.Office.Interop.Word.Range,
+            ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String),
+            Optional includeHeadings As System.Boolean = False) As System.String
+        Return ParagraphNumberingData(rng, ReadRangeText, includeHeadings, True)
+    End Function
+
+    Private Shared Function ParagraphNumberingData(rng As Microsoft.Office.Interop.Word.Range,
+            ReadRangeText As System.Func(Of Microsoft.Office.Interop.Word.Range, System.String),
+            includeHeadings As System.Boolean, chat As System.Boolean) As System.String
         Try
             If rng Is Nothing Then Return ""
 
@@ -2428,6 +2454,18 @@ Partial Public Class ThisAddIn
             Dim rangeEnd As System.Int32 = rng.End
             Dim sbList As New System.Text.StringBuilder()
             Dim sbMargin As New System.Text.StringBuilder()
+            Dim counters As New System.Text.StringBuilder()
+            Dim headings As New System.Text.StringBuilder()
+            Dim titles As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            If includeHeadings Then
+                Try
+                    titles.Add(rng.Document.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleTitle).NameLocal)
+                    titles.Add(rng.Document.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleSubtitle).NameLocal)
+                Catch ex As System.Exception
+                    SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Title styles unavailable - " & ex.Message)
+                End Try
+            End If
+            Dim headingLimit As System.Boolean = False
 
             ' Assign a stable, deterministic stream id to each distinct numbering source.
             ' Every automatic number is generated by a specific Word list (and SEQ
@@ -2456,13 +2494,33 @@ Partial Public Class ThisAddIn
                     excerpt.SetRange(first, finish)
                     Dim snippet As System.String = Nothing
 
+                    ' Use the same clipped excerpt and final text as the numbering metadata.
+                    If includeHeadings AndAlso Not headingLimit Then
+                        Try
+                            Dim level As System.Int32 = CInt(p.OutlineLevel)
+                            Dim nativeStyle As Microsoft.Office.Interop.Word.Style = TryCast(p.Style, Microsoft.Office.Interop.Word.Style)
+                            Dim styleLabel As System.String = If(nativeStyle?.NameLocal, System.String.Empty)
+                            If (level >= 1 AndAlso level <= 9) OrElse titles.Contains(styleLabel) Then
+                                Dim headingText As System.String = MakeSnippet(If(ReadRangeText Is Nothing, excerpt.Text, ReadRangeText(excerpt)))
+                                If headingText.Length > 0 Then headings.Append(styleLabel).Append(vbTab).AppendLine(headingText)
+                                If headings.Length >= 12000 Then
+                                    headingLimit = True
+                                    SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Heading context reached the metadata limit.")
+                                End If
+                            End If
+                        Catch ex As System.Exception
+                            SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Heading metadata unavailable - " & ex.Message)
+                        End Try
+                    End If
+
                     ' ── Automatic list numbering: keep only numbered elements in PARAGRAPHNUMBERS ──
                     Dim lf As Word.ListFormat = pr.ListFormat
                     If lf.ListType <> Word.WdListType.wdListNoNumbering Then
                         Dim ls As String = Nothing
                         Try
-                            ls = lf.ListString
+                            ls = If(chat, ReferenceListLabel(lf), lf.ListString)
                         Catch
+                            If chat Then incomplete = True
                             ls = Nothing
                         End Try
 
@@ -2476,7 +2534,7 @@ Partial Public Class ThisAddIn
                                 Dim trimmed As String = ls.Trim()
 
                                 If trimmed <> "" Then
-                                    isNumberedElement =
+                                    isNumberedElement = chat OrElse
                                         System.Text.RegularExpressions.Regex.IsMatch(trimmed, "[\p{L}\p{N}]")
                                 End If
                             End If
@@ -2509,45 +2567,47 @@ Partial Public Class ThisAddIn
                                    Append(ls).Append(vbTab).
                                    Append(snippet).Append(vbLf)
 
-                            ' Marginal numbers / Randziffern:
-                            ' identify them from Word's own list-level positioning, not from
-                            ' hard-coded indent values.
-                            Try
-                                Dim numberPosition As Single = System.Single.NaN
-                                Dim textPosition As Single = System.Single.NaN
-
+                            If Not chat Then
+                                ' Marginal numbers / Randziffern:
+                                ' identify them from Word's own list-level positioning, not from
+                                ' hard-coded indent values.
                                 Try
-                                    If lvl >= 1 AndAlso lvl <= 9 Then
-                                        Dim lt As Word.ListTemplate = lf.ListTemplate
-                                        If lt IsNot Nothing Then
-                                            Dim ll As Word.ListLevel = lt.ListLevels(lvl)
-                                            If ll IsNot Nothing Then
-                                                numberPosition = ll.NumberPosition
-                                                textPosition = ll.TextPosition
+                                    Dim numberPosition As System.Single = System.Single.NaN
+                                    Dim textPosition As System.Single = System.Single.NaN
+
+                                    Try
+                                        If lvl >= 1 AndAlso lvl <= 9 Then
+                                            Dim lt As Word.ListTemplate = lf.ListTemplate
+                                            If lt IsNot Nothing Then
+                                                Dim ll As Word.ListLevel = lt.ListLevels(lvl)
+                                                If ll IsNot Nothing Then
+                                                    numberPosition = ll.NumberPosition
+                                                    textPosition = ll.TextPosition
+                                                End If
                                             End If
                                         End If
+                                    Catch
+                                        numberPosition = System.Single.NaN
+                                        textPosition = System.Single.NaN
+                                    End Try
+
+                                    Dim isMarginNumber As System.Boolean =
+                                        (lf.ListType = Word.WdListType.wdListSimpleNumbering OrElse
+                                         (lf.ListType = Word.WdListType.wdListOutlineNumbering AndAlso p.OutlineLevel = Word.WdOutlineLevel.wdOutlineLevelBodyText)) AndAlso
+                                        Not System.Single.IsNaN(numberPosition) AndAlso
+                                        Not System.Single.IsNaN(textPosition) AndAlso
+                                        numberPosition <= 0.0F AndAlso
+                                        textPosition > numberPosition
+
+                                    If isMarginNumber Then
+                                        sbMargin.Append(streamId).Append(vbTab).
+                                                 Append(ls).Append(vbTab).
+                                                 Append(snippet).Append(vbLf)
                                     End If
                                 Catch
-                                    numberPosition = System.Single.NaN
-                                    textPosition = System.Single.NaN
+                                    ' Best-effort: ignore margin-number classification failures.
                                 End Try
-
-                                Dim isMarginNumber As Boolean =
-                                    (lf.ListType = Word.WdListType.wdListSimpleNumbering OrElse
-                                     (lf.ListType = Word.WdListType.wdListOutlineNumbering AndAlso p.OutlineLevel = Word.WdOutlineLevel.wdOutlineLevelBodyText)) AndAlso
-                                    Not System.Single.IsNaN(numberPosition) AndAlso
-                                    Not System.Single.IsNaN(textPosition) AndAlso
-                                    numberPosition <= 0.0F AndAlso
-                                    textPosition > numberPosition
-
-                                If isMarginNumber Then
-                                    sbMargin.Append(streamId).Append(vbTab).
-                                             Append(ls).Append(vbTab).
-                                             Append(snippet).Append(vbLf)
-                                End If
-                            Catch
-                                ' Best-effort: ignore margin-number classification failures.
-                            End Try
+                            End If
                         End If
                     End If
 
@@ -2556,23 +2616,31 @@ Partial Public Class ThisAddIn
                         Dim flds As Word.Fields = excerpt.Fields
                         If flds IsNot Nothing AndAlso flds.Count > 0 Then
                             For Each fld As Word.Field In flds
-                                If fld.Type = Word.WdFieldType.wdFieldSequence AndAlso fld.Result.Start >= first AndAlso fld.Result.End <= finish Then
+                                Dim isCounter As System.Boolean = If(chat, ReferenceCounter(fld), fld.Type = Word.WdFieldType.wdFieldSequence)
+                                If isCounter AndAlso
+                                   fld.Result.Start >= first AndAlso fld.Result.End <= finish Then
                                     Dim num As String = Nothing
                                     Try
                                         num = If(ReadRangeText Is Nothing, fld.Result.Text, ReadRangeText(fld.Result))
                                     Catch
+                                        If chat Then incomplete = True
                                         num = Nothing
                                     End Try
                                     If Not String.IsNullOrWhiteSpace(num) Then
                                         If snippet Is Nothing Then snippet = MakeSnippet(If(ReadRangeText Is Nothing, excerpt.Text, ReadRangeText(excerpt)))
-                                        Dim seqKey As String = "seq:?"
+                                        Dim seqKey As System.String = If(chat, "field:" & fld.Result.Start.ToString(System.Globalization.CultureInfo.InvariantCulture), "seq:?")
                                         Try
                                             Dim code As String = fld.Code.Text
                                             Dim identifier = System.Text.RegularExpressions.Regex.Match(If(code, ""), "^\s*SEQ\s+(?:""(?<id>[^""]+)""|(?<id>[^\s\\]+))", System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant)
                                             If identifier.Success Then seqKey = "seq:" & identifier.Groups("id").Value.ToUpperInvariant()
                                         Catch
-                                            seqKey = "seq:?"
+                                            If chat Then incomplete = True
                                         End Try
+                                        If chat Then
+                                            counters.Append(StreamIdFor(seqKey)).Append(vbTab).Append(fld.Type.ToString()).Append(vbTab).
+                                                Append(num.Trim()).Append(vbTab).Append(snippet).Append(vbLf)
+                                            Continue For
+                                        End If
                                         sbMargin.Append(StreamIdFor(seqKey)).Append(vbTab).
                                                  Append(num.Trim()).Append(vbTab).
                                                  Append(snippet).Append(vbLf)
@@ -2592,7 +2660,12 @@ Partial Public Class ThisAddIn
 
             Dim result As New System.Text.StringBuilder()
 
-            If sbList.Length > 0 Then
+            If chat AndAlso (sbList.Length > 0 OrElse counters.Length > 0) Then
+                result.AppendLine("Read-only Word numbering in document order. Each row identifies a numbering source, its list level or counter type, the displayed label and the start of the corresponding paragraph. Source IDs are local metadata. A counter of unknown provenance has its own ID.").
+                    AppendLine("Infer the role of each stream from its passages and heading structure. Check the full target text, including the extent of any continuation, before rewriting a reference. Numbering metadata is not searchable body text. Cite the actual target label when requested. If a target cannot be verified, flag it.")
+                If sbList.Length > 0 Then result.AppendLine("<PARAGRAPHNUMBERS>").Append(sbList.ToString()).AppendLine("</PARAGRAPHNUMBERS>")
+                If counters.Length > 0 Then result.AppendLine("<WORDCOUNTERS>").Append(counters.ToString()).AppendLine("</WORDCOUNTERS>")
+            ElseIf sbList.Length > 0 Then
                 result.Append("<PARAGRAPHNUMBERS>").Append(vbCrLf).
                        Append("The following are the automatic paragraph/heading numbers (as shown to the reader) for the numbered paragraphs in TEXTTOPROCESS. They are provided for your understanding only and are NOT part of the editable text. Each line contains: a numbering-stream id (e.g. S1, S2 — numbers sharing the same stream id belong to the same continuous, independent sequence, while different stream ids are unrelated sequences that may run in parallel), a tab, the outline level (L1 is the top level, L2 a sub-level, and so on), a tab, the number as shown, a tab, and the beginning of the corresponding paragraph. Treat numbers at different levels or in different streams as distinct (e.g. ""I."", ""a)"" and ""1."" are different). Cite the displayed labels in review findings. Keep generated labels out of editable replacement text; preserve numbering levels and streams.").Append(vbCrLf).
                        Append(sbList.ToString()).
@@ -2607,8 +2680,13 @@ Partial Public Class ThisAddIn
                        Append("</MARGINNUMBERS>")
             End If
 
-            If result.Length > 0 Then
+            If Not chat AndAlso result.Length > 0 Then
                 result.AppendLine().Append("For internal cross-references, match the cited label to the paragraph snippet in this document. Check the target text and relative order for above/below references. Use both numbering blocks. Report ambiguity or a target outside the supplied excerpt as unverified.")
+            End If
+            If headings.Length > 0 Then
+                result.AppendLine().AppendLine("Read-only native heading styles and opening snippets in order. Use exact anchors from the original text only.").
+                    Append(headings.ToString())
+                If headingLimit Then result.AppendLine("This heading list is partial.")
             End If
             If incomplete Then result.AppendLine().Append("Word could not read all numbering metadata for this range. Treat unmatched references as unverified.")
             Return result.ToString()
@@ -2633,6 +2711,113 @@ Partial Public Class ThisAddIn
     End Class
 
     Friend Shared Function ReadChatNoteProjection(src As Microsoft.Office.Interop.Word.Range) As ChatNoteProjection
+        Dim splits As System.Int32 = 0
+        Return ReadWordStory(src, True, splits)
+    End Function
+
+    ' A verified document map can also provide the cursor window. Never cut
+    ' through a note token or a character sharing one physical position.
+    Friend Shared Function ChatCursorWindow(map As ChatNoteProjection, cursor As System.Int32, radius As System.Int32) As System.String
+        If map Is Nothing OrElse map.Text Is Nothing OrElse map.Starts.Count <> map.Text.Length OrElse
+            map.Finishes.Count <> map.Text.Length OrElse radius < 0 Then Throw New System.IO.InvalidDataException("Invalid document position map.")
+        Dim first As System.Int32 = 0
+        While first < map.Starts.Count AndAlso map.Starts(first) < cursor - radius
+            first += 1
+        End While
+        Dim cut As System.Int32 = first
+        While cut < map.Finishes.Count AndAlso map.Finishes(cut) <= cursor
+            cut += 1
+        End While
+        Dim last As System.Int32 = cut
+        While last < map.Finishes.Count AndAlso map.Finishes(last) <= CLng(cursor) + radius
+            last += 1
+        End While
+        Return map.Text.Substring(first, cut - first) & "[cursor is here]" & map.Text.Substring(cut, last - cut)
+    End Function
+
+    ' Preserve the original projection on both sides. A large range can fail
+    ' Word's revision/XML coordinate check even when both halves are provable.
+    ' Do not fall back to raw Range.Text or omit an unreadable paragraph.
+    Private Shared Function ReadWordStory(src As Microsoft.Office.Interop.Word.Range, withNotes As System.Boolean,
+                                          ByRef splits As System.Int32) As ChatNoteProjection
+        Try
+            If withNotes Then
+                Dim mapped = ReadWordStoryPart(src)
+                If mapped.Starts.Count <> mapped.Text.Length OrElse mapped.Finishes.Count <> mapped.Text.Length OrElse
+                    mapped.References.Count <> mapped.Boundaries.Count Then Throw New System.IO.InvalidDataException("Incomplete Word position map.")
+                Return mapped
+            End If
+            Return New ChatNoteProjection With {.Text = ReadVisibleProjection(src, Nothing, chatSource:=True)}
+        Catch ex As System.Exception When (TypeOf ex Is System.IO.InvalidDataException OrElse
+                                          TypeOf ex Is System.Runtime.InteropServices.COMException OrElse
+                                          TypeOf ex Is System.Xml.XmlException)
+            If src Is Nothing OrElse splits >= 64 OrElse src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Throw
+            Dim first As System.Int32 = src.Start
+            Dim last As System.Int32 = src.End
+            If last - first < 2 Then Throw
+            Dim at As System.Int32 = first + (last - first) \ 2
+            Dim part = src.Duplicate
+            part.SetRange(at, at)
+            Dim paragraph = part.Paragraphs.First.Range
+            ' Either edge can be inside a multi-paragraph field. Only use
+            ' a complete paragraph boundary outside all protected envelopes.
+            Dim boundary As System.Int32 = -1
+            For Each candidate As System.Int32 In {paragraph.Start, paragraph.End}
+                If candidate <= first OrElse candidate >= last Then Continue For
+                Dim safe As System.Boolean = True
+                For Each field As Microsoft.Office.Interop.Word.Field In src.Fields
+                    If field.Code.Start - 1 < candidate AndAlso field.Result.End + 1 > candidate Then
+                        safe = False
+                        Exit For
+                    End If
+                Next
+                If Not safe Then Continue For
+                For Each shape As Microsoft.Office.Interop.Word.InlineShape In src.InlineShapes
+                    Dim mark = shape.Range
+                    If mark.Start < candidate AndAlso mark.End > candidate Then
+                        safe = False
+                        Exit For
+                    End If
+                Next
+                If safe Then
+                    boundary = candidate
+                    Exit For
+                End If
+            Next
+            If boundary < 0 Then Throw
+            at = boundary
+            splits += 1
+            Dim info As System.String = "Verified range retry " & first.ToString() & ".." & last.ToString() &
+                " at=" & at.ToString() & " cause=" & ex.GetType().Name & " " & ex.HResult.ToString("X8")
+            System.Diagnostics.Trace.WriteLine("WordChat." & info)
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", info)
+            Dim rightRange = src.Duplicate
+            part.SetRange(first, at)
+            rightRange.SetRange(at, last)
+            If part.Start <> first OrElse part.End <> at OrElse rightRange.Start <> at OrElse rightRange.End <> last Then Throw
+            Dim left = ReadWordStory(part, withNotes, splits)
+            Dim right = ReadWordStory(rightRange, withNotes, splits)
+            If src.Start <> first OrElse src.End <> last OrElse part.Start <> first OrElse part.End <> at OrElse
+                rightRange.Start <> at OrElse rightRange.End <> last Then Throw
+            If withNotes Then
+                If left.Starts.Count <> left.Text.Length OrElse left.Finishes.Count <> left.Text.Length OrElse
+                    right.Starts.Count <> right.Text.Length OrElse right.Finishes.Count <> right.Text.Length OrElse
+                    (left.Finishes.Count > 0 AndAlso left.Finishes(left.Finishes.Count - 1) > at) OrElse
+                    (right.Starts.Count > 0 AndAlso right.Starts(0) < at) Then Throw
+                For Each offset As System.Int32 In right.Boundaries
+                    left.Boundaries.Add(left.Flat.Length + offset)
+                Next
+                left.Flat.Append(right.Flat.ToString())
+                left.References.AddRange(right.References)
+                left.Starts.AddRange(right.Starts)
+                left.Finishes.AddRange(right.Finishes)
+            End If
+            left.Text &= right.Text
+            Return left
+        End Try
+    End Function
+
+    Private Shared Function ReadWordStoryPart(src As Microsoft.Office.Interop.Word.Range) As ChatNoteProjection
         Dim result As New ChatNoteProjection()
         If src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
             Throw New System.InvalidOperationException("Word note anchors require the main text story.")
@@ -2689,20 +2874,41 @@ Partial Public Class ThisAddIn
     End Function
 
     Friend Shared Function GetChatVisibleText(src As Microsoft.Office.Interop.Word.Range) As System.String
-        Return ReadVisibleProjection(src, Nothing, chatSource:=True)
+        Dim splits As System.Int32 = 0
+        Return ReadWordStory(src, False, splits).Text
+    End Function
+
+    ' Project a single note body in its own story. Field envelopes are atomic
+    ' tokens, including their codes, results, separators and end markers.
+    Friend Shared Function ReadChatBodyProjection(src As Microsoft.Office.Interop.Word.Range) As ChatNoteProjection
+        If src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory AndAlso
+           src.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then Throw New System.InvalidOperationException("Expected a note body.")
+        Dim result As New ChatNoteProjection()
+        result.Text = ReadVisibleProjection(src, result, chatSource:=True, maskFields:=True)
+        Return result
     End Function
 
     ' Apply exclusions in Word positions BEFORE reading any strings. A tracked deletion,
     ' a field code or an object need not contribute its physical length to Range.Text.
     Private Shared Function ReadVisibleProjection(src As Microsoft.Office.Interop.Word.Range, map As ChatNoteProjection,
-                                                  Optional chatSource As System.Boolean = False) As System.String
+                                                  Optional chatSource As System.Boolean = False, Optional maskFields As System.Boolean = False) As System.String
         If src Is Nothing OrElse src.Start >= src.End Then Return System.String.Empty
         Dim first As System.Int32 = src.Start
         Dim finish As System.Int32 = src.End
         Dim excluded = BuildSurgicalTrackedDeletionSpans(src)
         For Each field As Microsoft.Office.Interop.Word.Field In src.Fields
-            excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Code.Start - 1, .EndPos = field.Result.Start})
-            excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Result.End, .EndPos = field.Result.End + 1})
+            If maskFields Then
+                Dim start As System.Int32 = field.Code.Start - 1
+                Dim last As System.Int32 = field.Result.End + 1
+                If start < first OrElse last > finish OrElse start >= last OrElse
+                   map.References.Any(Function(item) item.First < last AndAlso start < item.Finish) Then
+                    Throw New System.InvalidOperationException("This note contains a partial or nested field.")
+                End If
+                map.References.Add((start, last, "[[RI-XR:" & (map.References.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & "]]"))
+            Else
+                excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Code.Start - 1, .EndPos = field.Result.Start})
+                excluded.Add(New SurgicalPositionSpan With {.StartPos = field.Result.End, .EndPos = field.Result.End + 1})
+            End If
         Next
         excluded.Sort(Function(a, b) a.StartPos.CompareTo(b.StartPos))
 

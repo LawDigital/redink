@@ -54,7 +54,7 @@
     <FriendlyName>Red Ink for Word %28Develop%29</FriendlyName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Preview'">
-    <ApplicationVersion>1.9.6.200</ApplicationVersion>
+    <ApplicationVersion>1.9.7.200</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\preview\word\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/preview/word/</InstallUrl>
     <ProductName>Red Ink for Word %28Preview%29</ProductName>
@@ -615,17 +615,26 @@
     <Compile Include="WordAutoPane.vb" />
     <Compile Include="WordInkySurface.vb" />
     <Compile Include="DiscussInky.Surface.vb" />
+    <Compile Include="InkyChatCapability.vb" />
     <Compile Include="WordInkyChat.vb" />
     <Compile Include="WordInkyReview.vb" />
     <EmbeddedResource Include="WordInky.html">
       <LogicalName>RedInk.Word.Inky.html</LogicalName>
     </EmbeddedResource>
     <Compile Include="WordAutoSession.vb" />
+    <Compile Include="WordAutoSnapshot.vb" />
+    <Compile Include="WordAutoContext.vb" />
     <Compile Include="WordAutoEdits.vb" />
     <Compile Include="Form1.ChatPane.vb">
       <DependentUpon>Form1.vb</DependentUpon>
     </Compile>
     <Compile Include="Form1.DocumentStorage.vb">
+      <DependentUpon>Form1.vb</DependentUpon>
+    </Compile>
+    <Compile Include="Form1.NativeFormatting.vb">
+      <DependentUpon>Form1.vb</DependentUpon>
+    </Compile>
+    <Compile Include="Form1.Notes.vb">
       <DependentUpon>Form1.vb</DependentUpon>
     </Compile>
     <Compile Include="Form1.BatchSafety.vb">

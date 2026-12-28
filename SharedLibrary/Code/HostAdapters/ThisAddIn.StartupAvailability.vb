@@ -5,7 +5,7 @@
 ' Purpose: Coordinate Office startup, on-demand status, setup, retry and approved restarts.
 ' Architecture: All hosts link this partial class. The Office thread owns state transitions,
 '   ribbon updates and modeless forms. Only a completed, licensed configuration reaches host services.
-'   Notices can opt into a text-only body that fits the message and choices to the current screen.
+'   Notices use a text-only body that fits the message and choices to the current screen.
 ' =============================================================================
 Option Strict On
 Option Explicit On
@@ -276,6 +276,7 @@ Partial Public Class ThisAddIn
         startupSetup.Visible = startupRequiresSetup AndAlso Not StartupCommandsAvailable
         startupSetup.Enabled = startupRetry.Enabled
         startupReview.Visible = pendingUpdateReview IsNot Nothing
+        startupStatusForm.QueueNoticeFit()
     End Sub
 
     Private Sub RecordOptionalStartupNotice(message As System.String)
@@ -354,8 +355,10 @@ Friend NotInheritable Class OfficeStartupNoticeForm
     Private ReadOnly dialogFont As New System.Drawing.Font("Segoe UI", 9.0F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point)
     Private ReadOnly passiveNotice As System.Boolean
 
-    Public Sub New(caption As System.String, message As System.String, Optional passive As System.Boolean = True,
-                   Optional fitTextOnly As System.Boolean = False)
+    Private fitQueued As System.Boolean
+    Private lastWorkArea As System.Drawing.Rectangle
+
+    Public Sub New(caption As System.String, message As System.String, Optional passive As System.Boolean = True)
         passiveNotice = passive
         Text = caption
         ShowInTaskbar = False
@@ -370,20 +373,10 @@ Friend NotInheritable Class OfficeStartupNoticeForm
         SLib.ApplyStandardDialogIcon(Me, embeddedOnly:=True)
 
         Dim layout As New System.Windows.Forms.TableLayoutPanel With {
-            .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = If(fitTextOnly, 1, 2), .RowCount = 2}
-        If Not fitTextOnly Then
-            layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
-        End If
+            .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 2}
         layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
         layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
         layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
-        If Not fitTextOnly Then
-            Dim logo As New System.Windows.Forms.PictureBox With {
-                .Image = SLib.GetLogoBitmap(SLib.LogoType.Large, True), .Size = New System.Drawing.Size(40, 40),
-                .SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom, .TabStop = False,
-                .Margin = New System.Windows.Forms.Padding(0, 0, 12, 0), .AccessibleName = "Red Ink logo"}
-            layout.Controls.Add(logo, 0, 0)
-        End If
         messageBox.ReadOnly = True
         messageBox.DetectUrls = False
         messageBox.BorderStyle = System.Windows.Forms.BorderStyle.None
@@ -399,11 +392,42 @@ Friend NotInheritable Class OfficeStartupNoticeForm
         choices.FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft
         choices.WrapContents = True
         choices.Padding = New System.Windows.Forms.Padding(0, 6, 0, 0)
-        layout.Controls.Add(messageBox, layout.ColumnCount - 1, 0)
+        layout.Controls.Add(messageBox, 0, 0)
         layout.Controls.Add(choices, 0, 1)
-        layout.SetColumnSpan(choices, layout.ColumnCount)
         Controls.Add(layout)
-        If fitTextOnly Then AddHandler Me.Load, AddressOf FitNoticeToText
+        AddHandler Me.Load, AddressOf FitNoticeToText
+        AddHandler Me.Shown, Sub(sender As System.Object, e As System.EventArgs) QueueNoticeFit()
+        AddHandler Me.DpiChanged, Sub(sender As System.Object, e As System.Windows.Forms.DpiChangedEventArgs) QueueNoticeFit()
+        AddHandler Me.Layout, AddressOf NoticeLayoutChanged
+        AddHandler Me.LocationChanged, Sub(sender As System.Object, e As System.EventArgs) CheckNoticeScreen()
+        Global.SharedLibrary.SharedLibrary.InkyDisplay.TrackWindow(Me)
+    End Sub
+
+    Private Sub NoticeLayoutChanged(sender As System.Object, e As System.Windows.Forms.LayoutEventArgs)
+        CheckNoticeScreen()
+    End Sub
+
+    Private Sub CheckNoticeScreen()
+        If Not IsHandleCreated OrElse Not Visible OrElse IsDisposed OrElse Disposing Then Return
+        If System.Windows.Forms.Screen.FromControl(Me).WorkingArea <> lastWorkArea Then QueueNoticeFit()
+    End Sub
+
+    ' Defer until all button visibility and DPI changes have taken effect.
+    Friend Sub QueueNoticeFit()
+        If fitQueued OrElse Not Visible OrElse Not IsHandleCreated OrElse IsDisposed OrElse Disposing Then Return
+        fitQueued = True
+        Try
+            BeginInvoke(New System.Action(AddressOf RefitNotice))
+        Catch ex As System.InvalidOperationException
+            fitQueued = False
+            System.Diagnostics.Trace.WriteLine("Startup notice layout: " & ex.Message)
+        End Try
+    End Sub
+
+    Private Sub RefitNotice()
+        fitQueued = False
+        If Not Visible OrElse IsDisposed OrElse Disposing Then Return
+        FitNoticeToText(Me, System.EventArgs.Empty)
     End Sub
 
     ' Load runs after the caller adds all choices and WinForms applies font scaling.
@@ -411,6 +435,8 @@ Friend NotInheritable Class OfficeStartupNoticeForm
     Private Sub FitNoticeToText(sender As System.Object, e As System.EventArgs)
         Try
             Dim area = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
+            If area.Width <= 0 OrElse area.Height <= 0 Then Return
+            lastWorkArea = area
             Dim initial = Me.Bounds
             Me.PerformLayout()
             messageBox.Parent.PerformLayout()
@@ -463,7 +489,10 @@ Friend NotInheritable Class OfficeStartupNoticeForm
 
     Public WriteOnly Property MessageText As System.String
         Set(value As System.String)
-            If messageBox.Text <> value Then messageBox.Text = value
+            If messageBox.Text = value Then Return
+            messageBox.Text = value
+            messageBox.Select(0, 0)
+            If messageBox.IsHandleCreated Then messageBox.ScrollToCaret()
         End Set
     End Property
 

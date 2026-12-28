@@ -36,6 +36,7 @@ Public Class ReadMailRibbon
         group.Items.Add(menu)
         tab.Groups.Add(group)
         Tabs.Add(tab)
+        AddAction("InkyChat", "Inky Chat", "ContactUs")
         AddAction("Sumup", "Sum-up", "MessageDeliveryInformation")
         AddAction("PrimLang", "English", "TranslateMenu")
         AddAction("Translate", "Translate", "TranslateMenu")
@@ -61,6 +62,10 @@ Public Class ReadMailRibbon
         button.ShowImage = True
         AddHandler button.Click,
             Sub(sender, args)
+                If command = "InkyChat" Then
+                    Globals.ThisAddIn.ShowMailChat(args?.Control?.Context, readWindow:=True)
+                    Return
+                End If
                 Dim inspector = TryCast(args.Control.Context, Microsoft.Office.Interop.Outlook.Inspector)
                 If inspector IsNot Nothing Then Globals.ThisAddIn.MainMenu(command, inspector)
             End Sub
@@ -84,7 +89,7 @@ Public Class ReadMailRibbon
     Private Sub RefreshCommands()
         If Not ThisAddIn.StartupCommandsAvailable Then Return
         Dim explorerMenu = Globals.Ribbons.Ribbon2
-        Dim sourceButtons As Microsoft.Office.Tools.Ribbon.RibbonButton() = {explorerMenu.RI_CalendarFromMail, explorerMenu.RI_Sumup, explorerMenu.RI_Primlang,
+        Dim sourceButtons As Microsoft.Office.Tools.Ribbon.RibbonButton() = {explorerMenu.RI_InkyChat, explorerMenu.RI_CalendarFromMail, explorerMenu.RI_Sumup, explorerMenu.RI_Primlang,
                                                explorerMenu.RI_Translate, explorerMenu.RI_QuickTranslate,
                                                explorerMenu.RI_Clipboard, explorerMenu.RI_MailMover, explorerMenu.RI_CheckPhishing}
         For Each source In sourceButtons

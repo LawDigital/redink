@@ -532,7 +532,6 @@ Partial Public Class ThisAddIn
         detectionPattern As String,
         extractionMap As String) As Boolean
 
-        If Not ContainsToolCalls(response, detectionPattern) Then Return False
         If String.IsNullOrWhiteSpace(response) OrElse String.IsNullOrWhiteSpace(extractionMap) Then Return False
 
         ' IMPORTANT: this is deliberately a side-effect-free confirmation probe. Do not call
@@ -558,9 +557,13 @@ Partial Public Class ThisAddIn
                 Dim toolNameToken As Newtonsoft.Json.Linq.JToken = candidate.SelectToken(namePath)
                 If toolNameToken IsNot Nothing AndAlso
                    Not String.IsNullOrWhiteSpace(toolNameToken.ToString()) Then
-                    Return True
+                    ' A provider regex cannot turn ordinary mixed prose and
+                    ' host JSON into a tool call. Match only extractable candidates.
+                    Return ContainsToolCalls(response, detectionPattern)
                 End If
             Next
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            Throw
         Catch ex As System.Exception
             ' Not a response that can be extracted as a native provider tool call. This is
             ' an expected outcome for user-facing prose, TASK_STATUS, and Word command JSON.
@@ -588,8 +591,11 @@ Partial Public Class ThisAddIn
         If String.IsNullOrWhiteSpace(pattern) Then Return False
 
         Try
-            Return Regex.IsMatch(response, pattern, RegexOptions.Singleline Or RegexOptions.CultureInvariant)
-        Catch ex As Exception
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.MatchesToolResponse(response, pattern)
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            ToolingFileLogger.LogError("Tool response detection timed out. Stopping before dispatch.")
+            Throw
+        Catch ex As System.Exception
             ToolingFileLogger.LogError("Regex match error.", details:=$"pattern='{pattern}'", ex:=ex)
             Return False
         End Try

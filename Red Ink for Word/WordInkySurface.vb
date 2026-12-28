@@ -1,5 +1,10 @@
 ﻿' Part of "Red Ink for Word"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+' =============================================================================
+' File: WordInkySurface.vb
+' Purpose: Host the embedded Inky surface for the Office add-ins.
+' Architecture: Serialize WebView commands on the UI thread and publish native state.
+' =============================================================================
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -29,7 +34,14 @@ Friend NotInheritable Class WordInkySurface
     Private _web As New Global.SharedLibrary.SharedLibrary.DpiAwareWebView2()
     Private _isolated, _canRestart As System.Boolean
     Friend Property CanRebuildFromNative As System.Boolean
-    Private ReadOnly _deadline As New System.Windows.Forms.Timer With {.Interval = 20000}
+    ' Count only responsive, visible UI time. A delayed WM_TIMER after a blocked
+    ' Office startup must never outrun the queued WebView2 completion callback.
+    Private ReadOnly _deadline As New System.Windows.Forms.Timer With {.Interval = 500}
+    Private ReadOnly _startupClock As New System.Diagnostics.Stopwatch()
+    Private _startupElapsed As System.Int32
+    Private _startupStage As System.String
+    Private _painted As System.Boolean
+    Friend Property StartupAvailable As System.Func(Of System.Boolean)
     Private ReadOnly _snapshot As System.Func(Of System.Object)
     Private ReadOnly _command As System.Action(Of System.String, Newtonsoft.Json.Linq.JObject)
     Private ReadOnly _checks As New System.Collections.Generic.Dictionary(Of System.String, System.Windows.Forms.CheckBox)()
@@ -39,7 +51,8 @@ Friend NotInheritable Class WordInkySurface
     Private _classic, _editorFocused As System.Boolean
     Private ReadOnly _classicBar As New System.Windows.Forms.FlowLayoutPanel With {
         .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink, .Dock = System.Windows.Forms.DockStyle.Top, .Visible = False}
-    Private ReadOnly _modernButton As New System.Windows.Forms.Button With {.Text = "Modern view"}
+    Private ReadOnly _modernButton As New System.Windows.Forms.Button With {
+        .Name = "InkyModernView", .Text = "Modern view", .TabStop = True}
     Private _dockButton As System.Windows.Forms.Button
     Private _startup As System.Windows.Forms.Label
     Private ReadOnly _feature As System.String
@@ -68,6 +81,16 @@ Friend NotInheritable Class WordInkySurface
         End Get
     End Property
 
+    ' WebView2 can own keyboard input in a child outside the host UI thread.
+    ' Reuse its editor focus notifications without querying or activating the page.
+    Friend ReadOnly Property HasEditorInput As System.Boolean
+        Get
+            Return Active AndAlso _web.IsHandleCreated AndAlso _web.Visible AndAlso
+                (_web.Focused OrElse _editorFocused) AndAlso
+                Global.SharedLibrary.SharedLibrary.NativeMethods.IsWindowVisible(_web.Handle)
+        End Get
+    End Property
+
     Friend ReadOnly Property Available As System.Boolean
         Get
             Return _ready AndAlso Not _failed AndAlso Not _web.IsDisposed
@@ -93,7 +116,7 @@ Friend NotInheritable Class WordInkySurface
         AddHandler _parent.Disposed, AddressOf ParentDisposed
         AddHandler Global.SharedLibrary.SharedLibrary.InkyDisplay.ScaleChanged, AddressOf BoundControlChanged
         AddHandler _modernButton.Click, AddressOf ShowModern
-        AddHandler _deadline.Tick, Sub(sender As System.Object, e As System.EventArgs) Fail("WebView2 startup timed out.")
+        AddHandler _deadline.Tick, AddressOf CheckStartup
         AddHandler _parent.VisibleChanged, AddressOf BoundControlChanged
         AddHandler _parent.DpiChangedAfterParent, AddressOf HostLayoutChanged
         AddHandler _parent.ParentChanged, AddressOf HostLayoutChanged
@@ -134,6 +157,43 @@ Friend NotInheritable Class WordInkySurface
         button.ForeColor = If(System.Windows.Forms.SystemInformation.HighContrast,
             System.Drawing.SystemColors.ControlText, System.Drawing.Color.Black)
     End Sub
+
+    Private Shared Function StartupTime(previous As System.Int32, interval As System.Int64, usable As System.Boolean) As System.Int32
+        If Not usable OrElse interval < 0 OrElse interval > 1500 Then Return previous
+        Return previous + CInt(interval)
+    End Function
+
+    Private Sub StartupProgress(stage As System.String)
+        _startupStage = stage
+        _startupElapsed = 0
+        _startupClock.Restart()
+    End Sub
+
+    Private Sub CheckStartup(sender As System.Object, e As System.EventArgs)
+        If _failed OrElse _painted OrElse _parent.IsDisposed OrElse _parent.Disposing Then Return
+        Dim elapsed = _startupClock.ElapsedMilliseconds
+        _startupClock.Restart()
+        Dim usable = _parent.Visible AndAlso _parent.Enabled AndAlso _parent.IsHandleCreated AndAlso
+            (StartupAvailable Is Nothing OrElse StartupAvailable.Invoke())
+        If Not _started Then
+            If usable Then Start()
+            Return
+        End If
+        _startupElapsed = StartupTime(_startupElapsed, elapsed, usable)
+        If _startupElapsed < 20000 Then Return
+        Dim reason As System.String = "WebView2 startup timed out during " & _startupStage
+        If Not RetryStartup(reason) Then Fail(reason)
+    End Sub
+
+    Private Function RetryStartup(reason As System.String) As System.Boolean
+        ' At most one fresh controller per failed cold start. Never tear down
+        ' a visible conversation or interrupt an intentional Classic session.
+        If _isolated OrElse _failed OrElse _classic OrElse _painted OrElse Not _started OrElse
+           (_ready AndAlso Not CanRebuildFromNative) OrElse _parent.IsDisposed OrElse _parent.Disposing Then Return False
+        Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_RETRY", _feature & " " & _startupStage & " " & reason)
+        RestartController()
+        Return True
+    End Function
 
     Private Sub EndStartup()
         If _startup Is Nothing Then Return
@@ -186,6 +246,7 @@ Friend NotInheritable Class WordInkySurface
         Else
             _modernButton.Text = "Modern view"
         End If
+        _modernButton.AccessibleName = _modernButton.Text
     End Sub
 
     Private Sub HostLayoutChanged(sender As System.Object, e As System.EventArgs)
@@ -205,6 +266,7 @@ Friend NotInheritable Class WordInkySurface
 
     Private Sub ParentDisposed(sender As System.Object, e As System.EventArgs)
         RemoveHandler Global.SharedLibrary.SharedLibrary.InkyDisplay.ScaleChanged, AddressOf BoundControlChanged
+        _startupClock.Stop()
         _deadline.Dispose()
     End Sub
 
@@ -269,7 +331,12 @@ Friend NotInheritable Class WordInkySurface
         FocusView()
     End Sub
 
+    ' Only the Word review pane opts in. The owner of keyboard input can
+    ' change between the native Enter event and its queued WebView callback.
+    Friend Property DeferViewFocus As System.Func(Of System.Boolean)
+
     Private Sub RedirectFocus(sender As System.Object, e As System.EventArgs)
+        If DeferViewFocus IsNot Nothing AndAlso DeferViewFocus.Invoke() Then Return
         If Active AndAlso _web.IsHandleCreated Then
             _web.BeginInvoke(New System.Action(Sub()
                                                   If _native.ContainsFocus Then FocusView()
@@ -328,12 +395,9 @@ Friend NotInheritable Class WordInkySurface
 
     Private Sub ControllerFailed(browser As Microsoft.Web.WebView2.WinForms.WebView2, failure As System.Exception)
         If _parent.IsDisposed OrElse _parent.Disposing OrElse browser IsNot _web OrElse _failed Then Return
-        If Not _isolated AndAlso Not _ready AndAlso ConflictingEnvironment(failure) Then
-            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_RETRY", _feature & " 0x8007139F fresh WebView2 profile")
-            RestartController()
-        Else
-            Fail(failure.ToString())
-        End If
+        Dim detail As System.String = If(ConflictingEnvironment(failure), "0x8007139F ", "") & failure.GetType().Name &
+            " 0x" & failure.HResult.ToString("X8")
+        If Not RetryStartup(detail) Then Fail(failure.ToString())
     End Sub
 
     ' A failed WebView2 controller cannot be reused with another environment.
@@ -346,6 +410,7 @@ Friend NotInheritable Class WordInkySurface
         _canRestart = False
         _classic = False
         _ready = False
+        _painted = False
         _started = False
         _queued = False
         _navigated = False
@@ -371,17 +436,26 @@ Friend NotInheritable Class WordInkySurface
             RaiseEvent DisplayChanged(Me, System.EventArgs.Empty)
             Return
         End If
+        ' A message-pumping startup dialog can deliver WebView failures even
+        ' before Office is available. Retain the loading cover and the retry.
+        If StartupAvailable IsNot Nothing AndAlso Not StartupAvailable.Invoke() Then
+            _deadline.Start()
+            Return
+        End If
         _started = True
         Dim browser = _web
         Try
+            StartupProgress("environment")
             _deadline.Start()
             Dim folder = BrowserFolder()
             Dim env = Await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateAsync(Nothing, folder)
             If Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             If browser IsNot _web OrElse browser.IsDisposed OrElse _failed Then Return
+            StartupProgress("controller")
             Await Global.SharedLibrary.SharedLibrary.WebView2DpiHost.EnsureInitializedAsync(browser, env)
             If Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
             If browser IsNot _web OrElse browser.IsDisposed OrElse _failed Then Return
+            StartupProgress("navigation")
             Dim core = browser.CoreWebView2
             core.Settings.AreHostObjectsAllowed = False
             core.Settings.AreDevToolsEnabled = False
@@ -468,11 +542,14 @@ Friend NotInheritable Class WordInkySurface
                 Case "ready"
                     If _ready Then Return
                     _ready = True
+                    StartupProgress("first paint")
                     Publish()
                     RaiseEvent Connected(Me, System.EventArgs.Empty)
                     Return
                 Case "painted"
-                    If Not Active Then Return
+                    If Not Active OrElse _painted Then Return
+                    _painted = True
+                    _startupClock.Stop()
                     _deadline.Stop()
                     If _rememberModern Then
                         _rememberModern = False
@@ -500,7 +577,11 @@ Friend NotInheritable Class WordInkySurface
                     If Active AndAlso data("value").Type = Newtonsoft.Json.Linq.JTokenType.Integer Then SaveTextPercent(CInt(data("value")))
                     Return
             End Select
-            If Not Active OrElse Not _parent.Enabled OrElse (Not _parent.Visible AndAlso key <> "draft") Then Return
+            If Not Active OrElse Not _parent.Enabled OrElse (Not _parent.Visible AndAlso key <> "draft") Then
+                ' A queued send can outlive its visible pane. Release its editor without starting a request.
+                If key = "send" Then Post(New With {.sendHandled = True, .rejectedVersion = data("version")})
+                Return
+            End If
             Dim box As System.Windows.Forms.CheckBox = Nothing
             If _checks.TryGetValue(key, box) Then
                 If box.Enabled AndAlso data("value").Type = Newtonsoft.Json.Linq.JTokenType.Boolean AndAlso box.Checked <> CBool(data("value")) Then
@@ -559,6 +640,7 @@ Friend NotInheritable Class WordInkySurface
 
     Friend Sub FocusView()
         If Not Active OrElse Not _web.Visible Then Return
+        If DeferViewFocus IsNot Nothing AndAlso DeferViewFocus.Invoke() Then Return
         _web.Focus()
         Post(New With {.focus = True})
     End Sub
@@ -572,7 +654,7 @@ Friend NotInheritable Class WordInkySurface
         Dim browser = _web
         Try
             _parent.BeginInvoke(New System.Action(Sub()
-                                                      If browser Is _web Then Fail(reason)
+                                                      If browser Is _web AndAlso Not RetryStartup(reason) Then Fail(reason)
                                                   End Sub))
         Catch closed As System.InvalidOperationException
             Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_CLOSED", closed.ToString())
@@ -582,6 +664,7 @@ Friend NotInheritable Class WordInkySurface
     Private Sub Fail(reason As System.String)
         If _failed OrElse _parent.IsDisposed OrElse _parent.Disposing Then Return
         _failed = True
+        _startupClock.Stop()
         ' Do not offer an empty transcript if a conversation was already live.
         ' Review cards can always be rebuilt from the native controls.
         _canRestart = CanRebuildFromNative OrElse (_started AndAlso Not _ready)
@@ -592,6 +675,7 @@ Friend NotInheritable Class WordInkySurface
         _native.BringToFront()
         EndStartup()
         _modernButton.Text = "Retry modern view"
+        _modernButton.AccessibleName = _modernButton.Text
         _modernButton.Enabled = _canRestart
         _modernButton.Visible = _canRestart
         _classicBar.Visible = _canRestart OrElse _dockButton IsNot Nothing

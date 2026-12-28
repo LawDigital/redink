@@ -1,5 +1,10 @@
 ﻿' Part of "Red Ink for Word"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+'
+' File: WordInkyReview.vb
+' Purpose: Bridge the review pane and the shared WebView in Word and Outlook.
+' Architecture: Project the native review state and route user actions back to
+' the same host handlers used by the Classic controls.
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -29,7 +34,8 @@ Partial Friend NotInheritable Class WordAutoPane
                 For i As System.Int32 = 0 To _types.Count - 1
                     .Bind("type" & i.ToString(System.Globalization.CultureInfo.InvariantCulture), _types(i))
                 Next
-                .Watch(_status, _hintCount, _all, _models, _pause, _settings, _resetIgnored)
+                .Watch(_status, _hintCount, _clearHints, _reviewAll, _all, _models, _pause, _settings, _resetIgnored)
+                .Watch(_openNote, _retryOpen, _retryGroup)
                 .CanRebuildFromNative = True
             End With
         Catch ex As System.Exception
@@ -66,14 +72,28 @@ Partial Friend NotInheritable Class WordAutoPane
         _cardActions.Clear()
     End Sub
 
-    Private Sub SyncReviewSurface(target As AutoSuggestion)
-        UpdateReviewCards(target)
+    Private Sub SyncReviewSurface(target As AutoSuggestion, follow As System.Boolean)
+        UpdateReviewCards(target, follow)
     End Sub
 
     Private Sub ReviewDisplayChanged(sender As System.Object, e As System.EventArgs)
-        If Not _reviewView.Active OrElse _closing Then Return
+        If _closing Then Return
+        If Not _reviewView.Active Then
+            FitCards(Me, System.EventArgs.Empty)
+            Return
+        End If
         _lastOrder = Nothing
         UpdateReviewCards(_viewHint)
+    End Sub
+
+    ' Only Word has a second document tab. Omitted by the compiler in Outlook.
+    Partial Private Sub FloatingReviewSize(area As System.Drawing.Rectangle, ByRef widthWanted As System.Int32, ByRef heightWanted As System.Int32)
+    End Sub
+
+    Partial Private Sub SizeOfficeReview()
+    End Sub
+
+    Partial Private Sub ReviewRedocked()
     End Sub
 
     Private Sub ReviewDockChanged(sender As System.Object, e As System.EventArgs)
@@ -83,6 +103,11 @@ Partial Friend NotInheritable Class WordAutoPane
                 _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating
             If sender Is _pane AndAlso _reviewHostReady AndAlso Not _movingReview AndAlso _reviewWindow Is Nothing AndAlso _pane.Visible Then
                 Global.SharedLibrary.SharedLibrary.InkyDisplay.RememberHost(ReviewHostCaption & ".Review", _floatingReview)
+                If _floatingReview Then SizeOfficeReview()
+                If Not _floatingReview Then
+                    _reviewColumn.Restore()
+                    ReviewRedocked()
+                End If
             End If
             If _floatingReview Then _reviewName = ReviewItemName()
             If _reviewView IsNot Nothing Then
@@ -106,7 +131,6 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Sub HideReview()
         If _reviewWindow IsNot Nothing Then
             _reviewWindow.Hide()
-            ViewChanged(Me, System.EventArgs.Empty)
         Else
             _pane.Visible = False
         End If
@@ -124,6 +148,8 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim previous = _reviewWindow
         _reviewWindow = Nothing
         If previous Is Nothing OrElse previous.IsDisposed Then Return
+        RemoveHandler previous.VisibleChanged, AddressOf ReviewVisibilityChanged
+        RemoveHandler previous.Resize, AddressOf ReviewVisibilityChanged
         RemoveHandler previous.FormClosing, AddressOf ReviewWindowClosing
         If Me.Parent Is previous Then previous.Controls.Remove(Me)
         If Not previous.Disposing Then previous.Dispose()
@@ -138,16 +164,17 @@ Partial Friend NotInheritable Class WordAutoPane
                 If Not _pane.Visible Then Throw New System.InvalidOperationException(ReviewHostCaption & " did not show the review pane.")
                 _host.Controls.Add(Me)
                 ReleaseReviewWindow()
-                RestoreReviewWidth()
+                _reviewColumn.Restore()
             ElseIf _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then
                 ' Office also supports floating a task pane manually from its own title bar.
                 _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
-                RestoreReviewWidth()
+                _reviewColumn.Restore()
             Else
-                SaveReviewWidth()
+                _reviewColumn.Flush()
                 Dim area = System.Windows.Forms.Screen.FromControl(Me).WorkingArea
                 Dim widthWanted = System.Math.Min(Me.Font.Height * 39, area.Width * 3 \ 4)
                 Dim heightWanted = System.Math.Min(Me.Font.Height * 52, area.Height * 4 \ 5)
+                FloatingReviewSize(area, widthWanted, heightWanted)
                 _reviewWindow = New System.Windows.Forms.Form With {
                     .Text = "Inky Auto", .Font = Me.Font,
                     .StartPosition = System.Windows.Forms.FormStartPosition.Manual,
@@ -156,11 +183,14 @@ Partial Friend NotInheritable Class WordAutoPane
                         area.Top + (area.Height - heightWanted) \ 2, widthWanted, heightWanted)}
                 Global.SharedLibrary.SharedLibrary.SharedMethods.ApplyStandardDialogIcon(_reviewWindow)
                 Global.SharedLibrary.SharedLibrary.InkyDisplay.TrackWindow(_reviewWindow)
+                AddHandler _reviewWindow.VisibleChanged, AddressOf ReviewVisibilityChanged
+                AddHandler _reviewWindow.Resize, AddressOf ReviewVisibilityChanged
                 AddHandler _reviewWindow.FormClosing, AddressOf ReviewWindowClosing
                 _reviewWindow.Controls.Add(Me)
                 ShowReviewWindow()
                 _pane.Visible = False
             End If
+            If remember AndAlso _reviewWindow Is Nothing Then ReviewRedocked()
             If remember AndAlso ReviewHostVisible() Then
                 Global.SharedLibrary.SharedLibrary.InkyDisplay.RememberHost(ReviewHostCaption & ".Review", _reviewWindow IsNot Nothing)
             End If
@@ -189,10 +219,20 @@ Partial Friend NotInheritable Class WordAutoPane
         Return New With {
             .mode = "review", .host = ReviewHostCaption, .mail = ReviewHostState(),
             .onLabel = _on.Text, .name = _reviewName, .floating = _floatingReview,
-            .status = _status.Text, .count = _hintCount.Text, .settings = _configuring,
+            .status = _status.Text, .count = _hintCount.Text, .moreHints = _moreHints.Visible, .cardRevision = _cardRevision, .settings = _configuring,
+            .progress = If(HasProgressCaption(), New With {.first = _progressFirst, .second = _progressSecond,
+                .detail = _progressDetail, .attention = _progressAttention}, Nothing),
             .canConfigure = _settings.Enabled, .models = _models.Text,
+            .openChecks = If(_openChecks.Length = 0, Nothing, New With {
+                .version = _openVersion, .proof = _openProof, .content = _openContent,
+                .detail = OpenCheckText(), .count = _openChecks.Length,
+                .proofError = CheckFailedIn(False), .contentError = CheckFailedIn(True),
+                .technical = _openIndex >= 0 AndAlso (_openWarning <> "" OrElse CheckFailed(_openChecks(_openIndex).Problem)),
+                .canRetry = CanRetryChecks(False), .canRetryAll = CanRetryChecks(True)}),
+            .canClear = CanClearHints(),
+            .canReviewAll = CanReviewAll(), .reviewingAll = _manualScan,
             .pause = _pause.Text, .canPause = _pause.Enabled,
-            .apply = _all.Text, .canApply = _all.Visible AndAlso _all.Enabled AndAlso Not _acting,
+            .apply = _all.Text, .spellingRevision = _spellingRevision, .canApply = _all.Visible AndAlso _all.Enabled AndAlso Not _acting,
             .reset = _resetIgnored.Text, .canReset = _resetIgnored.Enabled,
             .idle = _idleDelay.Value, .proof = _proofDelay.Value, .deep = _contentDelay.Value,
             .goal = _goal.Text, .guidance = _guidance.Text}
@@ -213,6 +253,17 @@ Partial Friend NotInheritable Class WordAutoPane
                 If Not _acting Then ToggleReviewHost()
             Case "settings"
                 If _settings.Enabled AndAlso Not _acting AndAlso _configuring <> CBool(data("value")) Then _settings.PerformClick()
+            Case "showContent", "showSpelling", "previousPassage", "nextPassage", "showPassage", "retryPassage", "retryOpen", "closePassage"
+                Dim token = data("version")
+                Dim expected As System.Int64
+                If token IsNot Nothing AndAlso token.Type = Newtonsoft.Json.Linq.JTokenType.Integer AndAlso
+                    System.Int64.TryParse(token.ToString(), expected) AndAlso expected = _openVersion Then QueuePassage(key, expected)
+            Case "clearHints"
+                ClearHintsClick(Me, System.EventArgs.Empty)
+            Case "moreHints"
+                MoreHintsClick(Me, System.EventArgs.Empty)
+            Case "reviewAll"
+                ReviewAllClick(Me, System.EventArgs.Empty)
             Case "pause"
                 If _pause.Enabled Then _pause.PerformClick()
             Case "reset"
@@ -231,7 +282,14 @@ Partial Friend NotInheritable Class WordAutoPane
             Case "apply", "card"
                 If _configuring OrElse _acting OrElse Not _accepted OrElse Not IsTarget() Then Return
                 If key = "apply" Then
-                    If CLng(data("revision")) = _cardRevision AndAlso _all.Visible Then _all.PerformClick()
+                    If data("spellingRevision") IsNot Nothing AndAlso CLng(data("spellingRevision")) = _spellingRevision AndAlso
+                       _all.Visible Then
+                        _all.PerformClick()
+                    Else
+                        _notice = "Suggestions changed. Check the updated spelling count."
+                        RequestCardRefresh()
+                        _reviewView?.RefreshView()
+                    End If
                 Else
                     Dim button As System.Windows.Forms.Button = Nothing
                     If _cardActions.TryGetValue(CLng(data("id")), button) AndAlso Not button.IsDisposed Then button.PerformClick()
@@ -254,7 +312,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Return id
     End Function
 
-    Private Sub UpdateReviewCards(target As AutoSuggestion)
+    Private Sub UpdateReviewCards(target As AutoSuggestion, Optional follow As System.Boolean = False)
         If _reviewView Is Nothing OrElse Not _reviewView.Active OrElse _closing Then Return
         Try
             Dim order As New System.Collections.Generic.List(Of System.Int64)()
@@ -268,9 +326,9 @@ Partial Friend NotInheritable Class WordAutoPane
                 order.Add(id)
                 If tile Is selected Then focus = id
             Next
-            Dim stamp As System.String = System.String.Join(",", order)
+            Dim stamp As System.String = System.String.Join(",", order) & "|" & _hintCount.Text & "|" & _moreHints.Visible.ToString()
             If _lastOrder IsNot Nothing AndAlso _lastOrder = stamp Then
-                If _lastTarget <> focus Then _reviewView.Post(New With {.target = focus})
+                If _lastTarget <> focus OrElse follow Then _reviewView.Post(New With {.target = focus, .follow = follow, .revision = _cardRevision})
                 _lastTarget = focus
                 Return
             End If
@@ -302,7 +360,9 @@ Partial Friend NotInheritable Class WordAutoPane
             _cardRevision += 1
             _lastOrder = stamp
             _lastTarget = focus
-            _reviewView.Post(New With {.cards = cards, .target = focus, .revision = _cardRevision})
+            ' Post content and the matching header in one WebView message.
+            _reviewView.Post(New With {.cards = cards, .target = focus, .revision = _cardRevision, .follow = follow,
+                .count = _hintCount.Text, .moreHints = _moreHints.Visible})
             _reviewView.RefreshView()
         Catch ex As System.Exception
             _reviewView.RestoreClassic(ex)

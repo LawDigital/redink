@@ -334,6 +334,7 @@ Public Class DiscussInky
     Private _alternateModelConfig As ModelConfig = Nothing
     Private _alternateModelDisplayName As String = Nothing
     Private ReadOnly _modelSemaphore As New Threading.SemaphoreSlim(1, 1)
+    Private ReadOnly _turn As New InkyChatTurn()
     Private ReadOnly _formLifetimeCts As New System.Threading.CancellationTokenSource()
 
     Private ReadOnly Property FormLifetimeEnded As System.Boolean
@@ -504,6 +505,7 @@ Public Class DiscussInky
             .Padding = New Padding(0, 0, 0, 4)
         }
         pnlButtons.Controls.Add(_btnSend)
+        pnlButtons.Controls.Add(_turn.StopButton)
         pnlButtons.Controls.Add(_btnPersona)
         pnlButtons.Controls.Add(_btnMission)
         pnlButtons.Controls.Add(_btnEditPersona)
@@ -518,6 +520,7 @@ Public Class DiscussInky
             pnlButtons.Controls.Add(_btnAlternateModel)
         End If
 
+        _agentMode.Attach(_context, pnlButtons, AddressOf ToggleAgentMode)
         pnlButtons.Controls.Add(_btnClear)
         pnlButtons.Controls.Add(_btnSendToDoc)
         pnlButtons.Controls.Add(_btnInsertSelectionToDoc)
@@ -671,7 +674,7 @@ Public Class DiscussInky
         Try
             Globals.ThisAddIn.ShowTalkToMeWidget(AddressOf RestoreFocusAfterTalkToMeStart)
         Catch ex As Exception
-            AppendSystemMessage($"Could not open TalkToMe: {ex.Message}")
+            AppendSystemError($"Could not open TalkToMe: {ex.Message}")
         End Try
     End Sub
 
@@ -734,7 +737,9 @@ Public Class DiscussInky
         End If
 
         ' Show current model in title if alternate is selected
-        If _alternateModelSelected AndAlso Not String.IsNullOrWhiteSpace(_alternateModelDisplayName) Then
+        If _agentMode.Active Then
+            title &= $" (using {_agentMode.Caption})"
+        ElseIf _alternateModelSelected AndAlso Not String.IsNullOrWhiteSpace(_alternateModelDisplayName) Then
             title &= $" (using {_alternateModelDisplayName})"
         End If
 
@@ -964,11 +969,15 @@ Public Class DiscussInky
     Private Shared Sub WriteDiscussionProse(selection As Microsoft.Office.Interop.Word.Selection, prose As System.String,
                                              exportDocument As Microsoft.Office.Interop.Word.Document)
         If exportDocument Is Nothing Then
-            If prose.Length > 0 Then selection.TypeText(prose.Replace(vbCrLf, vbCr))
+            If prose.Length > 0 Then
+                Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=False)
+                selection.TypeText(quotes.FormatProse(prose, rich:=True).Replace(vbCrLf, vbCr))
+            End If
             Return
         End If
         If System.String.IsNullOrWhiteSpace(prose) Then Return
-        InsertTextWithMarkdown(selection, prose, True)
+        Dim exportQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=False)
+        InsertTextWithMarkdown(selection, exportQuotes.FormatProse(prose, rich:=True), True)
         ' Send to Doc owns this newly created document. Use its actual end after
         ' Word imports headings, tables or lists, irrespective of the selection.
         Dim tail As Microsoft.Office.Interop.Word.Range = exportDocument.Content
@@ -1021,7 +1030,7 @@ Public Class DiscussInky
 
     Private Sub ReportDiscussionDiagramWidth(needsMoreWidth As System.Boolean)
         If needsMoreWidth Then
-            AppendSystemMessage("Word could not fit or fully format one or more diagrams. The source lines are preserved. If lines wrap, try a wider column or a landscape page.")
+            AppendSystemError("Word could not fit or fully format one or more diagrams. The source lines are preserved. If lines wrap, try a wider column or a landscape page.")
         End If
     End Sub
 
@@ -1364,7 +1373,7 @@ Public Class DiscussInky
                         File.WriteAllText(persistPath, _cachedKnowledgeContent, Encoding.UTF8)
                         AppendSystemMessage($"Knowledge persisted to durable storage ({_cachedKnowledgeContent.Length:N0} characters).")
                     Catch ex As Exception
-                        AppendSystemMessage($"Failed to persist knowledge: {ex.Message}")
+                        AppendSystemError($"Failed to persist knowledge: {ex.Message}")
                         ' Revert checkbox state
                         _isUpdatingPersistCheckbox = True
                         _chkPersistKnowledge.Checked = False
@@ -1376,7 +1385,7 @@ Public Class DiscussInky
                     PersistAttachedIndexes()
                     AppendSystemMessage($"{_attachedIndexes.Count:N0} attached index/indexes persisted to durable storage.")
                 Else
-                    AppendSystemMessage("No knowledge loaded to persist. Load knowledge first, then check this box.")
+                    AppendSystemError("No knowledge loaded to persist. Load knowledge first, then check this box.")
                 End If
             Else
                 ' User unchecked the box. Persistence keeps durable copies of the loaded knowledge and
@@ -1440,7 +1449,7 @@ Public Class DiscussInky
                                 File.Delete(persistPath)
                             End If
                         Catch ex As Exception
-                            AppendSystemMessage($"Failed to delete persisted knowledge: {ex.Message}")
+                            AppendSystemError($"Failed to delete persisted knowledge: {ex.Message}")
                         End Try
 
                         DeletePersistedSessionIndexes()
@@ -1497,7 +1506,7 @@ Public Class DiscussInky
             UpdatePersistKnowledgeTooltip()
 
         Catch ex As Exception
-            AppendSystemMessage($"Error handling persist knowledge setting: {ex.Message}")
+            AppendSystemError($"Error handling persist knowledge setting: {ex.Message}")
         End Try
     End Sub
 
@@ -1607,7 +1616,7 @@ Public Class DiscussInky
             End Try
 
             UpdatePersistKnowledgeTooltip()
-            AppendSystemMessage($"Knowledge loaded ({_knowledgeContent.Length:N0} characters) but failed to auto-persist: {ex.Message}")
+            AppendSystemError($"Knowledge loaded ({_knowledgeContent.Length:N0} characters) but failed to auto-persist: {ex.Message}")
             Return False
         End Try
     End Function
@@ -1734,7 +1743,7 @@ Public Class DiscussInky
             End If
 
         Catch ex As System.Exception
-            AppendSystemMessage($"Failed to restore previous chat: {ex.Message}")
+            AppendSystemError($"Failed to restore previous chat: {ex.Message}")
         End Try
 
         If hasChat AndAlso restoredHtmlHadAlternateModel Then
@@ -1883,7 +1892,7 @@ Public Class DiscussInky
                     AppendSystemMessage($"Knowledge restored from persisted storage ({GetKnowledgeSummaryText()}).")
                     Return
                 Catch ex As Exception
-                    AppendSystemMessage($"Failed to restore persisted knowledge: {ex.Message}")
+                    AppendSystemError($"Failed to restore persisted knowledge: {ex.Message}")
                 End Try
             End If
         End If
@@ -1948,7 +1957,7 @@ Public Class DiscussInky
 
                 If filesToProcess.Count = 0 Then
                     RemoveAssistantThinking()
-                    AppendSystemMessage($"No supported files found in previously saved directory: {savedPath}")
+                    AppendSystemError($"No supported files found in previously saved directory: {savedPath}")
                     Return
                 End If
 
@@ -2009,7 +2018,7 @@ Public Class DiscussInky
                     _knowledgeFilePath = savedPath & " (directory)"
                     AppendSystemMessage($"Knowledge restored from directory: {loadedCount} file(s), {_knowledgeContent.Length:N0} characters.")
                 Else
-                    AppendSystemMessage($"Failed to load any files from directory: {savedPath}")
+                    AppendSystemError($"Failed to load any files from directory: {savedPath}")
                     Return
                 End If
             End If
@@ -2029,7 +2038,7 @@ Public Class DiscussInky
 
         Catch ex As Exception
             RemoveAssistantThinking()
-            AppendSystemMessage($"Error restoring knowledge: {ex.Message}")
+            AppendSystemError($"Error restoring knowledge: {ex.Message}")
         End Try
     End Function
 
@@ -2150,7 +2159,7 @@ Public Class DiscussInky
             ' Pre-check: verify the alternate model file exists and has content
             Dim altPath = _context.INI_AlternateModelPath
             If String.IsNullOrWhiteSpace(altPath) OrElse Not ConfigurationResourceLoader.CanResolve(altPath) Then
-                AppendSystemMessage("Alternate model configuration source is invalid or unsupported.")
+                AppendSystemError("Alternate model configuration source is invalid or unsupported.")
                 Return
             End If
 
@@ -2225,26 +2234,34 @@ Public Class DiscussInky
     ''' Supports tooling when enabled and model supports it.
     ''' </summary>
     Private Async Function CallLlmWithSelectedModelAsync(systemPrompt As String, userPrompt As String,
-                                                          Optional archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing) As System.Threading.Tasks.Task(Of System.String)
-        _formLifetimeCts.Token.ThrowIfCancellationRequested()
+                                                          Optional archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing,
+                                                          Optional requestToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
+        If Not requestToken.CanBeCanceled Then requestToken = _formLifetimeCts.Token
+        requestToken.ThrowIfCancellationRequested()
         ' Capture UI state before leaving the UI thread
         Dim hideLog As Boolean = Not _chkShowToolingLog.Checked
-        Dim shouldUseTool As Boolean = ShouldUseTooling()
-        Dim toolsReady As Boolean = If(shouldUseTool, EnsureToolsSelected(), False)
+        Dim selectedModel As Global.SharedLibrary.SharedLibrary.ModelConfig = If(_alternateModelSelected, _alternateModelConfig, Nothing)
+        Dim sessionTools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig) = Nothing
+        If _agentMode.Active Then
+            selectedModel = _agentMode.Resolve(_context, sessionTools)
+        ElseIf ShouldUseTooling() AndAlso EnsureToolsSelected() Then
+            sessionTools = _selectedToolsForChat
+        End If
 
-        Await _modelSemaphore.WaitAsync(_formLifetimeCts.Token).ConfigureAwait(False)
+        Await _modelSemaphore.WaitAsync(requestToken).ConfigureAwait(False)
         Dim backupConfig As ModelConfig = Nothing
         Dim appliedAlternate As Boolean = False
         Dim useSecondApi As Boolean = False
 
         Try
+            requestToken.ThrowIfCancellationRequested()
             ' If the user selected an alternate model, apply it to the context as the "second model" just for this call.
-            If _alternateModelSelected AndAlso _alternateModelConfig IsNot Nothing Then
+            If selectedModel IsNot Nothing Then
                 ' Back up current config (the "original state at rest")
                 backupConfig = SharedMethods.GetCurrentConfig(_context)
 
                 ' Apply the selected alternate config
-                SharedMethods.ApplyModelConfig(_context, _alternateModelConfig)
+                SharedMethods.ApplyModelConfig(_context, selectedModel)
                 appliedAlternate = True
 
                 ' Enforce second API usage for alternate models
@@ -2255,19 +2272,19 @@ Public Class DiscussInky
             End If
 
             ' Check if tooling should be used
-            If shouldUseTool AndAlso toolsReady Then
+            If sessionTools IsNot Nothing AndAlso sessionTools.Count > 0 Then
                 ' Execute via tooling loop
                 Return Await Globals.ThisAddIn.ExecuteToolingLoop(
                     systemPrompt,
                     "",
-                    _selectedToolsForChat,
+                    sessionTools,
                     useSecondApi,
                     fullPromptOverride:=userPrompt,
                     hideSplash:=True,
                     hideLogWindow:=hideLog,
-                    progressSink:=Sub(status) UpdateAssistantThinking(status),
+                    progressSink:=Sub(status) UpdateAssistantThinking(status, requestToken),
                     semanticArchivePrepared:=archivePrepared,
-                    cancellationToken:=_formLifetimeCts.Token).ConfigureAwait(False)
+                    cancellationToken:=requestToken).ConfigureAwait(False)
             Else
                 ' Standard LLM call
                 Return Await LLM(_context,
@@ -2278,7 +2295,7 @@ Public Class DiscussInky
                                  0,
                                  useSecondApi,
                                  True,
-                                 cancellationToken:=_formLifetimeCts.Token).ConfigureAwait(False)
+                                 cancellationToken:=requestToken).ConfigureAwait(False)
             End If
 
         Finally
@@ -2334,9 +2351,9 @@ Public Class DiscussInky
         Dim toolingUiAvailable As Boolean = supportsCurrentModelTooling OrElse supportsToolTrigger
 
         _chkEnableTooling.Enabled = toolingUiAvailable
-        _btnTools.Enabled = toolingUiAvailable
+        _btnTools.Enabled = toolingUiAvailable OrElse _agentMode.Active
         _chkAdvancedTools.Enabled = toolingUiAvailable AndAlso _chkEnableTooling.Checked
-        _chkShowToolingLog.Enabled = toolingUiAvailable
+        _chkShowToolingLog.Enabled = toolingUiAvailable OrElse _agentMode.Active
 
         If Not toolingUiAvailable Then
             _chkEnableTooling.Checked = False
@@ -2386,13 +2403,15 @@ Public Class DiscussInky
     ''' </summary>
     Private Sub OnToolsClick(sender As Object, e As EventArgs)
         Try
-            Dim selectedTools = Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=True)
+            Dim selectedTools = If(_agentMode.Active,
+                Globals.ThisAddIn.SelectToolsForSession(forceDialog:=True, advancedOverride:=True),
+                Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=True))
 
             If selectedTools IsNot Nothing Then
                 _selectedToolsForChat = selectedTools
             End If
         Catch ex As Exception
-            AppendSystemMessage($"Error selecting tools: {ex.Message}")
+            AppendSystemError($"Error selecting tools: {ex.Message}")
         End Try
     End Sub
 
@@ -2502,7 +2521,7 @@ Public Class DiscussInky
         End If
 
         If Directory.Exists(filePath) Then
-            AppendSystemMessage($"Persona path must be a file, not a directory: {filePath}")
+            AppendSystemError($"Persona path must be a file, not a directory: {filePath}")
             Return False
         End If
 
@@ -2542,7 +2561,7 @@ Public Class DiscussInky
                 loadedAny = True
             Next
         Catch ex As Exception
-            AppendSystemMessage($"Error loading persona file: {ex.Message}")
+            AppendSystemError($"Error loading persona file: {ex.Message}")
             Return False
         End Try
 
@@ -2773,7 +2792,7 @@ Public Class DiscussInky
                 })
             Next
         Catch ex As Exception
-            AppendSystemMessage($"Error loading mission file: {ex.Message}")
+            AppendSystemError($"Error loading mission file: {ex.Message}")
         End Try
     End Sub
 
@@ -3052,7 +3071,7 @@ Public Class DiscussInky
     ''' </summary>
     Private Function AttachIndexFromFile(indexPath As String) As Boolean
         If String.IsNullOrWhiteSpace(indexPath) OrElse Not File.Exists(indexPath) Then
-            AppendSystemMessage("The selected index file does not exist.")
+            AppendSystemError("The selected index file does not exist.")
             Return False
         End If
 
@@ -3172,7 +3191,7 @@ Public Class DiscussInky
             File.Copy(sourceIndexPath, destination, overwrite:=False)
             AppendSystemMessage($"A reusable copy of the index was saved to: {destination}")
         Catch ex As Exception
-            AppendSystemMessage($"Could not save a Desktop copy of the index: {ex.Message}")
+            AppendSystemError($"Could not save a Desktop copy of the index: {ex.Message}")
         End Try
     End Sub
 
@@ -3199,7 +3218,10 @@ Public Class DiscussInky
     ''' </summary>
     Private Async Function BuildIndexExcerptsAsync(queryText As String,
                                                    conversation As String,
-                                                   Optional reportStatus As System.Action(Of String) = Nothing) As Task(Of String)
+                                                   Optional reportStatus As System.Action(Of String) = Nothing,
+                                                   Optional requestToken As System.Threading.CancellationToken = Nothing) As System.Threading.Tasks.Task(Of System.String)
+        If Not requestToken.CanBeCanceled Then requestToken = _formLifetimeCts.Token
+        requestToken.ThrowIfCancellationRequested()
         If _attachedIndexes.Count = 0 OrElse String.IsNullOrWhiteSpace(queryText) Then
             Return ""
         End If
@@ -3220,7 +3242,7 @@ Public Class DiscussInky
 
             If String.IsNullOrWhiteSpace(indexRef.ActivePath) OrElse Not File.Exists(indexRef.ActivePath) Then
                 unavailable += 1
-                AppendSystemMessage($"Attached index '{indexRef.DisplayName}' is unavailable. Check its path or attach it again.")
+                AppendSystemError($"Attached index '{indexRef.DisplayName}' is unavailable. Check its path or attach it again.")
                 reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' is unavailable and was skipped.")
                 Continue For
             End If
@@ -3248,7 +3270,8 @@ Public Class DiscussInky
                         queryText,
                         If(conversation, ""),
                         turn,
-                        options, _formLifetimeCts.Token)
+                        options, requestToken)
+                requestToken.ThrowIfCancellationRequested()
                 If FormLifetimeEnded Then Return ""
 
                 Dim matchCount As Integer =
@@ -3279,16 +3302,16 @@ Public Class DiscussInky
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — {matchCount:N0} relevant segment(s) found.")
                 ElseIf retrieval Is Nothing OrElse Not retrieval.IsIndexed Then
                     unavailable += 1
-                    AppendSystemMessage($"Could not read the semantic index in '{indexRef.DisplayName}'. Check the file or attach it again.")
+                    AppendSystemError($"Could not read the semantic index in '{indexRef.DisplayName}'. Check the file or attach it again.")
                 Else
                     _indexConversationState(indexRef.Id) = turn
                     reportStatus?.Invoke($"Index {position} of {total}: '{indexRef.DisplayName}' — no relevant material found.")
                 End If
-            Catch ex As System.OperationCanceledException When _formLifetimeCts.IsCancellationRequested
+            Catch ex As System.Exception When requestToken.IsCancellationRequested
                 Throw
             Catch ex As System.Exception
                 unavailable += 1
-                AppendSystemMessage($"Index retrieval failed for '{indexRef.DisplayName}': {ex.Message}")
+                AppendSystemError($"Index retrieval failed for '{indexRef.DisplayName}': {ex.Message}")
             End Try
         Next
 
@@ -3352,7 +3375,7 @@ Public Class DiscussInky
             Dim isFile = File.Exists(selectedPath)
 
             If Not isFile AndAlso Not isDirectory Then
-                AppendSystemMessage("Selected path does not exist.")
+                AppendSystemError("Selected path does not exist.")
                 Return
             End If
 
@@ -3472,7 +3495,7 @@ Public Class DiscussInky
                 End If
 
                 If filesToProcess.Count = 0 Then
-                    AppendSystemMessage($"No supported files found in directory '{selectedPath}'.")
+                    AppendSystemError($"No supported files found in directory '{selectedPath}'.")
                     Return
                 End If
             End If
@@ -3628,7 +3651,7 @@ Public Class DiscussInky
             End If
 
             If String.IsNullOrWhiteSpace(combinedContent) Then
-                AppendSystemMessage("Failed to load knowledge or all files are empty.")
+                AppendSystemError("Failed to load knowledge or all files are empty.")
                 Return
             End If
 
@@ -3658,7 +3681,7 @@ Public Class DiscussInky
                         $"Knowledge {If(appendToExisting, "added and persisted", "loaded and persisted")} " &
                         $"({GetKnowledgeSummaryText()}, {ctx.LoadedFiles.Count:N0} new file(s)).")
                 Catch ex As System.Exception
-                    AppendSystemMessage(
+                    AppendSystemError(
                         $"Knowledge {If(appendToExisting, "added", "loaded")} ({GetKnowledgeSummaryText()}) but failed to persist: {ex.Message}")
                 End Try
             ElseIf Not _chkPersistKnowledge.Checked Then
@@ -3678,7 +3701,7 @@ Public Class DiscussInky
 
         Catch ex As Exception
             RemoveWorkingIndicator()
-            AppendSystemMessage($"Error loading knowledge: {ex.Message}")
+            AppendSystemError($"Error loading knowledge: {ex.Message}")
             BringDiscussFormToFront()
         End Try
     End Function
@@ -3717,7 +3740,7 @@ Public Class DiscussInky
 
         Catch ex As Exception
             If Not silent Then
-                AppendSystemMessage($"Error loading {Path.GetFileName(filePath)}: {ex.Message}")
+                AppendSystemError($"Error loading {Path.GetFileName(filePath)}: {ex.Message}")
             End If
             Return ("", False, False)
         End Try
@@ -3821,7 +3844,7 @@ Public Class DiscussInky
                 Dim loaded = Await LoadSingleKnowledgeFileAsync(selectedPath, enableOCR:=False, silent:=False)
 
                 If loaded.UserCancelled OrElse String.IsNullOrWhiteSpace(loaded.Content) Then
-                    AppendSystemMessage($"Could not read '{fileName}' for indexing.")
+                    AppendSystemError($"Could not read '{fileName}' for indexing.")
                     Return False
                 End If
 
@@ -3904,7 +3927,7 @@ Public Class DiscussInky
             Return False
 
         Catch ex As Exception
-            AppendSystemMessage($"Failed to convert '{fileName}' to an index: {ex.Message}")
+            AppendSystemError($"Failed to convert '{fileName}' to an index: {ex.Message}")
 
             Try
                 If File.Exists(outputPath) Then
@@ -4770,7 +4793,7 @@ Public Class DiscussInky
         ' can align segments to document boundaries.
         Dim combined As String = BuildKnowledgeContentFromEntries(targetEntries)
         If String.IsNullOrWhiteSpace(combined) Then
-            AppendSystemMessage("The selected knowledge documents produced no content to index.")
+            AppendSystemError("The selected knowledge documents produced no content to index.")
             Return 0
         End If
 
@@ -4878,7 +4901,7 @@ Public Class DiscussInky
             Return 0
 
         Catch ex As Exception
-            AppendSystemMessage($"Failed to make the selected knowledge searchable: {ex.Message}")
+            AppendSystemError($"Failed to make the selected knowledge searchable: {ex.Message}")
 
             Try
                 If File.Exists(outputPath) Then
@@ -4937,7 +4960,7 @@ Public Class DiscussInky
                     editedCount += 1
                 End If
             Catch ex As Exception
-                AppendSystemMessage($"Could not edit document{entry.Number}: {ex.Message}")
+                AppendSystemError($"Could not edit document{entry.Number}: {ex.Message}")
             Finally
                 Try
                     If File.Exists(tempPath) Then
@@ -5021,13 +5044,13 @@ Public Class DiscussInky
 
                 If String.IsNullOrWhiteSpace(compactedText) Then
                     failedCount += 1
-                    AppendSystemMessage($"Compaction returned an empty response for document{entry.Number}. The original content was kept.")
+                    AppendSystemError($"Compaction returned an empty response for document{entry.Number}. The original content was kept.")
                     Continue For
                 End If
 
                 If IsKnowledgeRateLimitResponse(compactedText) Then
                     failedCount += 1
-                    AppendSystemMessage($"Compaction returned a 429-style response for document{entry.Number}. The original content was kept.")
+                    AppendSystemError($"Compaction returned a 429-style response for document{entry.Number}. The original content was kept.")
                     Continue For
                 End If
 
@@ -5051,7 +5074,7 @@ Public Class DiscussInky
         End If
 
         If failedCount > 0 Then
-            AppendSystemMessage($"The original content was preserved for {failedCount:N0} knowledge document(s).")
+            AppendSystemError($"The original content was preserved for {failedCount:N0} knowledge document(s).")
         End If
 
         If cancelled Then
@@ -5122,7 +5145,9 @@ Public Class DiscussInky
 
     Private Async Function TryHandleKnowledgeCompactionOpportunityAsync(response As String,
                                                                         originalUserText As String,
-                                                                        toolTriggerDetected As Boolean) As Task(Of Boolean)
+                                                                        toolTriggerDetected As System.Boolean,
+                                                                        requestToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
+        requestToken.ThrowIfCancellationRequested()
         If Not ShouldOfferKnowledgeCompaction(response) Then
             Return False
         End If
@@ -5130,9 +5155,9 @@ Public Class DiscussInky
         RemoveAssistantThinking()
 
         If String.IsNullOrWhiteSpace(response) Then
-            AppendSystemMessage("The AI returned an empty response. This can indicate that the local knowledge is too large.")
+            AppendSystemError("The AI returned an empty response. This can indicate that the local knowledge is too large.")
         Else
-            AppendSystemMessage("The AI returned a 429-style response. This can indicate that the local knowledge is too large.")
+            AppendSystemError("The AI returned a 429-style response. This can indicate that the local knowledge is too large.")
         End If
 
         Dim openManager As Integer =
@@ -5150,6 +5175,7 @@ Public Class DiscussInky
             Await ManageKnowledgeDocumentsAsync(
                 "Select one or more knowledge documents. Compact uses the same prompt for all selected documents.")
 
+        requestToken.ThrowIfCancellationRequested()
         BringDiscussFormToFront()
 
         If affectedCount <= 0 Then
@@ -5163,9 +5189,10 @@ Public Class DiscussInky
                 "No, not now",
                 $"{AN} - Retry Prompt")
 
+        requestToken.ThrowIfCancellationRequested()
         If retryPrompt = 1 Then
             ShowAssistantThinking()
-            Await SendAsync(originalUserText, toolTriggerDetected)
+            Await SendAsync(originalUserText, toolTriggerDetected, requestToken)
         End If
 
         Return True
@@ -5199,7 +5226,10 @@ Public Class DiscussInky
             Return
         End If
 
+        Dim historyStart As System.Int32 = _history.Count
         Try
+            _turn.Start(_formLifetimeCts.Token, _btnSend, _discussionView)
+            _btnClear.Enabled = False
             Dim promptToStore As String = If(explicitToolTriggerDetected, $"{ToolTrigger} {userText}".Trim(), userText)
 
             Try
@@ -5213,9 +5243,25 @@ Public Class DiscussInky
             _txtInput.Clear()
             ShowAssistantThinking()
 
-            Await SendAsync(userText, explicitToolTriggerDetected)
+            Await SendAsync(userText, explicitToolTriggerDetected, _turn.Token)
         Finally
-            EndExclusive()
+            Dim cancelled As System.Boolean = _turn.Cancelling
+            Try
+                _turn.Finish(FormLifetimeEnded)
+                If Not FormLifetimeEnded Then
+                    _btnClear.Enabled = True
+                    If cancelled Then
+                        RemoveAssistantThinking()
+                        If _history.Count = historyStart + 1 AndAlso _history(historyStart).Role = "user" Then
+                            _history.RemoveAt(historyStart)
+                        End If
+                        AppendSystemMessage("Request cancelled.")
+                        PersistTranscriptLimited()
+                    End If
+                End If
+            Finally
+                EndExclusive()
+            End Try
         End Try
     End Sub
 
@@ -5279,7 +5325,8 @@ Public Class DiscussInky
             End If
 
             If diagrams.Count = 0 Then
-                sel.TypeText(selectedChatText)
+                Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(sel.Range, mail:=False)
+                sel.TypeText(quotes.FormatProse(selectedChatText, rich:=True))
                 AppendSystemMessage("Selected chat text inserted into the active document.")
                 Return
             End If
@@ -5297,7 +5344,7 @@ Public Class DiscussInky
             AppendSystemMessage("Selected chat text inserted into the active document.")
             ReportDiscussionDiagramWidth(diagramNeedsMoreWidth)
         Catch ex As Exception
-            AppendSystemMessage($"Error inserting selected chat text into document: {ex.Message}")
+            AppendSystemError($"Error inserting selected chat text into document: {ex.Message}")
         End Try
     End Sub
 
@@ -5314,7 +5361,7 @@ Public Class DiscussInky
 
             Dim app = Globals.ThisAddIn.Application
             If app Is Nothing Then
-                AppendSystemMessage("Word application is not available.")
+                AppendSystemError("Word application is not available.")
                 Return
             End If
 
@@ -5402,7 +5449,8 @@ Public Class DiscussInky
             sel.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
             Dim diagramNeedsMoreWidth As System.Boolean = False
             If diagrams.Count = 0 Then
-                InsertTextWithMarkdown(sel, mdBuilder.ToString(), True)
+                Dim exportQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(sel.Range, mail:=False)
+                InsertTextWithMarkdown(sel, exportQuotes.FormatProse(mdBuilder.ToString(), rich:=True), True)
             Else
                 diagramNeedsMoreWidth = WriteDiscussionWithDiagrams(sel, mdBuilder.ToString(), diagrams, newDoc)
             End If
@@ -5415,7 +5463,7 @@ Public Class DiscussInky
             ReportDiscussionDiagramWidth(diagramNeedsMoreWidth)
 
         Catch ex As Exception
-            AppendSystemMessage($"Error exporting to document: {ex.Message}")
+            AppendSystemError($"Error exporting to document: {ex.Message}")
         End Try
     End Sub
 
@@ -5439,7 +5487,7 @@ Public Class DiscussInky
 
             AdjustDiscussionFont(e.Delta)
         Catch ex As System.Exception
-            AppendSystemMessage($"Error changing input font size: {ex.Message}")
+            AppendSystemError($"Error changing input font size: {ex.Message}")
         End Try
     End Sub
 
@@ -5677,8 +5725,9 @@ Public Class DiscussInky
     ''' </summary>
     ''' <param name="userText">User's message text.</param>
     ''' <param name="toolTriggerDetected">True if the user included "(t)" in their prompt.</param>
-    Private Async Function SendAsync(userText As String, Optional toolTriggerDetected As Boolean = False) As Task
-        If FormLifetimeEnded Then Return
+    Private Async Function SendAsync(userText As String, toolTriggerDetected As System.Boolean,
+                                     requestToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
         Try
             Dim explicitToolTriggerDetected As Boolean = toolTriggerDetected
             Dim restoreUserText As String = If(explicitToolTriggerDetected, $"{ToolTrigger} {userText}".Trim(), userText)
@@ -5695,7 +5744,7 @@ Public Class DiscussInky
                 SharedMethods.HasToolingCapableSpecialTaskModel(_context, _context.INI_AlternateModelPath, "ToolDefaultModel")
 
             Dim autoToolTriggerFromCheckbox As Boolean =
-                _chkEnableTooling.Checked AndAlso
+                Not _agentMode.Active AndAlso _chkEnableTooling.Checked AndAlso
                 Not supportsCurrentModelTooling AndAlso
                 supportsToolTrigger
 
@@ -5736,8 +5785,8 @@ Public Class DiscussInky
             Dim cleanedUserText = userText
             If Global.SharedLibrary.SharedLibrary.SemanticArchiveTriggerHelper.HasSemanticArchiveTrigger(userText) Then
                 archivePrepared = Await Global.SharedLibrary.SharedLibrary.SemanticArchiveHostIntegration.PrepareAsync(
-                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, conversation:=BuildConversationForAutoResponder())
-                If FormLifetimeEnded Then Return
+                    _context, userText, Globals.ThisAddIn.CreateSelectedSemanticArchiveRunScope(), allowInteractiveSelection:=True, cancellationToken:=requestToken, conversation:=BuildConversationForAutoResponder())
+                If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
                 cleanedUserText = archivePrepared.CleanPrompt
                 systemPrompt &= System.Environment.NewLine & archivePrepared.ContextText
                 AppendSystemMessage("Semantic Archives: " & archivePrepared.Status)
@@ -5768,10 +5817,11 @@ Public Class DiscussInky
                         Dim kbResolveOptions As KnowledgeTriggerHelper.KnowledgeResolveOptions = Nothing
                         If Not String.IsNullOrWhiteSpace(knowledgeTaskPrompt) Then
                             kbResolveOptions = New KnowledgeTriggerHelper.KnowledgeResolveOptions With {
-                    .TaskPrompt = knowledgeTaskPrompt,
-                    .IncludeRelevantExtracts = True,
-                    .IncludeFullDocumentContent = False
-                }
+                                .TaskPrompt = knowledgeTaskPrompt,
+                                .IncludeRelevantExtracts = True,
+                                .IncludeFullDocumentContent = False,
+                                .RequestCancellation = requestToken
+                            }
                         End If
 
                         Dim kbSplash As New SharedMethods.SplashScreen("Querying Knowledge Store...   ")
@@ -5780,6 +5830,7 @@ Public Class DiscussInky
 
                         Dim kbResolved As (Content As String, StatusMessage As String)
                         Try
+                            requestToken.ThrowIfCancellationRequested()
                             kbResolved = Await KnowledgeTriggerHelper.ResolveKnowledgeAsync(kbRequest, _context, kbResolveOptions)
                         Finally
                             If kbSplash.InvokeRequired Then
@@ -5793,7 +5844,7 @@ Public Class DiscussInky
                             End If
                         End Try
 
-                        If FormLifetimeEnded Then Return
+                        If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
                         If Not String.IsNullOrWhiteSpace(kbResolved.Content) Then
                             kbContext = kbResolved.Content
 
@@ -5811,8 +5862,10 @@ Public Class DiscussInky
                                        $"Knowledge store: {kbResolved.StatusMessage}"))
                         End If
                     End If
-                Catch ex As Exception
-                    AppendSystemMessage($"Knowledge store query failed: {ex.Message}")
+                Catch ex As System.Exception When requestToken.IsCancellationRequested
+                    Return
+                Catch ex As System.Exception
+                    AppendSystemError($"Knowledge store query failed: {ex.Message}")
                 End Try
             End If
 
@@ -5840,7 +5893,8 @@ Public Class DiscussInky
                 indexExcerpts = Await BuildIndexExcerptsAsync(
                     cleanedUserText,
                     BuildConversationForAutoResponder(),
-                    Sub(status As String) UpdateAssistantThinking(status))
+                    Sub(status As System.String) UpdateAssistantThinking(status, requestToken), requestToken)
+                requestToken.ThrowIfCancellationRequested()
 
                 If Not String.IsNullOrWhiteSpace(indexExcerpts) Then
                     UpdateAssistantThinking($"Relevant material found. {_currentPersonaName} is now thinking ...")
@@ -5848,9 +5902,9 @@ Public Class DiscussInky
                     UpdateAssistantThinking($"No excerpts loaded from the attached index(es). {_currentPersonaName} is now thinking ...")
                 End If
             Else
-                indexExcerpts = Await BuildIndexExcerptsAsync(cleanedUserText, BuildConversationForAutoResponder())
+                indexExcerpts = Await BuildIndexExcerptsAsync(cleanedUserText, BuildConversationForAutoResponder(), requestToken:=requestToken)
             End If
-            If FormLifetimeEnded Then Return
+            If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
             If Not String.IsNullOrWhiteSpace(indexExcerpts) Then
                 sb.AppendLine("<Indexed Sources>")
                 sb.AppendLine("The following are the most relevant excerpts retrieved from attached indexed documents for this message. " &
@@ -5898,6 +5952,7 @@ Public Class DiscussInky
             ' ──────────────────────────────────────────────────────────────
             Dim toolTriggerConfig As ModelConfig = Nothing
 
+            Dim answer As System.String
             If toolTriggerDetected Then
                 If Not SharedMethods.TryGetSpecialTaskModelConfig(
                     _context,
@@ -5906,81 +5961,54 @@ Public Class DiscussInky
                     toolTriggerConfig) Then
 
                     RemoveAssistantThinking()
-                    AppendSystemMessage($"The {ToolTrigger} trigger was requested, but no model with 'ToolDefaultModel=True' was found in the alternate model configuration. Please add a ToolDefaultModel entry to your configuration file.")
+                    AppendSystemError($"The {ToolTrigger} trigger was requested, but no model with 'ToolDefaultModel=True' was found in the alternate model configuration. Please add a ToolDefaultModel entry to your configuration file.")
                     Ui(Sub() _txtInput.Text = restoreUserText)
                     Return
                 End If
 
                 If Not SharedMethods.ModelSupportsTooling(toolTriggerConfig) Then
                     RemoveAssistantThinking()
-                    AppendSystemMessage($"The {ToolTrigger} trigger found a ToolDefaultModel, but it does not support {Globals.ThisAddIn.ToolFriendlyName.ToLower}. Please check the model's APICall_ToolInstructions setting.")
+                    AppendSystemError($"The {ToolTrigger} trigger found a ToolDefaultModel, but it does not support {Globals.ThisAddIn.ToolFriendlyName.ToLower}. Please check the model's APICall_ToolInstructions setting.")
                     Ui(Sub() _txtInput.Text = restoreUserText)
                     Return
                 End If
 
-                ' Ensure tools are selected
-                If _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
+                ' Keep an explicit one-shot model override, including in Agentic Mode.
+                Dim triggerTools As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig) = Nothing
+                If _agentMode.Active Then
+                    _agentMode.Resolve(_context, triggerTools)
+                ElseIf _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
                     _selectedToolsForChat = Globals.ThisAddIn.SelectDiscussInkyToolsForSession(forceDialog:=False)
 
                     If _selectedToolsForChat Is Nothing OrElse _selectedToolsForChat.Count = 0 Then
                         RemoveAssistantThinking()
-                        AppendSystemMessage($"The {ToolTrigger} trigger requires {Globals.ThisAddIn.ToolFriendlyName.ToLower} to be selected. Please select at least one tool and try again.")
+                        AppendSystemError($"The {ToolTrigger} trigger requires {Globals.ThisAddIn.ToolFriendlyName.ToLower} to be selected. Please select at least one tool and try again.")
                         Ui(Sub() _txtInput.Text = restoreUserText)
                         Return
                     End If
                 End If
 
+                If triggerTools Is Nothing Then triggerTools = _selectedToolsForChat
+
                 ' Execute via tooling loop with one-shot ToolDefaultModel config
                 Dim hideLog As Boolean = Not _chkShowToolingLog.Checked
-                Await _modelSemaphore.WaitAsync(_formLifetimeCts.Token).ConfigureAwait(False)
+                Await _modelSemaphore.WaitAsync(requestToken)
                 Dim backupConfig As ModelConfig = Nothing
                 Try
+                    requestToken.ThrowIfCancellationRequested()
                     backupConfig = SharedMethods.GetCurrentConfig(_context)
                     SharedMethods.ApplyModelConfig(_context, toolTriggerConfig)
 
-                    Dim answer = Await Globals.ThisAddIn.ExecuteToolingLoop(
+                    answer = Await Globals.ThisAddIn.ExecuteToolingLoop(
                         systemPrompt,
                         userText,
-                        _selectedToolsForChat,
+                        triggerTools,
                         True,
                         fullPromptOverride:=sb.ToString(),
                         hideSplash:=True,
                         hideLogWindow:=hideLog,
                         semanticArchivePrepared:=archivePrepared,
-                        cancellationToken:=_formLifetimeCts.Token).ConfigureAwait(False)
-
-                    If FormLifetimeEnded Then Return
-                    answer = If(answer, "").Trim()
-
-                    If Await TryHandleKnowledgeCompactionOpportunityAsync(answer, userText, toolTriggerDetected) Then
-                        Return
-                    End If
-
-                    ' Guard against an empty/whitespace response so the chat does not render a
-                    ' bare persona line. Surface it as a system message and restore the prompt.
-                    If String.IsNullOrWhiteSpace(answer) Then
-                        RemoveAssistantThinking()
-                        AppendSystemMessage("The model returned an empty response. Please try again.")
-                        Ui(Sub() _txtInput.Text = restoreUserText)
-
-                        If _history.Count > 0 AndAlso _history(_history.Count - 1).Role = "user" Then
-                            _history.RemoveAt(_history.Count - 1)
-                        End If
-
-                        Return
-                    End If
-
-                    ' Process InkyMemory updates from LLM response (if enabled)
-                    If _chkInkyMemory.Checked Then
-                        answer = SharedMethods.ProcessInkyMemoryResponse(answer, _context.INI_InkyMemoryCap)
-                    End If
-
-                    RemoveAssistantThinking()
-                    AppendAssistantMarkdown(answer)
-                    _history.Add(("assistant", answer))
-
-                    PersistChatHtml()
-                    PersistTranscriptLimited()
+                        cancellationToken:=requestToken)
                 Finally
                     If backupConfig IsNot Nothing Then
                         SharedMethods.RestoreDefaults(_context, backupConfig)
@@ -5988,30 +6016,21 @@ Public Class DiscussInky
                     _modelSemaphore.Release()
                 End Try
 
-                Return
+            Else
+                answer = Await CallLlmWithSelectedModelAsync(systemPrompt, sb.ToString(), archivePrepared, requestToken)
             End If
 
-            ' ──────────────────────────────────────────────────────────────
-            ' Standard LLM call (existing behavior)
-            ' If the current model supports tooling and Enable Tooling is checked,
-            ' CallLlmWithSelectedModelAsync already handles that path.
-            ' ──────────────────────────────────────────────────────────────
-            Dim sw = Stopwatch.StartNew()
-            Dim stdAnswer = Await CallLlmWithSelectedModelAsync(systemPrompt, sb.ToString(), archivePrepared)
-            If FormLifetimeEnded Then Return
-            sw.Stop()
-
-            stdAnswer = If(stdAnswer, "").Trim()
-
-            If Await TryHandleKnowledgeCompactionOpportunityAsync(stdAnswer, userText, toolTriggerDetected) Then
-                Return
-            End If
+            If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
+            answer = If(answer, "").Trim()
+            If Await TryHandleKnowledgeCompactionOpportunityAsync(answer, userText, toolTriggerDetected, requestToken) Then Return
+            If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
+            _turn.BeginCommit()
 
             ' Guard against an empty/whitespace response so the chat does not render a
             ' bare persona line. Surface it as a system message and restore the prompt.
-            If String.IsNullOrWhiteSpace(stdAnswer) Then
+            If String.IsNullOrWhiteSpace(answer) Then
                 RemoveAssistantThinking()
-                AppendSystemMessage("The model returned an empty response. Please try again.")
+                AppendSystemError("The model returned an empty response. Please try again.")
                 Ui(Sub() _txtInput.Text = restoreUserText)
 
                 If _history.Count > 0 AndAlso _history(_history.Count - 1).Role = "user" Then
@@ -6023,18 +6042,18 @@ Public Class DiscussInky
 
             ' Process InkyMemory updates from LLM response (if enabled)
             If _chkInkyMemory.Checked Then
-                stdAnswer = SharedMethods.ProcessInkyMemoryResponse(stdAnswer, _context.INI_InkyMemoryCap)
+                answer = SharedMethods.ProcessInkyMemoryResponse(answer, _context.INI_InkyMemoryCap)
             End If
 
             RemoveAssistantThinking()
-            AppendAssistantMarkdown(stdAnswer)
-            _history.Add(("assistant", stdAnswer))
+            AppendAssistantMarkdown(answer)
+            _history.Add(("assistant", answer))
 
             PersistChatHtml()
             PersistTranscriptLimited()
 
-        Catch ex As Exception
-            If FormLifetimeEnded Then Return
+        Catch ex As System.Exception
+            If FormLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
             RemoveAssistantThinking()
             AppendAssistantMarkdown("*(Error: " & System.Security.SecurityElement.Escape(ex.Message) & ")*")
         End Try
@@ -6068,7 +6087,10 @@ Public Class DiscussInky
                     .msg.assistant .who{{color:#003366;}}
                     .msg.autoresponder{{background:#f3e8ff;border-left:3px solid #8b5cf6;padding:8px 10px;border-radius:4px;margin-right:40px;}}
                     .msg.autoresponder .who{{color:#6d28d9;}}
-                    .msg.system{{color:#666;font-style:italic;background:#f9f9f9;padding:4px 8px;border-radius:4px;}}
+                    .msg.system{{color:#424f61;background:#f2f4f7;border:1px solid #dde2e8;border-radius:9px;padding:7px 10px 7px 32px;position:relative;white-space:pre-wrap;word-wrap:break-word;}}
+                    .msg.system:before{{content:'i';position:absolute;left:9px;top:8px;width:15px;line-height:15px;text-align:center;font-weight:bold;border:1px solid currentColor;border-radius:50%;}}
+                    .msg.system.error{{color:#90212c;background:#fff1f0;border-color:#efc8c9;}}
+                    .msg.system.error:before{{content:'!';}}
                     .msg.thinking .content{{opacity:.75;font-style:italic;}}
                     a{{color:#0068c9;text-decoration:underline;cursor:pointer;}}
                     pre{{white-space:pre-wrap;background:#f6f8fa;border:1px solid #e1e4e8;border-radius:4px;padding:6px;}}"
@@ -6269,9 +6291,14 @@ Public Class DiscussInky
     ''' <summary>
     ''' Adds a system message block and persists HTML.
     ''' </summary>
-    Private Sub AppendSystemMessage(text As String)
+    Private Sub AppendSystemError(text As System.String)
+        AppendSystemMessage(text, isFailure:=True)
+    End Sub
+
+    Private Sub AppendSystemMessage(text As System.String, Optional isFailure As System.Boolean = False)
         Dim encoded = WebUtility.HtmlEncode(text)
-        AppendHtml($"<div class='msg system'>{encoded}</div>")
+        Dim classes As System.String = If(isFailure, "msg system error", "msg system")
+        AppendHtml($"<div class='{classes}'>{encoded}</div>")
         PersistChatHtml()
     End Sub
 
@@ -6288,9 +6315,11 @@ Public Class DiscussInky
     ''' (e.g., that attached indexes are being searched) instead of a static 'Thinking...' label.
     ''' No-op when no placeholder is currently shown.
     ''' </summary>
-    Private Sub UpdateAssistantThinking(statusText As String)
-        If String.IsNullOrEmpty(_lastThinkingId) Then Return
+    Private Sub UpdateAssistantThinking(statusText As System.String, Optional requestToken As System.Threading.CancellationToken = Nothing)
+        Dim indicator As System.String = _lastThinkingId
+        If System.String.IsNullOrEmpty(indicator) Then Return
         Ui(Sub()
+               If requestToken.IsCancellationRequested OrElse indicator <> _lastThinkingId Then Return
                Try
                    MirrorDiscussion(New With {.indicator = _lastThinkingId, .caption = statusText})
                    If _chat.Document IsNot Nothing Then
@@ -6809,7 +6838,7 @@ Public Class DiscussInky
             Await ShowDiscussionSummaryAsync(roundCount)
 
         Catch ex As Exception
-            AppendSystemMessage($"Autorespond error: {ex.Message}")
+            AppendSystemError($"Autorespond error: {ex.Message}")
         Finally
             If useProgressBar Then
                 ProgressBarModule.CancelOperation = True
@@ -7362,7 +7391,7 @@ Public Class DiscussInky
 
         Catch ex As Exception
             RemoveAssistantThinking()
-            AppendSystemMessage($"Error generating missions: {ex.Message}")
+            AppendSystemError($"Error generating missions: {ex.Message}")
             Return (False, "", "")
         End Try
     End Function
@@ -7597,7 +7626,7 @@ Public Class DiscussInky
             Await ShowDiscussionSummaryAsync(roundCount)
 
         Catch ex As Exception
-            AppendSystemMessage($"Sort It Out error: {ex.Message}")
+            AppendSystemError($"Sort It Out error: {ex.Message}")
         Finally
             If useProgressBar Then
                 ProgressBarModule.CancelOperation = True
@@ -7790,7 +7819,7 @@ Public Class DiscussInky
                 RemoveAssistantThinking()
 
                 If String.IsNullOrWhiteSpace(summaryResult) Then
-                    AppendSystemMessage("Could not generate summary.")
+                    AppendSystemError("Could not generate summary.")
                     Return
                 End If
 
@@ -7806,7 +7835,7 @@ Public Class DiscussInky
 
         Catch ex As Exception
             RemoveAssistantThinking()
-            AppendSystemMessage($"Error generating summary: {ex.Message}")
+            AppendSystemError($"Error generating summary: {ex.Message}")
         End Try
     End Function
 
@@ -8148,7 +8177,7 @@ Public Class DiscussInky
                     End If
                 End If
             Catch ex As Exception
-                AppendSystemMessage($"Failed to copy index '{indexRef.DisplayName}': {ex.Message}")
+                AppendSystemError($"Failed to copy index '{indexRef.DisplayName}': {ex.Message}")
             End Try
 
             ordinal += 1
@@ -8167,7 +8196,7 @@ Public Class DiscussInky
                 Directory.Delete(directoryPath, recursive:=True)
             End If
         Catch ex As Exception
-            AppendSystemMessage($"Failed to delete index storage: {ex.Message}")
+            AppendSystemError($"Failed to delete index storage: {ex.Message}")
         End Try
     End Sub
 
@@ -8406,7 +8435,7 @@ Public Class DiscussInky
                 Catch ex As System.Exception When TypeOf ex Is System.Xml.XmlException OrElse TypeOf ex Is System.IO.InvalidDataException
                     ' A corrupt, expired snapshot must not block rotation. Keep any unknown index files.
                     RiCrashLogger.LogException("DISCUSS_ARCHIVE_EXPIRED_INDEX_LIST_INVALID", ex)
-                    AppendSystemMessage("Red Ink could not identify indexes for an expired version and kept them for safety.")
+                    AppendSystemError("Red Ink could not identify indexes for an expired version and kept them for safety.")
                 End Try
                 System.IO.File.Delete(expired)
             Next
@@ -8427,7 +8456,7 @@ Public Class DiscussInky
             Next
         Catch ex As System.Exception
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_VERSION_CLEANUP_FAILED", ex)
-            AppendSystemMessage("Red Ink saved the dialogue but could not finish removing old versions or indexes. Check file access before the next update.")
+            AppendSystemError("Red Ink saved the dialogue but could not finish removing old versions or indexes. Check file access before the next update.")
         End Try
     End Sub
 
@@ -8436,7 +8465,7 @@ Public Class DiscussInky
             My.Settings.DiscussLastSessionStateXml = BuildSessionStateXml()
             My.Settings.Save()
         Catch ex As System.Exception
-            AppendSystemMessage("Archive saved or restored, but its link could not be persisted: " & ex.Message)
+            AppendSystemError("Archive saved or restored, but its link could not be persisted: " & ex.Message)
         End Try
     End Sub
 
@@ -9155,7 +9184,7 @@ Public Class DiscussInky
 
         Catch ex As System.Exception
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_RESTORE_FAILED", ex)
-            AppendSystemMessage($"Failed to restore dialogue archive: {ex.Message}")
+            AppendSystemError($"Failed to restore dialogue archive: {ex.Message}")
             Return False
         End Try
     End Function
@@ -9211,7 +9240,7 @@ Public Class DiscussInky
         Next
 
         If missing.Count > 0 Then
-            AppendSystemMessage(
+            AppendSystemError(
                 $"{missing.Count:N0} attached index file(s) could not be found and were skipped: {String.Join(", ", missing)}.")
         End If
     End Sub
@@ -9392,7 +9421,7 @@ Public Class DiscussInky
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_SAVE_FAILED", ex)
             SetCurrentActiveDialogueArchive(previousArchiveName, previousArchiveFilePath, previousBaselineHash, previousVersion)
             _activeProjectTitle = previousTitle
-            AppendSystemMessage($"Failed to archive dialogue: {ex.Message}")
+            AppendSystemError($"Failed to archive dialogue: {ex.Message}")
             Return False
         End Try
     End Function
@@ -9523,7 +9552,7 @@ Public Class DiscussInky
                                                     Optional versionPath As System.String = Nothing) As Boolean
         Try
             If String.IsNullOrWhiteSpace(filePath) OrElse Not File.Exists(filePath) Then
-                AppendSystemMessage("The selected dialogue archive no longer exists.")
+                AppendSystemError("The selected dialogue archive no longer exists.")
                 Return False
             End If
 
@@ -9557,7 +9586,7 @@ Public Class DiscussInky
 
         Catch ex As System.Exception
             RiCrashLogger.LogException("DISCUSS_ARCHIVE_READ_FAILED", ex)
-            AppendSystemMessage($"Failed to load dialogue archive: {ex.Message}")
+            AppendSystemError($"Failed to load dialogue archive: {ex.Message}")
             Return False
         End Try
     End Function
@@ -9944,7 +9973,7 @@ Public Class DiscussInky
                         applyCatalogChanges.Invoke()
                         refreshArchiveInfo.Invoke()
                     Catch ex As System.Exception
-                        AppendSystemMessage($"Failed to delete archived dialogue: {ex.Message}")
+                        AppendSystemError($"Failed to delete archived dialogue: {ex.Message}")
                     End Try
                 End Sub
 

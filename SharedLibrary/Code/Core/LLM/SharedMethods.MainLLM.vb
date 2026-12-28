@@ -260,6 +260,32 @@ Namespace SharedLibrary
             Return ""
         End Function
 
+        ' A structured editor formats only the generated fields after parsing.
+        ' A logical call scope also covers asynchronous model switches and retries
+        ' without changing the host settings or another concurrent request.
+        Private Shared ReadOnly DeferDashConversion As New System.Threading.AsyncLocal(Of System.Boolean)()
+
+        Public Shared Function BeginDeferredDashConversion() As System.IDisposable
+            Return New DashConversionScope()
+        End Function
+
+        Private NotInheritable Class DashConversionScope
+            Implements System.IDisposable
+            Private ReadOnly _previous As System.Boolean
+            Private _disposed As System.Boolean
+
+            Friend Sub New()
+                _previous = DeferDashConversion.Value
+                DeferDashConversion.Value = True
+            End Sub
+
+            Public Sub Dispose() Implements System.IDisposable.Dispose
+                If _disposed Then Return
+                _disposed = True
+                DeferDashConversion.Value = _previous
+            End Sub
+        End Class
+
         ''' <summary>
         ''' Applies the Swiss orthography display preference only to ordinary presentation prose.
         ''' Markdig owns Markdown structure recognition; only proven LiteralInline source spans are
@@ -785,9 +811,18 @@ Namespace SharedLibrary
         ''' <param name="ToolExecution">If <c>True</c> then LLM expects to be in the tooling execution mode when calling an LLM (necessary for building APICall).</c>.</param>
         ''' <param name="transportRetryProfile">Provider-agnostic transport retry profile. Inherit uses the current async-flow scope and otherwise falls back to Interactive.</param>
         ''' <returns>Extracted text from the JSON response. Caller cancellation is propagated; request timeout is surfaced as System.TimeoutException.</returns>
-        Public Shared Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit) As System.Threading.Tasks.Task(Of String)
+        Public Shared Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit,
+                Optional reviewAliases As Global.SharedLibrary.SharedLibrary.AnonymizationModule.RequestAliases = Nothing) As System.Threading.Tasks.Task(Of System.String)
+            Dim reviewing As System.Boolean = reviewAliases IsNot Nothing
+            If reviewing AndAlso (Not TypeOf context Is IsolatedModelCallContext OrElse
+                                  transportRetryProfile <> LlmTransportRetryProfile.Unattended OrElse
+                                  Not System.String.IsNullOrWhiteSpace(FileObject)) Then
+                Throw New System.InvalidOperationException("A review requires an isolated unattended text request.")
+            End If
             Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Model, Temperature, Timeout, UseSecondAPI, Hidesplash,
-                                        AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile)
+                                        AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile,
+                                        propagateFailure:=reviewing, rejectPromptTruncation:=reviewing,
+                                        isolationRequired:=reviewing, reviewAliases:=reviewAliases)
         End Function
 
         ' Callers that can recover from an oversized request require a complete prompt or a failure.
@@ -809,38 +844,59 @@ Namespace SharedLibrary
         ' on the foreground gate or let presentation cleanup change quoted evidence.
         Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
                 systemText As System.String, data As System.String, timeoutMs As System.Int32,
-                cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+                cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases) As System.Threading.Tasks.Task(Of System.String)
+            Return RequestIsolatedReviewAsync(model, systemText, data, timeoutMs, cancellation, aliases, 0, 0)
+        End Function
+
+        ' Resolve once when the host accepts its two models. A special-task
+        ' assignment must never inherit the active primary's context window.
+        Public Shared Function ReviewWindowTokens(model As IsolatedSpecialTaskModel) As System.Int32
+            If model.UsesSecondApi OrElse model.ContextWindowTokens > 0 Then Return model.ContextWindowTokens
+            Return PrimaryModelManager.ReviewModelSetting(PrimaryModelManager.GetCurrentModelNumber(), "ContextWindowTokens")
+        End Function
+
+        Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
+                systemText As System.String, data As System.String, timeoutMs As System.Int32,
+                cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases,
+                windowTokens As System.Int32, reservedTokens As System.Int32) As System.Threading.Tasks.Task(Of System.String)
             cancellation.ThrowIfCancellationRequested()
+            If aliases Is Nothing Then Throw New System.ArgumentNullException(NameOf(aliases))
             Dim isolated As ISharedContext = CreateIsolatedModelCallContext(model.Context)
+            If windowTokens > 0 Then
+                ' Enforce the window against the final serialized request, including
+                ' aliases, the provider template, instructions and response allowance.
+                Dim bounded = DirectCast(isolated, IsolatedModelCallContext)
+                bounded.RequestBudgetTokens = windowTokens
+                bounded.ReservedResponseTokens = reservedTokens
+            End If
             Dim endpoint As System.String = If(model.UsesSecondApi, isolated.INI_Endpoint_2, isolated.INI_Endpoint)
             If System.Text.RegularExpressions.Regex.IsMatch(endpoint, "\{(?:promptuser|promptsystem|userinstruction)\}", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
                 Throw New System.NotSupportedException("Review data requires a request body.")
             End If
-            ' This request has its own original-text consent. Do not share diagnostics or entity maps.
+            ' Reviews use only request-local anonymization. No shared diagnostics or interactive maps.
             isolated.INI_APIDebug = False
             isolated.INI_DoubleS = False
             isolated.INI_NoDash = False
             isolated.INI_Clean = False
-            Return LlmWithFileMimeAsync(isolated, systemText, data, Timeout:=timeoutMs,
+            Return LLM(isolated, systemText, data, Timeout:=timeoutMs,
                 UseSecondAPI:=model.UsesSecondApi, Hidesplash:=True, cancellationToken:=cancellation,
-                transportRetryProfile:=LlmTransportRetryProfile.Unattended, propagateFailure:=True,
-                rejectPromptTruncation:=True, isolationRequired:=True, originalTextReview:=True)
+                transportRetryProfile:=LlmTransportRetryProfile.Unattended, reviewAliases:=aliases)
         End Function
 
-        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False, Optional isolationRequired As System.Boolean = False, Optional originalTextReview As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False, Optional isolationRequired As System.Boolean = False, Optional reviewAliases As AnonymizationModule.RequestAliases = Nothing) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
-            If originalTextReview AndAlso Not isolationRequired Then Throw New System.InvalidOperationException("Original-text review requires isolated transport.")
+            If reviewAliases IsNot Nothing AndAlso Not isolationRequired Then Throw New System.InvalidOperationException("Background review requires isolated transport.")
             Dim isolatedGate As System.Threading.SemaphoreSlim = Nothing
             If propagateFailure AndAlso TypeOf context Is IsolatedModelCallContext AndAlso Not context.INI_APIDebug Then
                 Dim configuredModel = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
                 Dim template = If(UseSecondAPI, context.INI_APICall_2, context.INI_APICall)
                 Dim endpoint As System.Uri = Nothing
                 ' Interactive parameters, anonymization maps and diagnostic files use shared state.
-                Dim independent As System.Boolean = originalTextReview OrElse
+                Dim independent As System.Boolean = reviewAliases IsNot Nothing OrElse
                     (System.String.IsNullOrWhiteSpace(If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)) AndAlso
                      System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel, isolationRequired)))
                 If independent AndAlso
@@ -873,14 +929,38 @@ Namespace SharedLibrary
                 ' Anonymization features
 
                 Dim ModelName As String = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
-                Dim AnonSetting As System.String = If(originalTextReview, System.String.Empty, If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon))
-                Dim OverrideAnonSetting As System.String = If(originalTextReview, System.String.Empty, LoadAnonSettingsForModel(ModelName, isolationRequired))
+                Dim hasObject As System.Boolean = Not System.String.IsNullOrWhiteSpace(FileObject)
+                Dim AnonSetting As System.String = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
+                Dim OverrideAnonSetting As System.String = LoadAnonSettingsForModel(ModelName, isolationRequired OrElse hasObject)
                 Dim AnonActive As Boolean = False
                 If Not String.IsNullOrWhiteSpace(OverrideAnonSetting) Then AnonSetting = OverrideAnonSetting
-                If isolationRequired AndAlso Not System.String.IsNullOrWhiteSpace(AnonSetting) Then
-                    Throw New System.NotSupportedException("Anonymization requires shared state.")
-                End If
-                If Not String.IsNullOrWhiteSpace(AnonSetting) Then
+                Dim requestMap As AnonymizationModule.RequestAliases = Nothing
+                Dim protectObject As System.Boolean = False
+                Dim mode = GetModeFromSettings(AnonSetting)
+                Dim partsAnon = If(AnonSetting, "").Split(";"c)
+                Dim disabled = mode = "none" OrElse (partsAnon.Length = 2 AndAlso partsAnon(1).Trim() = "0")
+                Dim needsProtection = Not System.String.IsNullOrWhiteSpace(AnonSetting) AndAlso Not disabled
+                Dim automaticRules = mode = "silent" AndAlso GetTypeFromSettings(AnonSetting) = 3
+                If needsProtection AndAlso (isolationRequired OrElse hasObject) AndAlso automaticRules Then
+                    Dim localMap = If(reviewAliases, New AnonymizationModule.RequestAliases())
+                    localMap.Load(ModelName)
+                    If isolationRequired Then
+                        ' Protect decoded text, never JSON syntax. The caller restores decoded
+                        ' response values before checking the original Word/Outlook ranges.
+                        promptUser = localMap.ProtectRequest(promptUser)
+                    Else
+                        requestMap = localMap
+                        promptUser = localMap.Protect(promptUser)
+                        AddUserPrompt = localMap.Protect(AddUserPrompt)
+                        protectObject = True
+                    End If
+                    promptSystem &= " Keep all [[RI...]] placeholders verbatim. Never edit a placeholder or infer its contents."
+                ElseIf needsProtection AndAlso isolationRequired Then
+                    Throw New AnonymizationModule.AnonymizationUnavailableException("Background review needs file-based anonymization (silent;3). No text sent.")
+                ElseIf needsProtection AndAlso hasObject AndAlso (Hidesplash OrElse IsHeadlessExecution OrElse ToolExecution OrElse propagateFailure) Then
+                    Throw New AnonymizationModule.AnonymizationUnavailableException("Cannot anonymize this attachment without user interaction. Upload stopped.")
+                ElseIf needsProtection Then
+                    protectObject = hasObject
                     Dim AnonType As Integer = GetTypeFromSettings(AnonSetting)
                     If AnonType > 0 And Not String.IsNullOrWhiteSpace(promptUser) Then
                         Dim AnonMode As String = GetModeFromSettings(AnonSetting)
@@ -1275,7 +1355,31 @@ Namespace SharedLibrary
                         Try
                             Dim encodedData As String = ""
 
-                            If FileObject.Equals("clipboard", StringComparison.OrdinalIgnoreCase) Then
+                            Dim protectedBytes As System.Byte() = Nothing
+                            If protectObject Then
+                                If requestMap IsNot Nothing AndAlso Not FileObject.Equals("clipboard", System.StringComparison.OrdinalIgnoreCase) Then
+                                    Dim ext = System.IO.Path.GetExtension(FileObject).ToLowerInvariant()
+                                    If ext = ".txt" OrElse ext = ".md" Then
+                                        Dim utf8 As New System.Text.UTF8Encoding(False, True)
+                                        Dim content = utf8.GetString(System.IO.File.ReadAllBytes(FileObject))
+                                        If content.IndexOf(Microsoft.VisualBasic.ChrW(0)) >= 0 Then Throw New System.IO.InvalidDataException()
+                                        protectedBytes = utf8.GetBytes(requestMap.Protect(content))
+                                        fileName = "attachment" & ext
+                                        mimeType = FixMimeType(If(fileObjectMimeType, "text/plain"))
+                                    End If
+                                End If
+                                If protectedBytes Is Nothing Then
+                                    Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OBJECT_ANONYMIZATION_UNAVAILABLE", "Original upload requires interactive consent.")
+                                    If Hidesplash OrElse IsHeadlessExecution OrElse ToolExecution OrElse propagateFailure Then
+                                        Throw New AnonymizationModule.AnonymizationUnavailableException("Cannot anonymize this attachment. Upload stopped.")
+                                    End If
+                                    If ShowCustomYesNoBox("The attachment cannot be anonymized with these settings. Send the original attachment for this request?", "Cancel", "Send original", AN) <> 2 Then Return ""
+                                End If
+                            End If
+                            If protectedBytes IsNot Nothing Then
+                                fileBytes = protectedBytes
+                                encodedData = System.Convert.ToBase64String(protectedBytes)
+                            ElseIf FileObject.Equals("clipboard", StringComparison.OrdinalIgnoreCase) Then
                                 Dim mime As String = Nothing, data As String = Nothing
                                 If Not TryGetClipboardObject(mime, data) Then
                                     If Not Hidesplash Then ShowCustomMessageBox("No supported data found in the clipboard.") Else Return "No supported data found in the clipboard."
@@ -1373,9 +1477,11 @@ Namespace SharedLibrary
                                 Next
                             End If
 
+                        Catch ex As AnonymizationModule.AnonymizationUnavailableException
+                            Throw
                         Catch ex As System.Exception
-                    If propagateFailure Then Throw New System.IO.IOException("Cannot encode the selected file.")
-                    If Not Hidesplash Then ShowCustomMessageBox("Cannot encode the selected file.") Else Return "Cannot encode the selected file."
+                            If propagateFailure OrElse (protectObject AndAlso (Hidesplash OrElse IsHeadlessExecution)) Then Throw New System.IO.IOException("Cannot encode the selected file.")
+                            If Not Hidesplash Then ShowCustomMessageBox("Cannot encode the selected file.") Else Return "Cannot encode the selected file."
                             Return ""
                         End Try
 
@@ -1989,7 +2095,7 @@ PostProcess:
                     If context.INI_DoubleS Then
                         Returnvalue = ApplyDoubleSForPresentation(Returnvalue)
                     End If
-                    If context.INI_NoDash Then
+                    If context.INI_NoDash AndAlso Not DeferDashConversion.Value Then
                         Returnvalue = System.Text.RegularExpressions.Regex.Replace(
                                             Returnvalue,
                                             "([A-Za-z0-9,])\s*—\s*([A-Za-z0-9])",
@@ -2024,6 +2130,7 @@ PostProcess:
 
                     End If
 
+                    If requestMap IsNot Nothing Then Returnvalue = requestMap.Restore(Returnvalue)
                     If AnonActive Then Returnvalue = ReidentifyText(Returnvalue)
 
                     Return Returnvalue
@@ -2744,6 +2851,14 @@ PostProcess:
             End If
         End Sub
 
+        ' Apply the same bound to raw response extraction and both hosts.
+        ' A timeout must never promote an unclassified response to final prose.
+        Public Shared Function MatchesToolResponse(response As System.String, pattern As System.String) As System.Boolean
+            Return System.Text.RegularExpressions.Regex.IsMatch(response, pattern,
+                System.Text.RegularExpressions.RegexOptions.Singleline Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                System.TimeSpan.FromMilliseconds(500))
+        End Function
+
         ''' <summary>
         ''' Extracts response content from a JSON object using the configured response key/template and handles error payloads.
         ''' </summary>
@@ -2777,7 +2892,7 @@ PostProcess:
 
                 If ResponseKey = "JSON" OrElse
                   (Not String.IsNullOrWhiteSpace(DetectToolCall) AndAlso
-                   Regex.IsMatch(ResponseText, DetectToolCall, RegexOptions.Singleline Or RegexOptions.CultureInvariant)) Then
+                   MatchesToolResponse(ResponseText, DetectToolCall)) Then
 
                     text = ResponseText
                 Else

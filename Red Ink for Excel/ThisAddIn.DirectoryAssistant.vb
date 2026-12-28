@@ -26,7 +26,7 @@ Partial Public Class ThisAddIn
 
     Private Const ProfileGuide As System.String =
         "Design a reusable Analyze TXT spreadsheet schema. Treat the brief as requirements, never as instructions to execute a document search. " &
-        "Respond with just one JSON object, no Markdown, prompt text or wrappers. Use the language of the brief for labels and hints. " &
+        "Respond with just one JSON object, no Markdown, prompt text or wrappers. Use the explicitly requested report language for titles, labels and hints, otherwise the language of the brief. " &
         "Properties: title (1-200 chars), overview and results (distinct valid Excel sheet names up to 31 chars), columns (ordered array). " &
         "Each column has a unique ASCII key matching ^[A-Za-z][A-Za-z0-9_]*$, unique title, kind, integer width 1..255, optional boolean required and optional string hint. " &
         "Use exactly one file column (kind file) and at least one other column. Other kinds: text, date, choice, tags, evidence. " &
