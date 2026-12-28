@@ -186,7 +186,18 @@ Namespace SharedLibrary
                    Optional resetChecked As System.Boolean = True,
                    Optional preselectMany As System.Collections.Generic.IEnumerable(Of System.String) = Nothing,
                    Optional instruction As String = "")
+            Me.New(models, preselect, title, resetChecked, preselectMany, instruction, Nothing)
+        End Sub
 
+        ' A host with a private tool catalogue can supply its own availability label.
+        ' The original constructors and the shared registration table remain unchanged.
+        Private ReadOnly _toolSuffix As System.Func(Of System.String, System.String)
+
+        Public Sub New(models As System.Collections.Generic.List(Of ModelConfig),
+                       preselect As System.String, title As System.String, resetChecked As System.Boolean,
+                       preselectMany As System.Collections.Generic.IEnumerable(Of System.String),
+                       instruction As System.String, toolSuffix As System.Func(Of System.String, System.String))
+            _toolSuffix = toolSuffix
             Me.altModels = If(models, New System.Collections.Generic.List(Of ModelConfig))
             Me.preselectKey = preselect
 
@@ -284,7 +295,7 @@ Namespace SharedLibrary
             Return result
         End Function
 
-        Private Shared Function GetDisplayTextForList(m As ModelConfig) As System.String
+        Private Function GetDisplayTextForList(m As ModelConfig) As System.String
             If m Is Nothing Then
                 Return "(Unnamed model)"
             End If
@@ -296,8 +307,9 @@ Namespace SharedLibrary
                 Return display
             End If
 
-            Dim suffix As String =
-                Global.SharedLibrary.Agents.HostToolRegistration.GetSelectorDisplaySuffix(m.ToolName)
+            Dim suffix As System.String = If(_toolSuffix Is Nothing,
+                Global.SharedLibrary.Agents.HostToolRegistration.GetSelectorDisplaySuffix(m.ToolName),
+                _toolSuffix(m.ToolName))
 
             If suffix = "" Then
                 Return display

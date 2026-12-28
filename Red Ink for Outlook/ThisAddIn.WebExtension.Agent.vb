@@ -574,6 +574,7 @@ Partial Public Class ThisAddIn
 
         _apCurrentTempDir = _chatAgentTempDir
         _apCurrentAttachments = _chatAgentFiles
+        _localChatFileRegistry = _chatAgentFiles
         _apCurrentToolCallLog = New List(Of AutoPilotToolCallEntry)()
         SharedLibrary.Agents.PathPolicy.SetSessionStagingRoot(_chatAgentTempDir)
 
@@ -597,7 +598,7 @@ Partial Public Class ThisAddIn
         SyncWorkspaceToPathPolicy(includeSessionTempFallback:=True)
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "AutoPilot (Local) invoked")
 
-        Return BuildChatAgentToolSelection(If(selectedTools, _selectedToolsForChat))
+        Return BuildChatAgentToolSelection(If(selectedTools, _selectedToolsForChat)).Select(AddressOf LocalChatFileTool).ToList()
     End Function
 
     ' Share the exact Local Chat selection assembly with other host-managed runs.
@@ -625,6 +626,7 @@ Partial Public Class ThisAddIn
     ''' Clears attachment caches for security.
     ''' </summary>
     Private Sub ChatAgentTeardownToolContext()
+        _localChatFileRegistry = Nothing
         _chatAgentActive = False
         SyncWorkspaceToPathPolicy()
         ' Session staging is valid only while a Local Agent tool run is active.
@@ -2606,6 +2608,7 @@ Partial Public Class ThisAddIn
 
                     Case ".pdf"
                         Dim r = Await SharedMethods.ReadPdfAsTextEx(readerInput.Path, True, DoOCR:=True, AskUser:=False, context:=_context, CancellationToken:=cancellationToken).ConfigureAwait(False)
+                        If IsLocalChatFileSession() Then Return LocalPdfTextForAgent(r)
                         Return If(r?.Content, "")
 
                     Case Else
@@ -3007,10 +3010,11 @@ Partial Public Class ThisAddIn
         sb.AppendLine("[AGENT WORKSPACE]")
         sb.AppendLine("A local agent workspace is connected. Workspace files are addressable by their workspace-relative path; you read them in place.")
         sb.AppendLine("Preferred workspace workflow:")
-        sb.AppendLine("  1. Use agent_workspace_find_files or agent_workspace_list to locate files.")
+        sb.AppendLine("  1. Use agent_workspace_find_files to locate workspace files.")
         sb.AppendLine("  2. Use workspace_extract_text(path) to read ANY supported file (PDF, DOCX, XLSX, PPTX, RTF, DOC, EML, MSG, plain text/markdown/code; images/audio/video when the model supports them). This is the only file-reading tool you should normally need.")
         sb.AppendLine("  3. Use agent_workspace_write for text/code outputs. Pass overwrite=true to replace existing files.")
-        sb.AppendLine("Do NOT copy workspace files into the chat session. Do NOT use list_attachments to look for them — that lists session attachments only, not workspace contents.")
+        sb.AppendLine("For PDF page numbers prefer workspace_extract_text(path) for a workspace file, workspace_extract_text_many for several or extract_pdf_text(output_format=text) for session files. Use the returned physical pages (1-based, including blanks). If unavailable, do not infer them from lines or printed labels. split_pdf includes both endpoints. merge_pdfs concatenates attachment_names in order. For page-relative insertion use placements on the unchanged first input. Include every requested input and check the returned page ranges.")
+        sb.AppendLine("Prefer direct workspace access. Only if a selected tool requires a loaded session file, use agent_workspace_read and its returned session_file_name. list_attachments lists session files only.")
         sb.AppendLine("Safety rules:")
         sb.AppendLine("  - For bulk rename, prefer dry_run=true first.")
         sb.AppendLine("  - For batch move/copy, use dry_run=true when ambiguity exists.")

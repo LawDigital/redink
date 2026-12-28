@@ -51,6 +51,92 @@ Partial Public Class DragDropForm
         End Get
     End Property
 
+    ' Opt in only for callers that work with a set of files. Keep the existing
+    ' single-file, link and directory workflows unchanged for all other owners.
+    Private _fileList As System.Windows.Forms.ListBox
+
+    Friend ReadOnly Property SelectedFiles As System.String()
+        Get
+            If _fileList Is Nothing Then Return If(System.String.IsNullOrEmpty(_selectedFilePath), New System.String() {}, New System.String() {_selectedFilePath})
+            Dim result As New System.Collections.Generic.List(Of System.String)()
+            For Each entry As System.String In _fileList.Items
+                result.Add(entry)
+            Next
+            Return result.ToArray()
+        End Get
+    End Property
+
+    Friend Sub EnableFileList(existing As System.String(), openOutput As System.Action)
+        If _selectionMode <> DragDropMode.FileOnly OrElse _fileList IsNot Nothing Then Throw New System.InvalidOperationException()
+        Dim margin = Me.btnBrowse.Left
+        Dim gap = System.Math.Max(4, margin \ 2)
+        Dim panelWidth = Me.ClientSize.Width - 2 * margin
+        _fileList = New System.Windows.Forms.ListBox With {
+            .Left = margin, .Top = Me.btnBrowse.Bottom + gap, .Width = panelWidth, .Font = Me.btnBrowse.Font,
+            .HorizontalScrollbar = True, .SelectionMode = System.Windows.Forms.SelectionMode.MultiExtended}
+        _fileList.Height = _fileList.ItemHeight * 4 + 4
+        Me.Controls.Add(_fileList)
+        For Each entry As System.String In existing
+            _fileList.Items.Add(entry)
+        Next
+        If openOutput IsNot Nothing Then
+            Dim results As New System.Windows.Forms.Button With {.Text = "Open output folder", .AutoSize = True,
+                .Font = Me.btnBrowse.Font, .Height = Me.btnBrowse.Height,
+                .Left = Me.btnBrowse.Right + gap, .Top = Me.btnBrowse.Top}
+            AddHandler results.Click, Sub() openOutput()
+            Me.Controls.Add(results)
+        End If
+        ' A drop or Browse returns the files as usual. With an existing
+        ' selection the user can also confirm removals without adding files.
+        If existing.Length = 0 Then
+            _fileList.Visible = False
+            Return
+        End If
+        Dim row As New System.Windows.Forms.FlowLayoutPanel With {.Left = margin, .Top = _fileList.Bottom + gap,
+            .AutoSize = True, .MaximumSize = New System.Drawing.Size(panelWidth, 0), .WrapContents = True}
+        Dim remove As New System.Windows.Forms.Button With {.Text = "Remove", .Enabled = False, .AutoSize = True, .Font = Me.btnBrowse.Font}
+        Dim clear As New System.Windows.Forms.Button With {.Text = "Clear", .AutoSize = True, .Font = Me.btnBrowse.Font}
+        Dim accept As New System.Windows.Forms.Button With {.Text = "OK", .AutoSize = True, .Font = Me.btnBrowse.Font,
+            .DialogResult = System.Windows.Forms.DialogResult.OK}
+        AddHandler _fileList.SelectedIndexChanged, Sub() remove.Enabled = _fileList.SelectedIndices.Count > 0
+        AddHandler remove.Click, Sub()
+                                     Dim indices As New System.Collections.Generic.List(Of System.Int32)()
+                                     For Each index As System.Int32 In _fileList.SelectedIndices
+                                         indices.Add(index)
+                                     Next
+                                     indices.Sort()
+                                     indices.Reverse()
+                                     For Each index As System.Int32 In indices
+                                         _fileList.Items.RemoveAt(index)
+                                     Next
+                                 End Sub
+        AddHandler clear.Click, Sub() _fileList.Items.Clear()
+        row.Controls.AddRange(New System.Windows.Forms.Control() {remove, clear, accept})
+        Me.Controls.Add(row)
+        row.PerformLayout()
+        Me.ClientSize = New System.Drawing.Size(Me.ClientSize.Width, row.Top + row.GetPreferredSize(New System.Drawing.Size(panelWidth, 0)).Height + margin)
+    End Sub
+
+    Private Sub AcceptFileList(paths As System.String())
+        If paths Is Nothing OrElse paths.Length = 0 Then Return
+        Dim known As New System.Collections.Generic.HashSet(Of System.String)(SelectedFiles, System.StringComparer.OrdinalIgnoreCase)
+        Dim added As New System.Collections.Generic.List(Of System.String)()
+        For Each candidate As System.String In paths
+            If Not System.IO.File.Exists(candidate) Then
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Select existing files only. To connect a folder, use Workspace.")
+                Return
+            End If
+            Dim fullPath = System.IO.Path.GetFullPath(candidate)
+            If known.Add(fullPath) Then added.Add(fullPath)
+        Next
+        For Each entry As System.String In added
+            _fileList.Items.Add(entry)
+        Next
+        _selectedFilePath = paths(0)
+        Me.DialogResult = System.Windows.Forms.DialogResult.OK
+        Me.Close()
+    End Sub
+
     Public ReadOnly Property IsDirectory As Boolean
         Get
             Return Directory.Exists(_selectedFilePath)
@@ -141,7 +227,7 @@ Partial Public Class DragDropForm
             Return
         End If
 
-        If _selectionMode <> DragDropMode.DirectoryOnly Then
+        If _fileList Is Nothing AndAlso _selectionMode <> DragDropMode.DirectoryOnly Then
             Dim droppedUrl As String = ""
             If SharedLibrary.SharedLibrary.SharedMethods.TryGetDroppedInternetLink(e.Data, droppedUrl) Then
                 e.Effect = DragDropEffects.Copy
@@ -161,6 +247,10 @@ Partial Public Class DragDropForm
             If e.Data.GetDataPresent(DataFormats.FileDrop) Then
                 Dim paths As String() = TryCast(e.Data.GetData(DataFormats.FileDrop), String())
                 If paths IsNot Nothing AndAlso paths.Length > 0 Then
+                    If _fileList IsNot Nothing Then
+                        AcceptFileList(paths)
+                        Return
+                    End If
                     Dim droppedPath As String = paths(0)
                     Dim droppedUrl As String = ""
 
@@ -203,7 +293,7 @@ Partial Public Class DragDropForm
                 End If
             End If
 
-            If _selectionMode <> DragDropMode.DirectoryOnly Then
+            If _fileList Is Nothing AndAlso _selectionMode <> DragDropMode.DirectoryOnly Then
                 Dim droppedUrl As String = ""
                 If SharedLibrary.SharedLibrary.SharedMethods.TryGetDroppedInternetLink(e.Data, droppedUrl) Then
                     Await TryHandleDroppedInternetLinkAsync(droppedUrl)
@@ -309,10 +399,19 @@ Partial Public Class DragDropForm
             End If
 
             ofd.Title = "Select a File"
-            ofd.Multiselect = False
+            ofd.Multiselect = _fileList IsNot Nothing
+            If ofd.Multiselect Then
+                ofd.Title = "Select files"
+                ofd.RestoreDirectory = True
+                ofd.CheckFileExists = True
+            End If
 
             Dim __safeDialogOwner297 As System.Windows.Forms.IWin32Window = SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
             If If(__safeDialogOwner297 IsNot Nothing, ofd.ShowDialog(__safeDialogOwner297), ofd.ShowDialog()) = DialogResult.OK Then
+                If _fileList IsNot Nothing Then
+                    AcceptFileList(ofd.FileNames)
+                    Return
+                End If
                 _selectedFilePath = ofd.FileName
                 Me.DialogResult = DialogResult.OK
                 Me.Close()

@@ -642,11 +642,11 @@ Namespace SharedLibrary
         ''' </summary>
         ''' <param name="modelName">Model name used to determine whether a section applies.</param>
         ''' <returns>A list of compiled patterns; empty if file is missing or no matching entity lines exist.</returns>
-        Private Function CompilePatternsForModel(ByVal modelName As String) As List(Of PatternInfo)
+        Private Function CompilePatternsForModel(ByVal modelName As String, Optional strict As System.Boolean = False) As List(Of PatternInfo)
             Dim patternInfos As New List(Of PatternInfo)()
 
             Try
-                If Not File.Exists(AnonFilepath) Then
+                If Not strict AndAlso Not File.Exists(AnonFilepath) Then
                     Return patternInfos
                 End If
 
@@ -712,10 +712,11 @@ Namespace SharedLibrary
                         End If
 
                         Try
-                            Dim rx As New Regex(patternRaw, RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+                            Dim rx As New Regex(patternRaw, RegexOptions.IgnoreCase Or RegexOptions.Compiled, If(strict, System.TimeSpan.FromSeconds(2), System.Text.RegularExpressions.Regex.InfiniteMatchTimeout))
                             groupIDCounter += 1
                             patternInfos.Add(New PatternInfo(rx, prefix, groupIDCounter))
                         Catch rgEx As System.Exception
+                            If strict Then Throw
                             ShowCustomMessageBox($"Invalid regex '{patternRaw}': {rgEx.Message}")
                         End Try
 
@@ -778,10 +779,11 @@ Namespace SharedLibrary
                             End If
 
                             Try
-                                Dim rx As New Regex(patternText, RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+                                Dim rx As New Regex(patternText, RegexOptions.IgnoreCase Or RegexOptions.Compiled, If(strict, System.TimeSpan.FromSeconds(2), System.Text.RegularExpressions.Regex.InfiniteMatchTimeout))
                                 groupIDCounter += 1
                                 patternInfos.Add(New PatternInfo(rx, prefix, groupIDCounter))
                             Catch rgEx As System.Exception
+                                If strict Then Throw
                                 ShowCustomMessageBox($"Invalid pattern '{patternText}': {rgEx.Message}")
                             End Try
                         Next
@@ -789,6 +791,7 @@ Namespace SharedLibrary
                 Next
 
             Catch ex As System.Exception
+                If strict Then Throw
                 ShowCustomMessageBox($"Error parsing anonymization file: {ex.Message}")
             End Try
 
@@ -887,6 +890,97 @@ Namespace SharedLibrary
             Return String.Join(", ", literals)
         End Function
 
+        ' One map per transport request. Never share the interactive mappings, even
+        ' when both review lanes and an interactive model call run concurrently.
+        Public NotInheritable Class RequestAliases
+            Private rules As System.Collections.Generic.List(Of PatternInfo)
+            Private ReadOnly forward As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+            Private ReadOnly reverse As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+            Private ReadOnly marker As System.String = "RI" & System.Guid.NewGuid().ToString("N") & "_"
+
+            Friend Sub Load(model As System.String)
+                Try
+                    rules = CompilePatternsForModel(model, True)
+                    If rules.Count = 0 Then Throw New System.IO.InvalidDataException()
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("Anonymization rules: " & ex.GetType().Name)
+                    Throw New AnonymizationUnavailableException("No usable anonymization rules for this model.")
+                End Try
+            End Sub
+
+            Friend Function Protect(value As System.String) As System.String
+                If System.String.IsNullOrEmpty(value) Then Return value
+                Dim cursor As System.Int32 = 0
+                Dim output As New System.Text.StringBuilder()
+                Try
+                    While cursor < value.Length
+                        Dim first As System.Text.RegularExpressions.Match = Nothing
+                        For Each rule In rules
+                            Dim candidate = rule.RegexPattern.Match(value, cursor)
+                            If Not candidate.Success Then Continue For
+                            If candidate.Length = 0 Then Throw New System.IO.InvalidDataException()
+                            If first Is Nothing OrElse candidate.Index < first.Index OrElse
+                               (candidate.Index = first.Index AndAlso candidate.Length > first.Length) Then first = candidate
+                        Next
+                        If first Is Nothing Then Exit While
+                        output.Append(value, cursor, first.Index - cursor)
+                        Dim aliasText As System.String = Nothing
+                        If Not forward.TryGetValue(first.Value, aliasText) Then
+                            aliasText = "[[" & marker & forward.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) & "]]"
+                            forward.Add(first.Value, aliasText)
+                            reverse.Add(aliasText, first.Value)
+                        End If
+                        output.Append(aliasText)
+                        cursor = first.Index + first.Length
+                    End While
+                    Return output.Append(value, cursor, value.Length - cursor).ToString()
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("Anonymization failed: " & ex.GetType().Name)
+                    Throw New AnonymizationUnavailableException("Could not apply anonymization rules.")
+                End Try
+            End Function
+
+            Friend Function ProtectRequest(data As System.String) As System.String
+                Using reader As New Newtonsoft.Json.JsonTextReader(New System.IO.StringReader(data))
+                    reader.DateParseHandling = Newtonsoft.Json.DateParseHandling.None
+                    Dim root = Newtonsoft.Json.Linq.JObject.Load(reader)
+                    For Each node In root.Descendants()
+                        If node.Type <> Newtonsoft.Json.Linq.JTokenType.String Then Continue For
+                        Dim field = TryCast(node.Parent, Newtonsoft.Json.Linq.JProperty)
+                        If field IsNot Nothing AndAlso (field.Name = "checks" OrElse field.Name = "proofingLanguage") Then Continue For
+                        DirectCast(node, Newtonsoft.Json.Linq.JValue).Value = Protect(node.ToString())
+                    Next
+                    Return root.ToString(Newtonsoft.Json.Formatting.None)
+                End Using
+            End Function
+
+            Friend Function Restore(value As System.String) As System.String
+                If reverse.Count = 0 OrElse System.String.IsNullOrEmpty(value) Then Return value
+                Dim restored = System.Text.RegularExpressions.Regex.Replace(value, "\[\[" & marker & "[0-9]+\]\]",
+                    Function(m As System.Text.RegularExpressions.Match) If(reverse.ContainsKey(m.Value), reverse(m.Value), m.Value))
+                If restored.IndexOf(marker.TrimEnd("_"c), System.StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                   System.Text.RegularExpressions.Regex.IsMatch(restored, "\[\[RI[0-9a-f]{32}_\d+\]\]", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+                    Throw New System.IO.InvalidDataException("Unresolved anonymization placeholder.")
+                End If
+                Return restored
+            End Function
+
+            Public Sub RestoreResponse(root As Newtonsoft.Json.Linq.JObject)
+                If reverse.Count = 0 Then Return
+                For Each node In root.Descendants()
+                    If node.Type = Newtonsoft.Json.Linq.JTokenType.String Then
+                        DirectCast(node, Newtonsoft.Json.Linq.JValue).Value = Restore(node.ToString())
+                    End If
+                Next
+            End Sub
+        End Class
+
+        Public NotInheritable Class AnonymizationUnavailableException
+            Inherits System.InvalidOperationException
+            Public Sub New(reason As System.String)
+                MyBase.New(reason)
+            End Sub
+        End Class
     End Module
 
 End Namespace

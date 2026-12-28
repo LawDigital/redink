@@ -46,7 +46,7 @@
     <LoadBehavior>3</LoadBehavior>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.8.1.700</ApplicationVersion>
+    <ApplicationVersion>1.9.9.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/excel/</InstallUrl>
     <ProductName>Red Ink for Excel %28Develop%29</ProductName>
@@ -364,6 +364,18 @@
     </Compile>
     <Compile Include="Form1.Designer.vb" />
     <Compile Include="Form1.Surface.vb" />
+    <Compile Include="ThisAddIn.ChatLayout.vb" />
+    <Compile Include="ThisAddIn.ChatUndo.vb" />
+    <Compile Include="ThisAddIn.ChatContext.vb" />
+    <Compile Include="ThisAddIn.InkyAuto.vb" />
+    <Compile Include="ExcelAutoReview.vb" />
+    <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
+      <Link>InkyAuto\WordInkySurface.vb</Link>
+    </Compile>
+    <EmbeddedResource Include="..\Red Ink for Word\WordInky.html">
+      <Link>InkyAuto\WordInky.html</Link>
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="Form1.vb">
       <SubType>Form</SubType>
     </Compile>

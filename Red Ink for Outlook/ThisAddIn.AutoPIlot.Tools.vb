@@ -1594,7 +1594,7 @@ Partial Public Class ThisAddIn
                 Case AP_Tool_ExcelCompleteLiveWorkbook
                     response = Await ExecuteExcelCompleteLiveWorkbookTool(toolCall, context, cancellationToken)
                 Case AP_Tool_SplitPdf
-                    response = ExecuteSplitPdfTool(toolCall, context)
+                    response = ExecuteSplitPdfTool(toolCall, context, cancellationToken)
                 Case AP_Tool_AddPdfWatermark
                     response = ExecuteAddPdfWatermarkTool(toolCall, context)
                 Case AP_Tool_WordToPdf

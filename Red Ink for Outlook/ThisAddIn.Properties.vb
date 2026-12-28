@@ -3024,6 +3024,24 @@ Partial Public Class ThisAddIn
         End Set
     End Property
 
+    Public Shared Property INI_InkyAutoOutlookDefault As System.Boolean
+        Get
+            Return _context.INI_InkyAutoOutlookDefault
+        End Get
+        Set(value As System.Boolean)
+            _context.INI_InkyAutoOutlookDefault = value
+        End Set
+    End Property
+
+    Public Shared Property INI_InkyAutoWordDefault As System.Boolean
+        Get
+            Return _context.INI_InkyAutoWordDefault
+        End Get
+        Set(value As System.Boolean)
+            _context.INI_InkyAutoWordDefault = value
+        End Set
+    End Property
+
     Public Shared Property INI_InkyMemoryCap As Integer
         Get
             Return _context.INI_InkyMemoryCap

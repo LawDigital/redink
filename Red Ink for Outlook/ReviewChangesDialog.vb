@@ -8,7 +8,8 @@
 '          corrected text using DiffPlex, renders it as a single RTF blob in a
 '          RichTextBox, and lets the user click each highlighted token to
 '          accept/reject it. The lower pane shows a live Markdown-rendered
-'          preview of the resulting text.
+'          preview of the resulting text. The chat overload uses verified
+'          offsets and literal mail text, keeping actual line breaks intact.
 '
 ' Architecture:
 '   - Surface: ReviewChangesDialog, Segment (VB implementation).
@@ -66,8 +67,30 @@ Public Class ReviewChangesDialog
 
     Public Property ReviewedText As String = String.Empty
 
+    Private ReadOnly _layout As MailChatLayout
+    Private _previewError As System.String = ""
+    Private _plainPreview As System.Boolean
+    Private ReadOnly _mailOperation As System.String = ""
+    Private ReadOnly _mailStyle As System.String = ""
+    Private ReadOnly _mailTitle As System.String = ""
+
     Public Sub New(originalText As String, suggestedText As String)
-        BuildSegments(If(originalText, ""), If(suggestedText, ""))
+        Me.New(originalText, suggestedText, Nothing)
+    End Sub
+
+    Friend Sub New(originalText As System.String, suggestedText As System.String, plan As MailChatPlan)
+        If plan Is Nothing Then
+            BuildSegments(If(originalText, ""), If(suggestedText, ""))
+        Else
+            _layout = plan.Layout
+            _mailOperation = If(_layout IsNot Nothing AndAlso _layout.OnlyFormatting, "format", If(plan.Kind = "format", "replace", plan.Kind))
+            _mailStyle = plan.Style
+            If _layout IsNot Nothing AndAlso (_mailStyle = "" OrElse _layout.Faces.Count > 0 AndAlso _layout.Rows.Count > 0) Then
+                _mailStyle = If(_layout.Rows.Count = 0, "word formatting", If(_layout.Faces.Count = 0, "list", "list and word formatting"))
+            End If
+            If plan.Kind = "new" Then _mailTitle = plan.Subject
+            BuildMailSegments(If(originalText, ""), If(suggestedText, ""))
+        End If
         InitializeUI()
         RenderDiffFast()
         SchedulePreview(immediate:=True)
@@ -84,6 +107,11 @@ Public Class ReviewChangesDialog
     Private Sub InitializeUI()
 
         Me.Text = "Review changes"
+        If _mailOperation <> "" Then
+            Me.Text = "Inky Chat · Review changes"
+            If _mailOperation = "subject" Then Me.Text &= " · Subject"
+            If _mailTitle <> "" Then Me.Text &= " · " & _mailTitle
+        End If
         Me.ShowInTaskbar = False
         Me.KeyPreview = True
         Me.Font = New Font("Segoe UI", 9.0F, FontStyle.Regular, GraphicsUnit.Point)
@@ -166,7 +194,13 @@ Public Class ReviewChangesDialog
                     SetAll(True)
                     e.SuppressKeyPress = True
                 ElseIf e.Control AndAlso e.KeyCode = Keys.R Then
-                    SetAll(False)
+                    If _mailOperation = "format" Then
+                        ' A pure style change has no inserted or deleted characters to toggle.
+                        Me.DialogResult = System.Windows.Forms.DialogResult.Cancel
+                        Me.Close()
+                    Else
+                        SetAll(False)
+                    End If
                     e.SuppressKeyPress = True
                 End If
             End Sub
@@ -181,6 +215,7 @@ Public Class ReviewChangesDialog
 
         ' Debounced preview rebuild
         _previewTimer = New System.Windows.Forms.Timer() With {.Interval = 90}
+        AddHandler Me.Disposed, AddressOf ReleasePreviewTimer
         AddHandler _previewTimer.Tick,
             Sub()
                 _previewTimer.Stop()
@@ -205,6 +240,7 @@ Public Class ReviewChangesDialog
             .Font = New Font("Segoe UI Semibold", 9.0F)
         }
 
+        If _mailOperation = "format" Then caption.Text = "Selected text"
         _diffBox = New System.Windows.Forms.RichTextBox() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
@@ -241,6 +277,8 @@ Public Class ReviewChangesDialog
             .Font = New Font("Segoe UI Semibold", 9.0F)
         }
 
+        If _mailOperation <> "" Then caption.Text = "Final preview"
+        If _mailOperation = "format" Then caption.Text &= " · " & _mailStyle
         _previewBox = New System.Windows.Forms.RichTextBox() With {
             .Dock = DockStyle.Fill,
             .ReadOnly = True,
@@ -267,6 +305,11 @@ Public Class ReviewChangesDialog
             .Margin = New Padding(0, 8, 0, 6)
         }
 
+        If _mailOperation = "format" Then
+            _statusLabel = New System.Windows.Forms.Label With {.AutoSize = True}
+            row.Controls.Add(_statusLabel)
+            Return row
+        End If
         row.Controls.Add(MakeLegendItem(BgInsert, ClrInsert, "Added", underline:=True))
         row.Controls.Add(MakeLegendItem(BgDelete, ClrDelete, "Removed", strikeout:=True))
         row.Controls.Add(MakeLegendItem(BgDeleteReject, ClrText, "Kept (deletion rejected)"))
@@ -344,6 +387,16 @@ Public Class ReviewChangesDialog
         Dim rejectAllBtn As Button = MakeButton("Reject all", primary:=False)
         Dim acceptAllBtn As Button = MakeButton("Accept all", primary:=False)
 
+        If _mailOperation = "format" Then
+            cancelBtn.Text = "Reject formatting"
+            insertBtn.Text = "Apply formatting"
+            acceptAllBtn.Visible = False
+            rejectAllBtn.Visible = False
+        ElseIf _mailOperation = "subject" Then
+            insertBtn.Text = "Apply subject"
+        ElseIf _mailOperation = "new" OrElse _mailOperation = "reply" OrElse _mailOperation = "forward" Then
+            insertBtn.Text = "Open reviewed draft"
+        End If
         AddHandler cancelBtn.Click,
             Sub()
                 Me.DialogResult = DialogResult.Cancel
@@ -352,6 +405,10 @@ Public Class ReviewChangesDialog
 
         AddHandler insertBtn.Click,
             Sub()
+                If _layout IsNot Nothing Then
+                    SchedulePreview(immediate:=True)
+                    If _previewError <> "" Then Return
+                End If
                 Me.ReviewedText = BuildReviewedText()
                 Me.DialogResult = DialogResult.OK
                 Me.Close()
@@ -384,6 +441,36 @@ Public Class ReviewChangesDialog
     End Function
 
     ' ----------------------------------------------------------- Diff build
+
+    Private Sub ReleasePreviewTimer(sender As System.Object, e As System.EventArgs)
+        If _previewTimer Is Nothing Then Return
+        _previewTimer.Stop()
+        _previewTimer.Dispose()
+        _previewTimer = Nothing
+    End Sub
+
+    ' Keep the existing Correct/Freestyle builder unchanged. Chat already has
+    ' verified edit offsets. Preserve sentence boundaries for the sentence toggle.
+    Private Sub AddMailPiece(value As System.String, kind As SegmentKind)
+        If value.Length = 0 Then Return
+        For Each token As System.String In TokenizePreservingWhitespace(value, True)
+            _segments.Add(New Segment With {.Kind = kind, .Text = token})
+        Next
+    End Sub
+
+    Private Sub BuildMailSegments(original As System.String, proposed As System.String)
+        Dim first As System.Int32 = 0
+        For Each edit In WordAutoPane.MailDifferences(original, proposed)
+            AddMailPiece(original.Substring(first, edit.Offset - first), SegmentKind.Equal)
+            AddMailPiece(edit.OldText, SegmentKind.Deletion)
+            AddMailPiece(edit.NewText, SegmentKind.Insertion)
+            first = edit.Offset + edit.OldText.Length
+        Next
+        AddMailPiece(original.Substring(first), SegmentKind.Equal)
+        If Not System.String.Equals(BuildReviewedText().Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbCr), proposed, System.StringComparison.Ordinal) Then
+            Throw New System.IO.InvalidDataException("Incomplete review text.")
+        End If
+    End Sub
 
     Private Sub BuildSegments(originalText As String, suggestedText As String)
 
@@ -432,7 +519,7 @@ Public Class ReviewChangesDialog
         ConsolidateEquivalentLineBreakChanges()
     End Sub
 
-    Private Shared Function TokenizePreservingWhitespace(s As System.String) As System.Collections.Generic.List(Of System.String)
+    Private Shared Function TokenizePreservingWhitespace(s As System.String, Optional literalBreaks As System.Boolean = False) As System.Collections.Generic.List(Of System.String)
         Dim tokens As New System.Collections.Generic.List(Of System.String)()
         If s Is Nothing Then Return tokens
 
@@ -443,7 +530,7 @@ Public Class ReviewChangesDialog
 
         For lineIndex As System.Int32 = 0 To lines.Length - 1
             TokenizeLinePreservingWhitespace(lines(lineIndex), tokens)
-            If lineIndex < lines.Length - 1 Then tokens.Add("{br}")
+            If lineIndex < lines.Length - 1 Then tokens.Add(If(literalBreaks, Microsoft.VisualBasic.vbCrLf, "{br}"))
         Next
 
         Return tokens
@@ -741,18 +828,109 @@ Public Class ReviewChangesDialog
         End If
     End Sub
 
+    ' Word paragraph marks correspond to one LF in the review RichTextBox.
+    ' Calculate the display offsets AFTER adding the visible list labels.
+    Private Sub RenderMailPreview(value As System.String)
+        Dim text As System.String = value.Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbCr)
+        If _layout Is Nothing OrElse (Not _layout.OnlyFormatting AndAlso System.String.Equals(text, _layout.Original, System.StringComparison.Ordinal)) Then
+            _previewBox.Text = value
+            Return
+        End If
+        Dim runs = _layout.Resolve(text)
+        Dim offsets(text.Length) As System.Int32
+        Dim shown = _layout.Display(text, offsets)
+        _previewBox.Text = shown.Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf)
+        If runs.Count = 0 Then Return
+        Dim styles(shown.Length - 1) As System.Drawing.FontStyle
+        Dim family(shown.Length - 1) As System.String
+        Dim points(shown.Length - 1) As System.Single
+        Dim colour(shown.Length - 1), mark(shown.Length - 1) As System.Nullable(Of System.Int32)
+        Dim raised(shown.Length - 1) As System.Int32
+        For Each span As MailChatLayout.Run In runs
+            Dim flags As System.Drawing.FontStyle = System.Drawing.FontStyle.Regular
+            If span.Style.Bold.GetValueOrDefault() Then flags = flags Or System.Drawing.FontStyle.Bold
+            If span.Style.Italic.GetValueOrDefault() Then flags = flags Or System.Drawing.FontStyle.Italic
+            If span.Style.Underline.GetValueOrDefault() Then flags = flags Or System.Drawing.FontStyle.Underline
+            If span.Style.Strike.GetValueOrDefault() Then flags = flags Or System.Drawing.FontStyle.Strikeout
+            For i As System.Int32 = span.First To span.First + span.Length - 1
+                If text(i) = Microsoft.VisualBasic.ChrW(13) Then Continue For
+                Dim pos = offsets(i)
+                styles(pos) = styles(pos) Or flags
+                If span.Style.Family <> "" Then family(pos) = span.Style.Family
+                If span.Style.Points > 0 Then points(pos) = span.Style.Points
+                If span.Style.Ink.HasValue Then colour(pos) = span.Style.Ink
+                If span.Style.Mark.HasValue Then mark(pos) = span.Style.Mark
+                If span.Style.Raised.GetValueOrDefault() Then raised(pos) = 4
+                If span.Style.Lowered.GetValueOrDefault() Then raised(pos) = -4
+            Next
+        Next
+        Dim first As System.Int32 = 0
+        While first < styles.Length
+            Dim last As System.Int32 = first + 1
+            While last < styles.Length AndAlso styles(last) = styles(first) AndAlso family(last) = family(first) AndAlso
+                points(last) = points(first) AndAlso System.Nullable.Equals(colour(last), colour(first)) AndAlso
+                System.Nullable.Equals(mark(last), mark(first)) AndAlso raised(last) = raised(first)
+                last += 1
+            End While
+            _previewBox.Select(first, last - first)
+            _previewBox.SelectionCharOffset = raised(first)
+            If colour(first).HasValue Then
+                Dim ink = colour(first).Value
+                _previewBox.SelectionColor = System.Drawing.Color.FromArgb(ink And 255, (ink >> 8) And 255, (ink >> 16) And 255)
+            End If
+            If mark(first).HasValue Then
+                Select Case mark(first).Value
+                    Case 0 : _previewBox.SelectionBackColor = _previewBox.BackColor
+                    Case 2 : _previewBox.SelectionBackColor = System.Drawing.Color.Blue
+                    Case 3 : _previewBox.SelectionBackColor = System.Drawing.Color.Cyan
+                    Case 4 : _previewBox.SelectionBackColor = System.Drawing.Color.Lime
+                    Case 5 : _previewBox.SelectionBackColor = System.Drawing.Color.Magenta
+                    Case 6 : _previewBox.SelectionBackColor = System.Drawing.Color.Red
+                    Case 7 : _previewBox.SelectionBackColor = System.Drawing.Color.Yellow
+                    Case 16 : _previewBox.SelectionBackColor = System.Drawing.Color.Silver
+                End Select
+            End If
+            Using previewFont As New System.Drawing.Font(If(family(first), _previewBox.Font.Name),
+                If(points(first) > 0, points(first), _previewBox.Font.Size), styles(first))
+                _previewBox.SelectionFont = previewFont
+            End Using
+            first = last
+        End While
+    End Sub
+
     Private Sub RenderPreviewMarkdown()
         Dim md As String = BuildReviewedText()
         Try
+            If _layout IsNot Nothing AndAlso System.String.IsNullOrWhiteSpace(md) Then
+                _previewError = ""
+                UpdateStatus()
+            End If
             If String.IsNullOrWhiteSpace(md) Then
                 _previewBox.Clear()
                 Return
             End If
 
+            If _mailOperation <> "" Then
+                _previewError = ""
+                _plainPreview = False
+                RenderMailPreview(md)
+                _previewBox.Select(0, 0)
+                UpdateStatus()
+                Return
+            End If
             Dim rtf As String = MarkdownToRtfConverter.Convert(md, preserveSquareBracketLiterals:=True)
             _previewBox.Rtf = rtf
             _previewBox.Select(0, 0)
-        Catch
+        Catch ex As MailLayoutException
+            _previewError = ex.Message
+            _previewBox.Text = _previewError
+            UpdateStatus()
+        Catch ex As System.Exception
+            If _mailOperation <> "" Then
+                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_REVIEW_PREVIEW", _mailOperation & " " & ex.GetType().Name)
+                _plainPreview = True
+                UpdateStatus()
+            End If
             ' Fallback to plain text if conversion fails
             _previewBox.Clear()
             _previewBox.Text = md
@@ -762,6 +940,7 @@ Public Class ReviewChangesDialog
     ' ----------------------------------------------------------- Interaction
 
     Private Sub DiffBox_MouseClick(sender As Object, e As MouseEventArgs)
+        If _mailOperation = "format" Then Return
         If e.Button <> MouseButtons.Left Then Return
 
         Dim idx As Integer = _diffBox.GetCharIndexFromPosition(e.Location)
@@ -885,6 +1064,18 @@ Public Class ReviewChangesDialog
     End Function
 
     Private Sub UpdateStatus()
+        If _previewError <> "" Then
+            _statusLabel.Text = "Check the preview before applying"
+            Return
+        End If
+        If _plainPreview Then
+            _statusLabel.Text = "Plain text preview. Check the requested formatting before applying."
+            Return
+        End If
+        If _mailOperation = "format" Then
+            _statusLabel.Text = "Apply " & _mailStyle & " to this passage"
+            Return
+        End If
         Dim total As Integer = 0
         Dim accepted As Integer = 0
         For Each seg In _segments

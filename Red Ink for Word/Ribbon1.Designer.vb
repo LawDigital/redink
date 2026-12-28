@@ -701,7 +701,7 @@ Partial Class Ribbon1
         '
         'RI_Chat2
         '
-        Me.RI_Chat2.Label = "Word Chatbot"
+        Me.RI_Chat2.Label = "Inky Chat"
         Me.RI_Chat2.Name = "RI_Chat2"
         Me.RI_Chat2.OfficeImageId = "ContactUs"
         Me.RI_Chat2.ScreenTip = "Will open a window where you can chat with the LLM about your document and have i" &
@@ -1272,7 +1272,7 @@ Partial Class Ribbon1
             Me.RI_EditRedact.Enabled = True
         End If
 
-        If Trim(ThisAddIn.INI_DocStylePath) = "" And Trim(ThisAddIn.INI_DocStylePath) = "" Then
+        If System.String.IsNullOrWhiteSpace(ThisAddIn.INI_DocStylePath) AndAlso System.String.IsNullOrWhiteSpace(ThisAddIn.INI_DocStylePathLocal) Then
             Me.RI_ApplyDocStyle.Enabled = False
             Me.RI_LearnDocStyle.Enabled = False
         Else

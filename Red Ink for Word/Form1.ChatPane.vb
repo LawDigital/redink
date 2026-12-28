@@ -25,7 +25,11 @@ Partial Public Class frmAIChat
     Private _paneInputHeight As System.Int32
     Private _inputFitPending As System.Boolean
     Private _clearWindowIndex As System.Int32
-    Private _paneWidth As System.Int32
+    Private _chatColumn As InkyPaneColumn
+
+    Friend Sub ShowDockedColumn()
+        _chatColumn.ShowPane()
+    End Sub
     Private _windowPadding As System.Windows.Forms.Padding
     Private ReadOnly _paneBar As New System.Windows.Forms.FlowLayoutPanel() With {
         .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
@@ -81,6 +85,7 @@ Partial Public Class frmAIChat
         mainLayout.Controls.Add(_paneBar, 0, 4)
         pnlButtons.Controls.Add(_switchHost)
         pnlButtons.Controls.SetChildIndex(_switchHost, 1)
+        pnlButtons.Controls.SetChildIndex(_turn.StopButton, 1)
         AddHandler _switchHost.Click, AddressOf ToggleChatHost
         AddHandler _more.Click, AddressOf ToggleMore
         AddHandler mainLayout.Layout, AddressOf UpdatePaneScroll
@@ -105,7 +110,7 @@ Partial Public Class frmAIChat
         RefreshDocumentIdentity()
         If _taskPane IsNot Nothing AndAlso _targetWindow Is target Then
             Try
-                _taskPane.Visible = True
+                ShowDockedColumn()
                 FocusChatInput()
                 Return
             Catch ex As System.Exception
@@ -185,13 +190,8 @@ Partial Public Class frmAIChat
             _taskPane = Globals.ThisAddIn.CustomTaskPanes.Add(_paneHost, "Inky Chat", _targetWindow)
             _taskPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
             _taskPane.DockPositionRestrict = Microsoft.Office.Core.MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoChange
-            Try
-                Dim desired = If(_paneWidth > 0, CInt(_paneWidth * Me.DeviceDpi / 96.0R), Me.Font.Height * 25)
-                _taskPane.Width = System.Math.Min(desired, System.Windows.Forms.Screen.FromHandle(New System.IntPtr(_targetWindow.Hwnd)).WorkingArea.Width \ 2)
-            Catch widthError As System.Exception
-                TraceWordPlan("Using the Word pane width: " & widthError.ToString())
-            End Try
-            _taskPane.Visible = True
+            _chatColumn = New InkyPaneColumn(_targetWindow, _paneHost, _taskPane, PaneLayoutOption, False)
+            ShowDockedColumn()
             If Not _taskPane.Visible Then Throw New System.InvalidOperationException("Word did not display the chat pane.")
             _windowInputHeight = splitChat.Panel2.Height
             _paneHost.ChatBody.Controls.Add(_chatFrame)
@@ -230,7 +230,6 @@ Partial Public Class frmAIChat
         RemoveHandler host.AutoButton.Click, AddressOf OpenChatReview
         RemoveHandler host.Releasing, AddressOf PaneHostReleasing
         RemoveHandler host.CloseRequested, AddressOf ClosePaneChat
-        If host.ClientSize.Width > 0 Then _paneWidth = CInt(host.ClientSize.Width * 96.0R / System.Math.Max(1, host.DeviceDpi))
         RestoreWindowLayout()
         If pane Is Nothing Then
             host.Dispose()
@@ -255,6 +254,8 @@ Partial Public Class frmAIChat
     End Sub
 
     Private Sub RestoreWindowLayout()
+        _chatColumn?.Dispose()
+        _chatColumn = Nothing
         If _paneHost IsNot Nothing Then _contextToolTip.SetToolTip(_paneHost.AutoButton, Nothing)
         _taskPane = Nothing
         _paneHost = Nothing
@@ -329,7 +330,8 @@ Partial Public Class frmAIChat
                 _paneBar.Controls.AddRange(New System.Windows.Forms.Control() {
                     chkIncludeselection, chkIncludeDocText, chkPermitCommands})
                 _clearWindowIndex = pnlButtons.Controls.GetChildIndex(btnClear)
-                _paneHost.SendButtons.Controls.AddRange(New System.Windows.Forms.Control() {btnSend, btnClear})
+                _paneHost.SendButtons.Controls.AddRange(New System.Windows.Forms.Control() {btnSend, _turn.StopButton, btnClear})
+                If _agentMode.ToggleButton.Parent IsNot Nothing Then _paneHost.SendButtons.Controls.Add(_agentMode.ToggleButton)
                 _paneHost.Actions.Controls.AddRange(New System.Windows.Forms.Control() {_paneHost.SendButtons, _more, _paneHost.HostButtons})
                 _paneHost.HostButtons.Controls.AddRange(New System.Windows.Forms.Control() {_switchHost, _paneHost.AutoButton})
             Else
@@ -343,6 +345,9 @@ Partial Public Class frmAIChat
                 pnlButtons.Controls.SetChildIndex(btnSend, 0)
                 pnlButtons.Controls.Add(_switchHost)
                 pnlButtons.Controls.SetChildIndex(_switchHost, 1)
+                pnlButtons.Controls.Add(_turn.StopButton)
+                pnlButtons.Controls.SetChildIndex(_turn.StopButton, 1)
+                If _agentMode.ToggleButton.Parent IsNot Nothing Then pnlButtons.Controls.Add(_agentMode.ToggleButton)
                 pnlButtons.Controls.Add(btnClear)
                 pnlButtons.Controls.SetChildIndex(btnClear, _clearWindowIndex)
             End If

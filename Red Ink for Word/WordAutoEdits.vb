@@ -15,26 +15,35 @@ Option Infer On
 
 Namespace My
     Partial Friend NotInheritable Class MySettings
-        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("False")>
-        Public Property OpenInkyAutoWithWord As System.Boolean
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property OpenInkyAutoWithWord As System.String
             Get
-                Return CBool(Me(NameOf(OpenInkyAutoWithWord)))
+                Return DirectCast(Me(NameOf(OpenInkyAutoWithWord)), System.String)
             End Get
-            Set(value As System.Boolean)
+            Set(value As System.String)
                 Me(NameOf(OpenInkyAutoWithWord)) = value
             End Set
         End Property
 
-        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("False")>
-        Public Property WordInkyAutoEnabled As System.Boolean
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
+        Public Property WordInkyAutoEnabled As System.String
             Get
-                Return CBool(Me(NameOf(WordInkyAutoEnabled)))
+                Return DirectCast(Me(NameOf(WordInkyAutoEnabled)), System.String)
             End Get
-            Set(value As System.Boolean)
+            Set(value As System.String)
                 Me(NameOf(WordInkyAutoEnabled)) = value
             End Set
         End Property
 
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("False")>
+        Public Property WordPanesSideBySide As System.Boolean
+            Get
+                Return DirectCast(Me(NameOf(WordPanesSideBySide)), System.Boolean)
+            End Get
+            Set(value As System.Boolean)
+                Me(NameOf(WordPanesSideBySide)) = value
+            End Set
+        End Property
     End Class
 End Namespace
 
@@ -42,13 +51,27 @@ Partial Public Class frmAIChat
     Private _pendingReview As System.String
     Private _pendingSummary As System.String
 
-    Friend Function DockedWidth(target As Microsoft.Office.Interop.Word.Window) As System.Int32
-        If _taskPane IsNot Nothing AndAlso _taskPane.Visible AndAlso _targetWindow Is target Then Return _taskPane.Width
-        Return 0
+    Friend ReadOnly Property BrowserHasChatInput As System.Boolean
+        Get
+            Return _chatView IsNot Nothing AndAlso _chatView.HasEditorInput
+        End Get
+    End Property
+
+    Friend ReadOnly PaneLayoutOption As System.Windows.Forms.CheckBox = ThisAddIn.NewWordLayoutOption()
+
+    Private Sub ChangeChatLayout(sender As System.Object, e As System.EventArgs)
+        Globals.ThisAddIn.SetWordPaneLayout(PaneLayoutOption, _targetWindow, False)
+        If Not PaneLayoutOption.Checked Then _chatColumn?.UseCurrentWidth()
+    End Sub
+
+    Friend Function DockedChatPane(target As Microsoft.Office.Interop.Word.Window) As Microsoft.Office.Tools.CustomTaskPane
+        If ChatLifetimeEnded OrElse _targetWindow IsNot target OrElse _taskPane Is Nothing OrElse
+            _taskPane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then Return Nothing
+        Return _taskPane
     End Function
 
-    Friend Sub LimitDockedWidth(maximum As System.Int32)
-        If _taskPane IsNot Nothing AndAlso _taskPane.Visible AndAlso _taskPane.Width > maximum Then _taskPane.Width = maximum
+    Friend Sub HideForReview()
+        HideChatView()
     End Sub
 
     Friend Shared Function WritingDocument() As System.Boolean
@@ -88,19 +111,89 @@ Partial Public Class ThisAddIn
         Return EnsureUIThread()
     End Function
 
+    Friend Shared Function NewWordLayoutOption() As System.Windows.Forms.CheckBox
+        Dim paired As System.Boolean = False
+        Try
+            paired = My.Settings.WordPanesSideBySide
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.ReadLayout: " & ex.ToString())
+        End Try
+        Return New System.Windows.Forms.CheckBox With {.Text = "Chat and Inky Auto side by side",
+            .AutoSize = True, .UseMnemonic = False, .Checked = paired}
+    End Function
+
+    ' Both surfaces save on Click only. Updating the other checkboxes never
+    ' opens a document or starts a review. Rearrange only the requesting window.
+    Friend Sub SetWordPaneLayout(box As System.Windows.Forms.CheckBox, target As Microsoft.Office.Interop.Word.Window, preferAuto As System.Boolean)
+        If IsHostModelessClosing OrElse _wordHostShuttingDown Then Return
+        Dim paired As System.Boolean = box.Checked
+        Dim previous As System.Boolean = Not paired
+        Try
+            previous = My.Settings.WordPanesSideBySide
+            If previous <> paired Then
+                My.Settings.WordPanesSideBySide = paired
+                Try
+                    My.Settings.Save()
+                Catch
+                    My.Settings.WordPanesSideBySide = previous
+                    Throw
+                End Try
+            End If
+        Catch ex As System.Exception
+            box.Checked = previous
+            System.Diagnostics.Trace.WriteLine("WordAuto.SaveLayout: " & ex.ToString())
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(
+                Global.SharedLibrary.SharedLibrary.SharedMethods.IfOwnerOnCurrentThread(box))
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Word could not save the pane layout. Reopen Settings and try again.")
+            End Using
+            Return
+        End Try
+        For Each chat In _wordChats.ToArray()
+            If Not chat.IsDisposed Then chat.PaneLayoutOption.Checked = paired
+        Next
+        For Each review In _autoPanes.ToArray()
+            If Not review.IsDisposed Then review.PaneLayoutOption.Checked = paired
+        Next
+        If target IsNot Nothing Then SelectReviewTab(target, preferAuto)
+    End Sub
+
+    Friend Sub SelectReviewTab(target As Microsoft.Office.Interop.Word.Window, preferAuto As System.Boolean)
+        Try
+            Dim doc = target.Document
+            Dim chat = _wordChats.Find(Function(item) Not item.IsDisposed AndAlso item.ChatDocument Is doc)
+            If chat IsNot Nothing Then FitReviewPanes(target, chat, preferAuto)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.LayoutTarget: " & ex.ToString())
+        End Try
+    End Sub
+
     Friend Sub FitReviewPanes(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, Optional preferAuto As System.Boolean = False)
         Try
             Dim review = _autoPanes.Find(Function(p) p.Document Is chat.ChatDocument AndAlso Not p.IsDisposed)
             If review Is Nothing Then Return
-            Dim chatWidth As System.Int32 = chat.DockedWidth(target)
-            If chatWidth > 0 Then review.FitBesideChat(target, chat, chatWidth, preferAuto)
+            review.SelectDockedTab(target, chat, preferAuto)
         Catch ex As System.Exception
-            System.Diagnostics.Trace.WriteLine("WordAuto.Width: " & ex.GetType().Name)
+            System.Diagnostics.Trace.WriteLine("WordAuto.Tab: " & ex.ToString())
         End Try
     End Sub
 
-    ' Background reading only shares Word's edit surface. Chat controls and
-    ' network requests are independent of the isolated review workers.
+    ' The task pane and the document share a top-level HWND. A foreground
+    ' Word window is therefore not evidence that the document owns the keyboard.
+    ' For a quiet initial snapshot require actual WinForms focus in this
+    ' document's chat. A delayed WebView blur never authorizes a Word read.
+    Friend Function FocusedReviewChat(document As Microsoft.Office.Interop.Word.Document) As System.Boolean
+        Return _wordChats.Exists(Function(chat) Not chat.IsDisposed AndAlso chat.ChatDocument Is document AndAlso chat.ChatHasFocus)
+    End Function
+
+    Friend Function ChatOwnsReviewInput() As System.Boolean
+        If _wordChats.Count = 0 Then Return False
+        If HasFocusedWordChat() Then Return True
+        ' A native document caret takes precedence over a delayed WebView blur.
+        Return _wordChats.Exists(Function(chat) Not chat.IsDisposed AndAlso chat.BrowserHasChatInput) AndAlso
+            Not WordAutoPane.DocumentHasKeyboardFocus()
+    End Function
+
+    ' Chat requests and isolated review workers remain independent.
     Friend Function AutoDocumentBusy() As System.Boolean
         Return IsHostModelessClosing OrElse _wordHostShuttingDown OrElse frmAIChat.WritingDocument()
     End Function
@@ -118,34 +211,73 @@ Partial Public Class ThisAddIn
 
     Private Sub BeginAutoOpen() Handles Me.Startup
         _autoOpen = New System.Windows.Forms.Timer With {.Interval = 500}
+        AddHandler StartupAvailabilityChanged, AddressOf ScheduleAutoOpen
+        ScheduleAutoOpen()
+    End Sub
+
+    ' Keep this subscription for the host lifetime. The normal startup
+    ' handlers detach after the first document. The timer coalesces events.
+    Private Sub OnAutoDocument(doc As Microsoft.Office.Interop.Word.Document) Handles Application.NewDocument, Application.DocumentOpen
         ScheduleAutoOpen()
     End Sub
 
     Private Sub OnAutoWindow(doc As Microsoft.Office.Interop.Word.Document, win As Microsoft.Office.Interop.Word.Window) Handles Application.WindowActivate
+        InvalidateAutoSelections()
         ScheduleAutoOpen()
+    End Sub
+
+    ' Never interrogate Word inside a selection event. It may be delivered
+    ' reentrantly from a range read, even when the input timestamp did not change.
+    ' Passive notification only. Never cancel, redirect or call back into Word.
+    Private Sub OnAutoSelectionChanged(selection As Microsoft.Office.Interop.Word.Selection) Handles Application.WindowSelectionChange
+        InvalidateAutoSelections()
+    End Sub
+
+    Private Sub InvalidateAutoSelections()
+        ' No active panes during startup or shutdown. While dispatching a Word
+        ' event, touch only our own managed fields, never the Selection argument.
+        If _autoPanes Is Nothing OrElse _autoPanes.Count = 0 Then Return
+        For Each pane As WordAutoPane In _autoPanes
+            If pane IsNot Nothing Then pane.InvalidateReviewSelection()
+        Next
     End Sub
 
     Friend Sub ScheduleAutoOpen()
         If _autoOpen Is Nothing OrElse _wordHostShuttingDown OrElse IsHostModelessClosing Then Return
         _autoOpen.Stop()
         _autoOpenAttempts = 0
-        If WordAutoPane.AutoOpenEnabled() Then _autoOpen.Start()
+        If _context Is Nothing OrElse Not _context.INIloaded OrElse WordAutoPane.AutoOpenEnabled() Then _autoOpen.Start()
     End Sub
 
     Private Sub AutoOpenTick(sender As System.Object, e As System.EventArgs) Handles _autoOpen.Tick
         _autoOpen.Stop()
-        If _wordHostShuttingDown OrElse IsHostModelessClosing OrElse Not WordAutoPane.AutoOpenEnabled() Then Return
+        If _wordHostShuttingDown OrElse IsHostModelessClosing Then Return
         Try
             If Not StartupCommandsAvailable OrElse _context Is Nothing OrElse Not _context.INIloaded Then
                 _autoOpenAttempts += 1
                 If _autoOpenAttempts < 120 Then _autoOpen.Start()
                 Return
             End If
+            If Not WordAutoPane.AutoOpenEnabled() Then Return
+            ' Opening or restoring a floating review host may activate it. Defer
+            ' automatic opening only, without spending a startup retry.
+            If Not WordAutoPane.DocumentHasKeyboardFocus() OrElse ChatOwnsReviewInput() Then
+                _autoOpen.Start()
+                Return
+            End If
             If Not Application.Visible OrElse (Application.ProtectedViewWindows.Count > 0 AndAlso Application.ActiveProtectedViewWindow IsNot Nothing) Then Return
             Dim win = GetActiveWordDocumentWindow(Application)
-            If win Is Nothing OrElse Not win.Visible OrElse Not Application.ScreenUpdating Then Return
+            If win Is Nothing OrElse Not win.Visible OrElse Not Application.ScreenUpdating Then
+                _autoOpenAttempts += 1
+                If _autoOpenAttempts < 12 Then _autoOpen.Start()
+                Return
+            End If
             Dim doc = win.Document
             If _autoPanes.Exists(Function(item) item.Document Is doc AndAlso Not item.IsDisposed) Then Return
+            If Not WordAutoPane.DocumentHasKeyboardFocus(New System.IntPtr(win.Hwnd)) Then
+                _autoOpen.Start()
+                Return
+            End If
             ShowAutoReview(Nothing, True)
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("WordAuto.Open: " & ex.GetType().Name)
@@ -165,6 +297,13 @@ Partial Public Class ThisAddIn
             End If
             Dim doc As Microsoft.Office.Interop.Word.Document = target.Document
             view = _autoPanes.Find(Function(p) p.Document Is doc AndAlso Not p.IsDisposed)
+            ' A repeated activation notification must not raise a floating
+            ' review window or change the selected tab of a running session.
+            If automatic AndAlso view IsNot Nothing AndAlso view.ReviewRunningIn(target) Then Return
+            If automatic AndAlso Not WordAutoPane.DocumentHasKeyboardFocus(New System.IntPtr(target.Hwnd)) Then
+                ScheduleAutoOpen()
+                Return
+            End If
             Dim created As System.Boolean = view Is Nothing
             If view Is Nothing Then
                 view = New WordAutoPane(doc)
@@ -172,13 +311,9 @@ Partial Public Class ThisAddIn
                 AddHandler view.Disposed, AddressOf ForgetAutoPane
             End If
             view.ShowIn(target)
-            Dim chat = _wordChats.Find(Function(item) item.ChatDocument Is doc AndAlso Not item.IsDisposed)
-            If chat IsNot Nothing Then FitReviewPanes(target, chat, True)
-            If chatWindow IsNot Nothing Then
-                view.EnableFromChat()
-            ElseIf created Then
-                view.RestoreReview()
-            End If
+            SelectReviewTab(target, Not automatic)
+            ' Switching tabs must neither override Off nor resume a paused run.
+            If created Then view.RestoreReview(automatic)
         Catch ex As System.Exception
             If view IsNot Nothing Then view.EndSession()
             Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordAuto", "Open: " & ex.GetType().Name)
@@ -210,6 +345,7 @@ Partial Public Class ThisAddIn
     Private Sub CloseAutoPanes() Handles Me.Shutdown, Application.Quit
         If _autoOpen IsNot Nothing Then
             _autoOpen.Stop()
+            RemoveHandler StartupAvailabilityChanged, AddressOf ScheduleAutoOpen
             _autoOpen.Dispose()
             _autoOpen = Nothing
         End If
@@ -229,34 +365,156 @@ Partial Friend NotInheritable Class WordAutoPane
     Friend Const IdleDefault As System.String = "6"
     Friend Const ProofDefault As System.String = "180"
     Friend Const ContentDefault As System.String = "600"
-    Friend Sub FitBesideChat(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, chatWidth As System.Int32, preferAuto As System.Boolean)
-        If _reviewWindow IsNot Nothing OrElse _pane Is Nothing OrElse Not _pane.Visible OrElse target IsNot _window Then Return
-        If _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then Return
-        ' Measure the whole Word client area, including both docked panes, in pixels.
-        Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
-        Dim client As New AutoClientRect()
-        If root = System.IntPtr.Zero OrElse Not GetClientRect(root, client) Then
-            System.Diagnostics.Trace.WriteLine("Inky Auto: unable to measure Word client width. Keeping both panes visible. Win32 error " & System.Runtime.InteropServices.Marshal.GetLastWin32Error().ToString())
-            Return
-        End If
-        Dim pixels As System.Int32 = client.Right - client.Left
-        If pixels <= 0 OrElse pixels - chatWidth - _pane.Width >= Me.Font.Height * 32 Then Return
-        ' Never hide a pane as a side effect of opening the other one.
-        Dim available As System.Int32 = System.Math.Max(Me.Font.Height * 16, (pixels - Me.Font.Height * 28) \ 2)
-        If _pane.Width > available Then SetReviewWidth(available)
-        chat.LimitDockedWidth(available)
+    ' The navigation pane and the document share a Word frame. The
+    ' foreground window alone cannot authorize polling Window.Selection.
+    ' Read only the current focus. Never change it or listen to keystrokes.
+    Friend Shared Function DocumentHasKeyboardFocus(Optional target As System.IntPtr = Nothing) As System.Boolean
+        Dim focused = GetFocus()
+        If Not IsWordSurface(focused) Then Return False
+        Dim root = GetAncestor(focused, 2UI)
+        Return root <> System.IntPtr.Zero AndAlso root = GetForegroundWindow() AndAlso
+            (target = System.IntPtr.Zero OrElse GetAncestor(target, 2UI) = root) AndAlso focused = GetFocus()
+    End Function
+
+    Private Function EditorOwnsInput() As System.Boolean
+        Return _hwnd <> System.IntPtr.Zero AndAlso DocumentHasKeyboardFocus(_hwnd)
+    End Function
+
+    Private Shared Function OwnsForegroundInput() As System.Boolean
+        Dim focused = GetFocus()
+        If focused = System.IntPtr.Zero Then Return False
+        Dim root = GetAncestor(focused, 2UI)
+        Return root <> System.IntPtr.Zero AndAlso root = GetForegroundWindow()
+    End Function
+
+    Private Function ReviewOwnsInput() As System.Boolean
+        Return Not _closing AndAlso Me.ContainsFocus AndAlso OwnsForegroundInput()
+    End Function
+
+    ' GetLastInputInfo changes on every mouse move. It is not a document event.
+    Private _pointerSample As System.Drawing.Point
+    Private _pointerStamp As System.UInt32
+    Private _pointerOnly As System.Boolean
+    Private _selectionKnown, _selectionHeld As System.Boolean
+    Private _selectionStamp As System.UInt32
+
+    Friend Sub InvalidateReviewSelection()
+        ' A selection event invalidates live observations only. An independent
+        ' snapshot is immutable, even while dragging or another add-in selects.
+        _snapshotSignal = True
+        _selectionKnown = False
+        If _inTick Then _reviewInterrupted = True
     End Sub
 
-    Friend Sub EnableFromChat()
-        If _closing OrElse IsDisposed OrElse Not IsTarget() OrElse _acting Then Return
-        If _configuring Then ToggleOptions(Me, System.EventArgs.Empty)
-        If Not _on.Enabled Then Return
-        If Not _on.Checked Then
-            _on.Checked = True
-        ElseIf _accepted AndAlso _pauseUntil > System.DateTime.UtcNow Then
-            TogglePause(Me, System.EventArgs.Empty)
+    ' Both timers share the same observation. A drag is protected even before
+    ' Word creates a nonempty Selection. Do not poll a stationary selection or
+    ' write a system cursor, focus, view or saved Selection back into Word.
+    Private Sub CheckReviewSelection(stamp As System.UInt32, ByRef defer As System.Boolean)
+        defer = True
+        If System.Windows.Forms.Control.MouseButtons <> System.Windows.Forms.MouseButtons.None OrElse WaitingInput() Then
+            _selectionKnown = False
+            Return
         End If
+        If Not EditorOwnsInput() Then
+            _selectionKnown = False
+            ' An explicit review can finish in its own pane without asking
+            ' Word for the caret. Preserve an existing Show or drag hold.
+            defer = Not (_rest.Checked AndAlso ReviewOwnsInput()) OrElse _selectionHeld OrElse _showActive
+            Return
+        End If
+        Dim moving As System.Boolean = False
+        ClassifyPointer(stamp, moving)
+        If stamp <> _selectionStamp AndAlso Not moving Then _selectionKnown = False
+        If Not _selectionKnown Then
+            Try
+                If Not EditorOwnsInput() Then Return
+                Dim current = _window.Selection
+                If current Is Nothing OrElse Not EditorOwnsInput() Then Return
+                Dim selected = current.Start <> current.End
+                If InputChanged(stamp) OrElse _closing OrElse Not _accepted Then Return
+                If Not selected AndAlso (_selectionHeld OrElse _showActive) Then
+                    _probeAfter = System.DateTime.MinValue
+                    _viewRefresh = System.DateTime.MinValue
+                    _nextWordWork = System.DateTime.MinValue
+                End If
+                If selected <> _selectionHeld Then
+                    ReviewTrace(If(selected, "Selection active, holding live checks", "Selection collapsed, resuming live checks"))
+                End If
+                _selectionHeld = selected
+                _selectionKnown = True
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("WordAuto.Selection " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+                Return
+            End Try
+        End If
+        _selectionStamp = stamp
+        defer = _selectionHeld
     End Sub
+
+    Private Sub ClassifyPointer(stamp As System.UInt32, ByRef moving As System.Boolean)
+        If stamp <> _pointerStamp Then
+            Dim point = System.Windows.Forms.Cursor.Position
+            _pointerOnly = _pointerStamp <> 0UI AndAlso point <> _pointerSample AndAlso
+                System.Windows.Forms.Control.MouseButtons = System.Windows.Forms.MouseButtons.None
+            _pointerSample = point
+            _pointerStamp = stamp
+        End If
+        moving = _pointerOnly
+    End Sub
+
+    Private Sub CheckReviewInput(editorOnly As System.Boolean, ByRef defer As System.Boolean)
+        ' A third-party pane, a Word command surface or unknown focus is
+        ' always protected. This decision never calls into Office.
+        defer = Not EditorOwnsInput() AndAlso (editorOnly OrElse Not (_rest.Checked AndAlso ReviewOwnsInput()))
+        If defer Then _selectionKnown = False
+    End Sub
+
+    Private Sub ReviewRedocked()
+        If _window IsNot Nothing Then Globals.ThisAddIn.SelectReviewTab(_window, True)
+    End Sub
+
+    ' Remember only a host that this layout hid. Never recreate a closed pane,
+    ' hold a released host alive or change the user's docking side.
+    Private _hiddenTab As System.WeakReference(Of Microsoft.Office.Tools.CustomTaskPane)
+
+    Friend Sub SelectDockedTab(target As Microsoft.Office.Interop.Word.Window, chat As frmAIChat, preferAuto As System.Boolean)
+        If _closing OrElse _reviewWindow IsNot Nothing OrElse _pane Is Nothing OrElse target IsNot _window Then Return
+        If _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionFloating Then Return
+        Dim chatPane = chat.DockedChatPane(target)
+        If chatPane Is Nothing Then Return
+
+        If _hiddenTab IsNot Nothing Then
+            Dim hidden As Microsoft.Office.Tools.CustomTaskPane = Nothing
+            If _hiddenTab.TryGetTarget(hidden) AndAlso (hidden Is chatPane OrElse hidden Is _pane) AndAlso Not hidden.Visible Then
+                If Not PaneLayoutOption.Checked Then Return
+                Dim other = If(hidden Is _pane, chatPane, _pane)
+                If other.Visible Then
+                    If hidden Is _pane Then
+                        _reviewColumn.ShowPane()
+                    Else
+                        chat.ShowDockedColumn()
+                    End If
+                End If
+            End If
+            ' Reopening a tab ends our ownership of its hidden state. A later
+            ' manual close must survive the next switch to side-by-side mode.
+            _hiddenTab = Nothing
+        End If
+
+        If PaneLayoutOption.Checked OrElse Not chatPane.Visible OrElse Not _pane.Visible Then Return
+        If preferAuto Then
+            chat.HideForReview()
+        Else
+            KeepReviewDuringChat(chatPane)
+            _pane.Visible = False
+        End If
+        Dim inactive = If(preferAuto, chatPane, _pane)
+        If Not inactive.Visible Then _hiddenTab = New System.WeakReference(Of Microsoft.Office.Tools.CustomTaskPane)(inactive)
+    End Sub
+
+    Friend Function ReviewRunningIn(target As Microsoft.Office.Interop.Word.Window) As System.Boolean
+        Return target Is _window AndAlso _pane IsNot Nothing AndAlso _clock.Enabled AndAlso Not _closing
+    End Function
 
     Friend Sub ShowIn(target As Microsoft.Office.Interop.Word.Window)
         If _pane Is Nothing OrElse target IsNot _window Then
@@ -265,19 +523,18 @@ Partial Friend NotInheritable Class WordAutoPane
             _hwnd = New System.IntPtr(target.Hwnd)
             _viewSurface = System.IntPtr.Zero
             _surfaceRetry = System.DateTime.MinValue
-            _lastWidth = 0
             _host = New WordAutoHost()
             _host.Controls.Add(Me)
             _pane = Globals.ThisAddIn.CustomTaskPanes.Add(_host, "Inky Auto", target)
             _pane.DockPosition = Microsoft.Office.Core.MsoCTPDockPosition.msoCTPDockPositionRight
+            _reviewColumn = New InkyPaneColumn(target, _host, _pane, PaneLayoutOption, True)
             AddHandler _pane.VisibleChanged, AddressOf ViewChanged
             AddHandler _pane.DockPositionChanged, AddressOf ReviewDockChanged
         End If
         If _reviewWindow IsNot Nothing Then
             ShowReviewWindow()
         Else
-            _pane.Visible = True
-            If _lastWidth = 0 Then RestoreReviewWidth()
+            _reviewColumn.ShowPane()
         End If
         ViewChanged(Me, System.EventArgs.Empty)
         StartReviewSurface()
@@ -295,8 +552,35 @@ Partial Friend NotInheritable Class WordAutoPane
         Return Document.Range((sample.First), (sample.Finish))
     End Function
 
+    ' Read ordinary text on a document range, without toggling ShowAll or
+    ' exporting markup. Only a one-to-one mapping may serve several paragraphs.
+    ' Any complex story fragment keeps the established final-text projection.
+    Private Shared Function PlainReviewText(area As Microsoft.Office.Interop.Word.Range, width As System.Int32) As System.String
+        If width <= 0 OrElse area.Revisions.Count <> 0 OrElse area.Fields.Count <> 0 OrElse
+            area.Footnotes.Count <> 0 OrElse area.Endnotes.Count <> 0 OrElse area.InlineShapes.Count <> 0 Then Return Nothing
+        ' Do not set even a temporary retrieval or display mode on this path.
+        If area.Font.Hidden <> 0 OrElse area.TextRetrievalMode.IncludeFieldCodes Then Return Nothing
+        Dim value As System.String = area.Text
+        If value Is Nothing OrElse value.Length <> width Then Return Nothing
+        For Each unit As System.Char In value
+            If System.Char.IsSurrogate(unit) OrElse (System.Char.IsControl(unit) AndAlso
+                unit <> Microsoft.VisualBasic.ChrW(13) AndAlso unit <> Microsoft.VisualBasic.ChrW(9) AndAlso
+                unit <> Microsoft.VisualBasic.ChrW(11)) Then Return Nothing
+        Next
+        Return value
+    End Function
+
     ' Native note references use the same tokens for capture, lookup and verification.
-    Private Shared Function ReviewText(area As Microsoft.Office.Interop.Word.Range) As System.String
+    Private Function ReviewText(area As Microsoft.Office.Interop.Word.Range) As System.String
+        ' Explicit edits and their read-back always use the full projection.
+        If _inTick AndAlso Not _acting Then
+            Try
+                Dim plain = PlainReviewText(area, area.End - area.Start)
+                If plain IsNot Nothing Then Return plain
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("WordAuto.PlainRead " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            End Try
+        End If
         If area.Footnotes.Count > 0 OrElse area.Endnotes.Count > 0 Then Return ThisAddIn.ReadChatNoteProjection(area).Text
         Return ThisAddIn.GetChatVisibleText(area)
     End Function
@@ -315,6 +599,39 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     ' Show and Preview share the same projection, selection and Word focus.
+    Private Function RevealReviewPassage(hit As Microsoft.Office.Interop.Word.Range) As System.Boolean
+        If Not IsTarget() OrElse hit Is Nothing OrElse hit.Document IsNot Document Then Return False
+        Dim wasActing = _acting
+        _acting = True
+        Try
+            ' Finish the scroll before setting the user's selection. Repeated
+            ' application/window activation can let the pane reclaim focus.
+            If Not DocumentHasKeyboardFocus() Then _window.ActivePane.Activate()
+            If Not IsTarget() Then Return False
+            Try
+                Dim scrollTarget As System.Object = hit
+                _window.ScrollIntoView(scrollTarget, True)
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("WordAuto.Scroll: " & ex.HResult.ToString("X8"))
+            End Try
+            If Not IsTarget() OrElse Not ReviewHostVisible() Then Return False
+            hit.Select()
+            Dim selected As Microsoft.Office.Interop.Word.Range = _window.Selection.Range
+            If selected.Start <> hit.Start OrElse selected.End <> hit.End OrElse selected.StoryType <> hit.StoryType Then
+                If Not IsTarget() OrElse selected.StoryType <> hit.StoryType Then Return False
+                _window.Selection.SetRange(hit.Start, hit.End)
+            End If
+            InvalidateReviewSelection()
+            ' A fresh viewport sample belongs after the user releases the selection.
+            _anchorRange = Nothing
+            _sampled = False
+            RememberShownPassage()
+            Return True
+        Finally
+            _acting = wasActing
+        End Try
+    End Function
+
     Private Function SelectEvidence(h As AutoSuggestion, second As System.Boolean, Optional preview As System.Boolean = False) As Microsoft.Office.Interop.Word.Range
         If _closing OrElse IsDisposed OrElse (_acting AndAlso Not preview) Then Return Nothing
         Try
@@ -331,28 +648,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 Return Nothing
             End If
             If Not IsTarget() Then Return Nothing
-            Document.Application.Activate()
-            _window.Activate()
-            If Not IsTarget() Then Return Nothing
-            Try
-                _window.ActivePane.Activate()
-            Catch ex As System.Runtime.InteropServices.COMException
-                System.Diagnostics.Trace.WriteLine("WordAuto.PaneFocus: " & ex.HResult.ToString("X8"))
-            End Try
-            If Not IsTarget() Then Return Nothing
-            hit.Select()
-            Try
-                Dim scrollTarget As System.Object = hit
-                _window.ScrollIntoView(scrollTarget, True)
-            Catch scrollError As System.Exception
-                System.Diagnostics.Trace.WriteLine("WordAuto.Scroll: " & scrollError.HResult.ToString("X8"))
-            End Try
-            Dim selected As Microsoft.Office.Interop.Word.Range = _window.Selection.Range
-            If selected.Start <> hit.Start OrElse selected.End <> hit.End OrElse selected.StoryType <> hit.StoryType Then
-                _window.Selection.SetRange(hit.Start, hit.End)
-            End If
-            _viewRefresh = System.DateTime.MinValue
-            _freeze = System.DateTime.UtcNow.AddSeconds(3)
+            If Not RevealReviewPassage(hit) Then Return Nothing
             Return hit
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("WordAuto.Select: " & ex.HResult.ToString("X8"))
@@ -614,6 +910,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function ReviewSelection() As Microsoft.Office.Interop.Word.Selection
+        If _inTick AndAlso Not EditorOwnsInput() Then Return Nothing
         Return _window.Selection
     End Function
 
@@ -626,10 +923,16 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private ReadOnly _alwaysOpen As System.Windows.Forms.CheckBox = Check("Open Inky Auto with Word documents", False)
+    Friend ReadOnly PaneLayoutOption As System.Windows.Forms.CheckBox = ThisAddIn.NewWordLayoutOption()
+
+    Private Sub ChangeReviewLayout(sender As System.Object, e As System.EventArgs)
+        Globals.ThisAddIn.SetWordPaneLayout(PaneLayoutOption, _window, True)
+        If Not PaneLayoutOption.Checked Then _reviewColumn?.UseCurrentWidth()
+    End Sub
 
     Friend Shared Function AutoOpenEnabled() As System.Boolean
         Try
-            Return My.Settings.OpenInkyAutoWithWord
+            Return ReviewPreference(My.Settings.OpenInkyAutoWithWord, ThisAddIn.INI_InkyAutoWordDefault)
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("WordAuto.Preference: " & ex.GetType().Name)
             Return False
@@ -637,10 +940,10 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Friend Shared Sub SetAlwaysOpen(value As System.Boolean)
-        If My.Settings.OpenInkyAutoWithWord = value Then Return
-        Dim previous As System.Boolean = My.Settings.OpenInkyAutoWithWord
+        Dim previous As System.String = My.Settings.OpenInkyAutoWithWord
+        If previous = value.ToString() Then Return
         Try
-            My.Settings.OpenInkyAutoWithWord = value
+            My.Settings.OpenInkyAutoWithWord = value.ToString()
             My.Settings.Save()
         Catch ex As System.Exception
             My.Settings.OpenInkyAutoWithWord = previous
@@ -660,9 +963,11 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Sub BindReviewHost(view As WordInkySurface)
+        view.DeferViewFocus = Function() Not ReviewOwnsInput()
         view.Bind("on", _on, AddressOf RememberReviewOff)
         view.Bind("track", _track)
         view.Bind("always", _alwaysOpen, AddressOf ChangeAlwaysOpen)
+        view.Bind("sideBySide", PaneLayoutOption, AddressOf ChangeReviewLayout)
     End Sub
 
     Private Function ReviewHostState() As System.Object
@@ -674,11 +979,13 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub ConfigureHostOptions()
-        ' Full document includes existing text, even before the first edit.
-        _completeProofScope = True
+        ' Both Word checks include existing text, even before the first edit.
+        _reviewExistingText = True
         _reviewChat = AddressOf SendToChat
         RefreshHostOptions()
         _options.Controls.Add(_alwaysOpen)
+        _options.Controls.Add(PaneLayoutOption)
+        AddHandler PaneLayoutOption.Click, AddressOf ChangeReviewLayout
         AddHandler _alwaysOpen.Click, AddressOf ChangeAlwaysOpen
         AddHandler _on.Click, AddressOf RememberReviewOff
     End Sub
@@ -697,10 +1004,12 @@ Partial Friend NotInheritable Class WordAutoPane
         End Try
     End Sub
 
-    Friend Sub RestoreReview()
+    Friend Sub RestoreReview(automatic As System.Boolean)
         Try
             _restoringReview = True
-            If My.Settings.WordInkyAutoEnabled Then _on.Checked = True
+            ' An automatic open also starts the first review. A deliberate
+            ' Off choice survives later document and configuration changes.
+            If ReviewPreference(My.Settings.WordInkyAutoEnabled, automatic) Then _on.Checked = True
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("WordAuto.Restore: " & ex.GetType().Name)
         Finally
@@ -717,11 +1026,13 @@ Partial Friend NotInheritable Class WordAutoPane
     End Sub
 
     Private Sub SaveReviewState(enabled As System.Boolean)
+        Dim previous As System.String = My.Settings.WordInkyAutoEnabled
         Try
-            If My.Settings.WordInkyAutoEnabled = enabled Then Return
-            My.Settings.WordInkyAutoEnabled = enabled
+            If previous = enabled.ToString() Then Return
+            My.Settings.WordInkyAutoEnabled = enabled.ToString()
             My.Settings.Save()
         Catch ex As System.Exception
+            My.Settings.WordInkyAutoEnabled = previous
             _status.Text = "Cannot save your On preference."
             System.Diagnostics.Trace.WriteLine("WordAuto.Save: " & ex.GetType().Name)
         End Try

@@ -47,7 +47,7 @@
   </PropertyGroup>
   <!-- SharedLibrary owns the Windows SDK references for PDF rendering. -->
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.8.2.700</ApplicationVersion>
+    <ApplicationVersion>1.9.15.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\word\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/word/</InstallUrl>
     <ProductName>Red Ink for Word %28Develop%29</ProductName>
@@ -615,17 +615,26 @@
     <Compile Include="WordAutoPane.vb" />
     <Compile Include="WordInkySurface.vb" />
     <Compile Include="DiscussInky.Surface.vb" />
+    <Compile Include="InkyChatCapability.vb" />
     <Compile Include="WordInkyChat.vb" />
     <Compile Include="WordInkyReview.vb" />
     <EmbeddedResource Include="WordInky.html">
       <LogicalName>RedInk.Word.Inky.html</LogicalName>
     </EmbeddedResource>
     <Compile Include="WordAutoSession.vb" />
+    <Compile Include="WordAutoSnapshot.vb" />
+    <Compile Include="WordAutoContext.vb" />
     <Compile Include="WordAutoEdits.vb" />
     <Compile Include="Form1.ChatPane.vb">
       <DependentUpon>Form1.vb</DependentUpon>
     </Compile>
     <Compile Include="Form1.DocumentStorage.vb">
+      <DependentUpon>Form1.vb</DependentUpon>
+    </Compile>
+    <Compile Include="Form1.NativeFormatting.vb">
+      <DependentUpon>Form1.vb</DependentUpon>
+    </Compile>
+    <Compile Include="Form1.Notes.vb">
       <DependentUpon>Form1.vb</DependentUpon>
     </Compile>
     <Compile Include="Form1.BatchSafety.vb">

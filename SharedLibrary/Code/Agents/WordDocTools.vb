@@ -45,6 +45,14 @@ Namespace Agents
         Public Const ToolCommentAdd As String = "worddoc_comment_add"
         Public Const ToolFormat As String = "worddoc_format"
 
+        Public Shared Function IsLiveMutation(name As System.String) As System.Boolean
+            Select Case If(name, System.String.Empty).Trim().ToLowerInvariant()
+                Case ToolInsert, ToolReplace, ToolDelete, ToolCommentAdd, ToolFormat
+                    Return True
+            End Select
+            Return False
+        End Function
+
         Public Shared Function IsWordDocTool(name As String) As Boolean
             If String.IsNullOrWhiteSpace(name) Then Return False
             Select Case name

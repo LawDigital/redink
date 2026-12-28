@@ -95,6 +95,9 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Function ResolvePythonInputFile(rel As String) As Agents.RedInkPythonAgentInputFile
+        ' Mail chat only (begin)
+        If MailAgentFiles.Current IsNot Nothing Then Return MailAgentFiles.Current.ReadSource(rel)
+        ' Mail chat only (end)
         Dim staged As AutoPilotAttachmentInfo = Nothing
         If _chatAgentWorkspace IsNot Nothing Then
             ' When the workspace IS staging, prefer the registered attachment for a mapped
@@ -201,6 +204,9 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Function PublishPythonAgentOutput(output As Agents.RedInkPythonAgentOutput) As System.String
+        ' Mail chat only (begin)
+        If MailAgentFiles.Current IsNot Nothing Then Return MailAgentFiles.Current.Publish(output)
+        ' Mail chat only (end)
         If output Is Nothing OrElse System.String.IsNullOrWhiteSpace(output.FullPath) OrElse Not System.IO.File.Exists(output.FullPath) Then
             Return System.String.Empty
         End If

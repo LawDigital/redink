@@ -67,8 +67,6 @@ Namespace SharedLibrary
 
             Private ReadOnly _lst As System.Windows.Forms.ListBox
             Private ReadOnly _lbl As System.Windows.Forms.Label
-            Private ReadOnly _btnAction As System.Windows.Forms.Button
-            Private ReadOnly _pnlAction As System.Windows.Forms.Panel
             Private _result As Integer = 0
 
             ''' <summary>
@@ -85,7 +83,8 @@ Namespace SharedLibrary
                    promptText As String,
                    Optional headerText As String = Nothing,
                    Optional actionButtonText As String = Nothing,
-                   Optional actionButtonValue As Integer = 0)
+                   Optional actionButtonValue As Integer = 0,
+                   Optional selectionButtonText As System.String = Nothing)
 
                 Const minWidth As Integer = 400
                 Const maxWidth As Integer = 900
@@ -120,7 +119,6 @@ Namespace SharedLibrary
                       System.Windows.Forms.AnchorStyles.Left Or
                       System.Windows.Forms.AnchorStyles.Right
         }
-                Controls.Add(_lbl)
 
                 _lst = New System.Windows.Forms.ListBox With {
             .IntegralHeight = False,
@@ -174,62 +172,26 @@ Namespace SharedLibrary
                 _lst.ItemHeight = CInt(stdFont.GetHeight())
                 Dim desiredListHeight As Integer = _lst.ItemHeight * visibleRows + 9
 
-                _lbl.MaximumSize = New System.Drawing.Size(measuredContentWidth - (2 * sidePadding), 0)
-                _lst.Location = New System.Drawing.Point(sidePadding, _lbl.Bottom + 10)
-                _lst.Width = measuredContentWidth - (2 * sidePadding)
-                _lst.Height = desiredListHeight
-                Controls.Add(_lst)
-
-                Dim actionAreaHeight As Integer = 0
-                If Not String.IsNullOrWhiteSpace(actionButtonText) Then
-                    _btnAction = New System.Windows.Forms.Button With {
-                .Text = actionButtonText,
-                .AutoSize = True,
-                .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
-                .Font = stdFont,
-                .Padding = New System.Windows.Forms.Padding(6, 4, 6, 4),
-                .Anchor = System.Windows.Forms.AnchorStyles.Top Or
-                          System.Windows.Forms.AnchorStyles.Right
-            }
-
-                    _pnlAction = New System.Windows.Forms.Panel With {
-                .Height = _btnAction.PreferredSize.Height + (2 * actionPadding),
-                .Width = measuredContentWidth,
-                .Anchor = System.Windows.Forms.AnchorStyles.Left Or
-                          System.Windows.Forms.AnchorStyles.Right Or
-                          System.Windows.Forms.AnchorStyles.Bottom
-            }
-
-                    _btnAction.Location = New System.Drawing.Point(
-                measuredContentWidth - sidePadding - _btnAction.PreferredSize.Width,
-                actionPadding)
-                    _pnlAction.Controls.Add(_btnAction)
-                    Controls.Add(_pnlAction)
-
-                    actionAreaHeight = _pnlAction.Height
-
-                    AddHandler _btnAction.Click,
-                Sub()
-                    _result = actionButtonValue
-                    Me.DialogResult = System.Windows.Forms.DialogResult.OK
-                    Close()
-                End Sub
+                If System.String.IsNullOrWhiteSpace(actionButtonText) Then
+                    Controls.Add(_lbl)
+                    _lbl.MaximumSize = New System.Drawing.Size(measuredContentWidth - (2 * sidePadding), 0)
+                    _lst.Location = New System.Drawing.Point(sidePadding, _lbl.Bottom + 10)
+                    _lst.Width = measuredContentWidth - (2 * sidePadding)
+                    _lst.Height = desiredListHeight
+                    Controls.Add(_lst)
+                    Me.ClientSize = New System.Drawing.Size(measuredContentWidth, _lst.Top + desiredListHeight + actionPadding)
+                    _lst.Anchor = System.Windows.Forms.AnchorStyles.Top Or System.Windows.Forms.AnchorStyles.Left Or
+                                  System.Windows.Forms.AnchorStyles.Right Or System.Windows.Forms.AnchorStyles.Bottom
+                    Me.MinimumSize = New System.Drawing.Size(minWidth, Me.Size.Height)
+                    AddHandler Me.Resize, Sub()
+                                              _lbl.Width = Me.ClientSize.Width - (2 * sidePadding)
+                                              _lst.Width = Me.ClientSize.Width - (2 * sidePadding)
+                                              Dim newHeight As System.Int32 = Me.ClientSize.Height - _lst.Top - actionPadding
+                                              If newHeight > 40 Then _lst.Height = newHeight
+                                          End Sub
+                Else
+                    LayoutWithAction(actionButtonText, actionButtonValue, selectionButtonText, measuredContentWidth, desiredListHeight)
                 End If
-
-                Dim requiredHeight As Integer = _lst.Top + desiredListHeight + actionAreaHeight + If(_pnlAction Is Nothing, actionPadding, 0)
-                Me.ClientSize = New System.Drawing.Size(measuredContentWidth, requiredHeight)
-
-                If _pnlAction IsNot Nothing Then
-                    _pnlAction.Location = New System.Drawing.Point(0, Me.ClientSize.Height - _pnlAction.Height)
-                    _pnlAction.Width = Me.ClientSize.Width
-                End If
-
-                _lst.Anchor = System.Windows.Forms.AnchorStyles.Top Or
-                      System.Windows.Forms.AnchorStyles.Left Or
-                      System.Windows.Forms.AnchorStyles.Right Or
-                      System.Windows.Forms.AnchorStyles.Bottom
-                _lst.Width = Me.ClientSize.Width - (2 * sidePadding)
-                Me.MinimumSize = New System.Drawing.Size(minWidth, Me.Size.Height)
 
                 AddHandler _lst.KeyDown,
             Sub(s, e)
@@ -251,28 +213,6 @@ Namespace SharedLibrary
                 If Me.DialogResult <> System.Windows.Forms.DialogResult.OK Then _result = 0
             End Sub
 
-                AddHandler Me.Resize,
-            Sub()
-                _lbl.Width = Me.ClientSize.Width - (2 * sidePadding)
-                _lst.Width = Me.ClientSize.Width - (2 * sidePadding)
-
-                If _pnlAction IsNot Nothing Then
-                    _pnlAction.Location = New System.Drawing.Point(0, Me.ClientSize.Height - _pnlAction.Height)
-                    _pnlAction.Width = Me.ClientSize.Width
-
-                    Dim buttonSize As System.Drawing.Size = _btnAction.PreferredSize
-                    _btnAction.Location = New System.Drawing.Point(
-                        _pnlAction.ClientSize.Width - sidePadding - buttonSize.Width,
-                        actionPadding)
-
-                    Dim newHeight As Integer = _pnlAction.Top - actionPadding - _lst.Top
-                    If newHeight > 40 Then _lst.Height = newHeight
-                Else
-                    Dim newHeight As Integer = Me.ClientSize.Height - _lst.Top - actionPadding
-                    If newHeight > 40 Then _lst.Height = newHeight
-                End If
-            End Sub
-
                 Dim defIdx As Integer = items.ToList().FindIndex(Function(it) it.Value = defaultValue)
                 If defIdx >= 0 Then
                     _lst.SelectedIndex = defIdx
@@ -282,6 +222,78 @@ Namespace SharedLibrary
                 Me.ResumeLayout(False)
                 Me.PerformLayout()
                 _lst.Focus()
+            End Sub
+
+            ' Let WinForms reserve the actual font-sized header and footer before
+            ' assigning the remaining space to the list. No resize-time positioning.
+            Private Sub LayoutWithAction(caption As System.String, value As System.Int32,
+                                         selectCaption As System.String, initialWidth As System.Int32, listHeight As System.Int32)
+                Dim gap = System.Math.Max(8, Me.Font.Height \ 2)
+                Dim layout As New System.Windows.Forms.TableLayoutPanel With {
+                    .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 3,
+                    .Padding = New System.Windows.Forms.Padding(gap)}
+                layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+                layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+                layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+                layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+                _lbl.UseMnemonic = False
+                _lbl.Dock = System.Windows.Forms.DockStyle.Fill
+                _lbl.Margin = New System.Windows.Forms.Padding(0, 0, 0, gap)
+                _lst.Margin = System.Windows.Forms.Padding.Empty
+                _lst.Dock = System.Windows.Forms.DockStyle.Fill
+                _lst.HorizontalScrollbar = True
+
+                Dim explicitSelection = Not System.String.IsNullOrWhiteSpace(selectCaption)
+                Dim footer As New System.Windows.Forms.TableLayoutPanel With {
+                    .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                    .Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = If(explicitSelection, 3, 1), .RowCount = 1,
+                    .Margin = New System.Windows.Forms.Padding(0, gap, 0, 0)}
+                footer.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100.0F))
+                Dim action As New System.Windows.Forms.Button With {.Text = caption}
+                footer.Controls.Add(action, 0, 0)
+                If explicitSelection Then
+                    footer.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+                    footer.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+                    Dim choose As New System.Windows.Forms.Button With {.Text = selectCaption, .Enabled = False}
+                    Dim cancel As New System.Windows.Forms.Button With {.Text = "Cancel", .DialogResult = System.Windows.Forms.DialogResult.Cancel}
+                    footer.Controls.Add(choose, 1, 0)
+                    footer.Controls.Add(cancel, 2, 0)
+                    AddHandler _lst.SelectedIndexChanged, Sub() choose.Enabled = _lst.SelectedIndex >= 0 AndAlso
+                        DirectCast(_lst.SelectedItem, SelectionItem).Value <> 0
+                    AddHandler choose.Click, Sub() AcceptCurrentSelection()
+                    Me.CancelButton = cancel
+                End If
+                For Each button As System.Windows.Forms.Button In footer.Controls
+                    button.AutoSize = True
+                    button.AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink
+                    button.Anchor = If(explicitSelection, System.Windows.Forms.AnchorStyles.Left, System.Windows.Forms.AnchorStyles.Right)
+                    button.Padding = New System.Windows.Forms.Padding(gap, gap \ 2, gap, gap \ 2)
+                    button.Margin = New System.Windows.Forms.Padding(If(button Is action, 0, gap), 0, 0, 0)
+                Next
+                AddHandler action.Click, Sub()
+                                             _result = value
+                                             Me.DialogResult = System.Windows.Forms.DialogResult.OK
+                                             Close()
+                                         End Sub
+
+                layout.Controls.Add(_lbl, 0, 0)
+                layout.Controls.Add(_lst, 0, 1)
+                layout.Controls.Add(footer, 0, 2)
+                Controls.Add(layout)
+                Dim footerWidth = 2 * gap
+                Dim footerHeight As System.Int32 = 0
+                For Each button As System.Windows.Forms.Button In footer.Controls
+                    footerWidth += button.PreferredSize.Width + button.Margin.Horizontal
+                    footerHeight = System.Math.Max(footerHeight, button.PreferredSize.Height)
+                Next
+                Dim widthNeeded = System.Math.Max(initialWidth, footerWidth)
+                Dim promptHeight = _lbl.GetPreferredSize(New System.Drawing.Size(widthNeeded - 2 * gap, 0)).Height
+                Dim chrome = Me.Size - Me.ClientSize
+                Me.ClientSize = New System.Drawing.Size(widthNeeded, promptHeight + listHeight + footerHeight + 4 * gap)
+                Dim minClientWidth = System.Math.Max(400, footerWidth)
+                Dim wrapped = _lbl.GetPreferredSize(New System.Drawing.Size(minClientWidth - 2 * gap, 0)).Height
+                Me.MinimumSize = New System.Drawing.Size(minClientWidth + chrome.Width,
+                    wrapped + footerHeight + 4 * gap + 3 * _lst.ItemHeight + chrome.Height)
             End Sub
 
             Private Sub AcceptCurrentSelection()
@@ -326,6 +338,14 @@ Namespace SharedLibrary
                                    Optional actionButtonText As String = Nothing,
                                    Optional actionButtonValue As Integer = 0) As Integer
 
+            Return SelectValueWithButtons(items, defaultValue, prompt, header, owner, actionButtonText, actionButtonValue, Nothing)
+        End Function
+
+        ' Preserve the existing SelectValue signature and opt in to extra buttons only when requested.
+        Public Shared Function SelectValueWithButtons(items As System.Collections.Generic.IEnumerable(Of SelectionItem),
+                defaultValue As System.Int32, prompt As System.String, header As System.String,
+                owner As System.Windows.Forms.IWin32Window, actionButtonText As System.String,
+                actionButtonValue As System.Int32, selectionButtonText As System.String) As System.Int32
             If items Is Nothing Then
                 Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("SelectValue Error: Items collection must not be null.")
                 Return 0
@@ -344,7 +364,7 @@ Namespace SharedLibrary
                 effectiveOwner = SharedMethods.ResolveSameThreadDialogOwner()
             End If
 
-            Using frm As New SelectionFormSmall(items.ToList(), defaultValue, prompt, header, actionButtonText, actionButtonValue)
+            Using frm As New SelectionFormSmall(items.ToList(), defaultValue, prompt, header, actionButtonText, actionButtonValue, selectionButtonText)
                 If effectiveOwner IsNot Nothing Then
                     frm.ShowDialog(effectiveOwner)
                 Else

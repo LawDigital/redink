@@ -136,7 +136,7 @@ Partial Public Class ThisAddIn
             If(updatedAdvancedToolNames, selectedAdvancedToolNames),
             advancedEnabled)
 
-        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True)
+        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True, advancedOverride:=advancedEnabled)
         SelectedToolNames = selected.Select(Function(t) t.ToolName).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
         Return selected
     End Function
@@ -190,9 +190,8 @@ Partial Public Class ThisAddIn
 
         tools.AddRange(SharedLibrary.SharedLibrary.M365ToolService.GetTools(_context, InternalToolSuffix))
 
-        ' Agent layer: session memory, skill loader, and discovered skills/agents (lazy registry-backed).
+        ' Register built-in capabilities independently of optional project resources.
         Try
-            SharedLibrary.Agents.AgentResources.EnsureFresh()
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.WorkspaceTools.BuildAll())
@@ -213,12 +212,18 @@ Partial Public Class ThisAddIn
             tools.Add(SharedLibrary.Agents.ContextCompactTool.Build())
             tools.Add(SharedLibrary.Agents.AskUserTool.Build())
 
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Built-in tool registration failed.", ex:=ex)
+        End Try
+
+        Try
+            SharedLibrary.Agents.AgentResources.EnsureFresh()
             Dim __agentReg As New SharedLibrary.Agents.ToolRegistry()
             SharedLibrary.Agents.ToolRegistryBuilder.AddSkills(__agentReg, SharedLibrary.Agents.AgentResources.Skills)
             SharedLibrary.Agents.ToolRegistryBuilder.AddAgents(__agentReg, SharedLibrary.Agents.AgentResources.Agents)
             tools.AddRange(__agentReg.MaterializeAll())
-        Catch ex As Exception
-            ToolingFileLogger.LogWarn("Agent layer registration failed.", ex:=ex)
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Optional skill and agent discovery failed. Keeping the built-in tools.", ex:=ex)
         End Try
 
         __perfAvailableTools.Stop()
@@ -512,6 +517,7 @@ Partial Public Class ThisAddIn
                 If tool Is Nothing OrElse String.IsNullOrWhiteSpace(tool.ToolName) Then Continue For
 
                 If Not requiredSet.Contains(tool.ToolName) Then Continue For
+                If advancedOverride.GetValueOrDefault() AndAlso optedOut.Contains(tool.ToolName) Then Continue For
                 If optedOut.Contains(tool.ToolName) AndAlso
                    (SharedLibrary.Agents.HostToolRegistration.IsSourceEvidenceTool(tool.ToolName, tool.CapabilityTags) OrElse
                     SharedLibrary.Agents.HostToolRegistration.IsSelectedOnlineSourceToolName(tool.ToolName) OrElse
@@ -606,34 +612,24 @@ Partial Public Class ThisAddIn
                                                        Optional advancedOverride As System.Boolean? = Nothing) As List(Of String)
 
         Dim availableTools = GetDiscussInkyMainSelectableTools()
-        Dim workingAdvanced As New List(Of String)(
-            If(selectedAdvancedToolNames, Enumerable.Empty(Of String)()).
-                Where(Function(n) Not String.IsNullOrWhiteSpace(n)).
-                Select(Function(n) n.Trim()).
-                Distinct(StringComparer.OrdinalIgnoreCase))
+        Dim other = GetDiscussInkyAvailableAdvancedToolsForState()
+        Dim mainNames = BuildToolNameSet(availableTools.Select(Function(t) t.ToolName))
+        Dim otherNames = BuildToolNameSet(other.Select(Function(t) t.ToolName))
+        Dim enabledNames = If(selectedMainToolNames, New List(Of String)()).Concat(
+            If(selectedAdvancedToolNames, New List(Of String)())).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+        availableTools.AddRange(other)
+        availableTools = DeduplicateToolsByName(availableTools)
 
         Using selector As New MultiModelSelectorForm(
             availableTools,
             "",
             $"{AN} - Select {ToolFriendlyName}",
             resetChecked:=False,
-            preselectMany:=If(selectedMainToolNames, New List(Of String)()),
-            instruction:="Select the agents, sources, skills, and connector-oriented tools you want to make available to the model. " &
-                         "Note: all available tools are on by default (including newly added ones); uncheck any you want to disable. " &
-                         "Advanced tools are managed separately through the 'Advanced tools…' button.")
+            preselectMany:=enabledNames,
+            instruction:="All available agents, sources, skills and tools are selected by default. Uncheck individual entries to exclude them from Agentic Mode.")
 
             selector.ConfigureGrouping(Global.SharedLibrary.SharedLibrary.SelectorGroupingStore.ForResourceRoots(
                 _context.INI_AgentResourcesPath, _context.INI_AgentResourcesPathLocal))
-
-            Dim advancedMode As System.Boolean = If(advancedOverride, GetDiscussInkyAdvancedToolsEnabled())
-            selector.AddExtraButton("Advanced tools…",
-                Sub(s, e)
-                    Dim advanced = ShowDiscussInkyAdvancedToolSelectionDialog(workingAdvanced, advancedMode, advancedModeChanged IsNot Nothing)
-                    If advanced IsNot Nothing Then
-                        workingAdvanced = advanced
-                        If advancedModeChanged IsNot Nothing Then advancedModeChanged(advancedMode)
-                    End If
-                End Sub)
 
             selector.AddExtraButton("Skills && Agents…",
                 Sub(s, e)
@@ -675,17 +671,12 @@ Partial Public Class ThisAddIn
                    selector.ShowDialog())
 
             If selectorResult = DialogResult.OK Then
-                updatedAdvancedToolNames = workingAdvanced.
-                    Distinct(StringComparer.OrdinalIgnoreCase).
-                    ToList()
-
-                Dim selectedMain = selector.SelectedModels.
-                    Where(Function(t) t IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(t.ToolName)).
-                    Select(Function(t) t.ToolName).
-                    Distinct(StringComparer.OrdinalIgnoreCase).
-                    ToList()
-
-                Return selectedMain
+                Dim chosenNames = selector.SelectedModels.
+                    Where(Function(t) t IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(t.ToolName)).
+                    Select(Function(t) t.ToolName).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+                updatedAdvancedToolNames = chosenNames.Where(Function(n) otherNames.Contains(n)).ToList()
+                If advancedModeChanged IsNot Nothing Then advancedModeChanged(True)
+                Return chosenNames.Where(Function(n) mainNames.Contains(n)).ToList()
             End If
         End Using
 

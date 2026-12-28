@@ -47,7 +47,7 @@
   </PropertyGroup>
   <!-- SharedLibrary owns the Windows SDK references for PDF rendering. -->
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.9.11.700</ApplicationVersion>
+    <ApplicationVersion>1.9.15.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\outlook\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/outlook/</InstallUrl>
     <ProductName>Red Ink for Outlook %28Develop%29</ProductName>
@@ -431,7 +431,17 @@
   <ItemGroup>
     <AppDesigner Include="My Project\" />
     <!-- Inky Auto uses the Outlook host and shares the review engine and view with Word. -->
+    <Compile Include="OutlookMailActions.vb" />
+    <Compile Include="OutlookMailChat.vb" />
+    <Compile Include="..\Red Ink for Word\InkyChatCapability.vb">
+      <Link>InkyChat\InkyChatCapability.vb</Link>
+    </Compile>
+    <Compile Include="OutlookMailFormatting.vb" />
+    <Compile Include="OutlookMailFiles.vb" />
+    <Compile Include="OutlookMailHistory.vb" />
+    <Compile Include="OutlookMailTracking.vb" />
     <Compile Include="OutlookAutoHost.vb" />
+    <Compile Include="OutlookAutoReply.vb" />
     <Compile Include="..\Red Ink for Word\WordAutoReview.vb">
       <Link>InkyAuto\WordAutoReview.vb</Link>
     </Compile>

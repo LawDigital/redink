@@ -19,6 +19,7 @@ Imports SourceIO = SharedLibrary.SharedLibrary.ConversionFiles
 
 Partial Public Class ThisAddIn
     Private NotInheritable Class DirectoryLinks
+        Public ReportLabels As System.Collections.Generic.Dictionary(Of System.String, System.String)
         Public ReadOnly TextRoot As System.String
         Public ReadOnly PdfRoot As System.String
         Public ReadOnly Portable As System.Boolean
@@ -143,8 +144,9 @@ Partial Public Class ThisAddIn
         End Function
 
         Public Sub WriteBases(sheet As XL.Worksheet, row As System.Int32, col As System.Int32, profile As System.Boolean)
-            TextReference = WriteBase(sheet, row, col, If(profile, "Textordner (änderbar)", "Text folder (editable)"), BaseText(TextRoot), TextRoot)
-            If WithPdf Then PdfReference = WriteBase(sheet, row + 1, col, If(profile, "PDF-Ordner (änderbar)", "PDF folder (editable)"), BaseText(PdfRoot), PdfRoot)
+            If profile AndAlso ReportLabels Is Nothing Then ReportLabels = DirectoryAnalysisProfile.DirectoryDefaultLabels()
+            TextReference = WriteBase(sheet, row, col, If(profile, ReportLabels("textRoot"), "Text folder (editable)"), BaseText(TextRoot), TextRoot)
+            If WithPdf Then PdfReference = WriteBase(sheet, row + 1, col, If(profile, ReportLabels("pdfRoot"), "PDF folder (editable)"), BaseText(PdfRoot), PdfRoot)
         End Sub
 
         ' Quote only literal filename components. Split long Excel string constants
@@ -203,7 +205,12 @@ Partial Public Class ThisAddIn
                     Dim priorPlain = plainPaths
                     WriteLinks(sheet, firstRow + i, fileColumn, pdfColumn, paths(i))
                     If Not preview AndAlso plainPaths > priorPlain Then
-                        warn(i, $"Excel konnte in «{sheet.Name}», Zeile {firstRow + i}, keinen Link speichern. Öffnen Sie den angezeigten Pfad im Text- bzw. PDF-Ordner über den Explorer.")
+                        If ReportLabels Is Nothing Then
+                            warn(i, $"Excel konnte in «{sheet.Name}», Zeile {firstRow + i}, keinen Link speichern. Öffnen Sie den angezeigten Pfad im Text- bzw. PDF-Ordner über den Explorer.")
+                        Else
+                            warn(i, ReportLabels("noFormula") &
+                                " · " & sheet.Name & " · " & ReportLabels("line") & " " & (firstRow + i).ToString())
+                        End If
                     End If
                 Next
                 If preview Then

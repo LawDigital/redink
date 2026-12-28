@@ -136,6 +136,16 @@ Namespace SharedLibrary
             Dim originalOcrPreference As System.Boolean = PreferWindowsOcr()
             Dim windowsOcrCheck As System.Windows.Forms.CheckBox = Nothing
 
+            ' Include the optional host preference in the normal layout pass.
+            ' Its callback owns persistence, so it must stay out of the INI controls.
+            Const hostPreferenceKey As System.String = "HostLocalPreference"
+            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
+            If persistLocal IsNot Nothing Then
+                Dim menuIndex As System.Int32 = rows.FindIndex(Function(row) row.Key = "SimpleMenuOverride")
+                rows.Insert(menuIndex + 1,
+                    New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(hostPreferenceKey, localTitle))
+            End If
+
             Dim maxLabelWidth As Integer = 0
             For Each setting In rows
                 Dim textSize As System.Drawing.Size
@@ -164,15 +174,8 @@ Namespace SharedLibrary
             settingsForm.Controls.Add(scrollPanel)
 
             Dim yPos As Integer = 0
-            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
-            If persistLocal IsNot Nothing Then
-                localToggle = New System.Windows.Forms.CheckBox With {.Text = localTitle, .AutoSize = True, .Checked = localInitial,
-                    .Location = New System.Drawing.Point(0, yPos), .UseMnemonic = False}
-                scrollPanel.Controls.Add(localToggle)
-                yPos += lineSpacing
-            End If
-
             For Each setting In rows
+                Dim isHostPreference As System.Boolean = (persistLocal IsNot Nothing AndAlso setting.Key = hostPreferenceKey)
                 Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
                 Dim label As New System.Windows.Forms.Label()
                 Dim ToolTip As New System.Windows.Forms.ToolTip()
@@ -185,15 +188,24 @@ Namespace SharedLibrary
                 label.Font = standardFont
                 label.Location = New System.Drawing.Point(0, yPos)
                 scrollPanel.Controls.Add(label)
-                labelControls.Add(setting.Key, label)
-                Dim ToolTipText As String = If(isLocalOcr,
-                    "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
-                    SettingsTips(setting.Key))
+                Dim ToolTipText As System.String
+                If isHostPreference Then
+                    label.UseMnemonic = False
+                    ToolTipText = "Your personal choice takes precedence over the administrator's default."
+                Else
+                    labelControls.Add(setting.Key, label)
+                    ToolTipText = If(isLocalOcr,
+                        "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
+                        SettingsTips(setting.Key))
+                End If
                 ToolTip.SetToolTip(label, ToolTipText)
 
-                If isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
+                If isHostPreference OrElse isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
                     Dim checkBox As New System.Windows.Forms.CheckBox()
-                    If isLocalOcr Then
+                    If isHostPreference Then
+                        localToggle = checkBox
+                        checkBox.Checked = localInitial
+                    ElseIf isLocalOcr Then
                         windowsOcrCheck = checkBox
                         checkBox.Checked = originalOcrPreference
                     Else
@@ -1786,6 +1798,7 @@ Namespace SharedLibrary
             ' Determine if a setting is a Boolean based on its key
             Dim booleanSettings As New List(Of String) From {
         "DoubleS", "NoEmDash", "Clean", "MarkdownBubbles", "KeepFormat1", "MarkdownConvert", "ReplaceText1", "SimpleMenuOverride",
+        "InkyAutoOutlookDefault", "InkyAutoWordDefault",
         "KeepFormat2", "KeepParaFormatInline", "ReplaceText2", "DoMarkupOutlook", "DoMarkupWord", "SimpleMenuDefault", "UseHostColorOutlook",
         "APIDebug", "Crashlog", "AutoPilotAutoStart", "AutoPilotSchedulerLocalChat", "ISearch_Approve", "ISearch", "Lib", "ContextMenu", "NoLocalConfig", "SecondAPI", "APIEncrypted", "APIEncrypted_2",
         "OAuth2", "OAuth2_2", "PromptLib", "Ignore", "ToolingLogWindow", "ToolingDryRun", "ToolResponseCompactOnlyAfterEmpty", "ForceDrawioLocal", "AllowLegacyDocFiles", "JsRunDisable", "BrowserToolsDisable", "PlayWrightUseLocalCache", "EnablePrivacyForSearch",
@@ -2230,6 +2243,10 @@ Namespace SharedLibrary
                     Return context.INI_UpdateIniSilentMode.ToString()
                 Case "UpdateIniSilentLog"
                     Return context.INI_UpdateIniSilentLog.ToString()
+                Case "InkyAutoOutlookDefault"
+                    Return context.INI_InkyAutoOutlookDefault.ToString()
+                Case "InkyAutoWordDefault"
+                    Return context.INI_InkyAutoWordDefault.ToString()
                 Case "InkyMemoryCap"
                     Return context.INI_InkyMemoryCap.ToString()
                 Case "SP_Add_InkyMemory"
@@ -2695,6 +2712,10 @@ Namespace SharedLibrary
                     context.INI_UpdateIniSilentMode = Integer.Parse(value)
                 Case "UpdateIniSilentLog"
                     context.INI_UpdateIniSilentLog = Boolean.Parse(value)
+                Case "InkyAutoOutlookDefault"
+                    context.INI_InkyAutoOutlookDefault = System.Boolean.Parse(value)
+                Case "InkyAutoWordDefault"
+                    context.INI_InkyAutoWordDefault = System.Boolean.Parse(value)
                 Case "InkyMemoryCap"
                     context.INI_InkyMemoryCap = CInt(value)
                 Case "SP_Add_InkyMemory"
@@ -3201,6 +3222,8 @@ Namespace SharedLibrary
                     {"SP_MergePrompt2", context.SP_MergePrompt2},
                     {"SP_Add_MergePrompt", context.SP_Add_MergePrompt},
                     {"SP_Add_InkyMemory", context.SP_Add_InkyMemory},
+                    {"InkyAutoOutlookDefault", context.INI_InkyAutoOutlookDefault.ToString()},
+                    {"InkyAutoWordDefault", context.INI_InkyAutoWordDefault.ToString()},
                     {"InkyMemoryCap", context.INI_InkyMemoryCap.ToString()},
                     {"NoHelperDownload", context.INI_NoHelperDownload.ToString()},
                     {"AutoPilot", context.INI_AutoPilot},
@@ -3532,6 +3555,8 @@ Namespace SharedLibrary
                 {"SP_MergePrompt", Default_SP_MergePrompt},
                 {"SP_MergePrompt2", Default_SP_MergePrompt2},
                 {"SP_Add_InkyMemory", Default_SP_Add_InkyMemory},
+                {"InkyAutoOutlookDefault", DEFAULT_INKY_AUTO_OUTLOOK},
+                {"InkyAutoWordDefault", DEFAULT_INKY_AUTO_WORD},
                 {"InkyMemoryCap", DEFAULT_INKY_MEMORY_CAP},
                 {"Temperature", DEFAULT_TEMPERATURE},
                 {"Timeout", DEFAULT_TIMEOUT_LONG},
@@ -4951,6 +4976,8 @@ Namespace SharedLibrary
             variableValues.Add("SP_Assemble_Plan", context.SP_Assemble_Plan)
             variableValues.Add("SP_Assemble_Execute", context.SP_Assemble_Execute)
             variableValues.Add("SP_Assemble_Summarize", context.SP_Assemble_Summarize)
+            variableValues.Add("InkyAutoOutlookDefault", context.INI_InkyAutoOutlookDefault)
+            variableValues.Add("InkyAutoWordDefault", context.INI_InkyAutoWordDefault)
             variableValues.Add("InkyMemoryCap", context.INI_InkyMemoryCap)
             variableValues.Add("NoHelperDownload", context.INI_NoHelperDownload)
             variableValues.Add("LicenseCounterPath", context.INI_LicenseCounterPath)
@@ -5218,6 +5245,8 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("MarkupAuthor") Then context.INI_MarkupAuthor = CStr(updatedValues("MarkupAuthor"))
                 If updatedValues.ContainsKey("SimpleMenuOverride") Then context.INI_SimpleMenuOverride = CBool(updatedValues("SimpleMenuOverride"))
                 If updatedValues.ContainsKey("SimpleMenuHide") Then context.INI_SimpleMenuHide = CStr(updatedValues("SimpleMenuHide"))
+                If updatedValues.ContainsKey("InkyAutoOutlookDefault") Then context.INI_InkyAutoOutlookDefault = CBool(updatedValues("InkyAutoOutlookDefault"))
+                If updatedValues.ContainsKey("InkyAutoWordDefault") Then context.INI_InkyAutoWordDefault = CBool(updatedValues("InkyAutoWordDefault"))
                 If updatedValues.ContainsKey("SimpleMenuDefault") Then context.INI_SimpleMenuDefault = CBool(updatedValues("SimpleMenuDefault"))
                 If updatedValues.ContainsKey("MenuBlock") Then context.INI_MenuBlock = CStr(updatedValues("MenuBlock"))
                 If updatedValues.ContainsKey("LogRedactionTerms") Then context.INI_LogRedactionTerms = CStr(updatedValues("LogRedactionTerms"))

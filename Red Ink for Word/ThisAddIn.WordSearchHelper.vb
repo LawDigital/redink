@@ -77,7 +77,8 @@ Public Module WordSearchHelper
     ' Other helper clients can explicitly search the original revision view.
     Friend Function CreateChatSearch(scope As Microsoft.Office.Interop.Word.Range) As ChatTextSearch
         If scope.Revisions.Count = 0 AndAlso scope.InlineShapes.Count = 0 AndAlso
-           scope.Fields.Count = 0 AndAlso scope.Font.Hidden = 0 AndAlso scope.Document.Shapes.Count = 0 Then Return Nothing
+           scope.Fields.Count = 0 AndAlso scope.Font.Hidden = 0 AndAlso scope.Document.Shapes.Count = 0 AndAlso
+           scope.Document.ContentControls.Count = 0 Then Return Nothing
         Return New ChatTextSearch(ThisAddIn.ReadChatNoteProjection(scope))
     End Function
 
@@ -820,6 +821,11 @@ Public Module WordSearchHelper
     ''' <param name="src">Source text to canonicalize.</param>
     ''' <param name="collapseWS">When True, collapses consecutive whitespace to single space.</param>
     ''' <returns>Canonical string with leading/trailing whitespace trimmed.</returns>
+    ' Same comparison as ChatTextSearch, for the read-only chat planner.
+    Friend Function ChatSearchKey(value As System.String) As System.String
+        Return Canonicalise(If(value, System.String.Empty), True)
+    End Function
+
     Friend Function IsEquivalentSearchText(first As System.String, second As System.String) As System.Boolean
         Return System.String.Equals(
             Canonicalise(If(first, System.String.Empty), True),

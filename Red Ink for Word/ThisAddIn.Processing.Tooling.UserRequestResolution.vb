@@ -128,7 +128,7 @@ Partial Public Class ThisAddIn
         Dim raw As String = ""
 
         Try
-            raw = Await LLM(
+            raw = Await InvokeToolingModelAsync(Function() LLM(
                 systemPrompt,
                 userPrompt,
                 "", "", 0,
@@ -138,7 +138,7 @@ Partial Public Class ThisAddIn
                 "",
                 ToolExecution:=False,
                 cancellationToken:=cancellationToken,
-                EnsureUI:=True)
+                EnsureUI:=True), hideSplash, cancellationToken)
         Catch ex As Global.SharedLibrary.SharedLibrary.LlmTransientTransportException
             sw.Stop()
             ToolingFileLogger.LogStep($"[PERF] Bootstrap preflight transport retry exhausted: elapsedMs={sw.ElapsedMilliseconds}; status={ex.StatusCode}; attempts={ex.AttemptCount}/{ex.MaxAttempts}; profile={ex.RetryProfile}.")

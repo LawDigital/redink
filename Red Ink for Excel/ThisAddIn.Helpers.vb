@@ -128,6 +128,29 @@ Partial Public Class ThisAddIn
     ''' calculation/events during the operation.
     ''' </summary>
     Public Sub UndoAction()
+        If undoStates.Count = 0 AndAlso HasChatUndo Then
+            UndoChatEdit()
+            Return
+        End If
+        ' Undo Excel Chat layout before any cell writes. Keep the entry if the
+        ' workbook changed or the inverse merge would overwrite a later edit.
+        If undoStates.Count > 0 Then
+            Dim last As CellState = undoStates(undoStates.Count - 1)
+            Try
+                If last.ChatSheet IsNot Nothing AndAlso Application.ActiveSheet IsNot last.ChatSheet Then
+                    Throw New System.InvalidOperationException("Return to the original worksheet before undoing this chat edit.")
+                End If
+                If last.Layout IsNot Nothing Then
+                    last.Layout.Restore()
+                    undoStates.RemoveAt(undoStates.Count - 1)
+                    Dim refresh = Globals.Ribbons.Ribbon1.UpdateUndoButton()
+                    If undoStates.Count = 0 Then Return
+                End If
+            Catch ex As System.Exception
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Excel chat undo stopped. " & ex.Message)
+                Return
+            End Try
+        End If
         Try
             Dim app As Excel.Application = Globals.ThisAddIn.Application
             Dim totalCount As Integer = undoStates.Count
@@ -250,6 +273,10 @@ Partial Public Class ThisAddIn
                             End Try
                         End If
 
+                        If state.ChatSheet IsNot Nothing Then
+                            If state.OldHorizontal IsNot Nothing Then rng.HorizontalAlignment = state.OldHorizontal
+                            If state.OldVertical IsNot Nothing Then rng.VerticalAlignment = state.OldVertical
+                        End If
                         ' Force immediate update of this cell
                         Try
                             rng.Calculate()
@@ -271,7 +298,7 @@ Partial Public Class ThisAddIn
 
             Debug.WriteLine($"Undo complete: {restoredCount}/{totalCount} cells restored")
             undoStates.Clear()
-            Dim result = Globals.Ribbons.Ribbon1.UpdateUndoButton()
+            UpdateChatUndo()
 
         Catch ex As System.Exception
             Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error during undo: " & ex.Message)

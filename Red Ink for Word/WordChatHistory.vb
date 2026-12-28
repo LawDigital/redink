@@ -66,6 +66,7 @@ Partial Public Class ThisAddIn
     Private Sub ChatCleanupTick(sender As System.Object, e As System.EventArgs) Handles _chatCleanup.Tick
         _chatCleanup.Interval = 900000
         If Not IsHostModelessClosing AndAlso Not _wordHostShuttingDown Then
+            WordHintStore.Cleanup(frmAIChat.AutoHistoryDays)
             frmAIChat.CollectChatHistory(_wordChats.ToArray(), Nothing)
         End If
     End Sub
@@ -82,6 +83,129 @@ Partial Public Class frmAIChat
     Private Shared _collectingHistory As System.Boolean
     Private Shared ReadOnly ChatKeyPattern As New System.Text.RegularExpressions.Regex(
         "\A(?:Chat_[0-9A-F]{64}|Draft_[0-9a-f]{32})\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
+    ' The transcript and the active editing scope stay separate. A snapshot never supplies a Word range.
+    Private Const SnapshotFile As System.String = "redink-wordchat-text.bin"
+    Private Shared ReadOnly SnapshotEntropy As System.Byte() = System.Text.Encoding.UTF8.GetBytes("RedInk.WordChat.Text.1")
+    Private _snapshot As New ChatText()
+
+    Friend NotInheritable Class TextSource
+        Public Property Name As System.String
+        Public Property Body As System.String
+    End Class
+
+    Friend NotInheritable Class ChatText
+        ' A restored conversation has explicitly chosen its own text sources.
+        ' An empty choice must also survive a restart with persisted files.
+        Public Property OwnSources As System.Boolean
+        Public Property Scope As System.String = ""
+        Public Property Excerpts As System.String = ""
+        Public Property Files As TextSource() = New TextSource() {}
+
+        Friend Function Sources() As System.Collections.Generic.List(Of TextSource)
+            Dim result As New System.Collections.Generic.List(Of TextSource)()
+            If Not System.String.IsNullOrWhiteSpace(Scope) Then result.Add(New TextSource With {.Name = "Previous Word document or selection (read-only)", .Body = Scope})
+            If Not System.String.IsNullOrWhiteSpace(Excerpts) Then result.Add(New TextSource With {.Name = "Earlier excerpts (read-only)", .Body = Excerpts})
+            result.AddRange(Files)
+            Return result
+        End Function
+    End Class
+
+    Private Shared Function SnapshotPath(key As System.String) As System.String
+        If Not ChatKeyPattern.IsMatch(key) Then Throw New System.ArgumentException()
+        Return System.IO.Path.Combine(GetRedInkStorageDirectoryPath(), key & "_" & SnapshotFile)
+    End Function
+
+    Private Shared Function ReadChatText(key As System.String) As ChatText
+        Dim path = SnapshotPath(key)
+        If Not System.IO.File.Exists(path) Then Return New ChatText()
+        Dim raw = System.Security.Cryptography.ProtectedData.Unprotect(System.IO.File.ReadAllBytes(path), SnapshotEntropy,
+            System.Security.Cryptography.DataProtectionScope.CurrentUser)
+        Dim value = Newtonsoft.Json.JsonConvert.DeserializeObject(Of ChatText)(System.Text.Encoding.UTF8.GetString(raw),
+            New Newtonsoft.Json.JsonSerializerSettings With {.MaxDepth = 6, .TypeNameHandling = Newtonsoft.Json.TypeNameHandling.None})
+        If value Is Nothing OrElse value.Files Is Nothing Then Throw New System.IO.InvalidDataException()
+        For Each entry In value.Files
+            If entry Is Nothing OrElse entry.Body Is Nothing OrElse entry.Name Is Nothing Then Throw New System.IO.InvalidDataException()
+        Next
+        Return value
+    End Function
+
+    Private Shared Sub WriteChatText(key As System.String, value As ChatText)
+        Dim path = SnapshotPath(key)
+        Dim temp = path & ".tmp"
+        Try
+            If Not value.OwnSources AndAlso value.Sources().Count = 0 Then
+                System.IO.File.Delete(path)
+                Return
+            End If
+            Dim raw = System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(value))
+            Dim data = System.Security.Cryptography.ProtectedData.Protect(raw, SnapshotEntropy, System.Security.Cryptography.DataProtectionScope.CurrentUser)
+            System.IO.File.WriteAllBytes(temp, data)
+            If System.IO.File.Exists(path) Then
+                System.IO.File.Replace(temp, path, Nothing)
+            Else
+                System.IO.File.Move(temp, path)
+            End If
+        Catch
+            ' Do not let a previous selection or removed document appear as the current saved scope.
+            If System.IO.File.Exists(path) Then System.IO.File.Delete(path)
+            Throw
+        Finally
+            If System.IO.File.Exists(temp) Then System.IO.File.Delete(temp)
+        End Try
+    End Sub
+
+    Private Sub CaptureChatText(Optional scope As System.String = Nothing, Optional excerpts As System.String = Nothing,
+                                Optional clear As System.Boolean = False)
+        If _chatSettings Is Nothing Then Return
+        Try
+            If clear Then
+                _snapshot = New ChatText()
+            Else
+                If scope IsNot Nothing Then _snapshot.Scope = scope
+                If excerpts IsNot Nothing Then _snapshot.Excerpts = excerpts
+                Dim sources As New System.Collections.Generic.List(Of TextSource)()
+                For Each doc In _loadedContextDocuments
+                    sources.Add(New TextSource With {.Name = If(doc.FileName, "Context"), .Body = If(doc.Content, "")})
+                Next
+                If sources.Count = 0 AndAlso Not System.String.IsNullOrWhiteSpace(_loadedContextContent) Then
+                    sources.Add(New TextSource With {.Name = "Context", .Body = _loadedContextContent})
+                End If
+                _snapshot.Files = sources.ToArray()
+            End If
+            If _changingContext Then _snapshot.OwnSources = False
+            WriteChatText(_storageKey, _snapshot)
+            _contextRestoreFailed = False
+        Catch ex As System.Exception
+            TraceWordPlan("Chat text context save failed: " & ex.GetType().Name)
+            If Not ChatLifetimeEnded Then AppendSystemError("The text context could not be saved. Check your storage before closing this chat.")
+        End Try
+    End Sub
+
+    Private Sub AttachChatSources(sources As System.Collections.Generic.IEnumerable(Of TextSource))
+        For Each entry In sources
+            If System.String.IsNullOrWhiteSpace(entry.Body) Then Continue For
+            Dim duplicate As System.Boolean = False
+            For Each doc In _loadedContextDocuments
+                If System.String.Equals(doc.Content, entry.Body, System.StringComparison.Ordinal) Then
+                    duplicate = True
+                    Exit For
+                End If
+            Next
+            If Not duplicate Then _loadedContextDocuments.Add(New ContextDocument(entry.Name, entry.Body))
+        Next
+        RebuildLoadedContextContent()
+        _loadedContextPath = "(Saved chat text)"
+        _cachedLoadedContextPath = _loadedContextPath
+        UpdateLoadContextButtonText()
+    End Sub
+
+    Private Function RestoreChatSources() As System.Boolean
+        If Not _hasConversation OrElse _snapshot.Files.Length = 0 OrElse HasLoadedIndex() OrElse
+            Not System.String.IsNullOrWhiteSpace(_loadedContextContent) Then Return False
+        AttachChatSources(_snapshot.Files)
+        Return True
+    End Function
 
     Private Shared ReadOnly Property RetentionDays As System.Int32
         Get
@@ -192,23 +316,62 @@ Partial Public Class frmAIChat
         Next
     End Sub
 
-    Private Shared Sub DeleteChatCopies(prefix As System.String)
-        For Each fileName As System.String In {PersistedContextFileName, PersistedIndexFileName}
+    ' Keep the settings section and its model, permissions and other preferences.
+    ' Only ever address our fixed cache names, never a source in ChatContextPath.
+    Private Shared Sub ClearWordStorage(settings As Global.Red_Ink_for_Word.My.MySettings,
+                                        legacy As System.Boolean, temporary As System.Boolean)
+        Dim key = If(settings.SettingsKey, "")
+        If If(legacy, key.Length <> 0, Not ChatKeyPattern.IsMatch(key)) Then Throw New System.ArgumentException()
+        DeleteChatCopies(If(legacy, "", key & "_"), strict:=True)
+        Dim caption = settings.WordChatCaption
+        Dim text = settings.LastChatHistory
+        Dim html = settings.LastChatHistoryHtml
+        Dim prompt = settings.LastPromptChat
+        Dim path = settings.ChatContextPath
+        Dim persist = settings.ChatPersistContext
+        Dim stamp = settings.WordChatModifiedUtc
+        Try
+            settings.LastChatHistory = ""
+            settings.LastChatHistoryHtml = ""
+            settings.LastPromptChat = ""
+            settings.ChatContextPath = ""
+            If legacy Then
+                settings.ChatPersistContext = False
+            Else
+                settings.WordChatCaption = ""
+            End If
+            settings.WordChatModifiedUtc = If(legacy, 0L, System.DateTime.UtcNow.Ticks)
+            If Not temporary Then settings.Save()
+        Catch
+            settings.WordChatCaption = caption
+            settings.LastChatHistory = text
+            settings.LastChatHistoryHtml = html
+            settings.LastPromptChat = prompt
+            settings.ChatContextPath = path
+            settings.ChatPersistContext = persist
+            settings.WordChatModifiedUtc = stamp
+            Throw
+        End Try
+    End Sub
+
+    Private Shared Sub DeleteChatCopies(prefix As System.String, Optional strict As System.Boolean = False)
+        For Each fileName As System.String In {PersistedContextFileName, PersistedIndexFileName, SnapshotFile, SnapshotFile & ".tmp"}
             Try
                 System.IO.File.Delete(System.IO.Path.Combine(GetRedInkStorageDirectoryPath(), prefix & fileName))
             Catch ex As System.Exception
+                If strict Then Throw
                 TraceWordPlan("Cannot remove an expired Word chat copy: " & ex.ToString())
             End Try
         Next
     End Sub
 
     ' A crash can leave draft copies without a settings section. Never follow
-    ' manifest paths. Only match our two cache filenames and complete key format.
+    ' manifest paths. Only match our cache filenames and complete key format.
     Private Shared Sub RemoveOrphanCopies(known As System.Collections.Generic.HashSet(Of System.String),
                                           now As System.DateTime, days As System.Int32)
         Dim root As System.String = GetRedInkStorageDirectoryPath()
         If Not System.IO.Directory.Exists(root) Then Return
-        For Each fileName As System.String In {PersistedContextFileName, PersistedIndexFileName}
+        For Each fileName As System.String In {PersistedContextFileName, PersistedIndexFileName, SnapshotFile, SnapshotFile & ".tmp"}
             Dim suffix As System.String = "_" & fileName
             For Each path As System.String In System.IO.Directory.EnumerateFiles(root, "*" & fileName)
                 Dim name As System.String = System.IO.Path.GetFileName(path)

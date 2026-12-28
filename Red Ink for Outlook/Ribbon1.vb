@@ -289,6 +289,9 @@ Public Class Ribbon1
         End If
 
         RibbonControlsHiddenByConfiguration.Clear()
+        ' Inky commands are part of both layouts. MenuBlock is still applied last.
+        SetRibbonControlVisibleByConfiguration(RI_InkyChat, True)
+        SetRibbonControlVisibleByConfiguration(RI_InkyAuto, True)
 
         For Each rawName As String In names
             Dim controlName As String = rawName.Trim()
@@ -306,6 +309,7 @@ Public Class Ribbon1
                     Continue For
                 End If
 
+                If ribbonControl Is RI_InkyChat OrElse ribbonControl Is RI_InkyAuto Then Continue For
                 If simpleMode Then
                     ribbonControl.Visible = False
                 Else
@@ -378,6 +382,11 @@ Public Class Ribbon1
 
         Return result.ToString()
     End Function
+
+    Private Sub OpenMailChat(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyChat.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailChat(e?.Control?.Context, readWindow:=False)
+    End Sub
 
     Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
         If Not ThisAddIn.StartupCommandsAvailable Then Return
@@ -790,6 +799,9 @@ Public Class Ribbon2
         End If
 
         RibbonControlsHiddenByConfiguration.Clear()
+        ' Inky commands are part of both layouts. MenuBlock is still applied last.
+        SetRibbonControlVisibleByConfiguration(RI_InkyChat, True)
+        SetRibbonControlVisibleByConfiguration(RI_InkyAuto, True)
 
         For Each rawName As String In names
             Dim controlName As String = rawName.Trim()
@@ -807,6 +819,7 @@ Public Class Ribbon2
                     Continue For
                 End If
 
+                If ribbonControl Is RI_InkyChat OrElse ribbonControl Is RI_InkyAuto Then Continue For
                 If simpleMode Then
                     ribbonControl.Visible = False
                 Else
@@ -879,6 +892,11 @@ Public Class Ribbon2
 
         Return result.ToString()
     End Function
+
+    Private Sub OpenMailChat(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyChat.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailChat(e?.Control?.Context, readWindow:=False)
+    End Sub
 
     Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
         If Not ThisAddIn.StartupCommandsAvailable Then Return
