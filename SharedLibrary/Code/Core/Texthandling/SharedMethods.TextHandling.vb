@@ -171,6 +171,17 @@ Namespace SharedLibrary
             usePreciseSourceLocation As System.Boolean
         ) As Markdig.MarkdownPipeline
 
+            Return CreateMarkdownHtmlPipeline(useSoftlineBreakAsHardlineBreak, usePreciseSourceLocation, disableHtml:=False)
+        End Function
+
+        ' The caller can render Markdown while treating embedded HTML and
+        ' attribute syntax as text. Keep both existing overloads unchanged.
+        Public Shared Function CreateMarkdownHtmlPipeline(
+            useSoftlineBreakAsHardlineBreak As System.Boolean,
+            usePreciseSourceLocation As System.Boolean,
+            disableHtml As System.Boolean
+        ) As Markdig.MarkdownPipeline
+
             Dim builder As New Markdig.MarkdownPipelineBuilder()
             builder.UseAdvancedExtensions()
 
@@ -185,6 +196,15 @@ Namespace SharedLibrary
                     builder.Extensions.RemoveAt(extensionIndex)
                 End If
             Next
+
+            If disableHtml Then
+                builder.DisableHtml()
+                For index As System.Int32 = builder.Extensions.Count - 1 To 0 Step -1
+                    If TypeOf builder.Extensions(index) Is Markdig.Extensions.GenericAttributes.GenericAttributesExtension Then
+                        builder.Extensions.RemoveAt(index)
+                    End If
+                Next
+            End If
 
             If useSoftlineBreakAsHardlineBreak Then
                 builder.UseSoftlineBreakAsHardlineBreak()

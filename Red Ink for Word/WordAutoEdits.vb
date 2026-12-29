@@ -388,7 +388,14 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function ReviewOwnsInput() As System.Boolean
-        Return Not _closing AndAlso Me.ContainsFocus AndAlso OwnsForegroundInput()
+        If _closing Then Return False
+        If Me.ContainsFocus AndAlso OwnsForegroundInput() Then Return True
+        ' A manual full review can be started in the browser's own input
+        ' thread. Never use a stale browser signal over a native control.
+        If Not _manualScan OrElse Not Me.IsHandleCreated OrElse Not Me.Visible OrElse
+           GetFocus() <> System.IntPtr.Zero OrElse _reviewView Is Nothing OrElse Not _reviewView.HasEditorInput Then Return False
+        Dim root As System.IntPtr = GetAncestor(Me.Handle, 2UI)
+        Return root <> System.IntPtr.Zero AndAlso root = GetForegroundWindow() AndAlso GetFocus() = System.IntPtr.Zero
     End Function
 
     ' GetLastInputInfo changes on every mouse move. It is not a document event.
@@ -677,6 +684,12 @@ Partial Friend NotInheritable Class WordAutoPane
         If h.Source.Text.Trim() <> h.Quote Then AddExcerpt(output, "Kontext", h.Source.Text)
         If h.Other IsNot Nothing AndAlso h.Other IsNot h.Source AndAlso h.Other.Text.Trim() <> h.Evidence Then
             AddExcerpt(output, "Weiterer Kontext", h.Other.Text)
+        End If
+        If h.Source.Links.Key <> "" Then
+            AddExcerpt(output, "Eingebettete Links im ersten Kontext", h.Source.Links.Evidence(h.Source.Text).ToString(Newtonsoft.Json.Formatting.None))
+        End If
+        If h.Other IsNot Nothing AndAlso h.Other IsNot h.Source AndAlso h.Other.Links.Key <> "" Then
+            AddExcerpt(output, "Eingebettete Links im zweiten Kontext", h.Other.Links.Evidence(h.Other.Text).ToString(Newtonsoft.Json.Formatting.None))
         End If
         ' A quote must never enable an inline tool command.
         Return System.Text.RegularExpressions.Regex.Replace(output.ToString().TrimEnd(),

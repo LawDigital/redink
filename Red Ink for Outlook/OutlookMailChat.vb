@@ -137,6 +137,16 @@ End Class
 Partial Public Class ThisAddIn
     Private ReadOnly _mailChats As New System.Collections.Generic.List(Of OutlookMailChat)()
 
+    ' Query only the controls bound to this draft. Reading Explorer.Selection
+    ' or asking Outlook for its editor here would defeat the input guard.
+    Friend Function MailChatHasInput(review As WordAutoPane) As System.Boolean
+        For Each panel As OutlookMailChat In _mailChats
+            If panel.Review Is review AndAlso panel.WindowOwner Is review.MailOwner AndAlso
+                panel.Source Is review.MailDraft AndAlso panel.OwnsMailInput() Then Return True
+        Next
+        Return False
+    End Function
+
     Friend Shared Function NewMailLayoutOption() As System.Windows.Forms.CheckBox
         Return New System.Windows.Forms.CheckBox With {.Text = "Chat and Inky Auto side by side",
             .AutoSize = True, .Checked = My.Settings.MailPanesSideBySide}
@@ -188,24 +198,6 @@ Partial Public Class ThisAddIn
         Next
     End Sub
 
-    ' A received item is a read-only source. Never resolve an editable target from Selection.
-    Friend Function ReadingMail(owner As System.Object) As Microsoft.Office.Interop.Outlook.MailItem
-        If Application.ActiveWindow() IsNot owner Then Return Nothing
-        Dim item As Microsoft.Office.Interop.Outlook.MailItem = Nothing
-        Dim inspector = TryCast(owner, Microsoft.Office.Interop.Outlook.Inspector)
-        If inspector IsNot Nothing Then
-            item = TryCast(inspector.CurrentItem, Microsoft.Office.Interop.Outlook.MailItem)
-        Else
-            Dim explorer = TryCast(owner, Microsoft.Office.Interop.Outlook.Explorer)
-            If explorer Is Nothing OrElse explorer.ActiveInlineResponse IsNot Nothing Then Return Nothing
-            Dim entries = explorer.Selection
-            If entries.Count = 1 Then item = TryCast(entries.Item(1), Microsoft.Office.Interop.Outlook.MailItem)
-        End If
-        ' Selection and the Read ribbon provide read-only data, even for an
-        ' unsent item in a folder. Never require a Word editor to read it.
-        Return item
-    End Function
-
     Friend Sub ShowMailChat(owner As System.Object, Optional readWindow As System.Boolean = False)
         If Not StartupCommandsAvailable OrElse AutoDocumentBusy() Then Return
         Try
@@ -218,11 +210,8 @@ Partial Public Class ThisAddIn
             If readWindow OrElse (TypeOf owner Is Microsoft.Office.Interop.Outlook.Explorer AndAlso
                     DirectCast(owner, Microsoft.Office.Interop.Outlook.Explorer).ActiveInlineResponse Is Nothing) Then
                 If readWindow AndAlso Not TypeOf owner Is Microsoft.Office.Interop.Outlook.Inspector Then Throw New System.InvalidOperationException()
-                Dim source = ReadingMail(owner)
-                If source Is Nothing AndAlso (readWindow OrElse DirectCast(owner, Microsoft.Office.Interop.Outlook.Explorer).Selection.Count > 0) Then
-                    Throw New System.InvalidOperationException("Select one message.")
-                End If
-                OpenMailConversation(owner, source, Nothing)
+                ' Explorer selections and read inspectors never supply a write target.
+                OpenMailConversation(owner, Nothing, Nothing)
                 Return
             End If
             Dim item As Microsoft.Office.Interop.Outlook.MailItem = Nothing
@@ -234,28 +223,32 @@ Partial Public Class ThisAddIn
                 End If
                 ShowMailReview(owner, openChat:=True)
             Else
-                OpenMailConversation(owner, ReadingMail(owner), Nothing)
+                OpenMailConversation(owner, Nothing, Nothing)
             End If
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("MailChat.Open " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Select a message or click in its draft and reopen Inky Chat.", "Inky Chat")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Return to the Outlook window and reopen Inky Chat.", "Inky Chat")
         End Try
     End Sub
 
     ' The compose ribbon can become usable before WordEditor is ready. Never
     ' resolve an outstanding click against another inspector or inline response.
     Private Sub WaitForMailEditor(owner As System.Object, pinned As Microsoft.Office.Interop.Outlook.MailItem)
+        Dim stamp As System.UInt32
+        Dim origin = WordAutoPane.MailFocus(stamp)
         Dim clock As New System.Windows.Forms.Timer With {.Interval = 250}
         Dim attempts As System.Int32 = 0
         AddHandler clock.Tick,
             Sub()
                 clock.Stop()
                 Try
+                    If Not WordAutoPane.ContinueOpeningMail(origin, stamp) Then Return
                     If AutoDocumentBusy() OrElse Application.ActiveWindow() IsNot owner Then Return
                     Dim current As Microsoft.Office.Interop.Outlook.MailItem = Nothing
                     Dim editor = DraftEditor(owner, current)
                     If current IsNot pinned OrElse pinned.Sent OrElse pinned.Submitted Then Return
                     If editor IsNot Nothing Then
+                        If Not WordAutoPane.ContinueOpeningMail(origin, stamp) Then Return
                         ShowMailReview(owner, openChat:=True)
                         Return
                     End If
@@ -264,6 +257,7 @@ Partial Public Class ThisAddIn
                         clock.Start()
                         Return
                     End If
+                    If Not WordAutoPane.ContinueOpeningMail(origin, stamp) Then Return
                     Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("The mail editor is still loading. Click in the draft and reopen Inky Chat.", "Inky Chat")
                 Catch ex As System.Exception
                     System.Diagnostics.Trace.WriteLine("MailChat.WaitForEditor " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
@@ -454,9 +448,11 @@ Partial Public Class ThisAddIn
                                           showLog As System.Boolean, memory As System.Boolean, files As MailAgentFiles, token As System.Threading.CancellationToken,
                                           chosen As System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig),
                                           progressSink As System.Action(Of System.String), Optional findingOnly As System.Boolean = False,
-                                          Optional followUp As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
+                                          Optional followUp As System.Boolean = False,
+                                          Optional alignFormats As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
         If findingOnly AndAlso (agent OrElse memory OrElse files IsNot Nothing) Then Throw New System.InvalidOperationException()
-        If agent Then
+        If alignFormats AndAlso (findingOnly OrElse followUp OrElse memory OrElse files IsNot Nothing) Then Throw New System.InvalidOperationException()
+        If agent AndAlso Not alignFormats Then
             files.Prepare(token)
             payload = files.WithInputs(payload)
         End If
@@ -467,7 +463,7 @@ Partial Public Class ThisAddIn
         Try
             token.ThrowIfCancellationRequested()
             If _apActive OrElse _chatAgentActive OrElse _activeToolingContext IsNot Nothing Then Throw New System.InvalidOperationException("Agent busy.")
-            If Not agent Then callContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(_context)
+            If Not agent OrElse alignFormats Then callContext = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(_context)
             Dim prompt = If(findingOnly, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion.Guidance, MailChatPlan.Instructions)
             If followUp Then prompt &= System.Environment.NewLine & Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion.FollowUp
             If memory Then
@@ -507,10 +503,15 @@ Partial Public Class ThisAddIn
                     secondary = True
                 End SyncLock
             End If
-            If agent Then
+            If agent AndAlso Not alignFormats Then
                 Return Await RunMailTools(prompt, instruction, payload, chosen, files, secondary, showLog, progressSink, token).ConfigureAwait(False)
             End If
-            If Not findingOnly Then prompt &= System.Environment.NewLine & InkyChatCapability.MailGuidance
+            If alignFormats Then
+                ' Use the same selected model, without tools, history, memory or draft permissions.
+                prompt = InkyChatFormatting.Instructions
+            ElseIf Not findingOnly Then
+                prompt &= System.Environment.NewLine & InkyChatCapability.MailGuidance
+            End If
             ' The general LLM routine owns its own concurrency policy. A normal
             ' mail query has no reason to reserve the agent slot for its duration.
             gateOwned = False
@@ -531,17 +532,106 @@ Partial Public Class ThisAddIn
     End Function
 End Class
 
+' Capture mail references on the Office thread. Only plain text goes to the model
+' and history. No item from this collection is ever an editable target.
+Friend NotInheritable Class MailChatSelection
+    Private ReadOnly _items As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Outlook.MailItem)()
+
+    Friend Sub New(owner As System.Object)
+        Dim inspector = TryCast(owner, Microsoft.Office.Interop.Outlook.Inspector)
+        If inspector IsNot Nothing Then
+            AddItem(inspector.CurrentItem)
+            Return
+        End If
+        Dim explorer = TryCast(owner, Microsoft.Office.Interop.Outlook.Explorer)
+        If explorer Is Nothing OrElse explorer.ActiveInlineResponse IsNot Nothing Then Throw New System.InvalidOperationException()
+        Dim entries = explorer.Selection
+        Dim total = entries.Count
+        For position As System.Int32 = 1 To total
+            AddItem(entries.Item(position))
+        Next
+        If entries.Count <> total Then Throw New System.InvalidOperationException()
+    End Sub
+
+    Private Sub AddItem(value As System.Object)
+        If value Is Nothing Then Throw New System.InvalidOperationException()
+        Dim item = TryCast(value, Microsoft.Office.Interop.Outlook.MailItem)
+        If item IsNot Nothing Then _items.Add(item)
+    End Sub
+
+    Friend ReadOnly Property Count As System.Int32
+        Get
+            Return _items.Count
+        End Get
+    End Property
+
+    Friend ReadOnly Property SingleMail As Microsoft.Office.Interop.Outlook.MailItem
+        Get
+            Return If(Count = 1, _items(0), Nothing)
+        End Get
+    End Property
+
+    Friend Function SameAs(other As MailChatSelection) As System.Boolean
+        If other Is Nothing OrElse Count <> other.Count Then Return False
+        For i As System.Int32 = 0 To Count - 1
+            Dim current = _items(i)
+            Dim previous = other._items(i)
+            If current Is previous Then Continue For
+            ' A different COM wrapper for a saved item must identify the same store and item.
+            Dim id = current.EntryID
+            If System.String.IsNullOrEmpty(id) OrElse Not System.String.Equals(id, previous.EntryID, System.StringComparison.Ordinal) Then Return False
+            Dim folder = TryCast(current.Parent, Microsoft.Office.Interop.Outlook.MAPIFolder)
+            Dim oldFolder = TryCast(previous.Parent, Microsoft.Office.Interop.Outlook.MAPIFolder)
+            If folder Is Nothing OrElse oldFolder Is Nothing OrElse System.String.IsNullOrEmpty(folder.StoreID) OrElse
+               Not System.String.Equals(folder.StoreID, oldFolder.StoreID, System.StringComparison.Ordinal) Then Return False
+        Next
+        Return True
+    End Function
+
+    Friend NotInheritable Class MailText
+        Public Property Number As System.Int32
+        Public Property Subject As System.String
+        Public Property Body As System.String
+    End Class
+
+    ' Read bodies only at Send. Never submit an incomplete subset on a COM error.
+    Friend Function ReadAll(ByRef position As System.Int32) As MailText()
+        Dim texts As New System.Collections.Generic.List(Of MailText)(Count)
+        For Each item As Microsoft.Office.Interop.Outlook.MailItem In _items
+            position = texts.Count + 1
+            texts.Add(New MailText With {.Number = position, .Subject = If(item.Subject, ""), .Body = If(item.Body, "")})
+        Next
+        Return texts.ToArray()
+    End Function
+
+    Friend Shared Function Archive(texts As MailText()) As System.String
+        Dim result As New System.Text.StringBuilder()
+        For Each mail As MailText In texts
+            If result.Length > 0 Then result.AppendLine().AppendLine()
+            result.Append("Mail ").Append(mail.Number).Append(" · ").AppendLine(mail.Subject).Append(mail.Body)
+        Next
+        Return result.ToString()
+    End Function
+End Class
+
 Partial Friend NotInheritable Class OutlookMailChat
     Inherits System.Windows.Forms.UserControl
 
     Friend ReadOnly WindowOwner As System.Object
-    Friend ReadOnly Source As Microsoft.Office.Interop.Outlook.MailItem
+    Friend ReadOnly Source As Microsoft.Office.Interop.Outlook.MailItem   ' Bound draft only.
+    Private _readMails As MailChatSelection
+    Private _selectionChangedDuringTurn As System.Boolean
     Friend ReadOnly Review As WordAutoPane
     Private WithEvents _inspector As Microsoft.Office.Interop.Outlook.InspectorEvents_10_Event
     Private WithEvents _explorer As Microsoft.Office.Interop.Outlook.ExplorerEvents_10_Event
     Private _pane As Microsoft.Office.Tools.CustomTaskPane
     Private _chatColumn As InkyPaneColumn
     Private _surface As WordInkySurface
+
+    Friend Function OwnsMailInput() As System.Boolean
+        Return WordAutoPane.PaneHasInput(Me, _surface)
+    End Function
+
     Private _closing, _reading, _started As System.Boolean
     Private _request As System.Threading.CancellationTokenSource
     Private _turnId As System.String = ""
@@ -551,13 +641,14 @@ Partial Friend NotInheritable Class OutlookMailChat
     Private _index As System.Int32
     Private ReadOnly _messages As New System.Collections.Generic.List(Of OutlookMailHistory.Line)()
     Private ReadOnly _fragments As New System.Collections.Generic.List(Of System.String)()
+    Private _answerPipeline As Markdig.MarkdownPipeline
     Private ReadOnly _native As New System.Windows.Forms.TableLayoutPanel With {.Dock = System.Windows.Forms.DockStyle.Fill, .ColumnCount = 1, .RowCount = 5}
     Private ReadOnly _history As New System.Windows.Forms.RichTextBox With {.Dock = System.Windows.Forms.DockStyle.Fill, .ReadOnly = True, .DetectUrls = False, .BackColor = System.Drawing.SystemColors.Window}
     Private ReadOnly _input As New System.Windows.Forms.TextBox With {.Multiline = True, .AcceptsReturn = True, .Dock = System.Windows.Forms.DockStyle.Fill, .ScrollBars = System.Windows.Forms.ScrollBars.Vertical}
     Private ReadOnly _status As New System.Windows.Forms.Label With {.AutoSize = True}
     Private ReadOnly _selection As System.Windows.Forms.CheckBox = Flag("Selection")
-    Private ReadOnly _mail As System.Windows.Forms.CheckBox = Flag("Mail", True)
-    Private ReadOnly _allow As System.Windows.Forms.CheckBox = Flag("Allow edits", True)
+    Private ReadOnly _mail As System.Windows.Forms.CheckBox = Flag("Mail")
+    Private ReadOnly _allow As System.Windows.Forms.CheckBox = Flag("Allow edits")
     Private ReadOnly _changes As System.Windows.Forms.CheckBox = Flag("Track Changes")
     Private _toolsReady As System.Boolean
     Private ReadOnly _keep As System.Windows.Forms.CheckBox = Flag("Keep context files")
@@ -591,7 +682,7 @@ Partial Friend NotInheritable Class OutlookMailChat
         Dock = System.Windows.Forms.DockStyle.Fill
         _models = Globals.ThisAddIn.MailModels()
         _agentName = Globals.ThisAddIn.MailAgentCaption()
-        _selection.Enabled = Review IsNot Nothing
+        _mail.Checked = Review IsNot Nothing
         _auto.Enabled = Review IsNot Nothing
         _agent.Visible = _agentName <> ""
         _agent.Appearance = System.Windows.Forms.Appearance.Button
@@ -641,6 +732,7 @@ Partial Friend NotInheritable Class OutlookMailChat
         Try
             _surface = New WordInkySurface(Me, _native, AddressOf Presentation, AddressOf Route, "Outlook.Chat", "Loading Inky Chat…")
             With _surface
+                .DeferViewFocus = Function() Not _openingPanel AndAlso Not WordAutoPane.PaneHasInput(Me)
                 .StartupAvailable = Function() ThisAddIn.StartupCommandsAvailable
                 .CanRebuildFromNative = True
                 .CheckDialogOwner = Function() Me
@@ -684,6 +776,8 @@ Partial Friend NotInheritable Class OutlookMailChat
         If Not _layoutOption.Checked Then _chatColumn?.UseCurrentWidth()
     End Sub
 
+    Private _openingPanel As System.Boolean
+
     Friend Sub OpenPanel()
         If _pane Is Nothing Then
             If TypeOf WindowOwner Is Microsoft.Office.Interop.Outlook.Inspector Then
@@ -701,17 +795,25 @@ Partial Friend NotInheritable Class OutlookMailChat
             AddHandler _pane.DockPositionChanged, AddressOf DockChanged
         End If
         SyncLayout()
+        If Review Is Nothing Then RefreshReading()
         CheckAge()
         _chatColumn.ShowPane()
         If Not _started Then
             _started = True
             _surface?.Start()
         End If
-        If _surface IsNot Nothing AndAlso _surface.Active Then
-            _surface.FocusView()
-        Else
-            _input.Focus()
-        End If
+        ' Only an explicit open may transfer focus from the mail to Inky.
+        ' A later WebView callback must respect the current input owner.
+        _openingPanel = True
+        Try
+            If _surface IsNot Nothing AndAlso _surface.Active Then
+                _surface.FocusView()
+            Else
+                _input.Focus()
+            End If
+        Finally
+            _openingPanel = False
+        End Try
     End Sub
 
     Private Sub DockChanged(sender As System.Object, e As System.EventArgs)
@@ -749,13 +851,30 @@ Partial Friend NotInheritable Class OutlookMailChat
     End Sub
 
     Private Sub ReadingChanged() Handles _explorer.SelectionChange
-        If _closing OrElse Review IsNot Nothing Then Return
+        If _closing OrElse Review IsNot Nothing OrElse Not Showing Then Return
+        RefreshReading()
+    End Sub
+
+    Private Sub RefreshReading()
+        Dim current As MailChatSelection = Nothing
         Try
-            If Globals.ThisAddIn.ReadingMail(WindowOwner) Is Source Then Return
+            current = New MailChatSelection(WindowOwner)
+            If current.SameAs(_readMails) Then Return
         Catch ex As System.Exception
+            ' A failed capture leaves current unavailable. If only comparison with a
+            ' removed item failed, use the fresh set and discard the old binding.
             System.Diagnostics.Trace.WriteLine("MailChat.Selection " & ex.GetType().Name)
         End Try
-        OwnerClosed()
+        _readMails = current
+        ' Keep unsent input and the pane. Keep mail history and permissions scoped
+        ' to the original selection, including while an earlier request unwinds.
+        If _request IsNot Nothing Then
+            _selectionChangedDuringTurn = True
+            CancelTurn()
+        ElseIf _fragments.Count > 0 OrElse _loading Then
+            ResetConversation()
+        End If
+        UpdateCommands()
     End Sub
 
     Private Sub InlineStarted(item As System.Object) Handles _explorer.InlineResponse
@@ -788,8 +907,9 @@ Partial Friend NotInheritable Class OutlookMailChat
 
     Private Sub RestoreMailOptions()
         Try
-            _allow.Checked = My.Settings.MailChatAllowEdits
-            _changes.Checked = My.Settings.MailChatTrackChanges
+            ' Never write a temporary read-only state back to compose preferences.
+            _allow.Checked = Review IsNot Nothing AndAlso My.Settings.MailChatAllowEdits
+            _changes.Checked = Review IsNot Nothing AndAlso My.Settings.MailChatTrackChanges
             _keep.Checked = My.Settings.MailChatKeepContext
             _log.Checked = My.Settings.MailChatShowLog
             _memory.Checked = My.Settings.MailChatMemory
@@ -835,13 +955,22 @@ Partial Friend NotInheritable Class OutlookMailChat
     End Sub
 
     Private Sub ScopeChanged(sender As System.Object, e As System.EventArgs)
-        If sender Is _selection Then
+        If Review Is Nothing Then
+            _selection.Checked = False
+            _mail.Checked = ReadingCount > 0
+        ElseIf sender Is _selection Then
             _mail.Checked = Not _selection.Checked
         Else
             _selection.Checked = Not _mail.Checked AndAlso Review IsNot Nothing
             _mail.Checked = Not _selection.Checked
         End If
     End Sub
+
+    Private ReadOnly Property ReadingCount As System.Int32
+        Get
+            Return If(_readMails Is Nothing, 0, _readMails.Count)
+        End Get
+    End Property
 
     Private Sub UpdateCommands()
         If _closing OrElse IsDisposed Then Return
@@ -855,7 +984,7 @@ Partial Friend NotInheritable Class OutlookMailChat
         _load.Text = If(System.String.IsNullOrEmpty(_contextName), "Load context", "Remove " & _contextName)
         _model.Text = If(_agent.Checked, _agentName, _models(_index))
         _model.Enabled = idle AndAlso Not _agent.Checked AndAlso _models.Count > 1
-        For Each control As System.Windows.Forms.Control In New System.Windows.Forms.Control() {_load, _allow, _changes, _agent, _mail, _log, _keep}
+        For Each control As System.Windows.Forms.Control In New System.Windows.Forms.Control() {_load, _agent, _log, _keep}
             control.Enabled = idle
         Next
         _memory.Enabled = idle
@@ -863,13 +992,23 @@ Partial Friend NotInheritable Class OutlookMailChat
         _editMemory.Visible = _memory.Checked
         _choose.Enabled = idle
         _choose.Text = If(_toolsReady, "Agents… (" & (_mainTools.Count + _advancedTools.Count).ToString() & ")", "Agents…")
-        _selection.Enabled = idle AndAlso Review IsNot Nothing
+        Dim composing = Review IsNot Nothing
+        _selection.Enabled = idle AndAlso composing
+        _mail.Enabled = idle AndAlso (composing OrElse ReadingCount > 0)
+        _allow.Enabled = idle AndAlso composing
+        _changes.Enabled = idle AndAlso composing
+        If Not composing Then
+            _mail.Checked = ReadingCount > 0
+            _mail.Text = If(ReadingCount > 1, "Mail (" & ReadingCount.ToString() & ")", "Mail")
+        End If
         _surface?.RefreshView()
     End Sub
 
     Private Function Presentation() As System.Object
-        Return New With {.mode = "chat", .mailChat = True, .host = "Outlook", .compose = Review IsNot Nothing,
-            .name = If(Review IsNot Nothing, "Draft", If(Source Is Nothing, "New mail", "Mail · read only")), .floating = IsFloating(),
+        Return New With {.mode = "chat", .mailChat = True, .mailHistoryDays = OutlookMailHistory.Days,
+            .host = "Outlook", .compose = Review IsNot Nothing,
+            .mailCount = ReadingCount, .name = If(Review IsNot Nothing, "Draft",
+                If(_readMails Is Nothing, "Selection unavailable", If(ReadingCount = 0, "No mail selected", _mail.Text & " · read only"))), .floating = IsFloating(),
             .model = _model.Text, .modelAction = "Switch model", .switchable = _model.Enabled,
             .agentAvailable = _agentName <> "", .agentActive = _agent.Checked, .agentName = _agentName,
             .requestId = _turnId, .cancelling = _request IsNot Nothing AndAlso _request.IsCancellationRequested,
@@ -877,7 +1016,8 @@ Partial Friend NotInheritable Class OutlookMailChat
             .loaded = Not System.String.IsNullOrEmpty(_contextName), .context = _load.Text, .canLoad = _load.Enabled,
             .contextTip = "Keep the selected text file for subsequent questions", .tools = _choose.Text, .canChoose = _choose.Enabled,
             .dictate = _mic IsNot Nothing, .library = False, .status = _status.Text,
-            .help = "Ask for a nested list, convert selected paragraphs or style specific words. Enter to send."}
+            .help = If(Review IsNot Nothing, "Ask for a nested list, convert selected paragraphs or style specific words. Enter to send.",
+                If(ReadingCount = 0, "Ask a question or request a new draft.", "Ask about the selected mail or request a separate draft."))}
     End Function
 
     Private Sub Replay(sender As System.Object, e As System.EventArgs)
@@ -896,12 +1036,32 @@ Partial Friend NotInheritable Class OutlookMailChat
         _surface.Post(New With {.draft = _input.Text, .version = _version, .caret = _input.SelectionStart, .length = _input.SelectionLength})
     End Sub
 
+    ' Render the assistant's conversational text only. The same entry path
+    ' rebuilds saved chats. Keep the original source for history and prompts.
+    Private Function MessageBody(role As System.String, text As System.String) As System.String
+        If role = "assistant" AndAlso Not System.String.IsNullOrWhiteSpace(text) Then
+            Try
+                If _answerPipeline Is Nothing Then
+                    _answerPipeline = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateMarkdownHtmlPipeline(
+                        useSoftlineBreakAsHardlineBreak:=True, usePreciseSourceLocation:=False, disableHtml:=True)
+                End If
+                Dim markdown = Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeMarkdownForHtmlDisplay(text)
+                Dim html = Markdig.Markdown.ToHtml(markdown, _answerPipeline)
+                If Not System.String.IsNullOrWhiteSpace(html) Then Return "<div class=""content"">" & html & "</div>"
+                System.Diagnostics.Trace.WriteLine("MailChat.Render: empty Markdown output, retaining original text.")
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("MailChat.Render: plain text fallback, " & ex.GetType().Name)
+            End Try
+        End If
+        Dim plain = System.Net.WebUtility.HtmlEncode(If(text, "")).Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf).
+            Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf).Replace(Microsoft.VisualBasic.vbLf, "<br>")
+        Return "<span class=""content"">" & plain & "</span>"
+    End Function
+
     Private Sub Entry(role As System.String, text As System.String, Optional version As System.Int64 = -1, Optional restoring As System.Boolean = False)
         Dim title = If(role = "user", "You", If(role = "assistant", "Inky", "System"))
-        Dim safe = System.Net.WebUtility.HtmlEncode(text).Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf).
-            Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf).Replace(Microsoft.VisualBasic.vbLf, "<br>")
         Dim html = "<div class=""msg " & role & """>" & If(role = "user", "", "<div class=""who"">" & title & "</div>") &
-            "<span class=""content"">" & safe & "</span></div>"
+            MessageBody(role, text) & "</div>"
         _fragments.Add(html)
         _history.AppendText(title & System.Environment.NewLine & text & System.Environment.NewLine & System.Environment.NewLine)
         If Not restoring Then
@@ -990,8 +1150,14 @@ Partial Friend NotInheritable Class OutlookMailChat
                     End Using
                 Case "importChat"
                     If _recent.Enabled Then RecentConversations()
+                Case "historyPeriod"
+                    If _recent.Enabled Then EditHistoryPeriod()
                 Case "clearNow", "clear"
                     If _clear.Enabled Then ClearConversation(_chatId)
+                Case "link"
+                    If Not Global.SharedLibrary.SharedLibrary.SharedMethods.SafeOpenExternalLink(CStr(data("url"))) Then
+                        _surface?.Post(New With {.toast = "Could not open this link."})
+                    End If
                 Case "copy", "copylast", "copyall"
                     Dim value = If(key = "copyall", _history.Text, If(key = "copylast", _lastAnswer, CStr(data("text"))))
                     If Not System.String.IsNullOrEmpty(value) Then
@@ -1133,7 +1299,10 @@ Partial Friend NotInheritable Class OutlookMailChat
             Return Review.MailOwner Is WindowOwner AndAlso Review.MailDraft Is Source AndAlso Review.ChatTargetValid(unavailable)
         End If
         If Globals.ThisAddIn.Application.ActiveWindow() IsNot WindowOwner Then Return False
-        If Review Is Nothing Then Return Globals.ThisAddIn.ReadingMail(WindowOwner) Is Source
+        If Review Is Nothing Then
+            Dim current As New MailChatSelection(WindowOwner)
+            Return current.SameAs(_readMails)
+        End If
         Dim draft As Microsoft.Office.Interop.Outlook.MailItem = Nothing
         Dim editor = Globals.ThisAddIn.DraftEditor(WindowOwner, draft)
         Return draft Is Source AndAlso editor IsNot Nothing AndAlso editor Is Review.Document AndAlso Review.CanResumeMail(draft)
@@ -1145,7 +1314,14 @@ Partial Friend NotInheritable Class OutlookMailChat
             Globals.ThisAddIn.Application.ActiveWindow() Is WindowOwner
     End Function
 
+    Private Function MailInputProtected() As System.Boolean
+        ' A non-interactive edit can still finish in a different, pinned
+        ' Inspector. Protect the active message's header and other controls.
+        Return Review IsNot Nothing AndAlso Not Review.MailOwnsInput() AndAlso MailWindowActive()
+    End Function
+
     Private Function MailActionReady(needsWindow As System.Boolean) As System.Boolean
+        If MailInputProtected() Then Return False
         If needsWindow AndAlso Not MailWindowActive() Then Return False
         Dim unavailable As System.Boolean
         If CurrentSource(afterRequest:=True, unavailable:=unavailable) Then Return True
@@ -1189,30 +1365,66 @@ Partial Friend NotInheritable Class OutlookMailChat
                 Entry("error", busy)
                 Return
             End If
-            If Not CurrentSource() Then Throw New System.InvalidOperationException()
+            Dim composing = Not findingOnly AndAlso Review IsNot Nothing
+            Dim reading As MailChatSelection = Nothing
+            Dim captured As MailChatSelection.MailText() = Nothing
+            Dim singleSource As Microsoft.Office.Interop.Outlook.MailItem = Nothing
+            If Review Is Nothing Then
+                preflight = "Outlook could not verify the selected messages. Check the selection and retry. Nothing was sent."
+                If app.Application.ActiveWindow() IsNot WindowOwner Then Throw New System.InvalidOperationException()
+                ' Outlook may replace a COM wrapper for an unchanged selection. Read
+                ' fresh objects at Send, then keep that binding for any native draft.
+                reading = New MailChatSelection(WindowOwner)
+                If Not reading.SameAs(_readMails) Then
+                    RefreshReading()
+                    Throw New System.InvalidOperationException()
+                End If
+                _readMails = reading
+            ElseIf MailInputProtected() Then
+                preflight = "Finish your entry, then return to Inky Chat and send your request again."
+                Throw New System.InvalidOperationException()
+            ElseIf Not CurrentSource() Then
+                Throw New System.InvalidOperationException()
+            End If
             Dim selected As System.String = ""
-            Dim subject = If(findingOnly, "", If(Source?.Subject, ""))
+            Dim subject As System.String = ""
             Dim thread As System.String = ""
-            If Not findingOnly AndAlso Review IsNot Nothing Then
+            If composing Then
+                subject = If(Source.Subject, "")
                 target = Review.ChatSnapshot(selected)
                 If target Is Nothing Then Throw New System.InvalidOperationException()
                 thread = target.Remainder
-            ElseIf Not findingOnly AndAlso Source IsNot Nothing Then
-                thread = If(Source.Body, "")
+            ElseIf Not findingOnly Then
+                Dim position As System.Int32 = 0
+                Try
+                    captured = reading.ReadAll(position)
+                Catch ex As System.Exception
+                    preflight = "Outlook could not read message " & position.ToString() & " of " & reading.Count.ToString() &
+                        ". Open that message or remove it from the selection and retry. Nothing was sent."
+                    Throw
+                End Try
+                singleSource = reading.SingleMail
+                If singleSource IsNot Nothing Then
+                    subject = captured(0).Subject
+                    thread = captured(0).Body
+                End If
             End If
-            Dim selectionOnly = Not findingOnly AndAlso _selection.Checked
+            Dim selectionOnly = composing AndAlso _selection.Checked
             If selectionOnly AndAlso System.String.IsNullOrWhiteSpace(selected) Then
                 preflight = "Select text in the editable part of this draft or choose Mail."
                 Throw New System.InvalidOperationException()
             End If
             CheckAge()
             Dim instruction = If(findingOnly, "", _input.Text.Trim())
-            Dim edits = Not findingOnly AndAlso _allow.Checked
-            Dim composing = Not findingOnly AndAlso Review IsNot Nothing
-            Dim received = Not findingOnly AndAlso Source IsNot Nothing AndAlso Not composing AndAlso Source.Sent
+            Dim received = singleSource IsNot Nothing AndAlso singleSource.Sent
+            Dim rights As New MailChatPermissions(composing, _allow.Checked, selectionOnly, received)
+            Dim edits = rights.AllowEdits
             Dim listContext As MailChatLayout.ListInfo() = If(composing, Review.ChatLists(target, selectionOnly), Nothing)
             Dim data = New With {
                 .instruction = instruction, .allowEdits = edits, .draft = composing, .received = received,
+                .allowNewDraft = rights.AllowNewDraft, .allowReplyForward = rights.AllowReplyForward, .allowDocument = rights.AllowDocument,
+                .readOnlyMailCount = If(captured Is Nothing, 0, captured.Length),
+                .readOnlyMails = If(captured IsNot Nothing AndAlso captured.Length > 1, captured, Nothing),
                 .insertion = If(selectionOnly OrElse Not composing, "", If(target.HasCursor, "cursor between before and after", "top of draft")),
                 .listContext = listContext, .selectionOnly = selectionOnly, .selection = selected, .richText = composing AndAlso Review.ChatRichText(),
                 .subject = If(selectionOnly, "", subject), .before = If(selectionOnly, "", target?.Before),
@@ -1249,6 +1461,12 @@ Partial Friend NotInheritable Class OutlookMailChat
                 preflight = "Choose at least one agent under Settings or turn off Agentic Mode."
                 Throw New System.InvalidOperationException()
             End If
+            ' An Outlook call may pump a selection-change event even before the first Await.
+            If Review Is Nothing AndAlso (reading IsNot _readMails OrElse Not CurrentSource()) Then
+                preflight = "The selection changed. Check the selected messages and send again."
+                RefreshReading()
+                Throw New System.InvalidOperationException()
+            End If
             sourceToken = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(app.HostWindowLifetimeToken)
             Dim token = sourceToken.Token
             _request = sourceToken
@@ -1258,7 +1476,7 @@ Partial Friend NotInheritable Class OutlookMailChat
                 _lastPrompt = instruction
             End If
             _status.Text = "Inky: Thinking..."
-            Dim reviewChanges As System.Boolean = _changes.Checked
+            Dim reviewChanges As System.Boolean = edits AndAlso _changes.Checked
             Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_START", "turn=" & _turnId & " agent=" & agent.ToString() & " tools=" & chosen.Count.ToString() & " edits=" & edits.ToString())
             If findingOnly Then
                 ' No draft acknowledgement, input clearing, context consumption
@@ -1268,8 +1486,14 @@ Partial Friend NotInheritable Class OutlookMailChat
                 accepted = True
             Else
                 ' Preserve the exact permitted input scope. Selection-only never archives the rest of this mail.
-                _mailText = If(selectionOnly, selected,
-                    System.String.Join(System.Environment.NewLine, New System.String() {data.subject, data.before & data.after, data.readOnlyThread}))
+                If data.readOnlyMails IsNot Nothing Then
+                    _mailText = MailChatSelection.Archive(data.readOnlyMails)
+                ElseIf composing OrElse singleSource IsNot Nothing Then
+                    _mailText = If(selectionOnly, selected,
+                        System.String.Join(System.Environment.NewLine, New System.String() {data.subject, data.before & data.after, data.readOnlyThread}))
+                Else
+                    _mailText = ""
+                End If
                 If Not System.String.IsNullOrEmpty(_contextText) Then _fileText = _contextText
                 Entry("user", instruction, version)
                 accepted = True
@@ -1334,7 +1558,7 @@ Partial Friend NotInheritable Class OutlookMailChat
             Dim plan As MailChatPlan
             Try
                 If followUp Then _mailFinding.CheckReply(raw)
-                plan = MailChatPlan.Decode(raw, edits, composing, received, selectionOnly)
+                plan = MailChatPlan.Decode(raw, rights)
                 If followUp Then
                     _mailFinding.CheckReply(plan.Message)
                     _mailFinding.CheckReply(plan.Text)
@@ -1357,7 +1581,7 @@ Partial Friend NotInheritable Class OutlookMailChat
                 Return
             End If
             If plan.Kind = "document" Then
-                If Not _allow.Checked Then Throw New MailFileException("Allow edits is off. No document was created.")
+                If Not rights.AllowDocument OrElse (composing AndAlso Not _allow.Checked) Then Throw New MailFileException("No document was created. Check the edit permission for this draft.")
                 ' Work exclusively from the captured text, even when the active mail changes.
                 If files Is Nothing Then files = New MailAgentFiles(New System.String() {}, "")
                 Dim outputFiles = files
@@ -1387,29 +1611,38 @@ Partial Friend NotInheritable Class OutlookMailChat
                (target.Before.Length = 0 OrElse target.Before.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal)) AndAlso
                target.After.StartsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal) Then plan.Kind = "insert"
             proposed = If(plan.Subject = "", "", plan.Subject & System.Environment.NewLine) & plan.Text
-            If Not _allow.Checked Then Throw New System.UnauthorizedAccessException()
+            If Not rights.Allows(plan.Kind) OrElse (composing AndAlso Not _allow.Checked) Then Throw New System.UnauthorizedAccessException()
             phase = "editor"
             Dim needsWindow = reviewChanges OrElse Not composing OrElse plan.Kind = "new" OrElse plan.Kind = "reply" OrElse plan.Kind = "forward"
+            ' A model call, review dialog or drained keystroke can all leave
+            ' focus in another control. Release only this turn's admission.
+            ' Resume on the UI thread and validate the original snapshot again.
+            Dim waitForMail As System.Func(Of System.Threading.Tasks.Task) =
+                Async Function()
+                    app.ExitMailTurn(admission)
+                    admission = Nothing
+                    _status.Text = If(composing, "Return to the message body or Inky Chat to continue.", "Return to the original mail window to continue.")
+                    UpdateCommands()
+                    Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_WAIT", "turn=" & _turnId & " interactive=" & needsWindow.ToString())
+                    Do
+                        Await System.Threading.Tasks.Task.Delay(350, token)
+                        Await ThisAddIn.AutoUiThread()
+                        token.ThrowIfCancellationRequested()
+                        If _closing OrElse _request IsNot sourceToken OrElse Not Showing OrElse
+                            (composing AndAlso Not _allow.Checked) Then Throw New System.OperationCanceledException()
+                        If composing AndAlso Not Review.MailSessionOpen() Then Throw New System.InvalidOperationException("Original mail editor closed.")
+                        If composing AndAlso Not Review.MailOwnsInput() Then Continue Do
+                        If Not MailWindowActive() Then Continue Do
+                        admission = app.TryEnterMailTurn(busy)
+                        If admission IsNot Nothing Then Exit Do
+                    Loop
+                    _status.Text = ""
+                End Function
             If Not MailActionReady(needsWindow) Then
-                ' Never activate an inspector, show a modal review over another mail
-                ' or hold the shared chat admission while waiting for the user.
-                app.ExitMailTurn(admission)
-                admission = Nothing
-                _status.Text = "Return to the original mail window to continue."
-                UpdateCommands()
-                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_WAIT", "turn=" & _turnId & " interactive=" & needsWindow.ToString())
-                Do
-                    Await System.Threading.Tasks.Task.Delay(350, token)
-                    Await ThisAddIn.AutoUiThread()
-                    token.ThrowIfCancellationRequested()
-                    If _closing OrElse _request IsNot sourceToken Then Return
-                    If Not Showing OrElse Not _allow.Checked Then Throw New System.OperationCanceledException()
-                    If Not MailWindowActive() Then Continue Do
-                    admission = app.TryEnterMailTurn(busy)
-                    If admission IsNot Nothing Then Exit Do
-                Loop
-                _status.Text = ""
+                Await waitForMail()
+                Await ThisAddIn.AutoUiThread()
                 token.ThrowIfCancellationRequested()
+                If _closing OrElse _request IsNot sourceToken Then Return
                 If Not CurrentSource(afterRequest:=True) Then Throw New System.InvalidOperationException()
             End If
             phase = "scope"
@@ -1425,12 +1658,48 @@ Partial Friend NotInheritable Class OutlookMailChat
                 If composing AndAlso Not Review.SameChatDraft(target) Then Throw New System.InvalidOperationException()
                 If Not ReviewMailChange(plan, target, selected, token) Then Return
                 token.ThrowIfCancellationRequested()
+                If MailInputProtected() Then
+                    Await waitForMail()
+                    Await ThisAddIn.AutoUiThread()
+                    token.ThrowIfCancellationRequested()
+                    If _closing OrElse _request IsNot sourceToken Then Return
+                End If
                 If _closing OrElse Not Showing OrElse Not _allow.Checked OrElse _request IsNot sourceToken OrElse Not CurrentSource(afterRequest:=True) Then Throw New System.InvalidOperationException()
             End If
             If composing AndAlso plan.Layout IsNot Nothing AndAlso plan.Layout.Rows.Count > 0 AndAlso
                 plan.Kind <> "new" AndAlso plan.Kind <> "insert" AndAlso
                 (Not Review.SameChatDraft(target) OrElse Not Review.SameLists(target, selectionOnly, listContext)) Then
                 Throw New MailLayoutException("The list structure changed or could not be read. Select the paragraphs again.")
+            End If
+            If composing AndAlso edits AndAlso (plan.Kind = "selection" OrElse plan.Kind = "replace" OrElse plan.Kind = "rewrite") Then
+                phase = "inline-formatting"
+                Try
+                    Review.CaptureInlineFormats(target, plan)
+                    If plan.InlineFormats IsNot Nothing AndAlso plan.InlineFormats.Required Then
+                        _status.Text = "Matching formatting…"
+                        _surface?.RefreshView()
+                        Dim evidence = plan.InlineFormats.Payload()
+                        Dim mapping = Await ThisAddIn.QueueMailTurn(
+                            Function() app.RunMailChatAsync("", evidence, model, agent, False, False, Nothing, token, Nothing, Nothing, alignFormats:=True), token)
+                        Await ThisAddIn.AutoUiThread()
+                        token.ThrowIfCancellationRequested()
+                        If _closing OrElse _request IsNot sourceToken Then Return
+                        plan.InlineFormats.Bind(mapping)
+                        _status.Text = ""
+                        If MailInputProtected() Then
+                            Await waitForMail()
+                            Await ThisAddIn.AutoUiThread()
+                            token.ThrowIfCancellationRequested()
+                            If _closing OrElse _request IsNot sourceToken Then Return
+                        End If
+                        If Not _allow.Checked OrElse Not CurrentSource(afterRequest:=True) OrElse Not Review.SameChatDraft(target) Then
+                            Throw New MailLayoutException(InkyChatFormatting.Stale)
+                        End If
+                    End If
+                Catch ex As System.Exception When Not TypeOf ex Is System.OperationCanceledException AndAlso Not TypeOf ex Is MailLayoutException
+                    Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_ALIGNMENT", "turn=" & liveTurn & " " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+                    Throw New MailLayoutException(InkyChatFormatting.Unresolved)
+                End Try
             End If
             phase = "commit-" & plan.Kind
             If composing AndAlso plan.Kind = "insert" Then
@@ -1443,17 +1712,30 @@ Partial Friend NotInheritable Class OutlookMailChat
                     Await System.Threading.Tasks.Task.Delay(40, token)
                     Await ThisAddIn.AutoUiThread()
                     token.ThrowIfCancellationRequested()
+                    If MailInputProtected() Then
+                        Await waitForMail()
+                        Await ThisAddIn.AutoUiThread()
+                        token.ThrowIfCancellationRequested()
+                        If _closing OrElse _request IsNot sourceToken Then Return
+                    End If
                     If _closing OrElse _request IsNot sourceToken OrElse Not _allow.Checked OrElse Not CurrentSource(afterRequest:=True) Then Throw New System.InvalidOperationException()
                 Next
             End If
             Dim ok As System.Boolean
             Select Case plan.Kind
                 Case "new", "reply", "forward"
-                    If Not composing AndAlso Source IsNot Nothing AndAlso (Not System.String.Equals(If(Source.Body, ""), thread, System.StringComparison.Ordinal) OrElse
-                       Not System.String.Equals(If(Source.Subject, ""), subject, System.StringComparison.Ordinal)) Then Throw New System.InvalidOperationException()
-                    If composing AndAlso Not Review.SameChatDraft(target) Then Throw New System.InvalidOperationException()
-                    ok = app.OpenChatDraft(Source, plan, token, attempted)
+                    token.ThrowIfCancellationRequested()
+                    If composing Then
+                        If Not _allow.Checked OrElse Not Review.SameChatDraft(target) Then Throw New System.InvalidOperationException()
+                    Else
+                        If reading IsNot _readMails OrElse Not CurrentSource(afterRequest:=True) Then Throw New System.InvalidOperationException()
+                        If singleSource IsNot Nothing AndAlso (Not System.String.Equals(If(singleSource.Body, ""), thread, System.StringComparison.Ordinal) OrElse
+                            Not System.String.Equals(If(singleSource.Subject, ""), subject, System.StringComparison.Ordinal)) Then Throw New System.InvalidOperationException()
+                    End If
+                    ' A new draft never needs a source. Reply and forward only receive the pinned, single item.
+                    ok = app.OpenChatDraft(If(plan.Kind = "new", Nothing, singleSource), plan, token, attempted)
                 Case Else
+                    If Not composing OrElse Not edits OrElse Not _allow.Checked Then Throw New System.UnauthorizedAccessException()
                     ok = Review.CommitChat(target, plan, token, attempted)
             End Select
             If Not ok Then Throw New System.InvalidOperationException()
@@ -1476,7 +1758,9 @@ Partial Friend NotInheritable Class OutlookMailChat
                 "Outlook could not verify the result. Check the open draft before trying again.",
                 If(proposed <> "", "The target changed, is protected or is not unique. No edit was applied.",
                    "No usable response. Check the model or retry with a more specific request. No changes were made.")))
-            If accepted AndAlso findingOnly Then
+            If accepted AndAlso Not attempted AndAlso TypeOf ex Is System.UnauthorizedAccessException AndAlso Review Is Nothing Then
+                message = "Open an editable draft to change a message, or ask for a separate new draft. To reply or forward, select exactly one received message."
+            ElseIf accepted AndAlso findingOnly Then
                 message = "Inky could not discuss this finding. Retry from Inky Auto. The mail is unchanged."
             ElseIf accepted AndAlso Not attempted AndAlso proposed = "" AndAlso _agent.Checked Then
                 Select Case ex.Message
@@ -1516,6 +1800,11 @@ Partial Friend NotInheritable Class OutlookMailChat
                 If files IsNot Nothing Then FinishAgentFiles(files)
                 If Not accepted AndAlso Not findingOnly Then _surface?.Post(New With {.wordSendFinished = version})
                 If _request Is Nothing Then _status.Text = ""
+                If _selectionChangedDuringTurn AndAlso _request Is Nothing Then
+                    _selectionChangedDuringTurn = False
+                    ResetConversation()
+                    If Not attempted Then Entry("system", "The mail selection changed. The previous request was cancelled.")
+                End If
                 UpdateCommands()
             End If
         End Try

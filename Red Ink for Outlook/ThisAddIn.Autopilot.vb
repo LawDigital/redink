@@ -395,10 +395,6 @@ Partial Public Class ThisAddIn
     ''' Add or remove IDs here to control which Pro products grant access.
     ''' A Private license always grants access regardless of product ID.
     ''' </summary>
-    ' 1702 permits AutoPilot; 2150 and 3376 remain standard add-in products only.
-    ' Keep the issued product IDs unchanged for API validation and signed offline keys.
-    Private Shared ReadOnly AP_AddInOnlyProProductIds As System.String() = {"2150", "3376"}
-
     Private Shared ReadOnly AP_PermittedProProductIds As String() = {
         "1702",
         "1727",
@@ -424,9 +420,7 @@ Partial Public Class ThisAddIn
     '  1727 Pro Test Tec
     '  1827 Pro Test
     '  2040 Pro Support
-    '  2150 Pro Special 2 -- NO (standard add-ins only)
-    '  3376 Pro Special 3 -- NO (standard add-ins only)
-    '  1693 Pro -- NO
+    '  Add-in-only products are classified centrally by SharedMethods.IsAddInOnlyProProductId.
     '  2056
     '  2257-2263, 3141-3146 Red Ink AutoPilot
     '  3184 Red Ink Autopilot Special
@@ -2670,9 +2664,7 @@ Partial Public Class ThisAddIn
                 ' Pro license: only if the product ID is in the permitted list
                 Dim productId As String = StoredProductId
                 If String.IsNullOrWhiteSpace(productId) Then Return False
-                For Each addInOnly As System.String In AP_AddInOnlyProProductIds
-                    If System.String.Equals(productId, addInOnly, System.StringComparison.OrdinalIgnoreCase) Then Return False
-                Next
+                If Global.SharedLibrary.SharedLibrary.SharedMethods.IsAddInOnlyProProductId(productId) Then Return False
                 For Each permitted In AP_PermittedProProductIds
                     If productId.Equals(permitted, StringComparison.OrdinalIgnoreCase) Then
                         Return True

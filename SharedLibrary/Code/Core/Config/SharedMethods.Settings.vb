@@ -84,6 +84,33 @@ Namespace SharedLibrary
 
     Partial Public Class SharedMethods
 
+        Public Shared Function ChatHistoryPeriod(days As System.Int32) As System.String
+            Return days.ToString(System.Globalization.CultureInfo.InvariantCulture) & If(days = 1, " day", " days")
+        End Function
+
+        ' The host supplies the actual retention scope and owns the dialog, then
+        ' rechecks the session before committing the choice or scheduling cleanup.
+        Public Shared Function ChooseChatRetentionDays(current As System.Int32, title As System.String,
+                description As System.String, affected As System.String) As System.Int32
+            Dim answer As System.String = ShowCustomInputBox(description & " Default 3.", title, True,
+                current.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            If System.String.IsNullOrWhiteSpace(answer) Then Return current
+            Dim days As System.Int32
+            If Not System.Int32.TryParse(answer.Trim(), System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, days) OrElse days < 1 Then
+                ShowCustomMessageBox("Enter a positive whole number of days.")
+                Return current
+            End If
+            If days < current AndAlso ShowCustomYesNoBox("Shorten the retention period and delete " & affected &
+                    " aged " & ChatHistoryPeriod(days) & " or more?", "Shorten and delete", "Cancel") <> 1 Then Return current
+            Return days
+        End Function
+
+        Public Shared Function ChatHistoryExpired(ticks As System.Int64, now As System.DateTime, days As System.Int32) As System.Boolean
+            ' Divide the elapsed time so even a large valid day count cannot overflow.
+            Return ticks > 0 AndAlso ticks <= now.Ticks AndAlso (now.Ticks - ticks) \ System.TimeSpan.TicksPerDay >= days
+        End Function
+
         ''' <summary>
         ''' Shows a modal settings dialog that allows temporarily editing a subset of configuration values.
         ''' Values are read from and written to <paramref name="context"/> via <see cref="GetSettingValue"/> and
@@ -95,11 +122,27 @@ Namespace SharedLibrary
         ''' <param name="SettingsTips">Map of setting key to tooltip text.</param>
         ''' <param name="context">Shared context containing the current in-memory configuration values.</param>
         Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String), ByRef context As ISharedContext)
-            ShowSettingsWindow(Settings, SettingsTips, context, Nothing, False, Nothing)
+            ShowSettingsWithPreferences(Settings, SettingsTips, context, System.Array.Empty(Of System.String)(), Nothing, Nothing)
         End Sub
 
         Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String),
                 ByRef context As ISharedContext, localTitle As System.String, localInitial As System.Boolean, persistLocal As System.Action(Of System.Boolean))
+
+            If persistLocal Is Nothing Then
+                ShowSettingsWindow(Settings, SettingsTips, context)
+                Return
+            End If
+            ShowSettingsWithPreferences(Settings, SettingsTips, context, New System.String() {localTitle},
+                Function() New System.Boolean() {localInitial},
+                Sub(changes) persistLocal.Invoke(changes(0).Value))
+        End Sub
+
+        ' Read after configuration has loaded. A missing value in the callback
+        ' means unchanged, so a host can keep inheriting its configured default.
+        Public Shared Sub ShowSettingsWithPreferences(Settings As System.Collections.Generic.Dictionary(Of System.String, System.String),
+                SettingsTips As System.Collections.Generic.Dictionary(Of System.String, System.String), ByRef context As ISharedContext,
+                titles As System.String(), readValues As System.Func(Of System.Boolean()),
+                saveChanges As System.Action(Of System.Nullable(Of System.Boolean)()))
 
             InitializeConfig(context, False, False)
             If context.INIloaded = False Then Return
@@ -136,15 +179,20 @@ Namespace SharedLibrary
             Dim originalOcrPreference As System.Boolean = PreferWindowsOcr()
             Dim windowsOcrCheck As System.Windows.Forms.CheckBox = Nothing
 
-            ' Include the optional host preference in the normal layout pass.
-            ' Its callback owns persistence, so it must stay out of the INI controls.
-            Const hostPreferenceKey As System.String = "HostLocalPreference"
-            Dim localToggle As System.Windows.Forms.CheckBox = Nothing
-            If persistLocal IsNot Nothing Then
-                Dim menuIndex As System.Int32 = rows.FindIndex(Function(row) row.Key = "SimpleMenuOverride")
-                rows.Insert(menuIndex + 1,
-                    New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(hostPreferenceKey, localTitle))
+            ' Keep host preferences out of the INI controls and submit all changes together.
+            Dim initialValues As System.Boolean() = If(readValues Is Nothing, System.Array.Empty(Of System.Boolean)(), readValues.Invoke())
+            If initialValues.Length <> titles.Length OrElse (titles.Length > 0 AndAlso saveChanges Is Nothing) Then
+                Throw New System.ArgumentException("Incomplete local preference definition.")
             End If
+            Dim localRows As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)()
+            Dim toggles As New System.Collections.Generic.List(Of System.Windows.Forms.CheckBox)()
+            Dim menuIndex As System.Int32 = rows.FindIndex(Function(row) row.Key = "SimpleMenuOverride")
+            For index As System.Int32 = 0 To titles.Length - 1
+                Dim localKey As System.String = "HostLocalPreference" & index.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                localRows.Add(localKey, index)
+                rows.Insert(menuIndex + 1 + index,
+                    New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(localKey, titles(index)))
+            Next
 
             Dim maxLabelWidth As Integer = 0
             For Each setting In rows
@@ -173,9 +221,12 @@ Namespace SharedLibrary
             }
             settingsForm.Controls.Add(scrollPanel)
 
-            Dim yPos As Integer = 0
+            Dim rowPadding As System.Int32 = System.Math.Max(2, standardFont.Height \ 8)
+            Dim yPos As System.Int32 = 0
             For Each setting In rows
-                Dim isHostPreference As System.Boolean = (persistLocal IsNot Nothing AndAlso setting.Key = hostPreferenceKey)
+                Dim localIndex As System.Int32
+                Dim isHostPreference As System.Boolean = localRows.TryGetValue(setting.Key, localIndex)
+                Dim editor As System.Windows.Forms.Control
                 Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
                 Dim label As New System.Windows.Forms.Label()
                 Dim ToolTip As New System.Windows.Forms.ToolTip()
@@ -186,7 +237,6 @@ Namespace SharedLibrary
                 End If
                 label.AutoSize = True
                 label.Font = standardFont
-                label.Location = New System.Drawing.Point(0, yPos)
                 scrollPanel.Controls.Add(label)
                 Dim ToolTipText As System.String
                 If isHostPreference Then
@@ -201,10 +251,10 @@ Namespace SharedLibrary
                 ToolTip.SetToolTip(label, ToolTipText)
 
                 If isHostPreference OrElse isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
-                    Dim checkBox As New System.Windows.Forms.CheckBox()
+                    Dim checkBox As New System.Windows.Forms.CheckBox With {.AutoSize = True}
                     If isHostPreference Then
-                        localToggle = checkBox
-                        checkBox.Checked = localInitial
+                        toggles.Add(checkBox)
+                        checkBox.Checked = initialValues(localIndex)
                     ElseIf isLocalOcr Then
                         windowsOcrCheck = checkBox
                         checkBox.Checked = originalOcrPreference
@@ -212,37 +262,52 @@ Namespace SharedLibrary
                         checkBox.Checked = Boolean.Parse(GetSettingValue(setting.Key, context))
                         settingControls.Add(setting.Key, checkBox)
                     End If
-                    checkBox.Location = New System.Drawing.Point(controlXOffset, yPos - 2)
-                    checkBox.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
-                    scrollPanel.Controls.Add(checkBox)
-                    ToolTip.SetToolTip(checkBox, ToolTipText)
+                    editor = checkBox
                 Else
                     Dim textBox As New System.Windows.Forms.TextBox()
                     textBox.Text = GetSettingValue(setting.Key, context)
-                    textBox.Size = New System.Drawing.Size(defaultControlWidth, 20)
-                    textBox.Location = New System.Drawing.Point(controlXOffset, yPos)
-                    textBox.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
-                    scrollPanel.Controls.Add(textBox)
+                    textBox.Width = defaultControlWidth
                     settingControls.Add(setting.Key, textBox)
-                    ToolTip.SetToolTip(textBox, ToolTipText)
+                    editor = textBox
                 End If
+                editor.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
+                scrollPanel.Controls.Add(editor)
+                ToolTip.SetToolTip(editor, ToolTipText)
 
-                yPos += lineSpacing
+                ' Measure after parenting so the current font and DPI apply. Keep
+                ' the entire first glyph inside the scrollable client rectangle.
+                Dim labelHeight As System.Int32 = label.PreferredSize.Height
+                Dim editorHeight As System.Int32 = editor.PreferredSize.Height
+                Dim rowHeight As System.Int32 = System.Math.Max(lineSpacing, System.Math.Max(labelHeight, editorHeight) + 2 * rowPadding)
+                label.Location = New System.Drawing.Point(0, yPos + (rowHeight - labelHeight) \ 2)
+                editor.Location = New System.Drawing.Point(controlXOffset, yPos + (rowHeight - editorHeight) \ 2)
+                yPos += rowHeight
             Next
 
             Dim saveLocalPreferences As System.Func(Of System.Boolean) =
                 Function()
-                    If localToggle IsNot Nothing AndAlso localToggle.Checked <> localInitial Then
-                        Try
-                            persistLocal.Invoke(localToggle.Checked)
-                            localInitial = localToggle.Checked
-                        Catch ex As System.Exception
-                            System.Diagnostics.Trace.WriteLine("Local preference: " & ex.GetType().Name)
-                            Using SharedMethods.PushDialogOwner(settingsForm)
-                                ShowCustomMessageBox("Cannot save this preference. Check your user settings." & System.Environment.NewLine & localTitle)
-                            End Using
-                            Return False
-                        End Try
+                    If toggles.Count > 0 Then
+                        Dim changes(toggles.Count - 1) As System.Nullable(Of System.Boolean)
+                        Dim changed As System.Boolean = False
+                        For index As System.Int32 = 0 To toggles.Count - 1
+                            If toggles(index).Checked = initialValues(index) Then Continue For
+                            changes(index) = toggles(index).Checked
+                            changed = True
+                        Next
+                        If changed Then
+                            Try
+                                saveChanges.Invoke(changes)
+                                For index As System.Int32 = 0 To toggles.Count - 1
+                                    If changes(index).HasValue Then initialValues(index) = changes(index).Value
+                                Next
+                            Catch ex As System.Exception
+                                System.Diagnostics.Trace.WriteLine("Local preference: " & ex.GetType().Name)
+                                Using SharedMethods.PushDialogOwner(settingsForm)
+                                    ShowCustomMessageBox("Cannot save local preferences. Check your user settings.")
+                                End Using
+                                Return False
+                            End Try
+                        End If
                     End If
                     If windowsOcrCheck.Checked = originalOcrPreference Then Return True
                     Try

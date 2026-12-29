@@ -1363,7 +1363,8 @@ Partial Public Class ThisAddIn
                                             ByRef failure As System.String, Optional ByRef cancelled As System.Boolean = False,
                                             Optional checkControls As System.Boolean = False,
                                             Optional ByRef controlIssue As System.String = Nothing,
-                                            Optional styles As System.Collections.Generic.List(Of ChatEmphasis) = Nothing) As System.Boolean
+                                            Optional styles As System.Collections.Generic.List(Of ChatEmphasis) = Nothing,
+                                            Optional inlineFormats As InkyChatFormatting = Nothing) As System.Boolean
         Dim window As ChatVerificationWindow = Nothing
         Dim controls As ChatControlPlan = Nothing
         controlIssue = System.String.Empty
@@ -1411,8 +1412,16 @@ Partial Public Class ThisAddIn
                 Throw New System.InvalidOperationException(controlIssue)
             End If
             If styles IsNot Nothing AndAlso styles.Count > 0 Then
-                If controls Is Nothing OrElse notes <> 0 Then Throw New System.InvalidOperationException(ChatControlUnknown)
-                controls.CheckEmphasis(controlIssue)
+                If Not checkControls OrElse notes <> 0 OrElse TouchesReferenceField(target) Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                If controls IsNot Nothing Then controls.CheckEmphasis(controlIssue)
+            End If
+            Dim transfer As InkyChatFormatting.Transfer = Nothing
+            If inlineFormats IsNot Nothing Then
+                phase = "format-preflight"
+                If TouchesReferenceField(target) OrElse target.Fields.Count <> 0 Then Throw New System.InvalidOperationException(InkyChatFormatting.Stale)
+                Dim view As New InkyChatFormatting.TextRange(target, source, map.Starts, map.Finishes)
+                transfer = inlineFormats.Verified(New InkyChatFormatting.Transfer(view, desired))
+                If transfer IsNot Nothing AndAlso controls IsNot Nothing Then controls.CheckEmphasis(controlIssue)
             End If
             phase = "plan"
             Dim edits As New System.Collections.Generic.List(Of (A As System.Int32, B As System.Int32, FromText As System.String, ToText As System.String))()
@@ -1504,6 +1513,25 @@ Partial Public Class ThisAddIn
                         part.Text = edit.ToText
                         completed += 1
                     Next
+                    If transfer IsNot Nothing Then
+                        phase = "format-transfer"
+                        Dim revisedEnd = finish + (doc.Content.End - storyEnd)
+                        Dim revised = doc.Range((first), (revisedEnd))
+                        Try
+                            If Not doc.TrackRevisions OrElse revised.Start <> first OrElse revised.End <> revisedEnd OrElse
+                               HasChatInlineObject(revised) OrElse TouchesReferenceField(revised) Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                            Dim liveMap = ReadChatNoteProjection(revised)
+                            If liveMap.References.Count <> notes Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                            For i As System.Int32 = 0 To notes - 1
+                                If Not System.String.Equals(liveMap.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then
+                                    Throw New System.InvalidOperationException(ChatControlUnverified)
+                                End If
+                            Next
+                            transfer.Apply(New InkyChatFormatting.TextRange(revised, liveMap.Text, liveMap.Starts, liveMap.Finishes))
+                        Finally
+                            ReleaseChatWindowRange(revised)
+                        End Try
+                    End If
                     If styles IsNot Nothing AndAlso styles.Count > 0 Then
                         phase = "control-format"
                         controlIssue = "Word could not verify the requested formatting. Check this passage before retrying."
@@ -1517,7 +1545,7 @@ Partial Public Class ThisAddIn
                     trace.AppendLine($"BLOCK write-exception hresult={ex.HResult:X8} completed={completed}")
                 End Try
             End Using
-            If writeError IsNot Nothing AndAlso styles IsNot Nothing AndAlso styles.Count > 0 Then Throw writeError
+            If writeError IsNot Nothing AndAlso (transfer IsNot Nothing OrElse (styles IsNot Nothing AndAlso styles.Count > 0)) Then Throw writeError
             If controls IsNot Nothing Then
                 phase = "control-verify"
                 controlIssue = ChatControlUnverified

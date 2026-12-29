@@ -1196,7 +1196,11 @@ Partial Public Class ThisAddIn
                 End If
             End If
         End If
-        SharedMethods.ShowSettingsWindow(Settings, SettingsTips, _context)
+        Global.SharedLibrary.SharedLibrary.SharedMethods.ShowSettingsWithPreferences(Settings, SettingsTips, _context,
+            New System.String() {"Open Inky Auto automatically for new mail", "Open Inky Auto automatically for replies",
+                "Open Inky Auto automatically for forwards"},
+            Function() New System.Boolean() {WordAutoPane.AutoOpen(ComposeKind.NewMail), WordAutoPane.AutoOpen(ComposeKind.Reply),
+                WordAutoPane.AutoOpen(ComposeKind.Forward)}, AddressOf SaveAutoOpenChoices)
     End Sub
 
     ''' <summary>

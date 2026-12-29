@@ -31,7 +31,77 @@ End Namespace
 Friend NotInheritable Class WordInkySurface
     Private ReadOnly _parent As System.Windows.Forms.Control
     Private ReadOnly _native As System.Windows.Forms.Control
-    Private _web As New Global.SharedLibrary.SharedLibrary.DpiAwareWebView2()
+    ' Keep one opaque WinForms layer between the controller HWND and the
+    ' native model. Docking and DPI changes cannot expose individual native
+    ' controls while the browser is still synchronizing its own viewport.
+    Private ReadOnly _layer As New System.Windows.Forms.Panel With {
+        .Dock = System.Windows.Forms.DockStyle.Fill, .BackColor = System.Drawing.SystemColors.Window, .TabStop = False}
+    Private ReadOnly _watched As New System.Collections.Generic.HashSet(Of System.Windows.Forms.Control)()
+    Private _web As New InkyBrowser()
+    Private _closed, _refitQueued, _startRequested As System.Boolean
+
+    Private NotInheritable Class InkyBrowser
+        Inherits Global.SharedLibrary.SharedLibrary.DpiAwareWebView2
+
+        Private WithEvents _events As Microsoft.Web.WebView2.Core.CoreWebView2
+        Private _owner As WordInkySurface
+
+        Friend Sub Connect(owner As WordInkySurface)
+            _owner = owner
+            _events = CoreWebView2
+        End Sub
+
+        Private Function Current() As System.Boolean
+            Return _owner IsNot Nothing AndAlso _owner.IsCurrent(Me)
+        End Function
+
+        Private Sub Starting(sender As System.Object, e As Microsoft.Web.WebView2.Core.CoreWebView2NavigationStartingEventArgs) Handles _events.NavigationStarting
+            If Not Current() Then
+                e.Cancel = True
+                Return
+            End If
+            _owner.Navigating(sender, e)
+        End Sub
+
+        Private Sub BlockWindow(sender As System.Object, e As Microsoft.Web.WebView2.Core.CoreWebView2NewWindowRequestedEventArgs) Handles _events.NewWindowRequested
+            e.Handled = True
+        End Sub
+
+        Private Sub Received(sender As System.Object, e As Microsoft.Web.WebView2.Core.CoreWebView2WebMessageReceivedEventArgs) Handles _events.WebMessageReceived
+            If Current() Then _owner.Receive(sender, e)
+        End Sub
+
+        Private Sub ProcessFault(sender As System.Object, e As Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedEventArgs) Handles _events.ProcessFailed
+            If Current() Then _owner.DeferFailure("WebView2: " & e.ProcessFailedKind.ToString())
+        End Sub
+
+        Private Sub Finished(sender As System.Object, e As Microsoft.Web.WebView2.Core.CoreWebView2NavigationCompletedEventArgs) Handles _events.NavigationCompleted
+            If Current() AndAlso Not e.IsSuccess AndAlso Not _owner._ready Then _owner.DeferFailure("Navigation: " & e.WebErrorStatus.ToString())
+        End Sub
+
+        Friend Sub SynchronizeViewport()
+            If Not Current() OrElse Not IsHandleCreated OrElse Not Visible OrElse Width <= 0 OrElse Height <= 0 Then Return
+            ' WebView2 WinForms commits controller bounds in OnSizeChanged.
+            ' A deferred controller, reparent or DPI transition may leave the
+            ' same managed Size and therefore skip the normal notification.
+            MyBase.OnSizeChanged(System.EventArgs.Empty)
+        End Sub
+
+        Protected Overrides Sub Dispose(disposing As System.Boolean)
+            If disposing Then
+                _owner = Nothing
+                Try
+                    ' Remove all five event subscriptions before the base class
+                    ' closes the COM controller, also on parent-driven disposal.
+                    _events = Nothing
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("Inky.Disconnect: " & ex.GetType().Name)
+                End Try
+            End If
+            MyBase.Dispose(disposing)
+        End Sub
+    End Class
+
     Private _isolated, _canRestart As System.Boolean
     Friend Property CanRebuildFromNative As System.Boolean
     ' Count only responsive, visible UI time. A delayed WM_TIMER after a blocked
@@ -93,7 +163,7 @@ Friend NotInheritable Class WordInkySurface
 
     Friend ReadOnly Property Available As System.Boolean
         Get
-            Return _ready AndAlso Not _failed AndAlso Not _web.IsDisposed
+            Return _ready AndAlso IsCurrent(_web)
         End Get
     End Property
 
@@ -111,20 +181,26 @@ Friend NotInheritable Class WordInkySurface
         StyleButton(_modernButton)
         _classicBar.Controls.Add(_modernButton)
         _parent.Controls.Add(_classicBar)
-        AttachBrowser()
+        _layer.Visible = Not _classic
+        Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.WebView2DpiHost.MatchWindow(_parent)
+            _parent.Controls.Add(_layer)
+            AttachBrowser()
+        End Using
         If System.String.IsNullOrEmpty(startupCaption) Then _native.BringToFront()
         AddHandler _parent.Disposed, AddressOf ParentDisposed
         AddHandler Global.SharedLibrary.SharedLibrary.InkyDisplay.ScaleChanged, AddressOf BoundControlChanged
         AddHandler _modernButton.Click, AddressOf ShowModern
         AddHandler _deadline.Tick, AddressOf CheckStartup
-        AddHandler _parent.VisibleChanged, AddressOf BoundControlChanged
+        AddHandler _parent.VisibleChanged, AddressOf HostLayoutChanged
+        AddHandler _parent.ClientSizeChanged, AddressOf HostLayoutChanged
+        AddHandler _parent.HandleCreated, AddressOf HostLayoutChanged
+        AddHandler _parent.HandleDestroyed, AddressOf HostHandleLost
         AddHandler _parent.DpiChangedAfterParent, AddressOf HostLayoutChanged
         AddHandler _parent.ParentChanged, AddressOf HostLayoutChanged
         AddHandler _native.Enter, AddressOf RedirectFocus
         ' Keep the native controls live (their Visible and Enabled state drives the model).
         ' Install the opaque surface before Office shows its host for the first time.
         If _classic Then
-            _web.Visible = False
             _native.BringToFront()
             _classicBar.Visible = True
             _classicBar.SendToBack()
@@ -144,7 +220,7 @@ Friend NotInheritable Class WordInkySurface
         _web.AccessibleName = "Red Ink"
         AddHandler _web.PreviewKeyDown, AddressOf PreviewEditorKey
         AddHandler _web.KeyDown, AddressOf EditorKeyDown
-        _parent.Controls.Add(_web)
+        _layer.Controls.Add(_web)
     End Sub
 
     Private Shared Sub StyleButton(button As System.Windows.Forms.Button)
@@ -170,11 +246,10 @@ Friend NotInheritable Class WordInkySurface
     End Sub
 
     Private Sub CheckStartup(sender As System.Object, e As System.EventArgs)
-        If _failed OrElse _painted OrElse _parent.IsDisposed OrElse _parent.Disposing Then Return
+        If Not IsCurrent(_web) OrElse _painted Then Return
         Dim elapsed = _startupClock.ElapsedMilliseconds
         _startupClock.Restart()
-        Dim usable = _parent.Visible AndAlso _parent.Enabled AndAlso _parent.IsHandleCreated AndAlso
-            (StartupAvailable Is Nothing OrElse StartupAvailable.Invoke())
+        Dim usable = CanInitialize()
         If Not _started Then
             If usable Then Start()
             Return
@@ -212,9 +287,9 @@ Friend NotInheritable Class WordInkySurface
         If Not Active OrElse Not _editorFocused OrElse e.Shift OrElse e.KeyCode <> System.Windows.Forms.Keys.Enter Then Return
         e.SuppressKeyPress = True
         e.Handled = True
-        _web.BeginInvoke(New System.Action(Sub()
-                                              If Active AndAlso _editorFocused Then Post(New With {.enterKey = True})
-                                          End Sub))
+        QueueUi(Sub()
+                    If Active AndAlso _editorFocused Then Post(New With {.enterKey = True})
+                End Sub)
     End Sub
 
     Friend Shared Sub LoadUserScale()
@@ -249,25 +324,124 @@ Friend NotInheritable Class WordInkySurface
         _modernButton.AccessibleName = _modernButton.Text
     End Sub
 
+    Private Function IsCurrent(browser As Microsoft.Web.WebView2.WinForms.WebView2) As System.Boolean
+        Return Not _closed AndAlso Not _failed AndAlso browser Is _web AndAlso Not browser.IsDisposed AndAlso
+            Not browser.Disposing AndAlso Not _parent.IsDisposed AndAlso Not _parent.Disposing
+    End Function
+
+    Private Function CanInitialize() As System.Boolean
+        Return _parent.IsHandleCreated AndAlso _parent.Visible AndAlso _parent.Enabled AndAlso
+            _parent.ClientSize.Width > 0 AndAlso _parent.ClientSize.Height > 0 AndAlso
+            (StartupAvailable Is Nothing OrElse StartupAvailable.Invoke())
+    End Function
+
+    ' A callback posted by an old controller must never act on its replacement.
+    Private Function QueueUi(work As System.Action) As System.Boolean
+        Dim browser = _web
+        If Not IsCurrent(browser) OrElse Not _parent.IsHandleCreated Then Return False
+        Try
+            _parent.BeginInvoke(New System.Action(Sub()
+                                                      If IsCurrent(browser) Then work.Invoke()
+                                                  End Sub))
+            Return True
+        Catch ex As System.InvalidOperationException
+            System.Diagnostics.Trace.WriteLine("Inky.Queue: " & ex.GetType().Name)
+            Return False
+        End Try
+    End Function
+
+    Private Sub HostHandleLost(sender As System.Object, e As System.EventArgs)
+        _refitQueued = False
+        _queued = False
+        _editorFocused = False
+        If Not _closed Then _deadline.Stop()
+    End Sub
+
     Private Sub HostLayoutChanged(sender As System.Object, e As System.EventArgs)
-        If _failed OrElse _parent.Disposing OrElse _parent.Parent Is Nothing OrElse Not _parent.IsHandleCreated Then Return
-        _parent.BeginInvoke(New System.Action(AddressOf Refit))
+        If _classic OrElse Not IsCurrent(_web) OrElse Not _parent.IsHandleCreated Then Return
+        If Not _parent.Visible Then
+            _editorFocused = False
+            _deadline.Stop()
+            Return
+        End If
+        If _startRequested AndAlso Not _painted AndAlso Not _deadline.Enabled Then
+            _startupClock.Restart()
+            _deadline.Start()
+        End If
+        If Not _refitQueued Then _refitQueued = QueueUi(AddressOf Refit)
     End Sub
 
     Private Sub Refit()
-        If _failed OrElse _parent.IsDisposed OrElse _parent.Disposing OrElse _web.IsDisposed Then Return
+        _refitQueued = False
+        If Not IsCurrent(_web) OrElse _classic OrElse Not _parent.Visible OrElse Not _parent.IsHandleCreated Then Return
+        If Not _started Then
+            If _startRequested Then Start()
+            Return
+        End If
         Try
-            Global.SharedLibrary.SharedLibrary.WebView2DpiHost.SynchronizeLayout(_web)
-            If Active Then Post(New With {.refit = True})
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.WebView2DpiHost.MatchWindow(_parent)
+                _parent.PerformLayout()
+                Global.SharedLibrary.SharedLibrary.WebView2DpiHost.SynchronizeLayout(_web)
+                _web.SynchronizeViewport()
+            End Using
+            If _pending.Count > 0 AndAlso Not _dispatching Then QueueUi(AddressOf Drain)
+            If Active Then
+                Post(New With {.refit = True})
+                RefreshView()
+            End If
         Catch ex As System.Exception
             Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_REFIT", ex.ToString())
+            DeferFailure("Layout: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Sub ReleaseBrowser()
+        _ready = False
+        _queued = False
+        _refitQueued = False
+        _editorFocused = False
+        _pending.Clear()
+        _last = Nothing
+        RemoveHandler _web.PreviewKeyDown, AddressOf PreviewEditorKey
+        RemoveHandler _web.KeyDown, AddressOf EditorKeyDown
+        If _web.IsDisposed OrElse _web.Disposing Then Return
+        Try
+            _web.Dispose()
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_DISPOSE", ex.ToString())
+            If Not _layer.IsDisposed Then _layer.Controls.Remove(_web)
         End Try
     End Sub
 
     Private Sub ParentDisposed(sender As System.Object, e As System.EventArgs)
+        If _closed Then Return
+        _closed = True
         RemoveHandler Global.SharedLibrary.SharedLibrary.InkyDisplay.ScaleChanged, AddressOf BoundControlChanged
+        RemoveHandler _parent.Disposed, AddressOf ParentDisposed
+        RemoveHandler _parent.VisibleChanged, AddressOf HostLayoutChanged
+        RemoveHandler _parent.ClientSizeChanged, AddressOf HostLayoutChanged
+        RemoveHandler _parent.HandleCreated, AddressOf HostLayoutChanged
+        RemoveHandler _parent.HandleDestroyed, AddressOf HostHandleLost
+        RemoveHandler _parent.DpiChangedAfterParent, AddressOf HostLayoutChanged
+        RemoveHandler _parent.ParentChanged, AddressOf HostLayoutChanged
+        RemoveHandler _native.Enter, AddressOf RedirectFocus
+        RemoveHandler _modernButton.Click, AddressOf ShowModern
+        If _dockButton IsNot Nothing Then RemoveHandler _dockButton.Click, AddressOf ClassicDockClick
+        For Each item In _watched
+            RemoveHandler item.EnabledChanged, AddressOf BoundControlChanged
+            RemoveHandler item.TextChanged, AddressOf BoundControlChanged
+            RemoveHandler item.VisibleChanged, AddressOf BoundControlChanged
+        Next
+        For Each box In _checks.Values
+            RemoveHandler box.CheckedChanged, AddressOf BoundControlChanged
+        Next
+        _watched.Clear()
+        _checks.Clear()
+        _clicks.Clear()
         _startupClock.Stop()
+        RemoveHandler _deadline.Tick, AddressOf CheckStartup
         _deadline.Dispose()
+        ReleaseBrowser()
     End Sub
 
     Friend Sub SetClassicDock(caption As System.String)
@@ -292,7 +466,7 @@ Friend NotInheritable Class WordInkySurface
         _classic = True
         RememberView(True)
         _web.TabStop = False
-        _web.Visible = False
+        _layer.Visible = False
         _native.BringToFront()
         EndStartup()
         _classicBar.Visible = True
@@ -313,15 +487,16 @@ Friend NotInheritable Class WordInkySurface
             ' First switch from a saved Classic session. Commit only after a successful paint.
             _rememberModern = True
             _modernButton.Enabled = False
-            _web.Visible = True
+            _layer.Visible = True
             Start()
             Return
         End If
         If Not Available Then Return
         _classicBar.Visible = False
-        _web.Visible = True
+        _layer.Visible = True
         _web.TabStop = True
-        _web.BringToFront()
+        _layer.BringToFront()
+        Refit()
         _last = Nothing
         Post(New With {.resumed = True})
         Publish()
@@ -331,21 +506,22 @@ Friend NotInheritable Class WordInkySurface
         FocusView()
     End Sub
 
-    ' Only the Word review pane opts in. The owner of keyboard input can
+    ' Review panes and mail chat can opt in. The owner of keyboard input can
     ' change between the native Enter event and its queued WebView callback.
     Friend Property DeferViewFocus As System.Func(Of System.Boolean)
 
     Private Sub RedirectFocus(sender As System.Object, e As System.EventArgs)
         If DeferViewFocus IsNot Nothing AndAlso DeferViewFocus.Invoke() Then Return
         If Active AndAlso _web.IsHandleCreated Then
-            _web.BeginInvoke(New System.Action(Sub()
-                                                  If _native.ContainsFocus Then FocusView()
-                                              End Sub))
+            QueueUi(Sub()
+                        If _native.ContainsFocus Then FocusView()
+                    End Sub)
         End If
     End Sub
 
     Friend Sub Watch(ParamArray controls As System.Windows.Forms.Control())
         For Each item As System.Windows.Forms.Control In controls
+            If Not _watched.Add(item) Then Continue For
             AddHandler item.EnabledChanged, AddressOf BoundControlChanged
             AddHandler item.TextChanged, AddressOf BoundControlChanged
             AddHandler item.VisibleChanged, AddressOf BoundControlChanged
@@ -409,20 +585,15 @@ Friend NotInheritable Class WordInkySurface
         _failed = False
         _canRestart = False
         _classic = False
-        _ready = False
         _painted = False
         _started = False
-        _queued = False
         _navigated = False
-        _editorFocused = False
-        _last = Nothing
-        _pending.Clear()
         Try
-            Dim previous = _web
-            _web = New Global.SharedLibrary.SharedLibrary.DpiAwareWebView2()
-            If Not previous.IsDisposed Then previous.Dispose()
+            ReleaseBrowser()
+            _web = New InkyBrowser()
             AttachBrowser()
-            _web.SendToBack()
+            _layer.Visible = True
+            _layer.SendToBack()
             If _classicBar.Visible Then _classicBar.SendToBack()
             Start()
         Catch ex As System.Exception
@@ -431,15 +602,16 @@ Friend NotInheritable Class WordInkySurface
     End Sub
 
     Friend Async Sub Start()
-        If _started OrElse _failed Then Return
+        If _started OrElse Not IsCurrent(_web) Then Return
+        _startRequested = True
         If _classic Then
             RaiseEvent DisplayChanged(Me, System.EventArgs.Empty)
             Return
         End If
         ' A message-pumping startup dialog can deliver WebView failures even
         ' before Office is available. Retain the loading cover and the retry.
-        If StartupAvailable IsNot Nothing AndAlso Not StartupAvailable.Invoke() Then
-            _deadline.Start()
+        If Not CanInitialize() Then
+            If _parent.IsHandleCreated AndAlso _parent.Visible Then _deadline.Start()
             Return
         End If
         _started = True
@@ -450,34 +622,34 @@ Friend NotInheritable Class WordInkySurface
             Dim folder = BrowserFolder()
             Dim env = Await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateAsync(Nothing, folder)
             If Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
-            If browser IsNot _web OrElse browser.IsDisposed OrElse _failed Then Return
+            If Not IsCurrent(browser) Then Return
+            If Not CanInitialize() Then
+                _started = False
+                Return
+            End If
+            ' The Office task pane can still have its design-time bounds when
+            ' the environment is requested. Re-read layout on the host STA.
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.WebView2DpiHost.MatchWindow(_parent)
+                _parent.PerformLayout()
+                _layer.PerformLayout()
+            End Using
+            If Not IsCurrent(browser) Then Return
+            If Not _layer.Visible OrElse browser.Width <= 0 OrElse browser.Height <= 0 Then
+                _started = False
+                Return
+            End If
             StartupProgress("controller")
             Await Global.SharedLibrary.SharedLibrary.WebView2DpiHost.EnsureInitializedAsync(browser, env)
             If Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
-            If browser IsNot _web OrElse browser.IsDisposed OrElse _failed Then Return
+            If Not IsCurrent(browser) Then Return
             StartupProgress("navigation")
             Dim core = browser.CoreWebView2
             core.Settings.AreHostObjectsAllowed = False
             core.Settings.AreDevToolsEnabled = False
             core.Settings.IsWebMessageEnabled = True
             _web.AllowExternalDrop = False
-            AddHandler core.NavigationStarting, Sub(sender, e)
-                                                    If browser IsNot _web Then
-                                                        e.Cancel = True
-                                                        Return
-                                                    End If
-                                                    Navigating(sender, e)
-                                                End Sub
-            AddHandler core.NewWindowRequested, Sub(sender, e) e.Handled = True
-            AddHandler core.WebMessageReceived, Sub(sender, e)
-                                                    If browser Is _web Then Receive(sender, e)
-                                                End Sub
-            AddHandler core.ProcessFailed, Sub(sender, e)
-                                               If browser Is _web Then DeferFailure("WebView2: " & e.ProcessFailedKind.ToString())
-                                           End Sub
-            AddHandler core.NavigationCompleted, Sub(sender, e)
-                                                     If browser Is _web AndAlso Not e.IsSuccess AndAlso Not _ready Then DeferFailure("Navigation: " & e.WebErrorStatus.ToString())
-                                                 End Sub
+            browser.Connect(Me)
+            browser.SynchronizeViewport()
             Using stream = GetType(WordInkySurface).Assembly.GetManifestResourceStream("RedInk.Word.Inky.html"),
                   reader As New System.IO.StreamReader(stream, System.Text.Encoding.UTF8),
                   picture As New System.IO.MemoryStream()
@@ -487,12 +659,8 @@ Friend NotInheritable Class WordInkySurface
         Catch ex As System.Exception
             If _parent.IsDisposed OrElse _parent.Disposing OrElse browser IsNot _web OrElse _failed Then Return
             Dim failure As System.Exception = ex
-            Try
-                ' Leave the WebView callback before replacing the control, on the owning STA.
-                _parent.BeginInvoke(New System.Action(Sub() ControllerFailed(browser, failure)))
-            Catch closed As System.InvalidOperationException
-                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_CLOSED", closed.ToString())
-            End Try
+            ' Leave the callback before replacing the controller on its owning STA.
+            QueueUi(Sub() ControllerFailed(browser, failure))
         End Try
     End Sub
 
@@ -508,7 +676,7 @@ Friend NotInheritable Class WordInkySurface
             Dim payload As System.String = e.WebMessageAsJson
             ' Never open a modal dialog, move a host or enter Word inside a WebView callback.
             _pending.Enqueue(payload)
-            If Not _dispatching AndAlso _pending.Count = 1 Then _web.BeginInvoke(New System.Action(AddressOf Drain))
+            If Not _dispatching AndAlso _pending.Count = 1 Then QueueUi(AddressOf Drain)
         Catch ex As System.Exception
             DeferFailure(ex.ToString())
         End Try
@@ -517,14 +685,16 @@ Friend NotInheritable Class WordInkySurface
     ' Modal dialogs pump messages. Nested callbacks must not run a second
     ' action while a picker is still open or a temporary model is loaded.
     Private Sub Drain()
-        If _dispatching OrElse _failed OrElse _web.IsDisposed Then Return
+        If _dispatching OrElse Not IsCurrent(_web) Then Return
+        Dim browser = _web
         _dispatching = True
         Try
-            While _pending.Count > 0 AndAlso Not _failed AndAlso Not _web.IsDisposed
+            While _pending.Count > 0 AndAlso IsCurrent(browser)
                 Dispatch(_pending.Dequeue())
             End While
         Finally
             _dispatching = False
+            If _pending.Count > 0 Then QueueUi(AddressOf Drain)
         End Try
     End Sub
 
@@ -559,8 +729,9 @@ Friend NotInheritable Class WordInkySurface
                     End If
                     Dim hadFocus As System.Boolean = _native.ContainsFocus
                     _web.TabStop = True
-                    _web.BringToFront()
+                    _layer.BringToFront()
                     EndStartup()
+                    HostLayoutChanged(Me, System.EventArgs.Empty)
                     RaiseEvent DisplayChanged(Me, System.EventArgs.Empty)
                     If hadFocus Then FocusView()
                     Return
@@ -608,8 +779,7 @@ Friend NotInheritable Class WordInkySurface
 
     Friend Sub RefreshView()
         If Not Active OrElse _queued OrElse Not _web.IsHandleCreated OrElse _parent.Disposing Then Return
-        _queued = True
-        _web.BeginInvoke(New System.Action(AddressOf Publish))
+        _queued = QueueUi(AddressOf Publish)
     End Sub
 
     Private Sub Publish()
@@ -650,15 +820,9 @@ Friend NotInheritable Class WordInkySurface
     End Sub
 
     Private Sub DeferFailure(reason As System.String)
-        If _web.IsDisposed OrElse _failed OrElse Not _parent.IsHandleCreated OrElse _parent.Disposing Then Return
-        Dim browser = _web
-        Try
-            _parent.BeginInvoke(New System.Action(Sub()
-                                                      If browser Is _web AndAlso Not RetryStartup(reason) Then Fail(reason)
-                                                  End Sub))
-        Catch closed As System.InvalidOperationException
-            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("INKY_CONTROLLER_CLOSED", closed.ToString())
-        End Try
+        QueueUi(Sub()
+                    If Not RetryStartup(reason) Then Fail(reason)
+                End Sub)
     End Sub
 
     Private Sub Fail(reason As System.String)
@@ -672,6 +836,7 @@ Friend NotInheritable Class WordInkySurface
         _pending.Clear()
         _deadline.Stop()
         Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("WORD_INKY_CLASSIC_VIEW", _feature & System.Environment.NewLine & reason)
+        _layer.Visible = False
         _native.BringToFront()
         EndStartup()
         _modernButton.Text = "Retry modern view"
@@ -680,7 +845,193 @@ Friend NotInheritable Class WordInkySurface
         _modernButton.Visible = _canRestart
         _classicBar.Visible = _canRestart OrElse _dockButton IsNot Nothing
         _classicBar.SendToBack()
-        If Not _web.IsDisposed Then _web.Dispose()
+        ReleaseBrowser()
         RaiseEvent DisplayChanged(Me, System.EventArgs.Empty)
+    End Sub
+End Class
+
+' A child of the chat host, never an independent drop-down window. Classic
+' and modern sessions share the same actions and dialog ownership rules.
+Friend NotInheritable Class InkyRecentChats
+    Inherits System.Windows.Forms.UserControl
+
+    Private NotInheritable Class Choice
+        Friend Title As System.String
+        Friend WithText, ChatOnly, DeleteOne As System.Action
+        Public Overrides Function ToString() As System.String
+            Return Title
+        End Function
+    End Class
+
+    Private ReadOnly _host As System.Windows.Forms.Control
+    Private ReadOnly _closed As New System.Threading.Tasks.TaskCompletionSource(Of System.Boolean)(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+    Private ReadOnly _title As New System.Windows.Forms.Label With {
+        .AutoSize = True, .UseMnemonic = False, .Text = "Loading recent chats…", .Dock = System.Windows.Forms.DockStyle.Fill}
+    Private ReadOnly _list As New System.Windows.Forms.ListBox With {
+        .Dock = System.Windows.Forms.DockStyle.Fill, .IntegralHeight = False, .HorizontalScrollbar = True, .AccessibleName = "Recent chats"}
+    Private ReadOnly _commands As New System.Windows.Forms.FlowLayoutPanel With {
+        .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink, .Dock = System.Windows.Forms.DockStyle.Fill}
+    Private ReadOnly _withText, _only, _remove As System.Windows.Forms.Button
+
+    Private Sub New(host As System.Windows.Forms.Control)
+        _host = host
+        Me.AccessibleName = "Recent chats"
+        Me.Dock = System.Windows.Forms.DockStyle.Fill
+        Me.BackColor = System.Drawing.SystemColors.Window
+        Me.ForeColor = System.Drawing.SystemColors.WindowText
+        Me.Padding = New System.Windows.Forms.Padding(6)
+        Dim layout As New System.Windows.Forms.TableLayoutPanel With {
+            .Dock = System.Windows.Forms.DockStyle.Fill, .AutoScroll = True, .ColumnCount = 2, .RowCount = 3}
+        layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100))
+        layout.ColumnStyles.Add(New System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.AutoSize))
+        layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+        layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.Percent, 100))
+        layout.RowStyles.Add(New System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize))
+        Dim closeButton = MakeButton("Close", Sub() Dismiss())
+        layout.Controls.Add(_title, 0, 0)
+        layout.Controls.Add(closeButton, 1, 0)
+        layout.Controls.Add(_list, 0, 1)
+        layout.SetColumnSpan(_list, 2)
+        layout.Controls.Add(_commands, 0, 2)
+        layout.SetColumnSpan(_commands, 2)
+        _withText = AddCommand("Continue with saved text context", Sub() Choose(Function(row) row.WithText))
+        _only = AddCommand("Continue with chat only", Sub() Choose(Function(row) row.ChatOnly))
+        _remove = AddCommand("Delete saved chat…", Sub() Choose(Function(row) row.DeleteOne))
+        AddHandler _list.SelectedIndexChanged, AddressOf SelectionChanged
+        SelectionChanged(Me, System.EventArgs.Empty)
+        Me.Controls.Add(layout)
+        AddHandler host.VisibleChanged, AddressOf HostChanged
+        AddHandler host.ParentChanged, AddressOf HostClosed
+        AddHandler host.HandleDestroyed, AddressOf HostClosed
+    End Sub
+
+    Friend Shared Function Open(host As System.Windows.Forms.Control) As InkyRecentChats
+        If host.IsDisposed OrElse host.Disposing OrElse Not host.Visible OrElse Not host.IsHandleCreated Then Return Nothing
+        For Each child As System.Windows.Forms.Control In host.Controls
+            Dim existing = TryCast(child, InkyRecentChats)
+            If existing IsNot Nothing Then
+                existing.Dismiss()
+                Return Nothing
+            End If
+        Next
+        Dim picker As New InkyRecentChats(host)
+        Try
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.WebView2DpiHost.MatchWindow(host)
+                host.Controls.Add(picker)
+                picker.BringToFront()
+                picker._list.MinimumSize = New System.Drawing.Size(0, picker._list.ItemHeight * 4)
+            End Using
+            ' Only the user's opening gesture enters the list. An asynchronous
+            ' history result must never reclaim focus after the user left.
+            picker._list.Focus()
+            Return picker
+        Catch
+            picker.Dispose()
+            Throw
+        End Try
+    End Function
+
+    Friend ReadOnly Property Closed As System.Threading.Tasks.Task
+        Get
+            Return _closed.Task
+        End Get
+    End Property
+
+    Private Shared Function MakeButton(caption As System.String, action As System.Action) As System.Windows.Forms.Button
+        Dim button As New System.Windows.Forms.Button With {
+            .Text = caption, .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            .UseVisualStyleBackColor = True, .Padding = New System.Windows.Forms.Padding(3)}
+        AddHandler button.Click, Sub() action.Invoke()
+        Return button
+    End Function
+
+    Private Function AddCommand(caption As System.String, action As System.Action) As System.Windows.Forms.Button
+        Dim button = MakeButton(caption, action)
+        _commands.Controls.Add(button)
+        Return button
+    End Function
+
+    Friend Sub AddOption(caption As System.String, action As System.Action)
+        AddCommand(caption, Sub() Execute(action))
+    End Sub
+
+    Friend Sub AddChat(title As System.String, current As System.Boolean, withText As System.Action, chatOnly As System.Action, deleteOne As System.Action)
+        _list.Items.Add(New Choice With {.Title = If(current, "✓ ", "") & title,
+            .WithText = withText, .ChatOnly = chatOnly, .DeleteOne = deleteOne})
+    End Sub
+
+    Friend Sub Finish(caption As System.String, Optional unavailable As System.Boolean = False)
+        If IsDisposed Then Return
+        _title.Text = caption & If(unavailable, System.Environment.NewLine & "Some chats could not be read",
+            If(_list.Items.Count = 0, System.Environment.NewLine & "No recent chats", ""))
+        If _list.Items.Count > 0 Then _list.SelectedIndex = 0
+    End Sub
+
+    Private Sub SelectionChanged(sender As System.Object, e As System.EventArgs)
+        If Disposing OrElse IsDisposed Then Return
+        Dim row = TryCast(_list.SelectedItem, Choice)
+        _withText.Visible = row IsNot Nothing AndAlso row.WithText IsNot Nothing
+        _only.Visible = row IsNot Nothing AndAlso row.ChatOnly IsNot Nothing
+        _remove.Visible = row IsNot Nothing AndAlso row.DeleteOne IsNot Nothing
+    End Sub
+
+    Private Sub Choose(getAction As System.Func(Of Choice, System.Action))
+        Dim row = TryCast(_list.SelectedItem, Choice)
+        If row IsNot Nothing Then Execute(getAction.Invoke(row))
+    End Sub
+
+    Private Sub Execute(action As System.Action)
+        If IsDisposed OrElse Disposing OrElse action Is Nothing Then Return
+        ' Remove the picker and its handlers before a confirmation or another
+        ' modal operation can pump messages. The host revalidates the action.
+        Dismiss()
+        If _host.IsDisposed OrElse _host.Disposing OrElse Not _host.Visible Then Return
+        Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(_host)
+            action.Invoke()
+        End Using
+    End Sub
+
+    Protected Overrides Function ProcessCmdKey(ByRef msg As System.Windows.Forms.Message, keyData As System.Windows.Forms.Keys) As System.Boolean
+        If keyData = System.Windows.Forms.Keys.Escape Then
+            Dismiss()
+            Return True
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
+
+    Protected Overrides Sub OnLeave(e As System.EventArgs)
+        MyBase.OnLeave(e)
+        If Disposing OrElse IsDisposed OrElse Not IsHandleCreated Then Return
+        ' Leave may run inside a native focus transition. Never close a newer
+        ' picker, steal focus back or dispose a control in the transition.
+        Try
+            BeginInvoke(New System.Action(Sub()
+                                              If Not ContainsFocus Then Dismiss()
+                                          End Sub))
+        Catch ex As System.InvalidOperationException
+            System.Diagnostics.Trace.WriteLine("Inky.History.Closing: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Sub HostChanged(sender As System.Object, e As System.EventArgs)
+        If Not _host.Visible Then Dismiss()
+    End Sub
+
+    Private Sub HostClosed(sender As System.Object, e As System.EventArgs)
+        Dismiss()
+    End Sub
+
+    Private Sub Dismiss()
+        If Not IsDisposed AndAlso Not Disposing Then Dispose()
+    End Sub
+
+    Protected Overrides Sub Dispose(disposing As System.Boolean)
+        If disposing AndAlso _host IsNot Nothing AndAlso _closed.TrySetResult(True) Then
+            RemoveHandler _host.VisibleChanged, AddressOf HostChanged
+            RemoveHandler _host.ParentChanged, AddressOf HostClosed
+            RemoveHandler _host.HandleDestroyed, AddressOf HostClosed
+            RemoveHandler _list.SelectedIndexChanged, AddressOf SelectionChanged
+        End If
+        MyBase.Dispose(disposing)
     End Sub
 End Class

@@ -109,15 +109,29 @@ Partial Public Class ThisAddIn
             End Sub
         End Class
 
-        Friend Sub New(app As Microsoft.Office.Interop.Excel.Application, window As Microsoft.Office.Interop.Excel.Window)
+        Friend Sub New(app As Microsoft.Office.Interop.Excel.Application, window As Microsoft.Office.Interop.Excel.Window,
+                       Optional captureCells As System.Boolean = True)
             _app = app
             _window = window
             If Not SameExcelWindow(app.ActiveWindow, window) Then Throw New System.InvalidOperationException("Activate the Excel window containing this chat and retry.")
             Target = TryCast(window.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
             If Target Is Nothing Then Throw New System.InvalidOperationException("Open a worksheet before sending this request.")
             _book = DirectCast(Target.Parent, Microsoft.Office.Interop.Excel.Workbook)
-            _selection = TryCast(window.Selection, Microsoft.Office.Interop.Excel.Range)
-            _focus = TryCast(window.ActiveCell, Microsoft.Office.Interop.Excel.Range)
+            ' Worksheet access is bound to the window, book and sheet. A
+            ' selection and an active cell are independent, optional hints.
+            If captureCells Then
+                Try
+                    _selection = TryCast(window.Selection, Microsoft.Office.Interop.Excel.Range)
+                Catch ex As System.Runtime.InteropServices.COMException
+                    System.Diagnostics.Trace.WriteLine("ExcelChat.Selection: " & ex.HResult.ToString("X8"))
+                End Try
+                Try
+                    Dim active = TryCast(window.ActiveCell, Microsoft.Office.Interop.Excel.Range)
+                    If active IsNot Nothing AndAlso active.Worksheet Is Target Then _focus = active
+                Catch ex As System.Runtime.InteropServices.COMException
+                    System.Diagnostics.Trace.WriteLine("ExcelChat.ActiveCell: " & ex.HResult.ToString("X8"))
+                End Try
+            End If
             If Not Current(False) Then Throw New System.InvalidOperationException("The Excel window or worksheet changed. Please retry.")
         End Sub
 
@@ -131,6 +145,22 @@ Partial Public Class ThisAddIn
             End Try
         End Function
 
+        ' Sum, sample and formula reads can span multiple UI slices. The
+        ' existing SheetChange callback only marks a turn. It never reads cells.
+        Private _inputsChanged As System.Boolean
+
+        Friend Sub SheetChanged(sheet As System.Object)
+            If Not _inputsChanged Then _inputsChanged = SameExcelObject(Target, sheet) OrElse
+                _sources.Exists(Function(item) SameExcelObject(item.Sheet, sheet))
+        End Sub
+
+        Friend Sub ValidateInputs()
+            For Each item In _sources
+                item.Validate()
+            Next
+            If _inputsChanged Then Throw New System.InvalidOperationException("A worksheet used by this request changed. Please retry with the current data.")
+        End Sub
+
         Private Sub Grant(region As Microsoft.Office.Interop.Excel.Range, purpose As System.String)
             If region Is Nothing Then Return
             For Each area As Microsoft.Office.Interop.Excel.Range In region.Areas
@@ -140,7 +170,8 @@ Partial Public Class ThisAddIn
 
         Friend Sub Include(whole As System.Boolean, extras As System.Collections.Generic.IEnumerable(Of Microsoft.Office.Interop.Excel.Worksheet))
             If Not Current(False) Then Throw New System.InvalidOperationException("The original Excel window is no longer active.")
-            Dim selected = If(_selection, _focus)
+            ' Never substitute an old active cell for an explicit selection.
+            Dim selected = _selection
             If selected IsNot Nothing AndAlso selected.Worksheet IsNot Target Then Throw New System.InvalidOperationException("The selection belongs to another sheet.")
             If whole Then
                 Grant(Target.UsedRange, "primary")
@@ -256,6 +287,7 @@ Partial Public Class ThisAddIn
                     If work.ElapsedMilliseconds >= 30 Then
                         Await System.Threading.Tasks.Task.Delay(1, cancel)
                         Await ThisAddIn.EnsureUIThread()
+                        source.Validate()
                         work.Restart()
                     End If
                     cancel.ThrowIfCancellationRequested()
@@ -409,6 +441,7 @@ Partial Public Class ThisAddIn
         End Function
 
         Friend Function Prompt() As System.String
+            ValidateInputs()
             Dim evidence = System.String.Concat(_pages)
             Dim first = _overview
             If Size(Json(evidence)) + Size(Json(first)) > _detailBudget Then first = "Overview omitted to fit the requested ranges." & Microsoft.VisualBasic.vbLf

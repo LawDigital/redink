@@ -1008,10 +1008,15 @@ Namespace SharedLibrary
                     If data("api_key_expirations") IsNot Nothing Then
                         Dim expirations = data("api_key_expirations")
 
-                        ' Check for wc_subs_resources array inside api_key_expirations (subscription format)
-                        If expirations("wc_subs_resources") IsNot Nothing AndAlso
-                           expirations("wc_subs_resources").Type = JTokenType.Array Then
-                            Dim subs = CType(expirations("wc_subs_resources"), JArray)
+                        ' Non-subscription responses supply an array directly. A named
+                        ' lookup on that array would fail before its entries are read.
+                        Dim subscriptionData = TryCast(expirations, Newtonsoft.Json.Linq.JObject)
+                        If subscriptionData Is Nothing AndAlso expirations.Type <> JTokenType.Array Then
+                            Throw New Newtonsoft.Json.JsonSerializationException("Expected an object or array for api_key_expirations.")
+                        End If
+                        If subscriptionData IsNot Nothing AndAlso subscriptionData("wc_subs_resources") IsNot Nothing AndAlso
+                           subscriptionData("wc_subs_resources").Type = JTokenType.Array Then
+                            Dim subs = CType(subscriptionData("wc_subs_resources"), JArray)
                             If subs.Count > 0 Then
                                 Dim firstSub = subs(0)
                                 If firstSub("product_title") IsNot Nothing Then
