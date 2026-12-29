@@ -7,8 +7,54 @@ Option Strict On
 Option Explicit On
 Option Infer On
 
+Namespace My
+    Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("3")>
+        Public Property MailChatRetentionDays As System.Int32
+            Get
+                Return DirectCast(Me(NameOf(MailChatRetentionDays)), System.Int32)
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(MailChatRetentionDays)) = value
+            End Set
+        End Property
+    End Class
+End Namespace
+
 Friend NotInheritable Class OutlookMailHistory
-    Friend Const Days As System.Int32 = 3
+    ' Cleanup runs on a worker. Publish a shorter lifetime only after Save
+    ' succeeds, so a failed settings write cannot expire any conversations.
+    Private Shared _retentionDays As System.Int32
+
+    Friend Shared ReadOnly Property Days As System.Int32
+        Get
+            Dim value As System.Int32 = System.Threading.Volatile.Read(_retentionDays)
+            If value > 0 Then Return value
+            Dim saved As System.Int32 = My.Settings.MailChatRetentionDays
+            System.Threading.Interlocked.CompareExchange(_retentionDays, If(saved > 0, saved, 3), 0)
+            Return System.Threading.Volatile.Read(_retentionDays)
+        End Get
+    End Property
+
+    Friend Shared Function Period() As System.String
+        Return Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryPeriod(Days)
+    End Function
+
+    Friend Shared Sub SetDays(value As System.Int32)
+        Dim previous As System.Int32 = Days
+        If value < 1 OrElse value = previous Then Return
+        Dim stored As System.Int32 = My.Settings.MailChatRetentionDays
+        Try
+            My.Settings.MailChatRetentionDays = value
+            My.Settings.Save()
+        Catch
+            My.Settings.MailChatRetentionDays = stored
+            Throw
+        End Try
+        System.Threading.Volatile.Write(_retentionDays, value)
+        If value < previous Then Enqueue(Function() Scan(False))
+    End Sub
+
     Private Const Prefix As System.String = "OutlookChat_"
     Private Shared ReadOnly Gate As New System.Object()
     Private Shared _tail As System.Threading.Tasks.Task = System.Threading.Tasks.Task.CompletedTask
@@ -46,7 +92,8 @@ Friend NotInheritable Class OutlookMailHistory
     End Function
 
     Friend Shared Function Fresh(ticks As System.Int64, now As System.DateTime) As System.Boolean
-        Return ticks > now.Ticks - Days * System.TimeSpan.TicksPerDay AndAlso ticks <= now.Ticks
+        Return ticks > 0 AndAlso ticks <= now.Ticks AndAlso
+            Not Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(ticks, now, Days)
     End Function
 
     Private Shared Sub Report(action As System.String, ex As System.Exception)
@@ -229,7 +276,7 @@ Friend NotInheritable Class OutlookMailHistory
                         Continue For
                     End If
                     Dim stamp = System.IO.File.GetLastWriteTimeUtc(path)
-                    If stamp <= now.AddDays(-Days) Then
+                    If Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(stamp.Ticks, now, Days) Then
                         System.IO.File.Delete(path)
                     ElseIf load Then
                         result.Files(id) = stamp.Ticks
@@ -257,7 +304,7 @@ Partial Public Class ThisAddIn
 End Class
 
 Partial Friend NotInheritable Class OutlookMailChat
-    Private ReadOnly _recent As System.Windows.Forms.Button = ButtonFor("Chats · saved for 3 days")
+    Private ReadOnly _recent As System.Windows.Forms.Button = ButtonFor("Recent chats · " & OutlookMailHistory.Period())
     Private _chatId As System.Guid = System.Guid.NewGuid()
     Private _chatModified As System.Int64
     Private _copyOf As System.Guid
@@ -507,56 +554,75 @@ Partial Friend NotInheritable Class OutlookMailChat
         ReleaseMenu(menu)
     End Sub
 
-    Private Async Sub RecentConversations()
-        If _closing OrElse _loading OrElse _request IsNot Nothing Then Return
-        CheckAge()
-        _loading = True
-        UpdateCommands()
+    Private Sub EditHistoryPeriod()
+        If _closing OrElse IsDisposed OrElse _loading OrElse _request IsNot Nothing OrElse Not Showing Then Return
         Try
-            Dim list = Await OutlookMailHistory.Recent()
+            Dim current As System.Int32 = OutlookMailHistory.Days
+            Dim days As System.Int32
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                days = Global.SharedLibrary.SharedLibrary.SharedMethods.ChooseChatRetentionDays(current, "Outlook chat history",
+                    "How many days after the last message should Outlook keep chats and their saved text context? Applies to all Outlook windows. Mail, drafts and agent files are kept.",
+                    "saved Outlook chats and their text context")
+            End Using
+            If days = current OrElse current <> OutlookMailHistory.Days OrElse _closing OrElse IsDisposed OrElse
+                _loading OrElse _request IsNot Nothing OrElse Not Showing Then Return
+            OutlookMailHistory.SetDays(days)
+            For Each panel As OutlookMailChat In Globals.ThisAddIn.MailHistorySessions()
+                If panel._closing OrElse panel.IsDisposed OrElse panel.Disposing Then Continue For
+                panel._recent.Text = "Recent chats · " & OutlookMailHistory.Period()
+                panel._surface?.RefreshView()
+            Next
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("MailChat.History.Period " & ex.GetType().Name)
+            If _closing OrElse IsDisposed OrElse Not Showing Then Return
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Outlook could not update the chat retention period.")
+            End Using
+        End Try
+    End Sub
+
+    Private Async Sub RecentConversations()
+        If _closing OrElse _loading OrElse _request IsNot Nothing OrElse Not Showing Then Return
+        Dim picker As InkyRecentChats = Nothing
+        Try
+            CheckAge()
+            Dim current = _chatId
+            picker = InkyRecentChats.Open(Me)
+            If picker Is Nothing Then Return
+            ' Listing is read-only. It must not hold the chat's write lock or
+            ' reopen a dismissed list when a delayed storage read completes.
+            Dim listing = OutlookMailHistory.Recent()
+            Dim done = Await System.Threading.Tasks.Task.WhenAny(listing, picker.Closed)
+            If done IsNot listing Then Return
             Await ThisAddIn.AutoUiThread()
-            If _closing OrElse Not Showing Then Return
-            Dim menu As New System.Windows.Forms.ContextMenuStrip()
-            menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("Chats and text context · 3 days after the last message") With {.Enabled = False})
+            If picker.IsDisposed Then Return
+            If Not Showing OrElse _loading OrElse _request IsNot Nothing OrElse current <> _chatId Then
+                picker.Dispose()
+                Return
+            End If
+            Dim list = Await listing
+            Dim saved = SavedChatId()
             For Each chat In list.Chats
                 Dim id = chat.Id
                 Dim source = chat
-                Dim item As New System.Windows.Forms.ToolStripMenuItem(MailChatCaption(source).Replace("&", "&&")) With {.Checked = id = SavedChatId()}
+                Dim withText As System.Action = Nothing
+                Dim only As System.Action = Nothing
                 If id <> _chatId Then
                     If Not System.String.IsNullOrWhiteSpace(chat.MailText) OrElse Not System.String.IsNullOrWhiteSpace(chat.ContextText) Then
-                        Dim withText As New System.Windows.Forms.ToolStripMenuItem("Continue with saved text context")
-                        AddHandler withText.Click, Sub() UseConversation(id, True)
-                        item.DropDownItems.Add(withText)
+                        withText = Sub() UseConversation(id, True)
                     End If
-                    Dim useCopy As New System.Windows.Forms.ToolStripMenuItem("Continue with chat only")
-                    AddHandler useCopy.Click, Sub() UseConversation(id, False)
-                    item.DropDownItems.Add(useCopy)
+                    only = Sub() UseConversation(id, False)
                 End If
-                If item.DropDownItems.Count > 0 Then item.DropDownItems.Add(New System.Windows.Forms.ToolStripSeparator())
-                Dim remove As New System.Windows.Forms.ToolStripMenuItem("Delete saved chat…")
-                AddHandler remove.Click, Sub() DeleteMailChats(list, source)
-                item.DropDownItems.Add(remove)
-                menu.Items.Add(item)
+                picker.AddChat(MailChatCaption(source), id = saved, withText, only, Sub() DeleteMailChats(list, source))
             Next
-            If list.Unavailable Then
-                menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("Some chats could not be read") With {.Enabled = False})
-            ElseIf list.Chats.Count = 0 Then
-                menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("No recent chats") With {.Enabled = False})
-            End If
-            menu.Items.Add(New System.Windows.Forms.ToolStripSeparator())
-            Dim deleteAll As New System.Windows.Forms.ToolStripMenuItem("Delete all Outlook mail chats…") With {.Enabled = list.Files.Count > 0}
-            AddHandler deleteAll.Click, Sub() DeleteMailChats(list)
-            menu.Items.Add(deleteAll)
-            ' WinForms can close the parent before dispatching the submenu click.
-            ' Dispose only after that event has run.
-            AddHandler menu.Closed, Sub() DisposeMailMenu(menu)
-            menu.Show(Me, New System.Drawing.Point(4, Me.Font.Height * 3), System.Windows.Forms.ToolStripDropDownDirection.BelowRight)
+            If list.Files.Count > 0 Then picker.AddOption("Delete all Outlook mail chats…", Sub() DeleteMailChats(list))
+            picker.AddOption("Keep for " & OutlookMailHistory.Period() & "…", AddressOf EditHistoryPeriod)
+            picker.Finish("Chats and text context · " & OutlookMailHistory.Period() & " after the last message", list.Unavailable)
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("MailChat.History.Menu " & ex.GetType().Name)
+            If picker IsNot Nothing AndAlso picker.IsDisposed Then Return
+            picker?.Dispose()
             If Not _closing Then Entry("error", "Recent chats could not be opened.")
-        Finally
-            _loading = False
-            If Not _closing Then UpdateCommands()
         End Try
     End Sub
 End Class

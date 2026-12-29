@@ -316,6 +316,8 @@ Namespace SharedLibrary
         Private _closing, _reading, _busy As System.Boolean
         Private _version As System.Int64
         Private _backlog As New System.Collections.Generic.List(Of System.Object)()
+        Private _replayTranscript As System.Boolean
+        Private _progress As System.String = ""
         Private _pipeline As Markdig.MarkdownPipeline
 
         Public Sub New(form As System.Windows.Forms.Form, native As System.Windows.Forms.Control, input As System.Windows.Forms.TextBox,
@@ -388,6 +390,8 @@ Namespace SharedLibrary
 
         Private Sub SessionDisposed(sender As System.Object, e As System.EventArgs)
             _closing = True
+            _backlog = Nothing
+            _progress = ""
         End Sub
 
         Public Sub OpenConversation(owner As System.Windows.Forms.IWin32Window, panes As Microsoft.Office.Tools.CustomTaskPaneCollection,
@@ -428,13 +432,36 @@ Namespace SharedLibrary
 
         Private Function Snapshot() As System.Object
             Return New With {
-                .mode = _mode, .host = _office, .floating = Not Docked,
+                .mode = _mode, .host = _office, .floating = Not Docked, .draftVersion = _version,
                 .canSend = Not _busy AndAlso _send.Enabled, .canClear = Not _busy AndAlso _clear.Enabled,
                 .sendTitle = _send.Text, .dictate = _mic IsNot Nothing AndAlso _mic.Visible AndAlso _mic.Enabled,
                 .details = _details.Invoke()}
         End Function
 
+        ' Opt in before the first connection. Retain only rendered fragments
+        ' in this form, never model context, callbacks or draft submissions.
+        Public Sub EnableTranscriptReplay()
+            If _closing OrElse _view Is Nothing OrElse _backlog Is Nothing Then Return
+            _replayTranscript = True
+            _view.CanRebuildFromNative = True
+        End Sub
+
+        Public Sub ShowProgress(value As System.String)
+            If _closing Then Return
+            _progress = If(value, "")
+            If _view IsNot Nothing AndAlso _view.Available Then _view.Post(New With {.progress = _progress})
+        End Sub
+
         Private Sub Connected(sender As System.Object, e As System.EventArgs)
+            If _closing Then Return
+            If _replayTranscript AndAlso _backlog IsNot Nothing Then
+                For Each entry As System.Object In _backlog.ToArray()
+                    If Not _view.Available OrElse _closing Then Return
+                    _view.Post(entry)
+                Next
+                If _progress.Length > 0 Then ShowProgress(_progress)
+                Return
+            End If
             Dim backlog = _backlog
             _backlog = Nothing
             If backlog Is Nothing Then Return
@@ -454,11 +481,14 @@ Namespace SharedLibrary
         Public Sub Mirror(message As System.Object, Optional reset As System.Boolean = False)
             If _closing Then Return
             If _backlog IsNot Nothing Then
-                If reset Then _backlog.Clear()
+                If reset Then
+                    _backlog.Clear()
+                    _progress = ""
+                End If
                 _backlog.Add(message)
-            ElseIf _view IsNot Nothing AndAlso _view.Available Then
-                _view.Post(message)
+                If Not _replayTranscript Then Return
             End If
+            If _view IsNot Nothing AndAlso _view.Available Then _view.Post(message)
         End Sub
 
         Public Sub AppendMessage(role As System.String, value As System.String, Optional markdown As System.String = Nothing)

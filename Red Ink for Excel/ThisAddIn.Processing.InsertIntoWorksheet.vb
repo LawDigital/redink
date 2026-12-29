@@ -181,6 +181,39 @@ Partial Public Class ThisAddIn
         End If
     End Sub
 
+    ' Chat plans must be complete before any cell or layout is edited. Walk
+    ' whole directives so a quoted value containing [Cell: ...] stays data.
+    Friend Function ParseChatInstructions(response As System.String) As System.Collections.Generic.List(Of System.String)
+        Dim result As New System.Collections.Generic.List(Of System.String)()
+        Dim text = If(response, "").Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf).Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf)
+        Dim tags As New System.Text.RegularExpressions.Regex("\[(Cell|Formula|Value|Comment)\s*:",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            System.TimeSpan.FromSeconds(1))
+        Dim cursor As System.Int32 = 0
+        Dim address As System.String = Nothing
+        Do
+            Dim token = tags.Match(text, cursor)
+            If Not token.Success Then Exit Do
+            Dim last = FindMatchingBracket(text, token.Index)
+            If last < 0 Then Throw New System.FormatException("Unclosed Excel instruction.")
+            Dim part = text.Substring(token.Index, last - token.Index + 1)
+            If System.String.Equals(token.Groups(1).Value, "Cell", System.StringComparison.OrdinalIgnoreCase) Then
+                If address IsNot Nothing Then Throw New System.FormatException("A cell instruction has no action.")
+                address = GetCellFromInstruction(part)
+                If address.Length = 0 Then Throw New System.FormatException("Invalid Excel cell address.")
+            Else
+                If address Is Nothing OrElse System.String.IsNullOrWhiteSpace(GetFormulaOrValueFromInstruction(part)) Then
+                    Throw New System.FormatException("Each cell instruction needs its own address and action.")
+                End If
+                result.Add("[Cell: " & address & "] " & part)
+                address = Nothing
+            End If
+            cursor = last + 1
+        Loop
+        If address IsNot Nothing Then Throw New System.FormatException("A cell instruction has no action.")
+        Return result
+    End Function
+
     ''' <summary>
     ''' Parses an LLM response string and extracts instruction blocks beginning with "[Cell:".
     ''' Retains blocks containing a top-level formula, value, or comment directive.
@@ -279,29 +312,29 @@ Partial Public Class ThisAddIn
             Exit Sub
         End If
 
-        ' Lift worksheet protection if a Liftlock trigger cell exists
-        Dim lockInfo As LiftlockInfo = TryLiftProtection(activeSheet)
-
         ii = 0
-
         If chatUndo Is Nothing Then undoStates.Clear()
 
+        ' Read every option before changing Excel or unlocking the sheet.
+        Dim prevAutoFillFormulasInLists As System.Boolean = excelApp.AutoCorrect.AutoFillFormulasInLists
+        Dim prevAutoExpandListRange As System.Boolean = excelApp.AutoCorrect.AutoExpandListRange
+        Dim prevEnableAutoComplete As System.Boolean = excelApp.EnableAutoComplete
+        Dim prevExtendList As System.Boolean = excelApp.ExtendList
+        Dim lockInfo As LiftlockInfo = Nothing
         Dim splash As New SplashScreen("Implementing... press 'Esc' to abort")
-        splash.Show()
-        splash.Refresh()
-
-
-        Dim prevAutoFillFormulasInLists As Boolean = excelApp.AutoCorrect.AutoFillFormulasInLists
-        Dim prevAutoExpandListRange As Boolean = excelApp.AutoCorrect.AutoExpandListRange
-        Dim prevEnableAutoComplete As Boolean = excelApp.EnableAutoComplete
-        Dim prevExtendList As Boolean = excelApp.ExtendList
-
-        excelApp.AutoCorrect.AutoFillFormulasInLists = False
-        excelApp.AutoCorrect.AutoExpandListRange = False
-        excelApp.EnableAutoComplete = False
-        excelApp.ExtendList = False
-
         Try
+            splash.Show()
+            splash.Refresh()
+            If current IsNot Nothing AndAlso Not current() Then
+                completed = False
+                Return
+            End If
+            excelApp.AutoCorrect.AutoFillFormulasInLists = False
+            excelApp.AutoCorrect.AutoExpandListRange = False
+            excelApp.EnableAutoComplete = False
+            excelApp.ExtendList = False
+            lockInfo = TryLiftProtection(activeSheet)
+
             ' Loop through the parsed instructions and ask for confirmation before applying
             For Each instruction In instructions
                 If (current IsNot Nothing AndAlso Not current()) OrElse (chatSheet IsNot Nothing AndAlso excelApp.ActiveSheet IsNot chatSheet) Then
@@ -442,19 +475,30 @@ Partial Public Class ThisAddIn
             Next
 
         Finally
-            ' --- Always restore Excel settings, even if the loop exits early or errors ---
-            excelApp.AutoCorrect.AutoFillFormulasInLists = prevAutoFillFormulasInLists
-            excelApp.AutoCorrect.AutoExpandListRange = prevAutoExpandListRange
-            excelApp.EnableAutoComplete = prevEnableAutoComplete
-            excelApp.ExtendList = prevExtendList
-
-            ' Re-protect worksheet if it was lifted
-            ReprotectWorksheet(activeSheet, lockInfo)
+            ' A failing COM setter must not skip re-protection or other cleanup.
+            Dim failures As New System.Collections.Generic.List(Of System.String)()
+            FinishExcelStep("sheet protection", Sub() ReprotectWorksheet(activeSheet, lockInfo, True), failures)
+            FinishExcelStep("AutoFillFormulasInLists", Sub() excelApp.AutoCorrect.AutoFillFormulasInLists = prevAutoFillFormulasInLists, failures)
+            FinishExcelStep("AutoExpandListRange", Sub() excelApp.AutoCorrect.AutoExpandListRange = prevAutoExpandListRange, failures)
+            FinishExcelStep("EnableAutoComplete", Sub() excelApp.EnableAutoComplete = prevEnableAutoComplete, failures)
+            FinishExcelStep("ExtendList", Sub() excelApp.ExtendList = prevExtendList, failures)
+            FinishExcelStep("progress window", Sub() splash.Close(), failures)
+            If failures.Count > 0 Then
+                completed = False
+                Throw New System.InvalidOperationException("Check Excel. Could not restore " & System.String.Join(", ", failures) & ".")
+            End If
         End Try
-        splash.Close()
-
     End Sub
 
+    Private Shared Sub FinishExcelStep(name As System.String, operation As System.Action,
+                                       failures As System.Collections.Generic.List(Of System.String))
+        Try
+            operation()
+        Catch ex As System.Exception
+            failures.Add(name)
+            System.Diagnostics.Trace.WriteLine("Excel.Restore " & name & " " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+        End Try
+    End Sub
 
     ''' <summary>
     ''' Sanitizes a raw non-JSON text payload with possible RTF escape sequences and extraneous characters.
@@ -811,8 +855,10 @@ Partial Public Class ThisAddIn
             info.AllowSorting = prot.AllowSorting
             info.AllowFiltering = prot.AllowFiltering
             info.AllowUsingPivotTables = prot.AllowUsingPivotTables
-        Catch
-            ' If we cannot read the settings, defaults (False) will apply
+        Catch ex As System.Exception
+            ' Never lift a protection state that cannot be reconstructed.
+            System.Diagnostics.Trace.WriteLine("Excel.Protection.Read " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            Return info
         End Try
 
         Dim used As Excel.Range = Nothing
@@ -882,7 +928,7 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="ws">The worksheet to re-protect.</param>
     ''' <param name="info">The <see cref="LiftlockInfo"/> returned by <see cref="TryLiftProtection"/>.</param>
-    Private Sub ReprotectWorksheet(ws As Microsoft.Office.Interop.Excel.Worksheet, info As LiftlockInfo)
+    Private Sub ReprotectWorksheet(ws As Microsoft.Office.Interop.Excel.Worksheet, info As LiftlockInfo, Optional verify As System.Boolean = False)
         If ws Is Nothing OrElse Not info.WasUnprotected Then Return
         Try
             ws.Protect(
@@ -901,8 +947,10 @@ Partial Public Class ThisAddIn
                 AllowSorting:=info.AllowSorting,
                 AllowFiltering:=info.AllowFiltering,
                 AllowUsingPivotTables:=info.AllowUsingPivotTables)
-        Catch
-            ' Best-effort; avoid surfacing errors for re-protection
+            If verify AndAlso info.Contents AndAlso Not ws.ProtectContents Then Throw New System.InvalidOperationException("Check worksheet protection.")
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("Excel.Protection.Restore " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            If verify Then Throw New System.InvalidOperationException("Excel could not restore worksheet protection. Check the original sheet.", ex)
         End Try
     End Sub
 

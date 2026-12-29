@@ -5,6 +5,16 @@ Option Explicit On
 Option Infer On
 
 Partial Public Class ThisAddIn
+    ' Expire a dated copy even when this Excel session never opens Chat.
+    ' No worksheet or window access is needed for this per-user setting.
+    Private Sub CleanSavedExcelChat() Handles Me.Startup
+        Try
+            frmAIChat.ExpireSavedExcelChat()
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_HISTORY_CLEANUP", ex.GetType().Name)
+        End Try
+    End Sub
+
     Private Sub InkySheetActivated(sheet As System.Object) Handles Application.SheetActivate
         If chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then chatForm.RefreshExcelIdentity()
     End Sub
@@ -18,6 +28,10 @@ End Class
 Partial Public Class frmAIChat
     Private _conversation As Global.SharedLibrary.SharedLibrary.InkyConversationHost
     Private _excelChatLoaded As System.Boolean
+    Private _excelChatFrame As System.Windows.Forms.Control
+    Private _lastExcelMessageUtc As System.Int64
+    Private _excelTranscriptExpired As System.Boolean
+    Private ReadOnly _recentExcel As New System.Windows.Forms.Button With {.AutoSize = True}
     Private ReadOnly btnUndoChat As New System.Windows.Forms.Button() With {.Text = "Undo", .AutoSize = True, .Enabled = False}
 
     Private Function WindowUndoCount() As System.Int32
@@ -42,6 +56,7 @@ Partial Public Class frmAIChat
     Private Sub PrepareExcelChat(table As System.Windows.Forms.TableLayoutPanel)
         _conversation = New Global.SharedLibrary.SharedLibrary.InkyConversationHost(Me, table, txtUserInput, btnSend,
             btnClear, chkStayOnTop, "excel", "Inky Chat", "Excel", AddressOf ExcelPresentation, AddressOf ExcelAction)
+        _conversation.EnableTranscriptReplay()
         _conversation.Bind("selection", chkIncludeselection, AddressOf chkIncludeselection_Click)
         _conversation.Bind("document", chkIncludeDocText, AddressOf chkIncludeDocText_Click)
         _conversation.Bind("write", chkPermitCommands, AddressOf chkPermitCommands_Click)
@@ -52,6 +67,13 @@ Partial Public Class frmAIChat
         Dim review As New System.Windows.Forms.Button With {.Text = "Inky Auto", .AutoSize = True}
         AddHandler review.Click, Sub() ExcelAction("auto")
         pnlButtons.Controls.Add(review)
+        ' The conversation host moves the whole frame between pane and form.
+        _excelChatFrame = table.Parent
+        _recentExcel.Text = "Recent chats · " & ExcelHistoryPeriod()
+        AddHandler _recentExcel.Click, Sub() ShowRecentExcelChat()
+        AddHandler btnSend.EnabledChanged, Sub() _recentExcel.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
+        AddHandler btnLoadContext.EnabledChanged, Sub() _recentExcel.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
+        pnlButtons.Controls.Add(_recentExcel)
         AddHandler Me.VisibleChanged, AddressOf ExcelOwnerChanged
     End Sub
 
@@ -168,7 +190,7 @@ Partial Public Class frmAIChat
         End If
         Return New With {
             .name = title, .excelReviewAvailable = True, .library = _context.INI_PromptLib, .help = lblInstructions.Text,
-            .undoCount = WindowUndoCount(),
+            .undoCount = WindowUndoCount(), .excelHistoryDays = ExcelHistoryDays(),
             .model = If(_useSecondApi, _context.INI_Model_2, _context.INI_Model), .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
             .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
@@ -185,6 +207,10 @@ Partial Public Class frmAIChat
                     Return
                 End If
                 Globals.ThisAddIn.ShowExcelAuto(If(_conversation.Docked, _excelDockWindow, Nothing))
+            Case "recentChats"
+                ShowRecentExcelChat()
+            Case "historyPeriod"
+                EditExcelHistoryPeriod()
             Case "deleteSavedExcel"
                 DeleteSavedExcelChat()
             Case "undoExcel"
@@ -238,12 +264,138 @@ Partial Public Class frmAIChat
         End Select
     End Function
 
+    Private Shared Function ExcelHistoryDays() As System.Int32
+        Dim days As System.Int32 = My.Settings.ExcelChatRetentionDays
+        Return If(days > 0, days, 3)
+    End Function
+
+    Private Shared Function ExcelHistoryPeriod() As System.String
+        Return Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryPeriod(ExcelHistoryDays())
+    End Function
+
+    Private Function ExcelHistoryReady() As System.Boolean
+        Return Not ChatLifetimeEnded AndAlso Not _restoringChat AndAlso btnSend.Enabled AndAlso btnLoadContext.Enabled AndAlso
+            _excelChatFrame IsNot Nothing AndAlso Not _excelChatFrame.IsDisposed AndAlso _excelChatFrame.Visible
+    End Function
+
+    Private Sub ShowRecentExcelChat()
+        If Not ExcelHistoryReady() Then Return
+        Dim picker As InkyRecentChats = Nothing
+        Try
+            picker = InkyRecentChats.Open(_excelChatFrame)
+            If picker Is Nothing Then Return
+            If _storedChat.Length > 0 Then
+                picker.AddChat("Current Excel chat", True, Nothing, Nothing, AddressOf DeleteSavedExcelChat)
+            End If
+            picker.AddOption("Keep for " & ExcelHistoryPeriod() & "…", AddressOf EditExcelHistoryPeriod)
+            picker.Finish("Excel reopens the latest chat across workbooks.")
+        Catch ex As System.Exception
+            picker?.Dispose()
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_MENU", ex.GetType().Name)
+            ExcelChatMessage("Excel could not open recent chats.")
+        End Try
+    End Sub
+
+    Private Sub EditExcelHistoryPeriod()
+        If Not ExcelHistoryReady() Then Return
+        Try
+            Dim current As System.Int32 = ExcelHistoryDays()
+            Dim days As System.Int32
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(_conversation.DialogOwner)
+                days = Global.SharedLibrary.SharedLibrary.SharedMethods.ChooseChatRetentionDays(current, "Excel chat history",
+                    "How many days after the last message should Excel keep the latest chat across workbooks? This applies to the saved transcript. The open chat and separately saved context are kept.",
+                    "any saved Excel transcript")
+            End Using
+            If days = current OrElse Not ExcelHistoryReady() OrElse current <> ExcelHistoryDays() Then Return
+            SaveExcelHistoryDays(days)
+            _recentExcel.Text = "Recent chats · " & ExcelHistoryPeriod()
+            _conversation.Refresh()
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_PERIOD", ex.GetType().Name)
+            ExcelChatMessage("Excel could not update the chat retention period.")
+        End Try
+    End Sub
+
+    Private Sub SaveExcelHistoryDays(days As System.Int32)
+        If days < 1 OrElse days = ExcelHistoryDays() Then Return
+        Dim now As System.DateTime = System.DateTime.UtcNow
+        Dim limit As System.Int32 = System.Math.Min(days, ExcelHistoryDays())
+        Dim previous As System.Int32 = My.Settings.ExcelChatRetentionDays
+        Dim stamp As System.Int64 = My.Settings.ExcelChatModifiedUtc
+        Dim transcript As System.String = My.Settings.LastChatHistory
+        Dim roles As System.String = My.Settings.ExcelChatRoles
+        Try
+            If Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(stamp, now, limit) Then ClearSavedExcelTranscript()
+            My.Settings.ExcelChatRetentionDays = days
+            My.Settings.Save()
+        Catch
+            My.Settings.ExcelChatRetentionDays = previous
+            My.Settings.ExcelChatModifiedUtc = stamp
+            My.Settings.LastChatHistory = transcript
+            My.Settings.ExcelChatRoles = roles
+            Throw
+        End Try
+        ' An already expired open copy stays visible. Extending the period
+        ' later must not recreate it on close without a new message.
+        If Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(_lastExcelMessageUtc, now, limit) Then
+            _excelTranscriptExpired = True
+        End If
+    End Sub
+
+    Friend Shared Sub ExpireSavedExcelChat()
+        If Not Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(
+                My.Settings.ExcelChatModifiedUtc, System.DateTime.UtcNow, ExcelHistoryDays()) Then Return
+        ClearSavedExcelTranscript()
+        My.Settings.Save()
+    End Sub
+
+    Private Shared Sub ClearSavedExcelTranscript()
+        My.Settings.LastChatHistory = ""
+        My.Settings.ExcelChatRoles = ""
+        My.Settings.ExcelChatModifiedUtc = 0
+    End Sub
+
+    Private Function LoadExcelTranscript() As System.String
+        Dim text As System.String = My.Settings.LastChatHistory
+        If System.String.IsNullOrEmpty(text) Then Return ""
+        Dim now As System.DateTime = System.DateTime.UtcNow
+        Dim stamp As System.Int64 = My.Settings.ExcelChatModifiedUtc
+        Dim expired As System.Boolean = Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(stamp, now, ExcelHistoryDays())
+        If expired OrElse stamp <= 0 OrElse stamp > now.Ticks Then
+            If expired Then
+                ClearSavedExcelTranscript()
+            Else
+                ' Earlier versions stored no date. Give that transcript one
+                ' complete retention period, without renewing it on later opens.
+                stamp = now.Ticks
+                My.Settings.ExcelChatModifiedUtc = stamp
+            End If
+            Try
+                My.Settings.Save()
+            Catch ex As System.Exception
+                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_HISTORY_SAVE", ex.GetType().Name)
+                ExcelChatMessage("Excel could not save the chat history update. Check your user settings.")
+            End Try
+            If expired Then Return ""
+        End If
+        _lastExcelMessageUtc = stamp
+        Return text
+    End Function
+
     Private Sub SaveExcelTranscript()
+        Dim now As System.DateTime = System.DateTime.UtcNow
+        If _storedChat.Length = 0 OrElse _excelTranscriptExpired OrElse Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(
+                _lastExcelMessageUtc, now, ExcelHistoryDays()) Then
+            ClearSavedExcelTranscript()
+            Return
+        End If
+        If _lastExcelMessageUtc <= 0 Then _lastExcelMessageUtc = now.Ticks
         Dim cut As System.Int32 = System.Math.Max(0, _storedChat.Length - _context.INI_ChatCap)
         Dim retained As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)()
         For Each entry In _chatRoles
             If entry.Key >= cut Then retained.Add(entry.Key - cut, entry.Value)
         Next
+        My.Settings.ExcelChatModifiedUtc = _lastExcelMessageUtc
         My.Settings.LastChatHistory = _storedChat.ToString(cut, _storedChat.Length - cut)
         My.Settings.ExcelChatRoles = Global.Newtonsoft.Json.JsonConvert.SerializeObject(retained)
     End Sub
@@ -296,6 +448,26 @@ End Class
 
 Namespace My
     Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("3")>
+        Public Property ExcelChatRetentionDays As System.Int32
+            Get
+                Return DirectCast(Me(NameOf(ExcelChatRetentionDays)), System.Int32)
+            End Get
+            Set(value As System.Int32)
+                Me(NameOf(ExcelChatRetentionDays)) = value
+            End Set
+        End Property
+
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("0")>
+        Public Property ExcelChatModifiedUtc As System.Int64
+            Get
+                Return DirectCast(Me(NameOf(ExcelChatModifiedUtc)), System.Int64)
+            End Get
+            Set(value As System.Int64)
+                Me(NameOf(ExcelChatModifiedUtc)) = value
+            End Set
+        End Property
+
         <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("")>
         Public Property ExcelChatRoles As System.String
             Get

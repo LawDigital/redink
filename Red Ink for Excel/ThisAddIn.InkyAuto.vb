@@ -69,6 +69,7 @@ Partial Public Class ThisAddIn
     ' Passive notifications only. Do not select cells, handle keystrokes, change
     ' EnableEvents or run a review inside another subscriber's Excel event.
     Private Sub AutoCellsChanged(sheet As System.Object, target As Microsoft.Office.Interop.Excel.Range) Handles Application.SheetChange
+        chatForm?.ObserveExcelChange(sheet)
         For Each panel In _sheetReviews.ToArray()
             If Not panel.Observes(sheet) Then Continue For
             Dim primary = SameExcelObject(panel.Target, sheet)
@@ -111,7 +112,8 @@ Partial Public Class ThisAddIn
     ' All changes go through the existing literal-cell writer and the same
     ' verified Excel undo stack as chat. Never write numeric or formula cells.
     Private Sub CorrectCells(sheet As Microsoft.Office.Interop.Excel.Worksheet, window As Microsoft.Office.Interop.Excel.Window,
-                             changes As System.Collections.Generic.List(Of ExcelFinding))
+                             changes As System.Collections.Generic.List(Of ExcelFinding),
+                             scope As Microsoft.Office.Interop.Excel.Range)
         Dim stepInfo As New ChatUndoStep(sheet)
         Try
             For Each hint In changes
@@ -121,6 +123,10 @@ Partial Public Class ThisAddIn
                     Throw New System.InvalidOperationException()
                 End If
                 Dim cell As Microsoft.Office.Interop.Excel.Range = sheet.Range(hint.Cell.Address)
+                ' Excel can shift a pinned range when rows/columns move. The
+                ' same literal at the old address no longer authorises the edit.
+                If scope IsNot Nothing AndAlso (Not SameExcelObject(scope.Worksheet, sheet) OrElse
+                   Application.Intersect(scope, cell) Is Nothing) Then Throw New System.InvalidOperationException("Outside the reviewed selection.")
                 If CBool(cell.HasFormula) OrElse CBool(cell.MergeCells) OrElse CBool(cell.HasArray) OrElse cell.Hyperlinks.Count > 0 OrElse
                    Not System.String.Equals(TryCast(cell.Value2, System.String), hint.Cell.Content, System.StringComparison.Ordinal) Then
                     Throw New System.InvalidOperationException()
@@ -1334,7 +1340,7 @@ Partial Public Class ThisAddIn
             _applying = True
             Dim failed As System.Boolean = False
             Try
-                _host.CorrectCells(Target, OwnerWindow, changes)
+                _host.CorrectCells(Target, OwnerWindow, changes, If(_whole.Checked, Nothing, _scope))
             Catch ex As System.Exception
                 failed = True
                 System.Diagnostics.Trace.WriteLine("ExcelAuto.Apply " & ex.GetType().Name)
@@ -1384,7 +1390,12 @@ Partial Public Class ThisAddIn
                     Case "reviewAll"
                         If Not _on.Checked OrElse _paused Then Return
                         If _settings Then Command("settings", Nothing)
-                        If Not _whole.Checked Then CaptureSelection()
+                        If Not _whole.Checked Then
+                            ' Invalidate all outstanding card actions before
+                            ' authorising a different selection, even on failure.
+                            _hints.Clear()
+                            CaptureSelection()
+                        End If
                         _automaticRetries = 0
                         Schedule(True, True)
                     Case "moreHints"

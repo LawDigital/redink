@@ -60,12 +60,85 @@ Partial Public Class frmAIChat
         End Sub
     End Class
 
+    ' Resolve the same native hits as the execution pass, including original
+    ' occurrences and note tokens. No native range survives this preparation.
+    Private Sub CollectWordFormats(commands As System.Collections.Generic.List(Of ParsedCommand),
+        doc As Microsoft.Office.Interop.Word.Document, onlySelection As System.Boolean, first As System.Int32, finish As System.Int32,
+        expected As System.String, batch As InkyChatFormatting, invalid As System.Collections.Generic.Dictionary(Of ParsedCommand, System.String))
+        Dim state As New WordBatchState()
+        Dim merged As New System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range)()
+        Try
+            CaptureBatchTargets(state, commands, doc, onlySelection, first, finish, merged, expected, forFormatting:=True)
+            For Each pc As ParsedCommand In commands
+                If Not state.Targets.ContainsKey(pc) Then Continue For
+                For Each hit As WordBatchHit In state.Targets(pc)
+                    Try
+                        Dim desired = If(pc.ConsolidatedSnapshot IsNot Nothing OrElse HasNoteSyntax(hit.Original) OrElse chkConvertMarkdown.Checked,
+                            NormalizeWordReplacementPlanText(pc.Argument2), ThisAddIn.PrepareChatPlainTarget(hit.Original, pc.Argument2))
+                        If chkConvertMarkdown.Checked AndAlso pc.ConsolidatedSnapshot Is Nothing AndAlso Not HasNoteSyntax(hit.Original) AndAlso
+                            Not IsPlainChatReplacement(desired) Then
+                            Dim plain As System.String = Nothing
+                            Dim emphasis As New System.Collections.Generic.List(Of ThisAddIn.ChatEmphasis)()
+                            If Not ReadControlText(desired, plain, emphasis) Then Continue For
+                            desired = plain
+                        End If
+                        If ThisAddIn.TouchesReferenceField(hit.Live) OrElse ThisAddIn.HasChatInlineObject(hit.Live) Then Continue For
+                        Dim map = ThisAddIn.ReadChatNoteProjection(hit.Live)
+                        If Not System.String.Equals(map.Text, hit.Original, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException()
+                        Dim info As New InkyChatFormatting.Transfer(New InkyChatFormatting.TextRange(hit.Live, map.Text, map.Starts, map.Finishes), desired)
+                        batch.Add(info)
+                        If info.Passages.Count > 0 Then pc.InlineFormats = batch
+                    Catch ex As System.Exception
+                        TraceWordPlan("Inline source formatting unavailable for #" & pc.PlanNumber.ToString() & " " & ex.GetType().Name)
+                        invalid(pc) = InkyChatFormatting.Unresolved
+                        Exit For
+                    End Try
+                Next
+            Next
+        Finally
+            state.Release()
+            For Each original As Microsoft.Office.Interop.Word.Range In merged.Values
+                ReleaseWordRange(original)
+            Next
+        End Try
+    End Sub
+
+    Private Async Function PrepareInlineFormatsAsync(commands As System.Collections.Generic.List(Of ParsedCommand),
+        doc As Microsoft.Office.Interop.Word.Document, onlySelection As System.Boolean, first As System.Int32, finish As System.Int32,
+        report As WordPlanReport, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        Dim changes = commands.FindAll(Function(pc) pc.Command = "replace" AndAlso Not System.String.IsNullOrEmpty(pc.Argument1) AndAlso
+            Not System.String.IsNullOrEmpty(pc.Argument2) AndAlso Not System.String.Equals(pc.Argument1, pc.Argument2, System.StringComparison.Ordinal))
+        If changes.Count = 0 Then Return
+        Dim batch As New InkyChatFormatting()
+        Dim invalid As New System.Collections.Generic.Dictionary(Of ParsedCommand, System.String)()
+        CollectWordFormats(changes, doc, onlySelection, first, finish, report.ExpectedSource, batch, invalid)
+        token.ThrowIfCancellationRequested()
+        If batch.Required Then
+            UpdateAssistantThinking("Matching formatting…")
+            Await ChatToolGate.WaitAsync(token)
+            Try
+                Dim response = Await CallLlmWithSelectedModelAsync(InkyChatFormatting.Instructions, batch.Payload(), token)
+                token.ThrowIfCancellationRequested()
+                batch.Bind(response)
+            Catch ex As System.Exception When Not TypeOf ex Is System.OperationCanceledException
+                token.ThrowIfCancellationRequested()
+                TraceWordPlan("Inline alignment rejected before writing: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+                For Each pc As ParsedCommand In changes
+                    If pc.InlineFormats Is batch Then invalid(pc) = InkyChatFormatting.Unresolved
+                Next
+            Finally
+                ChatToolGate.Release()
+            End Try
+        End If
+        If invalid.Count > 0 Then RemoveUnsafeWordItems(commands, invalid, report)
+    End Function
+
     Private Sub CaptureBatchTargets(state As WordBatchState, commands As System.Collections.Generic.List(Of ParsedCommand),
         doc As Microsoft.Office.Interop.Word.Document, onlySelection As System.Boolean, first As System.Int32, finish As System.Int32,
         consolidated As System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range),
-        expectedSource As System.String)
+        expectedSource As System.String, Optional forFormatting As System.Boolean = False)
         state.InitialSerial = _lastActionSerial
-        If commands.Count < 2 AndAlso Not commands.Exists(Function(pc) pc.RequireOriginalHit) Then Return
+        If Not forFormatting AndAlso commands.Count < 2 AndAlso Not commands.Exists(Function(pc) pc.RequireOriginalHit) Then Return
         If Not commands.Exists(Function(pc) pc.Command = "replace" OrElse
             pc.Command = "insertbefore" OrElse pc.Command = "insertafter") Then Return
         Dim scope As Microsoft.Office.Interop.Word.Range = Nothing
@@ -73,6 +146,10 @@ Partial Public Class frmAIChat
             scope = If(onlySelection, doc.Range((first), (finish)), doc.Content)
             Dim projection As ThisAddIn.ChatNoteProjection = ThisAddIn.ReadChatNoteProjection(scope)
             Dim search As New WordSearchHelper.ChatTextSearch(projection)
+            If forFormatting AndAlso commands.Exists(Function(pc) pc.ConsolidatedSnapshot IsNot Nothing) Then
+                Dim issue = BindConsolidatedWordTargets(commands, doc, projection, consolidated, Nothing)
+                If issue <> "" Then Throw New System.InvalidOperationException(issue)
+            End If
             ' The original projection is authoritative even for a single
             ' anchored insertion, which has no replacement overlap check.
             Dim sameSource As System.Boolean = expectedSource IsNot Nothing AndAlso
@@ -100,7 +177,7 @@ Partial Public Class frmAIChat
                     Else
                         ' Leave structural paragraphs on the existing native path.
                         If ThisAddIn.ContainsChatWordStructure(pc.Argument1) OrElse
-                           pc.Argument1.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal) Then Continue For
+                           (Not forFormatting AndAlso pc.Argument1.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal)) Then Continue For
                         area = scope.Duplicate
                         Dim exact As System.Boolean = projection.Text.IndexOf(pc.Argument1, System.StringComparison.OrdinalIgnoreCase) >= 0
                         Dim ordinal As System.Int32 = 0
@@ -270,10 +347,10 @@ Partial Public Class frmAIChat
                             If chkConvertMarkdown.Checked AndAlso desired.Length > 0 AndAlso Not HasNoteSyntax(hit.Original) AndAlso
                                pc.ConsolidatedSnapshot Is Nothing AndAlso Not IsPlainChatReplacement(desired) Then
                                 scope = hit.Live.Duplicate
-                                If Not ExecuteReplaceCommand(hit.Original, desired, True, MarkerChar, Nothing, Nothing, scope) Then issue = WordFailedHit
+                                If Not ExecuteReplaceCommand(hit.Original, desired, True, MarkerChar, Nothing, Nothing, scope, inlineFormats:=pc.InlineFormats) Then issue = WordFailedHit
                             Else
                                 If onlySelection Then scope = doc.Range((lower), (upper))
-                                If Not ExecuteReplaceCommand(hit.Original, desired, onlySelection, MarkerChar, Nothing, Nothing, scope, hit.Live) Then issue = WordFailedHit
+                                If Not ExecuteReplaceCommand(hit.Original, desired, onlySelection, MarkerChar, Nothing, Nothing, scope, hit.Live, pc.InlineFormats) Then issue = WordFailedHit
                             End If
                         Finally
                             ReleaseWordRange(scope)

@@ -17,7 +17,7 @@ Partial Public Class ThisAddIn
 
         Friend Sub Revert()
             While Actions.Count > 0
-                If Sheet.Application.ActiveSheet IsNot Sheet Then Throw New System.InvalidOperationException("Return to the original worksheet.")
+                RequireSingleChatSheet(Sheet)
                 Actions.Peek().Invoke()
                 Actions.Pop()
             End While
@@ -122,6 +122,14 @@ Partial Public Class ThisAddIn
         End Sub
     End Class
 
+    Friend Shared Sub RequireSingleChatSheet(sheet As Microsoft.Office.Interop.Excel.Worksheet)
+        If sheet Is Nothing OrElse sheet.Application.ActiveSheet IsNot sheet Then Throw New System.InvalidOperationException("Return to the original worksheet.")
+        Dim window = sheet.Application.ActiveWindow
+        If window Is Nothing OrElse window.ActiveSheet IsNot sheet OrElse window.SelectedSheets.Count <> 1 Then
+            Throw New System.InvalidOperationException("Activate the original worksheet and ungroup sheets first.")
+        End If
+    End Sub
+
     Private ReadOnly _chatSteps As New System.Collections.Generic.List(Of ChatUndoStep)()
     Private _undoingChat As System.Boolean
 
@@ -162,6 +170,7 @@ Partial Public Class ThisAddIn
             Dim active = TryCast(Application.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
             Dim index As System.Int32 = _chatSteps.FindLastIndex(Function(item) item.Sheet Is active)
             If index < 0 Then Throw New System.InvalidOperationException("Return to the worksheet with the chat edit.")
+            RequireSingleChatSheet(active)
             Dim batch = _chatSteps(index)
             Dim protection As LiftlockInfo = Nothing
             Dim protectedSheet As System.Boolean = active.ProtectContents
@@ -171,7 +180,7 @@ Partial Public Class ThisAddIn
                 batch.Revert()
                 _chatSteps.RemoveAt(index)
             Finally
-                If protectedSheet Then ReprotectWorksheet(active, protection)
+                If protectedSheet Then ReprotectWorksheet(active, protection, True)
             End Try
         Catch ex As System.Exception
             System.Diagnostics.Debug.WriteLine("Excel chat undo: " & ex.ToString())

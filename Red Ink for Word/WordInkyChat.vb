@@ -423,6 +423,8 @@ Partial Public Class frmAIChat
                 If chkInkyMemory.Checked Then lnkEditMemory_LinkClicked(lnkEditMemory, Nothing)
             Case "recentChats"
                 ShowRecentWordChats()
+            Case "historyPeriod"
+                EditHistoryPeriod()
             Case "importChat"
                 ImportPreviousChat(Me, System.EventArgs.Empty)
             Case "copyall"
