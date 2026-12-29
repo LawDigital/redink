@@ -125,7 +125,6 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_Translate)
         Me.Menu1.Items.Add(Me.RI_QuickTranslate)
         Me.Menu1.Items.Add(Me.RI_Correct)
-        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.Menu2)
         Me.Menu1.Items.Add(Me.RI_Shorten)
         Me.Menu1.Items.Add(Me.RI_Summarize)
@@ -133,6 +132,7 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_Answers)
         Me.Menu1.Items.Add(Me.RI_Freestyle)
         Me.Menu1.Items.Add(Me.RI_InkyChat)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_CompareSelected)
         Me.Menu1.Items.Add(Me.RI_ResetSpacing)
         Me.Menu1.Items.Add(Me.RI_Clipboard)
@@ -501,6 +501,7 @@ Partial Class Ribbon2
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing Then UnbindInlineReview()
             If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
@@ -594,7 +595,6 @@ Partial Class Ribbon2
         Me.Menu1.Items.Add(Me.RI_Translate)
         Me.Menu1.Items.Add(Me.RI_QuickTranslate)
         Me.Menu1.Items.Add(Me.RI_Correct)
-        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.Menu2)
         Me.Menu1.Items.Add(Me.RI_Shorten)
         Me.Menu1.Items.Add(Me.RI_Summarize)
@@ -603,6 +603,7 @@ Partial Class Ribbon2
         Me.Menu1.Items.Add(Me.RI_Answers)
         Me.Menu1.Items.Add(Me.RI_Freestyle)
         Me.Menu1.Items.Add(Me.RI_InkyChat)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_CompareSelected)
         Me.Menu1.Items.Add(Me.RI_Clipboard)
         Me.Menu1.Items.Add(Me.RI_M365)
@@ -657,6 +658,7 @@ Partial Class Ribbon2
         Me.RI_Correct.ShowImage = True
         Me.RI_InkyChat.Name = "RI_InkyChat"
         Me.RI_InkyAuto.Name = "RI_InkyAuto"
+        Me.RI_InkyAuto.Enabled = False
         Me.RI_InkyChat.Label = "Inky Chat"
         Me.RI_InkyAuto.Label = "Inky Auto"
         Me.RI_InkyChat.OfficeImageId = "ContactUs"

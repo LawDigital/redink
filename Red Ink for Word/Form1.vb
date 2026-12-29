@@ -2140,6 +2140,12 @@ Public Class frmAIChat
                 phaseLog("list content checked")
             End If
 
+            If commandHarnessShouldRun AndAlso Not cellPlan AndAlso Not noteTurn.Direct AndAlso Not isReview AndAlso parsedCommands.Exists(Function(pc) pc.Command = "replace") AndAlso
+                CanApplyChatCommands(includeDocumentAtSend) Then
+                If selectionWriteScope Then RefreshPinnedChatSelection(pinnedSelection, pinnedSource, requestDoc, requestTargetSelectionStart, requestTargetSelectionEnd, textBounds)
+                Await PrepareInlineFormatsAsync(parsedCommands, requestDoc, selectionWriteScope, requestTargetSelectionStart, requestTargetSelectionEnd, planReport, requestToken)
+                If ChatLifetimeEnded OrElse requestToken.IsCancellationRequested Then Return
+            End If
             If planReport.Items.Count > 0 OrElse planReport.Choices.Count > 0 Then
                 If planReport.ExpectedSource Is Nothing Then planReport.ExpectedSource = NormalizeWordReplacementPlanText(If(pinnedSource, documentSource))
                 If parsedCommands.Count = 0 Then
@@ -3682,6 +3688,7 @@ Public Class frmAIChat
     ''' JSON-only selector/format metadata is additive and leaves legacy defaults intact.
     ''' </summary>
     Public Class ParsedCommand
+        Friend InlineFormats As InkyChatFormatting
         Public Property NoteId As System.String
         Public Property NoteAlias As System.String
         Public Property NoteMode As System.String
@@ -4437,7 +4444,7 @@ Public Class frmAIChat
             Return False
         End If
         Using ThisAddIn.BeginMarkupAuthorScope(doc.Application)
-            Return ApplyVerifiedChatBlock(target, pc.Argument1, NormalizeWordReplacementPlanText(pc.Argument2), trace, _lastReplaceMayHavePartialChanges)
+            Return ApplyVerifiedChatBlock(target, pc.Argument1, NormalizeWordReplacementPlanText(pc.Argument2), trace, _lastReplaceMayHavePartialChanges, inlineFormats:=pc.InlineFormats)
         End Using
     End Function
 
@@ -4538,12 +4545,13 @@ Public Class frmAIChat
     Private Function ApplyVerifiedChatBlock(target As Microsoft.Office.Interop.Word.Range, source As System.String,
                                             desired As System.String, trace As System.Text.StringBuilder,
                                             ByRef mayHaveWritten As System.Boolean,
-                                            Optional styles As System.Collections.Generic.List(Of ThisAddIn.ChatEmphasis) = Nothing) As System.Boolean
+                                            Optional styles As System.Collections.Generic.List(Of ThisAddIn.ChatEmphasis) = Nothing,
+                                            Optional inlineFormats As InkyChatFormatting = Nothing) As System.Boolean
         Dim first As System.Int32 = target.Start
         Dim verifiedEnd As System.Int32 = first
         _matchedChatText = source
         If Not ThisAddIn.TryApplyExactWordBlock(target, source, desired, trace, mayHaveWritten, verifiedEnd, _lastReplaceFailureMessage,
-                                                _chatBatchCancelled, checkControls:=True, controlIssue:=_lastChatControlIssue, styles:=styles) Then Return False
+                                                _chatBatchCancelled, checkControls:=True, controlIssue:=_lastChatControlIssue, styles:=styles, inlineFormats:=inlineFormats) Then Return False
         _verifiedChatBlocksInBatch += 1
         RememberLastActionRange(first, verifiedEnd)
         Return True
@@ -7162,6 +7170,55 @@ Public Class frmAIChat
         End Try
     End Sub
 
+    ' Temporary view changes belong to the requesting window only. A batch
+    ' may stop before its last command or lose the foreground during progress.
+    Private NotInheritable Class ChatBatchView
+        Private ReadOnly _view As Microsoft.Office.Interop.Word.View
+        Private ReadOnly _kind As Microsoft.Office.Interop.Word.WdViewType
+        Private ReadOnly _revisions As Microsoft.Office.Interop.Word.WdRevisionsView
+        Private ReadOnly _visible As System.Boolean
+        Private ReadOnly _markup As System.Nullable(Of Microsoft.Office.Interop.Word.WdRevisionsMarkup)
+        Private _changedKind As System.Boolean
+
+        Friend Sub New(window As Microsoft.Office.Interop.Word.Window)
+            _view = window.View
+            _kind = _view.Type
+            _revisions = _view.RevisionsView
+            _visible = _view.ShowRevisionsAndComments
+            Try
+                _markup = _view.RevisionsFilter.Markup
+            Catch ex As System.Exception
+                TraceWordPlan("Revision filter unavailable " & ex.GetType().Name)
+            End Try
+        End Sub
+
+        Friend Sub MainStoryView()
+            If _kind = Microsoft.Office.Interop.Word.WdViewType.wdPrintView Then Return
+            _changedKind = True
+            _view.Type = Microsoft.Office.Interop.Word.WdViewType.wdPrintView
+        End Sub
+
+        Friend Sub ShowFinalText()
+            _view.RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
+            _view.ShowRevisionsAndComments = False
+        End Sub
+
+        Private Shared Sub RestoreSetting(name As System.String, action As System.Action)
+            Try
+                action()
+            Catch ex As System.Exception
+                TraceWordPlan("Could not restore Word " & name & " " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            End Try
+        End Sub
+
+        Friend Sub Restore()
+            If _changedKind Then RestoreSetting("view type", Sub() _view.Type = _kind)
+            RestoreSetting("revision view", Sub() _view.RevisionsView = _revisions)
+            RestoreSetting("revision visibility", Sub() _view.ShowRevisionsAndComments = _visible)
+            If _markup.HasValue Then RestoreSetting("markup", Sub() _view.RevisionsFilter.Markup = _markup.Value)
+        End Sub
+    End Class
+
     Private Sub ExecuteWordBatch(commands As System.Collections.Generic.List(Of ParsedCommand), OnlySelection As System.Boolean,
         targetDocumentName As System.String, targetDocumentFullName As System.String, targetSelectionStart As System.Int32,
         targetSelectionEnd As System.Int32, report As WordPlanReport, Optional deferReport As System.Boolean = False,
@@ -7346,6 +7403,7 @@ Public Class frmAIChat
         Dim batch As New WordBatchState()
         _chatBatchCancelled = False
         Dim boundTargets As New System.Collections.Generic.Dictionary(Of ParsedCommand, Microsoft.Office.Interop.Word.Range)()
+        Dim batchView As ChatBatchView = Nothing
         Try
         If notes IsNot Nothing AndAlso notes.Direct Then
             For i As System.Int32 = 0 To commands.Count - 1
@@ -7395,39 +7453,20 @@ Public Class frmAIChat
             End If
         End Try
 
-        ' ═════════════════════════════════════════════════════════════════════════════
-        ' ENSURE CURSOR IN MAIN STORY (NOT HEADER/FOOTER/COMMENT/FOOTNOTE)
-        ' ═════════════════════════════════════════════════════════════════════════════
-        Try
-            wordApp = Globals.ThisAddIn.Application
-
-            If wordApp IsNot Nothing AndAlso wordApp.ActiveDocument IsNot Nothing AndAlso wordApp.Selection IsNot Nothing Then
-                Dim currentDoc As Microsoft.Office.Interop.Word.Document = wordApp.ActiveDocument
-                Dim currentSel As Microsoft.Office.Interop.Word.Selection = wordApp.Selection
-                Dim currentStory As Word.WdStoryType = currentSel.StoryType
-
-                If currentStory <> Word.WdStoryType.wdMainTextStory Then
-                    wordApp.ActiveWindow.View.Type = Microsoft.Office.Interop.Word.WdViewType.wdPrintView
-
-                    Dim mainStoryRange As Word.Range = currentDoc.StoryRanges(Word.WdStoryType.wdMainTextStory)
-                    mainStoryRange.Collapse(Word.WdCollapseDirection.wdCollapseStart)
-                    mainStoryRange.Select()
-
-                    currentSel.Collapse(Word.WdCollapseDirection.wdCollapseStart)
-                End If
+        If commands.Count > 0 Then
+            Dim commandWindow As Microsoft.Office.Interop.Word.Window = If(requestWindow, wordApp.ActiveWindow)
+            If commandWindow Is Nothing OrElse commandWindow.Document IsNot doc OrElse wordApp.ActiveWindow IsNot commandWindow Then
+                Throw New System.InvalidOperationException("The original Word window changed before editing.")
             End If
-        Catch ex As Exception
-            Debug.WriteLine($"Warning: Could not reset to main story: {ex.Message}")
-        End Try
-
-        If commands.Count() > 0 Then
-
-            If wordApp IsNot Nothing AndAlso wordApp.ActiveWindow IsNot Nothing Then
-                With wordApp.ActiveWindow.View
-                    .RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
-                    .ShowRevisionsAndComments = False
-                End With
+            batchView = New ChatBatchView(commandWindow)
+            Dim currentSel As Microsoft.Office.Interop.Word.Selection = commandWindow.Selection
+            If currentSel IsNot Nothing AndAlso currentSel.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                batchView.MainStoryView()
+                Dim mainStoryRange As Microsoft.Office.Interop.Word.Range = doc.StoryRanges(Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory)
+                mainStoryRange.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
+                mainStoryRange.Select()
             End If
+            batchView.ShowFinalText()
         End If
 
         CaptureBatchTargets(batch, commands, doc, OnlySelection, targetSelectionStart, targetSelectionEnd, boundTargets, report.ExpectedSource)
@@ -7570,7 +7609,7 @@ Public Class frmAIChat
                             Continue For
                         End If
                         commandSuccess = ExecuteReplaceCommand(pc.Argument1, pc.Argument2, OnlySelection, MarkerChar, pc.MatchSpec, pc.MatchFormatSpec,
-                            If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing), exactTarget)
+                            If(OnlySelection, doc.Range(targetSelectionStart, targetSelectionEnd), Nothing), exactTarget, pc.InlineFormats)
 
                     Case "insertafter"
                         commandDescription = $"Inserting '{pc.Argument2}' after '{pc.Argument1}'"
@@ -7700,18 +7739,12 @@ Public Class frmAIChat
 
             If Not inlineCommit Then InfoBox.ShowInfoBox("")
 
-            If requestWindow Is Nothing OrElse wordApp.ActiveWindow Is requestWindow Then
-                With wordApp.ActiveWindow.View
-                    .RevisionsView = Microsoft.Office.Interop.Word.WdRevisionsView.wdRevisionsViewFinal
-                    .ShowRevisionsAndComments = True
-                End With
-            Else
-                activateDocumentAfterCommands = False
-            End If
+            If requestWindow IsNot Nothing AndAlso wordApp.ActiveWindow IsNot requestWindow Then activateDocumentAfterCommands = False
         End If
 
         End If
         Finally
+            batchView?.Restore()
             batch.Release()
             For Each bound As Microsoft.Office.Interop.Word.Range In boundTargets.Values
                 ReleaseWordRange(bound)
@@ -8462,7 +8495,8 @@ Public Class frmAIChat
     '''   at end-of-cell markers.
     ''' </remarks>
     Private Function ExecuteReplaceCommand(oldText As System.String, newText As System.String, OnlySelection As Boolean, Marker As System.String, Optional matchSpec As ParsedCommandMatchSpec = Nothing, Optional matchFormatSpec As ParsedCommandFormat = Nothing, Optional pinnedScope As Microsoft.Office.Interop.Word.Range = Nothing,
-                                           Optional exactTarget As Microsoft.Office.Interop.Word.Range = Nothing) As Boolean
+                                           Optional exactTarget As Microsoft.Office.Interop.Word.Range = Nothing,
+                                           Optional inlineFormats As InkyChatFormatting = Nothing) As Boolean
         _lastReplaceMayHavePartialChanges = False
         _lastReplaceFailureMessage = System.String.Empty
         _lastChatControlIssue = System.String.Empty
@@ -8579,13 +8613,13 @@ Public Class frmAIChat
                         ' references again before writing and checks the result afterwards.
                         Dim applied As System.Boolean
                         Using ThisAddIn.BeginMarkupAuthorScope(doc.Application)
-                            applied = ApplyVerifiedChatBlock(exactTarget, oldText, newText, searchTrace, _lastReplaceMayHavePartialChanges)
+                            applied = ApplyVerifiedChatBlock(exactTarget, oldText, newText, searchTrace, _lastReplaceMayHavePartialChanges, inlineFormats:=inlineFormats)
                         End Using
                         If applied Then searchTraceOutcome = "consolidated-verified"
                         Return applied
                     End If
                     Dim noteSucceeded As System.Boolean = ApplyNoteReplacement(doc, doc.Range(noteStart, searchEnd),
-                        New ParsedCommand With {.Command = "replace", .Argument1 = oldText, .Argument2 = newText, .MatchSpec = matchSpec, .MatchFormatSpec = matchFormatSpec}, searchTrace)
+                        New ParsedCommand With {.Command = "replace", .Argument1 = oldText, .Argument2 = newText, .MatchSpec = matchSpec, .MatchFormatSpec = matchFormatSpec, .InlineFormats = inlineFormats}, searchTrace)
                     searchTraceOutcome = If(noteSucceeded, "native-notes-verified", "native-note-edit-stopped")
                     Return noteSucceeded
                 Finally
@@ -9074,16 +9108,16 @@ Public Class frmAIChat
                         Dim inlineOnly = needRenderer AndAlso plainTarget.Fields.Count = 0 AndAlso
                             Not ThisAddIn.ContainsChatWordStructure(exactOriginal) AndAlso
                             Not ThisAddIn.ContainsChatWordStructure(adjustedNewText) AndAlso
-                            ReadControlText(adjustedNewText, emphasisText, emphasisRuns) AndAlso emphasisRuns.Count > 0
+                            ReadControlText(adjustedNewText, emphasisText, emphasisRuns) AndAlso (emphasisRuns.Count > 0 OrElse inlineFormats IsNot Nothing)
                         If inlineOnly Then
-                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, emphasisText, searchTrace, replacementAttemptStarted, emphasisRuns) Then
+                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, emphasisText, searchTrace, replacementAttemptStarted, emphasisRuns, inlineFormats:=inlineFormats) Then
                                 _lastReplaceMayHavePartialChanges = replacementAttemptStarted OrElse replaceCount > 0
                                 searchTraceOutcome = "emphasis-not-verified"
                                 Exit For
                             End If
                         ElseIf Not needRenderer AndAlso plainTarget.Fields.Count = 0 AndAlso Not ThisAddIn.ContainsChatWordStructure(exactOriginal) AndAlso Not ThisAddIn.ContainsChatWordStructure(adjustedNewText) Then
                             Dim exactNew As System.String = If(chkConvertMarkdown.Checked, NormalizeWordReplacementPlanText(adjustedNewText), ThisAddIn.PrepareChatPlainTarget(exactOriginal, adjustedNewText))
-                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, exactNew, searchTrace, replacementAttemptStarted) Then
+                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, exactNew, searchTrace, replacementAttemptStarted, inlineFormats:=inlineFormats) Then
                                 _lastReplaceMayHavePartialChanges = replacementAttemptStarted OrElse replaceCount > 0
                                 searchTraceOutcome = "block-not-verified"
                                 Exit For
@@ -9105,7 +9139,7 @@ Public Class frmAIChat
                                 searchTraceOutcome = "control-rewrite-blocked"
                                 Exit For
                             End If
-                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, plain, searchTrace, replacementAttemptStarted, styles) Then
+                            If Not ApplyVerifiedChatBlock(plainTarget, exactOriginal, plain, searchTrace, replacementAttemptStarted, styles, inlineFormats:=inlineFormats) Then
                                 _lastReplaceMayHavePartialChanges = replacementAttemptStarted OrElse replaceCount > 0
                                 searchTraceOutcome = "control-block-not-verified"
                                 Exit For

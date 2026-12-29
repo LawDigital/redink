@@ -276,22 +276,59 @@ Partial Friend NotInheritable Class WordAutoPane
         Return first
     End Function
 
-    Private Function CaptureReply() As ReplyTarget
-        If Not IsTarget() Then Return Nothing
+    ' Wait only for the Word editor of this exact unsent item. A pane that
+    ' opened automatically can still be waiting for its first editor binding.
+    ' Once bound, a different editor is a hard stop. Never redirect to ActiveWindow.
+    Private Async Function PrepareReplyEditorAsync(token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
+        For attempt As System.Int32 = 0 To 20
+            token.ThrowIfCancellationRequested()
+            If Not MailSessionOpen() OrElse Not ReviewHostVisible() Then Return False
+            Dim unavailable As System.Boolean
+            Dim editor = Globals.ThisAddIn.PinnedDraftEditor(MailOwner, MailDraft, unavailable)
+            If editor IsNot Nothing Then Return BindMailEditor(editor) AndAlso CanResumeMail(MailDraft)
+            If Not unavailable OrElse attempt = 20 Then Return False
+            If attempt = 0 Then
+                _replyNote.Text = "Waiting for Outlook to finish opening the draft…"
+                _reviewView?.RefreshView()
+            End If
+            Await System.Threading.Tasks.Task.Delay(250, token)
+            Await ThisAddIn.AutoUiThread()
+        Next
+        Return False
+    End Function
+
+    Private Function CaptureReply(Optional forGenerate As System.Boolean = False) As ReplyTarget
+        If forGenerate Then
+            If Not ReplyOwnerMatches(chat:=False) Then Return Nothing
+        ElseIf Not MailOwnsInput() OrElse Not IsTarget() Then
+            Return Nothing
+        End If
+        RefreshReplyBoundary()
         Dim result As New ReplyTarget With {.Limit = ReviewEnd(), .StoryEnd = Document.Content.End,
             .ModelKey = ModelStamp(), .Subject = If(MailDraft.Subject, ""),
             .HistoryStart = If(_incoming Is Nothing, -1, _incoming.Start)}
+        If result.Limit < 0 OrElse result.Limit > result.StoryEnd Then Return Nothing
+        ' Mail and Generate can both use the verified top of the draft.
+        ' StartTurn rejects an empty selection in Selection mode before
+        ' building the payload. Never borrow a cursor from another window.
         Dim pos As System.Int32 = -1
-        Try
-            Dim selection = ReviewSelection()
-            If selection IsNot Nothing AndAlso selection.Document Is Document AndAlso
-               selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
-                pos = ReplyPosition(selection.Start, selection.End, result.Limit)
-                If pos >= 0 Then result.SelectionEnd = selection.End
-            End If
-        Catch ex As System.Runtime.InteropServices.COMException
-            System.Diagnostics.Trace.WriteLine("MailAuto.Generate: no accessible cursor, using top of draft.")
-        End Try
+        If result.Limit > 0 Then
+            Try
+                Dim selection = ReviewSelection()
+                If Not forGenerate AndAlso Not MailOwnsInput() Then Return Nothing
+                If selection IsNot Nothing AndAlso selection.Document Is Document AndAlso
+                   selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                    Dim first As System.Int32 = selection.Start
+                    Dim last As System.Int32 = selection.End
+                    pos = ReplyPosition(first, last, result.Limit)
+                    If pos >= 0 Then result.SelectionEnd = last
+                End If
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("MailAuto.Capture: selection unavailable " & ex.HResult.ToString("X8"))
+                If Not forGenerate AndAlso Not MailOwnsInput() Then Return Nothing
+            End Try
+        End If
+        If pos < 0 Then System.Diagnostics.Trace.WriteLine("MailAuto.Capture: using start of draft.")
         result.HasCursor = pos >= 0
         result.AtTop = pos <= 0
         result.Position = System.Math.Max(0, pos)
@@ -303,19 +340,28 @@ Partial Friend NotInheritable Class WordAutoPane
         Return result
     End Function
 
-    Private Function ValidReplySite(target As ReplyTarget, Optional chat As System.Boolean = False) As System.Boolean
+    ' A subject change or a replacement with its own verified range does not
+    ' edit the cursor position. Only insertions need the additional point check.
+    Private Function SameReplySnapshot(target As ReplyTarget, chat As System.Boolean) As System.Boolean
         If target Is Nothing Then Return False
         target.Problem = "Return to the original draft and try again."
-        If Not ReplyOwnerMatches(chat) OrElse (Not chat AndAlso Not ReviewHostVisible()) Then Return False
+        If Not ReplyOwnerMatches(chat) Then Return False
         target.Problem = "Outlook is busy. Wait for the active operation to finish."
         If Globals.ThisAddIn.AutoForegroundBusy() Then Return False
         target.Problem = "The draft, subject, signature or review boundary changed. Check the draft and retry."
+        RefreshReplyBoundary()
         If ModelStamp() <> target.ModelKey OrElse Document.Content.End <> target.StoryEnd OrElse ReviewEnd() <> target.Limit OrElse
            Not System.String.Equals(If(MailDraft.Subject, ""), target.Subject, System.StringComparison.Ordinal) OrElse
            If(_incoming Is Nothing, -1, _incoming.Start) <> target.HistoryStart OrElse
            Not System.String.Equals(If(Document.Range((target.Limit), (target.StoryEnd)).Text, ""), target.Remainder, System.StringComparison.Ordinal) OrElse
            Not System.String.Equals(If(Document.Range((0), (target.Position)).Text, ""), target.Before, System.StringComparison.Ordinal) OrElse
            Not System.String.Equals(If(Document.Range((target.Position), (target.Limit)).Text, ""), target.After, System.StringComparison.Ordinal) Then Return False
+        target.Problem = ""
+        Return True
+    End Function
+
+    Private Function ValidReplySite(target As ReplyTarget, Optional chat As System.Boolean = False) As System.Boolean
+        If Not SameReplySnapshot(target, chat) Then Return False
         target.Problem = "Click in an editable paragraph outside fields, links, objects and protected revisions."
         Dim point = Document.Range((target.Position), (target.Position))
         If point.Document IsNot Document OrElse point.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
@@ -351,8 +397,12 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim point = Document.Range((target.Position), (target.Position))
         Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(point, mail:=True)
         Dim value As System.String = InsertionText(target, quotes.FormatProse(text))
-        If point.Start <> target.Position OrElse point.End <> point.Start OrElse ReplyKeyPending(chat) OrElse
+        If point.Start <> target.Position OrElse point.End <> point.Start OrElse
            Not ReplyOwnerMatches(chat) OrElse token.IsCancellationRequested Then Return False
+        If ReplyKeyPending(chat) Then
+            target.Problem = "Outlook is processing new input. Wait until it finishes and try again."
+            Return False
+        End If
         attempted = True
         point.Text = value
         If Not ReplyOwnerMatches(chat) Then Return False
@@ -450,6 +500,15 @@ Partial Friend NotInheritable Class WordAutoPane
         If _reviewView IsNot Nothing Then _reviewView.RefreshView()
     End Sub
 
+    Private Function ReplyInputPending() As System.Boolean
+        If _hwnd = System.IntPtr.Zero OrElse GetForegroundWindow() <> _hwnd Then Return False
+        If KeyPending() OrElse System.Windows.Forms.Control.MouseButtons <> System.Windows.Forms.MouseButtons.None Then Return True
+        If GetFocus() = System.IntPtr.Zero OrElse MailOwnsInput() Then Return False
+        Dim stamp As System.UInt32
+        Dim elapsed As System.Int64 = IdleMilliseconds(stamp)
+        Return elapsed >= 0 AndAlso elapsed < 550
+    End Function
+
     Private Async Sub GenerateReplyClick(sender As System.Object, e As System.EventArgs)
         If _replyCancellation IsNot Nothing Then
             CancelReply()
@@ -457,7 +516,8 @@ Partial Friend NotInheritable Class WordAutoPane
         End If
         If _acting OrElse _configuring OrElse _closing OrElse _disconnected OrElse Not _on.Enabled Then Return
         Dim attempted As System.Boolean = False
-        Dim completion As System.String = "Cannot insert here. Check the draft and insertion point."
+        Dim completion As System.String = "Outlook could not open the original editable draft. Check that it is still open."
+        Dim phase As System.String = "capture"
         Dim source As System.Threading.CancellationTokenSource = Nothing
         Try
             source = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(Globals.ThisAddIn.HostWindowLifetimeToken)
@@ -466,8 +526,17 @@ Partial Friend NotInheritable Class WordAutoPane
             SetReplyBusy(True)
             _replyNote.Text = "Preparing draft…"
             _replyNote.Refresh()
-            Dim target = CaptureReply()
-            If Not ValidReplySite(target) Then Return
+            Dim token As System.Threading.CancellationToken = source.Token
+            Dim ready As System.Boolean = Await PrepareReplyEditorAsync(token)
+            Await ThisAddIn.AutoUiThread()
+            token.ThrowIfCancellationRequested()
+            If Not ready Then Return
+            Dim target = CaptureReply(forGenerate:=True)
+            If target Is Nothing Then Return
+            If Not ValidReplySite(target) Then
+                completion = target.Problem
+                Return
+            End If
             Dim instruction As System.String = _replyInput.Text.Trim()
             If instruction.Length = 0 AndAlso System.String.IsNullOrWhiteSpace(target.Before & target.After) AndAlso
                 target.HistoryStart < 0 AndAlso System.String.IsNullOrWhiteSpace(IncomingText()) Then
@@ -486,12 +555,14 @@ Partial Friend NotInheritable Class WordAutoPane
                 .before = target.Before, .after = target.After, .remainder = target.Remainder})
             Dim context = Global.SharedLibrary.SharedLibrary.SharedMethods.CreateIsolatedModelCallContext(ThisAddIn._context)
             _replyNote.Text = If(target.AtTop, "Writing at the top…", "Writing at the cursor…")
-            Dim token As System.Threading.CancellationToken = source.Token
+            phase = "model"
+            token.ThrowIfCancellationRequested()
             Dim job As System.Threading.Tasks.Task(Of System.String) = System.Threading.Tasks.Task.Run(
                 Function() ComposeReplyAsync(context, payload, token), token)
             Await System.Threading.Tasks.Task.WhenAny(job)
             Await ThisAddIn.AutoUiThread()
             Dim text As System.String = job.GetAwaiter().GetResult()
+            phase = "insert"
             If _closing OrElse IsDisposed OrElse Globals.ThisAddIn.AutoDocumentBusy() Then Return
             token.ThrowIfCancellationRequested()
             completion = "Draft or editor changed. Check the position and generate again."
@@ -504,7 +575,22 @@ Partial Friend NotInheritable Class WordAutoPane
                     End If
                 End If
             End If
+            ' A range write needs no keyboard focus. Let pending input settle,
+            ' including typing in a recipient field, without waiting for a body
+            ' click or touching the editor. Never retry a write.
+            Do While ReplyInputPending()
+                If Not MailSessionOpen() OrElse Globals.ThisAddIn.AutoDocumentBusy() Then Return
+                Await System.Threading.Tasks.Task.Delay(250, token)
+                Await ThisAddIn.AutoUiThread()
+                token.ThrowIfCancellationRequested()
+            Loop
+            ready = Await PrepareReplyEditorAsync(token)
+            Await ThisAddIn.AutoUiThread()
+            token.ThrowIfCancellationRequested()
+            If Not ready Then Return
             If Not InsertReply(target, text, token, attempted) Then
+                If Not attempted Then token.ThrowIfCancellationRequested()
+                If target.Problem.Length > 0 Then completion = target.Problem
                 If attempted Then completion = "Check the draft. Outlook could not verify the insertion. No retry."
                 Return
             End If
@@ -513,9 +599,16 @@ Partial Friend NotInheritable Class WordAutoPane
         Catch ex As System.OperationCanceledException
             completion = If(source IsNot Nothing AndAlso source.IsCancellationRequested, "Cancelled.", "Generation timed out.")
         Catch ex As System.Exception
-            completion = If(attempted, "Check the draft. An insertion may already be visible. No retry.",
-                "Could not generate a verified message. Check the model and its context limit. The thread was not shortened.")
-            System.Diagnostics.Trace.WriteLine("MailAuto.Generate: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            If attempted Then
+                completion = "Check the draft. An insertion may already be visible. No retry."
+            ElseIf phase = "model" Then
+                completion = "Could not generate a verified message. Check the model and its context limit. The thread was not shortened."
+            ElseIf phase = "insert" Then
+                completion = "Outlook could not verify the original draft. Nothing was inserted."
+            Else
+                completion = "Outlook could not read the editable draft. No request was sent."
+            End If
+            System.Diagnostics.Trace.WriteLine("MailAuto.Generate." & phase & ": " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
         Finally
             _replyCancellation = Nothing
             If source IsNot Nothing Then source.Dispose()

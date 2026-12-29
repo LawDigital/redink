@@ -60,6 +60,8 @@ svg.icon{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.65;
 #scope .switch{margin-left:auto;flex-direction:row-reverse;font-size:calc(12px * var(--text-scale,.95));font-weight:500}
 .switch input{appearance:none;margin:0;display:block;background:#bdbec3;border:1px solid transparent;width:30px;height:17px;border-radius:25px;cursor:pointer;position:relative;flex-shrink:0}
 .switch input:checked{background:var(--red)}
+#scope.mailScope .switch:has(input:disabled){opacity:.46;cursor:default}
+#scope.mailScope .switch input:disabled{cursor:default}
 .switch input:before{content:"";display:block;background:white;border-radius:50%;height:13px;width:13px;margin:1px;box-shadow:0 1px 2px #13101d2b;transition:transform .1s}
 .switch input:checked:before{transform:translateX(13px)}
 #box{max-width:700px;margin:auto;border:1px solid #cdccd0;border-radius:13px;background:white;box-shadow:0 2px 4px #10091906}
@@ -107,9 +109,11 @@ textarea::placeholder{color:#818087}
 /* The same body size for both hosts and modes, including wide windows. */
 .question,.answer,#input,#cards article{font-size:inherit}
 #detach{width:auto;gap:4px;padding:0 6px;font-size:calc(12px * var(--text-scale,.95))}
-#mailHistory{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;max-width:100%;overflow-wrap:anywhere;margin:2px 4px;padding:3px 5px;color:var(--muted);font-size:calc(12px * var(--text-scale,.95));background:transparent;border:0;border-radius:6px}
-#mailHistory:hover:not(:disabled){color:var(--red);background:var(--light)}
+#mailHistory,#historyPeriod{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;max-width:100%;overflow-wrap:anywhere;margin:2px 4px;padding:3px 5px;color:var(--muted);font-size:calc(12px * var(--text-scale,.95));background:transparent;border:0;border-radius:6px}
+#historyPeriod{margin-left:0;text-decoration:underline;text-underline-offset:2px}
+#mailHistory:hover:not(:disabled),#historyPeriod:hover:not(:disabled){color:var(--red);background:var(--light)}
 #mailHistory .icon{width:15px;height:15px}
+#historyPeriod .icon{width:13px;height:13px}
 #clearNow{width:auto;gap:4px;padding:0 6px;color:var(--red);font-size:calc(12px * var(--text-scale,.95));margin-right:5px}
 #clearNow:hover:not(:disabled){background:var(--light)}
 @container (max-width:410px){#clearNow span{display:none}}
@@ -328,7 +332,8 @@ textarea::placeholder{color:#818087}
 <div id="resultButtons"><button id="resultCopy"><i data-icon="copy"></i><span id="resultCopyLabel"></span></button><button id="resultMerge"></button><button id="resultMark"></button></div>
 </section>
 <div id="mailActions" hidden style="display:flex;flex-wrap:wrap;align-items:center">
-<button id="mailHistory" title="Continue or delete mail chats. Chats and text context are saved for 3 days after the last message." hidden><i data-icon="lines"></i><span>Recent chats · Saved for 3 days</span></button>
+<button id="mailHistory" hidden><i data-icon="lines"></i><span>Recent chats</span></button>
+<button id="historyPeriod" hidden><i data-icon="pen"></i><span></span></button>
 </div>
 <section id="conversation" tabindex="0">
 <div class="thread" id="thread" aria-live="polite"></div>
@@ -483,7 +488,8 @@ function menu(open){visible('moreMenu',open);$('more').setAttribute('aria-expand
 $('more').onclick=()=>menu($('moreMenu').hidden)
 document.addEventListener('click',e=>{if(!e.target.closest('#more'))menu(false)})
 for(const key of ['retry','chooseText','persona','mission','archive','editPersona','manageDocs','manageIndexes','autoRespond','sortOut','sendDoc','hide','detach','importChat','copyall','copylast','clear','model','tools','reset','pause','reviewAll'])$(key).onclick=()=>post(key)
-$('mailHistory').onclick=()=>post(state?.wordHistoryDays?'recentChats':'importChat')
+$('mailHistory').onclick=()=>post(state?.mailChat?'importChat':'recentChats')
+$('historyPeriod').onclick=()=>post('historyPeriod')
 $('clearNow').onclick=()=>{
  if(options||!state?.canClear||$('clearNow').disabled)return
  post(review?'clearHints':'clearNow')
@@ -600,8 +606,10 @@ function layout(){
  for(const id of ['conversation','composer','thinking'])visible(id,!review&&!options)
  for(const id of ['reviewHead','reviewList','reviewFoot'])visible(id,review&&!options)
  if(!review||options)visible('passageDetails',false)
- visible('mailActions',(!!state.mailChat||state.wordHistoryDays>0)&&!options&&!review)
- visible('mailHistory',(!!state.mailChat||state.wordHistoryDays>0)&&!options&&!review)
+ const showHistory=!!(state.mailChat||state.wordHistoryDays>0||state.excelHistoryDays>0)&&!options&&!review
+ visible('mailActions',showHistory)
+ visible('mailHistory',showHistory)
+ visible('historyPeriod',showHistory&&(state.wordHistoryDays>0||state.mailHistoryDays>0||state.excelHistoryDays>0))
  visible('clearNow',!options)
  visible('options',options);visible('chatSettings',!review);visible('reviewSettings',review)
  visible('talk',!mail||!!mail.chatAvailable);visible('auto',!discuss&&(!excel||!!state.excelReviewAvailable)&&!helpMode);visible('detach',true)
@@ -914,10 +922,9 @@ function render(s,f){
  }
  state=s;flags=f;review=s.mode==='review';discuss=s.mode==='discuss';mail=s.mail
  if(first){
-  if(s.mode==='chat'){
-   version=s.draftVersion||0 // A restarted controller resumes the host's current draft.
-   initWordScrolling()
-  }
+  // The host keeps its draft version across Classic/Modern view changes.
+  version=s.draftVersion||0
+  if(s.mode==='chat')initWordScrolling()
   $('pane').classList.toggle('mail',!!mail)
   $('pane').classList.toggle('discuss',discuss)
   if(discuss)$('talk').textContent='Discuss This'
@@ -956,24 +963,37 @@ function render(s,f){
  else if(discuss)renderDiscussion(s)
  else renderOffice(s,opening)
  if(discuss||s.mode==='chat')renderRequest(s)
- if(s.wordHistoryDays>0){
-  const period=s.wordHistoryDays+(s.wordHistoryDays===1?' day':' days')
-  const history=$('mailHistory')
-  history.querySelector('span').textContent='Recent chats · Saved for '+period
-  setTitle(history,'Continue or delete Word chats. Your current chat is saved before switching.')
-  history.disabled=!s.canSend||!s.canLoad
+ const days=s.wordHistoryDays||s.mailHistoryDays||s.excelHistoryDays
+ if(days>0||s.mailChat){
+  const blocked=!s.canSend||!s.canLoad
+  const history=$('mailHistory'),edit=$('historyPeriod')
+  setTitle(history,s.mailChat?'Continue or delete Outlook chats. Your current chat is saved before switching.':
+   excel?'Excel reopens the latest chat across workbooks. Manage the saved chat.':
+   'Continue or delete Word chats. Your current chat is saved before switching.')
+  history.disabled=blocked
+  if(days>0){
+   const period=days+(days===1?' day':' days')
+   edit.querySelector('span').textContent='Keep for '+period
+   setTitle(edit,'Change how long to keep recent chats. Current setting: '+period+'.')
+   edit.disabled=blocked
+  }
  }
  if(s.mailChat){
   if(first){
    $('document').innerHTML=icon('file')
-   $('document').append(elem('span','Mail'))
-   setTitle($('document'),'Include the draft and complete mail history')
-   setTitle($('selection'),'Use only the selection in the draft')
+   $('document').append(elem('span'))
+   $('scope').classList.add('mailScope')
    input.placeholder='Ask Inky…'
   }
-  $('mailHistory').disabled=!s.canSend||!s.canLoad
   visible('importChat',false)
-  visible('trackMailRow',!!flags.trackMail)
+  const caption=flags.document.caption||'Mail'
+  const mailLabel=$('document').querySelector('span')
+  if(mailLabel.textContent!==caption)mailLabel.textContent=caption
+  setTitle($('document'),s.compose?'Include the draft and complete mail history':
+   s.mailCount>1?'Include all '+s.mailCount+' selected messages (read only)':s.mailCount===1?'Include the selected message (read only)':s.name)
+  setTitle($('selection'),s.compose?'Use only the selection in the draft':'Select text in an editable draft to use Selection')
+  $('write').parentElement.title=s.compose?'Allow changes to this draft':'Open an editable draft to allow changes'
+  visible('trackMailRow',!!flags.trackMail&&s.compose)
   $('auto').disabled=!s.compose
   $('auto').title=s.compose?'Inky Auto':'Open a draft to use Inky Auto'
   setTitle($('agentModelBtn'),'Agentic Mode · Analyse mail and prepare edits using the Outlook orchestrator')
@@ -1029,6 +1049,7 @@ function renderOffice(s,opening){
   $('models').textContent=s.models
   $('intro').textContent=active?'Suggestions will appear here as you write.':'Turn on review to check your text as you write.'
   $('pause').textContent=s.pause;$('pause').disabled=!s.canPause
+  if(s.applyTip)$('apply').title=s.applyTip
   $('apply').textContent=s.apply;visible('apply',s.canApply)
   $('reset').textContent=s.reset;$('reset').disabled=!s.canReset
   if(s.sheetReview){

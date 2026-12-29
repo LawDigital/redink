@@ -197,7 +197,7 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Shared Function Fingerprint(source As AutoSource) As System.String
         Return frmAIChat.AutoHistoryKey(source.Finish.ToString(System.Globalization.CultureInfo.InvariantCulture) &
-            Microsoft.VisualBasic.vbNullChar & PassageKey(source.Text, source.ProofingLanguage))
+            Microsoft.VisualBasic.vbNullChar & PassageKey(source))
     End Function
 
     Private Function HistoryCriteria(deep As System.Boolean) As System.String

@@ -195,22 +195,13 @@ Partial Public Class frmAIChat
 
     Private Sub ChangeRetentionDays()
         Dim current As System.Int32 = RetentionDays
-        Dim answer As System.String
-        Using ownerScope As System.IDisposable = ChatDialogScope()
-            answer = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomInputBox(
-                "How many days should Word keep inactive chats and saved Inky Auto hints? Chats expire after their last change and hints after creation. Applies to all documents and the previous shared chat. Default 3.",
-                "Word chat history", True, current.ToString(System.Globalization.CultureInfo.InvariantCulture))
-        End Using
-        If System.String.IsNullOrWhiteSpace(answer) Then Return
         Dim days As System.Int32
-        If Not System.Int32.TryParse(answer.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, days) OrElse days < 1 Then
-            ChatMessage("Enter a positive whole number of days.")
-            Return
-        End If
-        If days = current Then Return
-        If days < current AndAlso ChatConfirmation(
-            "Delete inactive chats, saved context copies and Inky Auto hints aged " & days.ToString() & " days or more?",
-            "Shorten and delete", "Cancel") <> 1 Then Return
+        Using ownerScope As System.IDisposable = ChatDialogScope()
+            days = Global.SharedLibrary.SharedLibrary.SharedMethods.ChooseChatRetentionDays(current, "Word chat history",
+                "How many days should Word keep inactive chats and saved Inky Auto hints? Chats expire after their last change and hints after creation. Applies to all documents and the previous shared chat.",
+                "inactive Word chats, saved context copies and Inky Auto hints")
+        End Using
+        If days = current OrElse ChatLifetimeEnded OrElse RetentionDays <> current Then Return
         Try
             My.Settings.WordChatRetentionDays = days
             My.Settings.Save()
@@ -219,6 +210,7 @@ Partial Public Class frmAIChat
             Throw
         End Try
         WordHintStore.Cleanup(days)
+        If days < current Then CollectChatHistory(Globals.ThisAddIn.DocumentChatSessions(), Nothing)
         For Each chat In Globals.ThisAddIn.DocumentChatSessions()
             If chat.ChatLifetimeEnded Then Continue For
             If chat._recentButton IsNot Nothing Then chat._recentButton.Text = "Recent chats · " & chat.HistoryPeriod()
@@ -231,8 +223,7 @@ Partial Public Class frmAIChat
     Private _recentButton As System.Windows.Forms.Button
 
     Private Function HistoryPeriod() As System.String
-        Dim days = RetentionDays
-        Return days.ToString() & If(days = 1, " day", " days")
+        Return Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryPeriod(RetentionDays)
     End Function
 
     Private Function ReadyForHistory() As System.Boolean
@@ -257,58 +248,34 @@ Partial Public Class frmAIChat
 
     Private Sub ShowRecentWordChats()
         If Not ReadyForHistory() Then Return
-        Dim menu As New System.Windows.Forms.ContextMenuStrip()
+        Dim picker As InkyRecentChats = Nothing
         Try
             Dim copies = AvailableWordChats(includeCurrent:=True)
-            If Not ReadyForHistory() Then
-                menu.Dispose()
-                Return
-            End If
+            If Not ReadyForHistory() Then Return
             copies.Sort(Function(a, b) b.Modified.CompareTo(a.Modified))
-            menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("Word chats and text context · " & HistoryPeriod()) With {.Enabled = False})
+            picker = InkyRecentChats.Open(_chatFrame)
+            If picker Is Nothing Then Return
             For Each copy In copies
                 Dim source As ChatCopy = copy
                 Dim current = source.IsOpen AndAlso source.Key = _storageKey
-                Dim row As New System.Windows.Forms.ToolStripMenuItem(source.Description().Replace("&", "&&")) With {
-                    .Checked = current}
+                Dim withText As System.Action = Nothing
+                Dim only As System.Action = Nothing
                 If Not current AndAlso Not source.Legacy AndAlso Not IsExpired(source.Modified, System.DateTime.UtcNow, RetentionDays) AndAlso
                    Not System.String.IsNullOrWhiteSpace(source.Transcript) Then
                     If If(source.IsOpen, source.LiveContext IsNot Nothing AndAlso source.LiveContext.Sources().Count > 0,
                           HasEarlierText(source.Key)) Then
-                        Dim withText As New System.Windows.Forms.ToolStripMenuItem("Continue with saved text context")
-                        AddHandler withText.Click, Sub() ContinueWordChat(source, True)
-                        row.DropDownItems.Add(withText)
+                        withText = Sub() ContinueWordChat(source, True)
                     End If
-                    Dim only As New System.Windows.Forms.ToolStripMenuItem("Continue with chat only")
-                    AddHandler only.Click, Sub() ContinueWordChat(source, False)
-                    row.DropDownItems.Add(only)
-                    row.DropDownItems.Add(New System.Windows.Forms.ToolStripSeparator())
+                    only = Sub() ContinueWordChat(source, False)
                 End If
-                Dim remove As New System.Windows.Forms.ToolStripMenuItem("Delete saved chat…")
-                AddHandler remove.Click, Sub() DeleteWordChats({source}, False)
-                row.DropDownItems.Add(remove)
-                menu.Items.Add(row)
+                picker.AddChat(source.Description(), current, withText, only, Sub() DeleteWordChats({source}, False))
             Next
-            If copies.Count = 0 Then menu.Items.Add(New System.Windows.Forms.ToolStripMenuItem("No recent chats") With {.Enabled = False})
-            menu.Items.Add(New System.Windows.Forms.ToolStripSeparator())
-            Dim deleteAll As New System.Windows.Forms.ToolStripMenuItem("Delete all Word chats…") With {.Enabled = copies.Count > 0}
-            AddHandler deleteAll.Click, Sub() DeleteWordChats(copies.ToArray(), True)
-            menu.Items.Add(deleteAll)
-            menu.Items.Add(New System.Windows.Forms.ToolStripSeparator())
-            Dim append As New System.Windows.Forms.ToolStripMenuItem("Import chat…")
-            AddHandler append.Click, AddressOf ImportPreviousChat
-            menu.Items.Add(append)
-            Dim retain As New System.Windows.Forms.ToolStripMenuItem("Keep for " & HistoryPeriod() & "…")
-            AddHandler retain.Click, Sub() EditHistoryPeriod()
-            menu.Items.Add(retain)
-            ' A submenu click can be dispatched after the parent has closed.
-            AddHandler menu.Closed, Sub() ReleaseHistoryMenu(menu)
-            Using scope As System.IDisposable = ChatDialogScope()
-                menu.Show(_chatFrame, New System.Drawing.Point(4, _chatFrame.Font.Height * 3),
-                          System.Windows.Forms.ToolStripDropDownDirection.BelowRight)
-            End Using
+            picker.AddOption("Keep for " & HistoryPeriod() & "…", Sub() EditHistoryPeriod())
+            If copies.Count > 0 Then picker.AddOption("Delete all Word chats…", Sub() DeleteWordChats(copies.ToArray(), True))
+            picker.AddOption("Import chat…", Sub() ImportPreviousChat(Me, System.EventArgs.Empty))
+            picker.Finish("Word chats and text context · " & HistoryPeriod())
         Catch ex As System.Exception
-            menu.Dispose()
+            picker?.Dispose()
             TraceWordPlan("Recent chats: " & ex.GetType().Name)
             ChatMessage("Word could not open recent chats. Please try again.")
         End Try
@@ -385,18 +352,6 @@ Partial Public Class frmAIChat
         ' Avoid opening every protected text file to populate a menu.
         Return System.IO.File.Exists(SnapshotPath(key))
     End Function
-
-    Private Sub ReleaseHistoryMenu(menu As System.Windows.Forms.ContextMenuStrip)
-        If _chatFrame.IsHandleCreated AndAlso Not _chatFrame.IsDisposed Then
-            Try
-                _chatFrame.BeginInvoke(New System.Action(Sub() menu.Dispose()))
-                Return
-            Catch ex As System.InvalidOperationException
-                TraceWordPlan("Chat menu closing: " & ex.GetType().Name)
-            End Try
-        End If
-        menu.Dispose()
-    End Sub
 
     Private Sub EditHistoryPeriod()
         If Not ReadyForHistory() Then Return

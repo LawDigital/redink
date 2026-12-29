@@ -616,6 +616,7 @@
     <Compile Include="WordInkySurface.vb" />
     <Compile Include="DiscussInky.Surface.vb" />
     <Compile Include="InkyChatCapability.vb" />
+    <Compile Include="InkyChatFormatting.vb" />
     <Compile Include="WordInkyChat.vb" />
     <Compile Include="WordInkyReview.vb" />
     <EmbeddedResource Include="WordInky.html">

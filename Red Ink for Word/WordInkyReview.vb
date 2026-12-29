@@ -232,7 +232,7 @@ Partial Friend NotInheritable Class WordAutoPane
             .canClear = CanClearHints(),
             .canReviewAll = CanReviewAll(), .reviewingAll = _manualScan,
             .pause = _pause.Text, .canPause = _pause.Enabled,
-            .apply = _all.Text, .spellingRevision = _spellingRevision, .canApply = _all.Visible AndAlso _all.Enabled AndAlso Not _acting,
+            .apply = _all.Text, .applyTip = _clearTip.GetToolTip(_all), .spellingRevision = _spellingRevision, .canApply = _all.Visible AndAlso _all.Enabled AndAlso Not _acting,
             .reset = _resetIgnored.Text, .canReset = _resetIgnored.Enabled,
             .idle = _idleDelay.Value, .proof = _proofDelay.Value, .deep = _contentDelay.Value,
             .goal = _goal.Text, .guidance = _guidance.Text}
@@ -286,7 +286,7 @@ Partial Friend NotInheritable Class WordAutoPane
                        _all.Visible Then
                         _all.PerformClick()
                     Else
-                        _notice = "Suggestions changed. Check the updated spelling count."
+                        _notice = "Suggestions changed. Check the updated correction count."
                         RequestCardRefresh()
                         _reviewView?.RefreshView()
                     End If

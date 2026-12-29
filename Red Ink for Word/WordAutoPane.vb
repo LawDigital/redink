@@ -239,7 +239,14 @@ Partial Friend NotInheritable Class WordAutoPane
         Return False
     End Function
 
-    Friend ReadOnly Document As Microsoft.Office.Interop.Word.Document
+    ' Outlook can display a compose pane before its Word editor exists.
+    ' Word supplies its document in the constructor as before.
+    Private _reviewDocument As Microsoft.Office.Interop.Word.Document
+    Friend ReadOnly Property Document As Microsoft.Office.Interop.Word.Document
+        Get
+            Return _reviewDocument
+        End Get
+    End Property
     Private _window As Microsoft.Office.Interop.Word.Window
     Private _hwnd As System.IntPtr
     Private _pane As Microsoft.Office.Tools.CustomTaskPane
@@ -368,7 +375,7 @@ Partial Friend NotInheritable Class WordAutoPane
             End Sub))
     End Sub
     Private ReadOnly _models As System.Windows.Forms.Label = Caption("")
-    Private ReadOnly _all As System.Windows.Forms.Button = ActionButton("Accept all spelling", AddressOf ApplyAll)
+    Private ReadOnly _all As System.Windows.Forms.Button = ActionButton("Accept all spelling and grammar", AddressOf ApplyAll)
     Private _shownSpelling As AutoSuggestion() = System.Array.Empty(Of AutoSuggestion)()
     Private _spellingRevision As System.Int64
     Private ReadOnly _clearHints As System.Windows.Forms.Button = ActionButton(Microsoft.VisualBasic.ChrW(&HE74D).ToString(), AddressOf ClearHintsClick)
@@ -381,7 +388,22 @@ Partial Friend NotInheritable Class WordAutoPane
     Private ReadOnly _pause As System.Windows.Forms.Button = ActionButton("Pause", AddressOf TogglePause)
     Private ReadOnly _settings As System.Windows.Forms.Button = ActionButton("Settings", AddressOf QueueOptions)
     Private ReadOnly _resetIgnored As System.Windows.Forms.Button = ActionButton("Reset ignored", AddressOf ResetIgnored)
-    Private _notice As System.String = ""
+    Private _noticeText As System.String = ""
+    Private _noticeIsConfirmation As System.Boolean
+    Private Property _notice As System.String
+        Get
+            Return _noticeText
+        End Get
+        Set(value As System.String)
+            _noticeText = value
+            _noticeIsConfirmation = False
+        End Set
+    End Property
+
+    Private Sub ReportApplied(done As System.Int32, requested As System.Int32, suffix As System.String)
+        _notice = "Applied: " & done.ToString() & ". " & suffix
+        _noticeIsConfirmation = done > 0 AndAlso done = requested AndAlso suffix.Length = 0
+    End Sub
     ' Only the presentation queue owns this low-priority WinForms timer.
     ' Never poll Office, the keyboard, the selection or a worker from it.
     Private Const CardInterval As System.Int32 = 35
@@ -530,7 +552,7 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Friend Sub New(doc As Microsoft.Office.Interop.Word.Document)
         LoadIntervals()
-        Document = doc
+        _reviewDocument = doc
         Me.Dock = System.Windows.Forms.DockStyle.Fill
         Me.Font = New System.Drawing.Font("Segoe UI", 9.0F)
         Me.Padding = New System.Windows.Forms.Padding(3)
@@ -541,7 +563,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Next
         Dim header = Row()
         _all.Visible = False
-        _clearTip.SetToolTip(_all, "Accept all verified spelling corrections in the current review scope, including those below the visible cards. Grammar, punctuation, style and content stay unchanged.")
+        _clearTip.SetToolTip(_all, "Accept all verified spelling and grammar corrections in the current review scope, including those below the visible cards. Punctuation, style and content stay unchanged.")
         _hintCount.Margin = New System.Windows.Forms.Padding(2, 7, 4, 2)
         _clearHints.AccessibleName = "Clear all hints"
         _clearHints.Font = _clearFont
@@ -857,28 +879,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _pause.Enabled = _accepted
             _rest.Enabled = True
             If _savedChecks <> ContentChecks() OrElse _savedGuide <> _guidance.Text OrElse _savedGoal <> _goal.Text.Trim() Then
-                ' Whole-document Word review is driven by the cleared passage
-                ' flags below. Only edit/visit-based scopes need a separate trigger.
-                _criteriaPending = Not FullDocumentReview() AndAlso ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
-                _deep.ClearRequest()
-                ResetComparisons()
-                _clearedRevision = -1
-                _deep.Unassigned = False
-                _deep.InvalidSample = Nothing
-                _deep.Notice = ""
-                _deep.Failures = 0
-                _hints.RemoveAll(Function(h) h.Deep)
-                _suppressed.RemoveAll(Function(h) h.Deep)
-                TrimAnchors()
-                For Each block As Passage In _blocks.Values.Concat(_unplaced.Values.SelectMany(Function(group) group))
-                    block.ContentRepair = False
-                    block.ContentDone = False
-                    block.ComparedSource = Nothing
-                    block.ContentSkipped = False
-                    block.ContentBatchLimit = System.Int32.MaxValue
-                    block.IgnoredContent = False
-                Next
-                _deep.NextRun = System.DateTime.MinValue
+                InvalidateContentReview()
             End If
             ' Resume even if a response arrived while the cards were hidden.
             ' Revalidate from the beginning after possible edits in Settings.
@@ -1346,8 +1347,25 @@ Partial Friend NotInheritable Class WordAutoPane
         ApplyBatch(current.Reverse().ToArray(), True)
     End Sub
 
+    ' Apply same captures the exact suggestions it displayed. Equal counts
+    ' and identical captions do not imply that those objects are still live.
+    Private NotInheritable Class SuggestionTile
+        Inherits System.Windows.Forms.Panel
+        Friend Shown As AutoSuggestion()
+    End Class
+
+    Private Function ReuseSuggestion(h As AutoSuggestion, existing As System.Windows.Forms.Control) As System.Boolean
+        If Not IsWordCorrection(h) Then Return True
+        Dim group = MatchingCorrections(h)
+        Dim tile = TryCast(existing, SuggestionTile)
+        If tile Is Nothing Then Return False
+        If group.Length < 2 Then Return tile.Shown Is Nothing
+        Return tile.Shown IsNot Nothing AndAlso group.SequenceEqual(tile.Shown) AndAlso
+            System.String.Equals(tile.AccessibleDescription, OccurrenceText(h, group), System.StringComparison.Ordinal)
+    End Function
+
     Private Function Card(h As AutoSuggestion) As System.Windows.Forms.Control
-        Dim panel As New System.Windows.Forms.Panel With {.AutoSize = False, .Margin = New System.Windows.Forms.Padding(2)}
+        Dim panel As New SuggestionTile With {.AutoSize = False, .Margin = New System.Windows.Forms.Padding(2)}
         If Not System.Windows.Forms.SystemInformation.HighContrast Then panel.BackColor = System.Drawing.Color.White
         panel.Controls.Add(MarkupHeading(h))
         Dim buttons As New System.Windows.Forms.Panel With {.AutoSize = False}
@@ -1355,6 +1373,7 @@ Partial Friend NotInheritable Class WordAutoPane
             buttons.Controls.Add(CardButton("Apply", h, Sub() ApplyOne(h)))
             Dim group = MatchingCorrections(h)
             If group.Length > 1 Then
+                panel.Shown = group
                 panel.AccessibleDescription = OccurrenceText(h, group)
                 Dim context = Caption(panel.AccessibleDescription)
                 If Not System.Windows.Forms.SystemInformation.HighContrast Then context.ForeColor = System.Drawing.Color.Black
@@ -1460,8 +1479,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Try
             For Each old As AutoSuggestion In _views.Keys.ToArray()
                 Dim existing = _views(old)
-                If keep.Contains(old) AndAlso (Not IsWordCorrection(old) OrElse
-                    If(existing.AccessibleDescription, "") = OccurrenceText(old, MatchingCorrections(old))) Then
+                If keep.Contains(old) AndAlso ReuseSuggestion(old, existing) Then
                     If top > 0 AndAlso existing.Bottom > 0 AndAlso (anchor Is Nothing OrElse existing.Top < previousTop) Then
                         anchor = existing
                         previousTop = existing.Top
@@ -1513,14 +1531,42 @@ Partial Friend NotInheritable Class WordAutoPane
         ScrollCards(top, targetHint)
     End Sub
 
+    ' A new review criterion or a changed read-only context invalidates
+    ' substantive judgments only. Keep proof state and verified anchors.
+    Private Sub InvalidateContentReview()
+        _backgroundDetail = ""
+        ' Whole-document Word review is driven by the cleared passage
+        ' flags below. Only edit/visit-based scopes need a separate trigger.
+        _criteriaPending = Not FullDocumentReview() AndAlso ContentChecks() <> "" AndAlso (_changeRevision > 0 OrElse Not _rest.Checked)
+        _deep.ClearRequest()
+        ResetComparisons()
+        _clearedRevision = -1
+        _deep.Unassigned = False
+        _deep.InvalidSample = Nothing
+        _deep.Notice = ""
+        _deep.Failures = 0
+        _hints.RemoveAll(Function(h) h.Deep)
+        _suppressed.RemoveAll(Function(h) h.Deep)
+        TrimAnchors()
+        For Each block As Passage In _blocks.Values.Concat(_unplaced.Values.SelectMany(Function(group) group))
+            block.ContentRepair = False
+            block.ContentDone = False
+            block.ComparedSource = Nothing
+            block.ContentSkipped = False
+            block.ContentBatchLimit = System.Int32.MaxValue
+            block.IgnoredContent = False
+        Next
+        _deep.NextRun = System.DateTime.MinValue
+    End Sub
+
     Private Sub RefreshAfterChange(h As AutoSuggestion, verified As Microsoft.Office.Interop.Word.Range, expected As System.String)
         Dim source As AutoSource = h.Source
         Dim pos As System.Int32 = h.Offset
-        Dim updated As New AutoSource(source.First, source.First + verified.End - verified.Start, expected, source.ProofingLanguage)
+        Dim updated As New AutoSource(source.First, source.First + verified.End - verified.Start, expected, source.ProofingLanguage, ReviewLinks(verified, expected))
         _changeRevision += 1
         _blocks(source.First).Revision = _changeRevision
         Dim origin As System.String = PriorForAssessment(_blocks(source.First))
-        _blocks(source.First).BeforeEdit = If(Not h.Deep AndAlso MinorCandidate(origin, updated.Text), origin, Nothing)
+        _blocks(source.First).BeforeEdit = If(Not h.Deep AndAlso updated.Links.Key = "" AndAlso MinorCandidate(origin, updated.Text), origin, Nothing)
         _blocks(source.First).Claim = Nothing
         _blocks(source.First).Landmark = False
         _blocks(source.First).MeaningRetained = False
@@ -1577,7 +1623,7 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Function SameSource(sample As AutoSource) As System.Boolean
         Dim area = SourceBounds(sample)
         If area Is Nothing OrElse area.Document IsNot Document OrElse area.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Return False
-        If ReviewText(area) <> sample.Text Then Return False
+        If ReviewText(area) <> sample.Text OrElse ReviewLinks(area, sample.Text).Key <> sample.Links.Key Then Return False
         If Not _anchors.ContainsKey(sample) Then _anchors.Add(sample, area)
         Return True
     End Function
@@ -1631,7 +1677,8 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim current As System.String = ReviewText(area)
         If RelocatedOffset(h, current) < 0 Then Return False
         Dim block = _blocks(prior.First)
-        Dim updated As New AutoSource(prior.First, prior.First + area.End - area.Start, current, prior.ProofingLanguage)
+        Dim updated As New AutoSource(prior.First, prior.First + area.End - area.Start, current, prior.ProofingLanguage, ReviewLinks(area, current))
+        If prior.Links.Key <> updated.Links.Key Then Return False
         For Each item As AutoSuggestion In _hints.ToArray()
             If item.Other Is prior Then
                 _hints.Remove(item)
@@ -1764,12 +1811,6 @@ Partial Friend NotInheritable Class WordAutoPane
             If root = System.IntPtr.Zero OrElse GetForegroundWindow() <> root OrElse Not IsTarget() OrElse
                 saved.Anchor.Document IsNot Document OrElse KeyPending() OrElse YieldLiveReview(editorOnly:=True) Then Return
             saved.Restore()
-            ' An embedded editor can leave keyboard focus on the pane button.
-            If Not _reviewExistingText AndAlso Me.ContainsFocus AndAlso IsWordSurface(_editorFocus) AndAlso GetAncestor(_editorFocus, 2UI) = root AndAlso
-                GetForegroundWindow() = root AndAlso Not KeyPending() AndAlso
-                Global.SharedLibrary.SharedLibrary.SharedMethods.IsWindowOnCurrentThread(_editorFocus) Then
-                SetFocus(_editorFocus)
-            End If
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("InkyAuto.RestorePosition: " & ex.HResult.ToString("X8"))
             _status.Text &= " Could not restore the cursor."
@@ -1873,7 +1914,7 @@ Partial Friend NotInheritable Class WordAutoPane
     ' The validated review result is authoritative. Virtualised cards, scrolling
     ' and the one-letter shortcut for individual suggestions are presentation only.
     Private Function SpellingChanges() As AutoSuggestion()
-        Return _hints.Where(Function(h) h.Kind = "spelling" AndAlso Not h.Deep AndAlso h.Other Is Nothing AndAlso
+        Return _hints.Where(Function(h) (h.Kind = "spelling" OrElse h.Kind = "grammar") AndAlso Not h.Deep AndAlso h.Other Is Nothing AndAlso
             Not System.String.IsNullOrWhiteSpace(h.Replacement) AndAlso Live(h.Source) AndAlso InReviewScope(h.Source) AndAlso
             h.Offset >= 0 AndAlso Not System.String.IsNullOrEmpty(h.Quote) AndAlso h.Offset <= h.Source.Text.Length - h.Quote.Length AndAlso
             System.String.CompareOrdinal(h.Source.Text, h.Offset, h.Quote, 0, h.Quote.Length) = 0 AndAlso
@@ -1888,7 +1929,7 @@ Partial Friend NotInheritable Class WordAutoPane
             _shownSpelling = current
             _spellingRevision += 1
         End If
-        _all.Text = "Accept all spelling (" & current.Length.ToString() & ")"
+        _all.Text = "Accept all spelling and grammar (" & current.Length.ToString() & ")"
         _all.Visible = current.Length > 0
         If changed Then _reviewView?.RefreshView()
     End Sub
@@ -1980,7 +2021,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 _settings.Enabled = True
                 _rest.Enabled = True
                 If warning Then suffix &= " Check Word's Track Changes setting."
-                _notice = "Applied: " & done.ToString() & ". " & suffix
+                ReportApplied(done, items.Length, suffix)
                 _status.Text = _notice
                 _freeze = System.DateTime.UtcNow.AddSeconds(3)
                 TrimAnchors()

@@ -79,7 +79,7 @@ Partial Friend NotInheritable Class WordAutoPane
             Return position
         End Function
 
-        Private Function Offset(position As System.Int32) As System.Int32
+        Friend Function Offset(position As System.Int32) As System.Int32
             If _starts Is Nothing Then Return position - First
             Dim lower As System.Int32 = 0
             Dim upper As System.Int32 = _starts.Count
@@ -104,7 +104,24 @@ Partial Friend NotInheritable Class WordAutoPane
         End Function
     End Class
 
+    ' A live citation uses the same projection as the detached story. Field
+    ' codes, removed revisions and native note tokens have different widths.
+    Private Shared Function ReviewLinks(area As Microsoft.Office.Interop.Word.Range, text As System.String) As AutoLinkMap
+        Dim native = NativeReviewLinks(area)
+        If native Is AutoLinkMap.Empty OrElse native Is AutoLinkMap.Unknown Then Return native
+        Try
+            Dim map = ThisAddIn.ReadChatNoteProjection(area)
+            If Not System.String.Equals(map.Text, text, System.StringComparison.Ordinal) Then Return AutoLinkMap.Unknown
+            Dim frame As New ReviewBlock(area.Start, area.End, text, "", map.Starts, map.Finishes)
+            Return native.Project(AddressOf frame.Offset)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("WordAuto.Link projection " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            Return AutoLinkMap.Unknown
+        End Try
+    End Function
+
     Private NotInheritable Class StoryCopy
+        Friend Links As AutoLinkMap = AutoLinkMap.Empty
         Friend Body As System.String
         Friend Starts, Finishes As System.Collections.Generic.List(Of System.Int32)
         Friend Finish, Budget As System.Int32
@@ -173,6 +190,7 @@ Partial Friend NotInheritable Class WordAutoPane
         Try
             token.ThrowIfCancellationRequested()
             Dim frame As New ReviewBlock(0, copy.Finish, copy.Body, copy.Language, copy.Starts, copy.Finishes)
+            Dim links = copy.Links.Project(AddressOf frame.Offset)
             Dim tags As System.Collections.Generic.Dictionary(Of System.String, System.String) = Nothing
             If frame.Language = "" Then
                 Try
@@ -205,7 +223,8 @@ Partial Friend NotInheritable Class WordAutoPane
                     If value Is Nothing OrElse following <= position OrElse following > limit OrElse finish > limit Then
                         Throw New System.IO.InvalidDataException("Unverified text boundary.")
                     End If
-                    Dim sample As New AutoSource(position, finish, value, tag)
+                    Dim localLinks = If(links.Key = "", AutoLinkMap.Empty, links.Slice(frame.Offset(position), value.Length))
+                    Dim sample As New AutoSource(position, finish, value, tag, localLinks)
                     Dim row As New Passage With {.Sample = sample}
                     If Not System.String.IsNullOrWhiteSpace(value.TrimEnd(Microsoft.VisualBasic.ChrW(7))) Then
                         If copy.IndexTerms Then row.Terms()
@@ -271,6 +290,7 @@ Partial Friend NotInheritable Class WordAutoPane
             copy.Starts = map.Starts
             copy.Finishes = map.Finishes
         End If
+        copy.Links = NativeReviewLinks(source)
         copy.Language = ReadProofingLanguage(source)
         If copy.Language = "" Then
             Try

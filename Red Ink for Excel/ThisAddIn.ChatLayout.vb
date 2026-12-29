@@ -792,7 +792,7 @@ Partial Public Class ThisAddIn
         End Sub
 
         Private Sub Guard()
-            If _sheet Is Nothing OrElse _sheet.Application.ActiveSheet IsNot _sheet Then Throw New System.InvalidOperationException("Return to the original worksheet.")
+            RequireSingleChatSheet(_sheet)
             If _sheet.ProtectContents Then Throw New System.InvalidOperationException("The worksheet is protected.")
         End Sub
 

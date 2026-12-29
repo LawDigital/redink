@@ -293,7 +293,7 @@ Public Class frmAIChat
         Me.KeyPreview = True
 
         ' Restore saved chat text from My.Settings
-        Dim previousChat As String = My.Settings.LastChatHistory
+        Dim previousChat As System.String = LoadExcelTranscript()
         If Not String.IsNullOrEmpty(previousChat) Then
             _storedChat.Append(previousChat)
             ReplayExcelHistory(previousChat)
@@ -448,6 +448,15 @@ Public Class frmAIChat
     Private _restoringChat As System.Boolean = True
     Private _finding As Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion
     Private _findingOwner As ThisAddIn.ChatTurn
+    Private _pendingExcelTurn As ThisAddIn.ChatTurn
+
+    Friend Sub ObserveExcelChange(sheet As System.Object)
+        _pendingExcelTurn?.SheetChanged(sheet)
+    End Sub
+
+    Private Function SameExcelGrant(whole As System.Boolean) As System.Boolean
+        Return chkIncludeDocText.Checked = whole AndAlso chkIncludeselection.Checked <> whole
+    End Function
 
     Private Async Sub DispatchExcelFinding()
         If _pendingFinding Is Nothing OrElse _restoringChat OrElse _openingWindow IsNot Nothing OrElse ChatLifetimeEnded Then Return
@@ -459,7 +468,7 @@ Public Class frmAIChat
         End If
         Try
             _conversation.SetBusy(True)
-            Dim owner As New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow())
+            Dim owner As New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow(), captureCells:=False)
             Dim finding = prepare.Invoke()
             If finding Is Nothing OrElse Not owner.Current(False) Then
                 AppendSystemError("The worksheet or finding changed. Return to Inky Auto and review it again.")
@@ -471,7 +480,7 @@ Public Class frmAIChat
             _conversation.AppendMessage("user", finding.Caption)
             _chatHistory.Add(("user", finding.Caption))
             PreceedingNewline = Environment.NewLine
-            _conversation.Mirror(New With {.progress = "Thinking…"})
+            _conversation.ShowProgress("Thinking…")
             ' This first turn is advice only. It never parses worksheet commands
             ' or consumes the user's draft, loaded context, memory or undo stack.
             Dim raw = Await SharedMethods.LLM(_context, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion.Guidance,
@@ -488,7 +497,7 @@ Public Class frmAIChat
             If Not ChatLifetimeEnded Then AppendSystemError("Inky could not discuss this finding. Retry from Inky Auto. No cells were changed.")
         Finally
             If Not ChatLifetimeEnded Then
-                _conversation.Mirror(New With {.progress = ""})
+                _conversation.ShowProgress("")
                 _conversation.SetBusy(False)
             End If
         End Try
@@ -514,11 +523,13 @@ Public Class frmAIChat
             Dim secondApi As System.Boolean = _useSecondApi
             Dim modelName As System.String = If(secondApi, _context.INI_Model_2, _context.INI_Model)
             Dim wholeSheet As System.Boolean = chkIncludeDocText.Checked
+            If wholeSheet AndAlso chkIncludeselection.Checked Then Throw New System.InvalidOperationException("Choose either Selection or Worksheet and retry.")
             Dim includeData As System.Boolean = wholeSheet OrElse chkIncludeselection.Checked
             Dim writeAllowed As System.Boolean = My.Settings.DoCommands AndAlso chkPermitCommands.Checked
             Dim turn As ThisAddIn.ChatTurn = Nothing
             If includeData OrElse (writeAllowed AndAlso Globals.ThisAddIn.Application.ActiveWorkbook IsNot Nothing) Then
-                turn = New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow())
+                turn = New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow(), captureCells:=includeData)
+                _pendingExcelTurn = turn
                 If writeAllowed AndAlso Not turn.Current(True) Then
                     writeAllowed = False
                     AppendSystemMessage("Grouped worksheets are read-only in chat. Ungroup them to enable edits.")
@@ -530,7 +541,7 @@ Public Class frmAIChat
                 Replace("{Location}", ThisAddIn.Location) &
                 $" Your name is '{AN5}'. The current date and time is: {DateTime.Now.ToString("MMMM dd, yyyy hh:mm tt")}. " &
                 If(chkIncludeDocText.Checked, vbLf & "You have access to the user's document. " & vbLf, "") &
-                If(chkIncludeselection.Checked Or chkIncludeDocText.Checked, vbLf & "You have access to the user's current selection or focus within the document. " & vbLf & " ", "") &
+                If(includeData, vbLf & "Use only the selection or focus explicitly identified in the worksheet context. If neither is supplied, do not infer an active cell." & vbLf & " ", "") &
                 If(writeAllowed, _context.SP_Add_ChatExcel_Commands & System.Environment.NewLine & ThisAddIn.ChatLayout.Guide, _context.SP_Add_Chat_NoCommands)
 
             If chkIncludeselection.Checked OrElse chkIncludeDocText.Checked Then
@@ -588,7 +599,7 @@ Public Class frmAIChat
                     If(secondApi, _context.INI_MaxOutputToken_2, _context.INI_MaxOutputToken),
                     If(secondApi, _context.INI_APICall_2, _context.INI_APICall),
                     If(secondApi, _context.INI_Endpoint_2, _context.INI_Endpoint), SystemPrompt)
-                _conversation.Mirror(New With {.progress = "Reading worksheet…"})
+                _conversation.ShowProgress("Reading worksheet…")
                 Await turn.Prepare(available, fullPrompt.ToString(), conversationSoFar, _chatLifetimeCts.Token)
                 If ChatLifetimeEnded Then Return
             Else
@@ -617,12 +628,13 @@ Public Class frmAIChat
                                     _thinkingOffset = txtChatHistory.TextLength
                                     _storedThinkingOffset = _storedChat.Length
                                     AppendToChatHistory($"{AN5}: Thinking...")
-                                    _conversation.Mirror(New With {.progress = "Thinking…"})
+                                    _conversation.ShowProgress("Thinking…")
                                 End Sub)
 
             ' Intermediate read requests never reach history, memory or edit execution.
             Dim aiResponseOriginal As System.String = Nothing
             For round As System.Int32 = 0 To ThisAddIn.ChatTurn.MaxReads
+                If includeData AndAlso Not SameExcelGrant(wholeSheet) Then Throw New System.InvalidOperationException("The Excel scope changed. Please retry.")
                 Dim message = If(includeData, turn.Prompt(), fullPrompt.ToString())
                 If modelName <> If(secondApi, _context.INI_Model_2, _context.INI_Model) Then
                     Throw New System.InvalidOperationException("The configured model changed. Please retry.")
@@ -632,7 +644,9 @@ Public Class frmAIChat
                 discussion?.CheckReply(aiResponseOriginal)
                 If Not ThisAddIn.ChatTurn.IsRequest(aiResponseOriginal) Then Exit For
                 If Not includeData Then Throw New System.InvalidOperationException("Enable Worksheet or Selection for range reads.")
-                _conversation.Mirror(New With {.progress = "Reading ranges… " & (round + 1).ToString()})
+                _conversation.ShowProgress("Reading ranges… " & (round + 1).ToString())
+                If Not SameExcelGrant(wholeSheet) Then Throw New System.InvalidOperationException("The Excel scope changed. No further ranges were read.")
+                turn.ValidateInputs()
                 Await turn.ReadMore(aiResponseOriginal, _chatLifetimeCts.Token)
                 If ChatLifetimeEnded Then Return
             Next
@@ -656,36 +670,31 @@ Public Class frmAIChat
                 Return
             End If
 
-            ' Rendering uses the unformatted source. Memory processing and Excel command
-            ' interpretation continue to use the existing plain-text path exactly once.
+            ' Decode machine data before touching whitespace, bullets or Markdown.
             Dim richReply As System.String = SharedMethods.StripInkyMemoryBlock(aiResponseOriginal)
-            ' Preserve literal option text and Excel formats before Markdown processing.
             Dim layoutPlan As ThisAddIn.ChatLayout = Nothing
             Dim layoutFailure As System.String = ""
-            Dim body As System.String = aiResponseOriginal
             Try
+                If richReply.IndexOf("<INKY_MEMORY>", System.StringComparison.OrdinalIgnoreCase) >= 0 OrElse
+                   richReply.IndexOf("</INKY_MEMORY>", System.StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    Throw New System.FormatException("Incomplete or duplicate memory block.")
+                End If
                 layoutPlan = ThisAddIn.ChatLayout.Extract(richReply)
-                If layoutPlan IsNot Nothing Then body = richReply
             Catch ex As System.Exception
-                layoutFailure = "Excel layout rejected. No changes were made. " & ex.Message
-                body = ""
+                layoutFailure = "Excel response rejected. No changes were made. " & ex.Message
                 richReply = ""
             End Try
-            Dim aiResponse As String = body.TrimEnd()
-            aiResponse = aiResponse.Replace($"{vbCrLf}* ", vbCrLf & ChrW(8226) & " ").Replace($"{vbCr}* ", vbCr & ChrW(8226) & " ").Replace($"{vbLf}* ", vbLf & ChrW(8226) & " ")
-            aiResponse = aiResponse.Replace($"  *  ", "  " & ChrW(8226) & "  ")
-            aiResponse = RemoveMarkdownFormatting(aiResponse)
-
-            ' Process InkyMemory updates from LLM response (if enabled)
-            If chkInkyMemory.Checked AndAlso layoutFailure.Length = 0 Then
-                If layoutPlan Is Nothing Then
-                    aiResponse = SharedMethods.ProcessInkyMemoryResponse(aiResponse, _context.INI_InkyMemoryCap)
-                Else
-                    SharedMethods.ProcessInkyMemoryResponse(aiResponseOriginal, _context.INI_InkyMemoryCap)
-                End If
+            Dim commandsString As System.String = richReply
+            Dim hasCells As System.Boolean = commandsString.IndexOf("[Cell:", System.StringComparison.OrdinalIgnoreCase) >= 0
+            Dim aiResponse As System.String = richReply.TrimEnd()
+            If Not hasCells Then
+                aiResponse = aiResponse.Replace($"{vbCrLf}* ", vbCrLf & ChrW(8226) & " ").Replace($"{vbCr}* ", vbCr & ChrW(8226) & " ").Replace($"{vbLf}* ", vbLf & ChrW(8226) & " ")
+                aiResponse = aiResponse.Replace($"  *  ", "  " & ChrW(8226) & "  ")
             End If
-
-            Dim commandsString As System.String = aiResponse
+            aiResponse = RemoveMarkdownFormatting(aiResponse)
+            If chkInkyMemory.Checked AndAlso layoutFailure.Length = 0 Then
+                SharedMethods.ProcessInkyMemoryResponse(aiResponseOriginal, _context.INI_InkyMemoryCap)
+            End If
 
             Await UpdateUIAsync(Sub()
                                     RemoveLastLineFromChatHistory()
@@ -697,16 +706,25 @@ Public Class frmAIChat
                                     If layoutFailure.Length > 0 Then
                                         AppendSystemError(layoutFailure)
                                     ElseIf writeAllowed AndAlso chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso
-                                        (layoutPlan IsNot Nothing OrElse Globals.ThisAddIn.ParseLLMResponse(commandsString).Count > 0) Then
+                                        (layoutPlan IsNot Nothing OrElse hasCells) Then
                                         If turn IsNot Nothing AndAlso turn.Current(True) Then
-                                            ApplyChatResponse(commandsString, layoutPlan, turn.Target, Function() turn.Current(True))
+                                            Try
+                                                If includeData AndAlso Not SameExcelGrant(wholeSheet) Then Throw New System.InvalidOperationException("The Excel scope changed.")
+                                                turn.ValidateInputs()
+                                            Catch ex As System.Exception
+                                                AppendSystemError("No changes were applied. " & ex.Message)
+                                                Return
+                                            End Try
+                                            ' Our own writes also raise SheetChange.
+                                            _pendingExcelTurn = Nothing
+                                            ApplyChatResponse(commandsString, layoutPlan, turn.Target, Function() turn.Current(True) AndAlso
+                                                chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso (Not includeData OrElse SameExcelGrant(wholeSheet)))
                                         Else
                                             AppendSystemError("The original Excel window, workbook or sheet changed, or sheets are grouped. No commands were applied. Return to the original window and retry.")
                                         End If
-                                    ElseIf layoutPlan IsNot Nothing Then
-                                        AppendSystemError("Enable write access and retry. No changes were applied.")
+                                    ElseIf layoutPlan IsNot Nothing OrElse hasCells Then
+                                        AppendSystemError("Excel write access is unavailable. No changes were applied.")
                                     End If
-                                    If System.String.IsNullOrEmpty(txtUserInput.Text) AndAlso (turn Is Nothing OrElse turn.Current(False)) Then _conversation.FocusInput()
                                 End Sub)
 
             If Not System.String.IsNullOrWhiteSpace(aiResponse) Then _chatHistory.Add(("assistant", aiResponse.TrimEnd()))
@@ -722,8 +740,9 @@ Public Class frmAIChat
                 AppendSystemError(ex.Message)
             End If
         Finally
+            _pendingExcelTurn = Nothing
             If Not ChatLifetimeEnded Then
-                _conversation.Mirror(New With {.progress = ""})
+                _conversation.ShowProgress("")
                 _conversation.SetBusy(False)
             End If
         End Try
@@ -801,6 +820,11 @@ Public Class frmAIChat
             Return
         End If
         If role.Length > 0 Then _chatRoles.Add(_storedChat.Length + offset, role)
+        ' Context restoration, status lines and reopening are not chat activity.
+        If role = "user" OrElse role = "assistant" OrElse role = "responseError" Then
+            _lastExcelMessageUtc = System.DateTime.UtcNow.Ticks
+            _excelTranscriptExpired = False
+        End If
         _storedChat.Append(text)
         txtChatHistory.AppendText(text.Substring(0, offset) & ExcelDisplayText(text.Substring(offset), role))
     End Sub
@@ -863,14 +887,24 @@ Public Class frmAIChat
     ''' Handles inclusion of selection: validates selection, toggles worksheet inclusion, persists setting.
     ''' </summary>
     Private Sub chkIncludeselection_Click(sender As Object, e As EventArgs) Handles chkIncludeselection.Click
-        Dim app As Excel.Application = Globals.ThisAddIn.Application
-        Dim selection As Excel.Range = TryCast(app.Selection, Excel.Range)
-
-        ' Check if selection is valid and contains data
-        If selection Is Nothing OrElse IsSelectionEmpty(selection) Then
-            chkIncludeselection.Checked = False
-        ElseIf chkIncludeDocText.Checked Then
+        If chkIncludeselection.Checked Then
+            ' Requesting narrower access revokes the prior worksheet grant even
+            ' when Excel cannot return a usable selection.
             chkIncludeDocText.Checked = False
+            Try
+                Dim owner = ExcelRequestWindow()
+                If owner IsNot Nothing AndAlso ThisAddIn.SameExcelWindow(Globals.ThisAddIn.Application.ActiveWindow, owner) Then
+                    Dim selected = TryCast(owner.Selection, Microsoft.Office.Interop.Excel.Range)
+                    chkIncludeselection.Checked = selected IsNot Nothing AndAlso selected.Worksheet Is owner.ActiveSheet AndAlso
+                        Not IsSelectionEmpty(selected)
+                Else
+                    chkIncludeselection.Checked = False
+                End If
+            Catch ex As System.Runtime.InteropServices.COMException
+                chkIncludeselection.Checked = False
+                System.Diagnostics.Trace.WriteLine("ExcelChat.Scope: " & ex.HResult.ToString("X8"))
+            End Try
+            If Not chkIncludeselection.Checked Then AppendSystemMessage("No usable cell selection. Worksheet access is off. Select cells and choose Selection again.")
         End If
 
         My.Settings.IncludeDocument = chkIncludeDocText.Checked
@@ -898,7 +932,7 @@ Public Class frmAIChat
         End Try
 
         ' if nothing in common, it's empty
-        Return (intersected Is Nothing) OrElse (intersected.Cells.Count = 0)
+        Return (intersected Is Nothing) OrElse (CDbl(intersected.CountLarge) = 0)
     End Function
 
     ''' <summary>
@@ -949,8 +983,7 @@ Public Class frmAIChat
     Private Sub btnClear_Click(sender As Object, e As EventArgs)
         txtUserInput.Text = ""
         ResetExcelTranscript()
-        My.Settings.ExcelChatRoles = ""
-        My.Settings.LastChatHistory = ""
+        ClearSavedExcelTranscript()
         My.Settings.Save()
         Dim result = WelcomeMessage()
     End Sub
@@ -964,8 +997,7 @@ Public Class frmAIChat
         If ChatLifetimeEnded OrElse _restoringChat OrElse Not btnClear.Enabled OrElse Not btnLoadContext.Enabled Then Return
         Try
             System.IO.File.Delete(GetPersistedContextFilePath())
-            My.Settings.ExcelChatRoles = ""
-            My.Settings.LastChatHistory = ""
+            ClearSavedExcelTranscript()
             My.Settings.ChatContextPath = ""
             My.Settings.Save()
             ResetExcelTranscript()
@@ -983,6 +1015,8 @@ Public Class frmAIChat
         _findingOwner = Nothing
         _chatHistory.Clear()
         _storedChat.Clear()
+        _lastExcelMessageUtc = 0
+        _excelTranscriptExpired = False
         _chatRoles.Clear()
         _thinkingOffset = -1
         _storedThinkingOffset = -1
@@ -1247,7 +1281,8 @@ Public Class frmAIChat
         Dim addUndo As System.Boolean = False
         Dim batch As New ThisAddIn.ChatUndoStep(sheet)
         Try
-            Dim instructions = Globals.ThisAddIn.ParseLLMResponse(commands)
+            ThisAddIn.RequireSingleChatSheet(sheet)
+            Dim instructions = Globals.ThisAddIn.ParseChatInstructions(commands)
             If layoutPlan IsNot Nothing Then
                 layoutPlan.Check(sheet)
                 For Each instruction As System.String In instructions
@@ -1265,7 +1300,8 @@ Public Class frmAIChat
                 Dim completed As System.Boolean = True
                 Globals.ThisAddIn.ApplyLLMInstructions(instructions, True, sheet, completed, batch, current)
                 If current IsNot Nothing AndAlso Not current() Then Throw New System.InvalidOperationException("The Excel window or sheet changed during editing.")
-                If layoutPlan IsNot Nothing AndAlso Not completed Then Throw New System.InvalidOperationException("A cell edit was skipped. Layout was not applied.")
+                If Not completed Then Throw New System.InvalidOperationException(If(layoutPlan Is Nothing,
+                    "One or more cell edits were skipped.", "A cell edit was skipped. Layout was not applied."))
             End If
             If layoutPlan Is Nothing Then Return
             If Not chkPermitCommands.Checked OrElse Not My.Settings.DoCommands Then Throw New System.InvalidOperationException("Write access was withdrawn.")

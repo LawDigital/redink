@@ -339,6 +339,8 @@
     <Reference Include="UglyToad.PdfPig.Tokens, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
       <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.Tokens.dll</HintPath>
     </Reference>
+    <Reference Include="UIAutomationClient" />
+    <Reference Include="UIAutomationTypes" />
     <Reference Include="WindowsBase" />
   </ItemGroup>
   <ItemGroup>
@@ -433,6 +435,9 @@
     <!-- Inky Auto uses the Outlook host and shares the review engine and view with Word. -->
     <Compile Include="OutlookMailActions.vb" />
     <Compile Include="OutlookMailChat.vb" />
+    <Compile Include="..\Red Ink for Word\InkyChatFormatting.vb">
+      <Link>InkyChat\InkyChatFormatting.vb</Link>
+    </Compile>
     <Compile Include="..\Red Ink for Word\InkyChatCapability.vb">
       <Link>InkyChat\InkyChatCapability.vb</Link>
     </Compile>
@@ -441,6 +446,7 @@
     <Compile Include="OutlookMailHistory.vb" />
     <Compile Include="OutlookMailTracking.vb" />
     <Compile Include="OutlookAutoHost.vb" />
+    <Compile Include="OutlookAutoHistory.vb" />
     <Compile Include="OutlookAutoReply.vb" />
     <Compile Include="..\Red Ink for Word\WordAutoReview.vb">
       <Link>InkyAuto\WordAutoReview.vb</Link>
