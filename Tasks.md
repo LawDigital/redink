@@ -1,5 +1,12 @@
 # Tasks
 
+## 2027-01-01 — Outlook selection commands (V.010127)
+
+- Use RI_Gen2_261230_2143 as the input. Outlook previously started a hidden Word instance and ran ten formatting searches even for one unformatted sentence. The reported exceptions both occurred during input preparation. The screenshots do not identify a single failing COM member.
+- Read the exact WordEditor selection and its list, heading, link and emphasis spans in memory. Check the draft and selection before sending and before insertion. Use the pasted end for inline markup instead of searching the draft backwards. Keep the native Correct, HTML, Chat and Auto flows. APIDebug records elapsed times without adding mail content.
+- Check Word registration before offering browser Freestyle document output. Keep explicit Word output, comparisons, Discuss this and file tools. Synchronize the three displayed release dates and the source overview. No project, dependency or .inky changes.
+- Static and offline checks cover both examples, partial paragraphs, native lists, links, mixed emphasis, hidden field boundaries, changed targets and inline markup positions. A simulated mixed-font field edge prompted narrower, text-verified style probes. Native Windows/VSTO compilation and live Outlook timing and rendering remain open.
+
 ## 2026-12-27 — Nested mail lists and word formatting (V.271226, R18)
 
 - Compare with R14. Keep the original Local Chat and AutoPilot workflows. Add only the requested collision check to Local Chat Send and Pure, preserving the draft and pending file. Keep scheduler and AutoPilot sources unchanged.
