@@ -26,8 +26,8 @@
 ' Architecture:
 '   - Comparison Layer: `CompareAndInsertTextCompareDocs` uses Microsoft Word's
 '     compare engine; `CompareAndInsertText` uses DiffPlex for inline diffs.
-'   - Transformation Layer: `ConvertRangeToMarkdown`, `ReplaceWithinRange`, and
-'     related helpers rewrite formatted Word content into Markdown-compatible text.
+'   - ConvertRangeToMarkdown reads the selected paragraph and character spans
+'     in WordEditor and emits Markdown in memory. It never writes to the draft.
 '   - Rendering Layer: `InsertFormattedTextFast`, `InsertFormattedText`, and
 '     `ParseText` convert tagged diff output into visible editor formatting.
 '   - Utility Layer: RTF/plain-text conversion, color helpers, and selection-length
@@ -197,27 +197,7 @@ Partial Public Class ThisAddIn
 
     End Sub
 
-    Private Shared Function ShouldExpandRangeToIncludeOwnParagraphMark(rng As Word.Range) As Boolean
-        If rng Is Nothing Then Return False
-        If rng.End >= rng.Document.Content.End - 1 Then Return False
-        If rng.End <= rng.Start Then Return False
-
-        Try
-            Dim lastIncludedChar As String = rng.Document.Range(rng.End - 1, rng.End).Text
-            If lastIncludedChar = vbCr OrElse lastIncludedChar = vbLf Then
-                Return False
-            End If
-
-            Dim nextChar As String = rng.Document.Range(rng.End, rng.End + 1).Text
-            Return nextChar = vbCr OrElse nextChar = vbLf
-        Catch
-            Return False
-        End Try
-    End Function
-
-    ''' <summary>
-    ''' Converts Word paragraphs and character formatting in a range to Markdown equivalents (headings, lists, bold, italic, underline via HTML <u>, strikethrough).
-    ''' </summary>
+    ' Distinguish list numbers from bullets, including custom mixed list templates.
     Private Shared Function IsOrderedWordList(ByVal listFormat As Microsoft.Office.Interop.Word.ListFormat,
                                                    ByVal listType As Microsoft.Office.Interop.Word.WdListType,
                                                    ByVal listString As System.String) As System.Boolean
@@ -278,359 +258,202 @@ Partial Public Class ThisAddIn
         Return indent & marker
     End Function
 
-    ''' <summary>
-    ''' Converts Word paragraphs and character formatting in a range to Markdown equivalents
-    ''' while normalizing Word list numbering to Markdown-safe markers.
-    ''' </summary>
-    Private Shared Function ConvertRangeToMarkdown(WorkingRange As Microsoft.Office.Interop.Word.Range) As System.String
-
-        Dim rng As Microsoft.Office.Interop.Word.Range = WorkingRange.Duplicate
-        Dim expandedEndForParagraphMark As System.Boolean = False
-
-        If ShouldExpandRangeToIncludeOwnParagraphMark(rng) Then
-            rng.End = rng.End + 1
-            expandedEndForParagraphMark = True
+    Private Shared Sub AppendMailEmphasis(output As System.Text.StringBuilder, value As System.String,
+                                           opening As System.String, closing As System.String)
+        If value.Length = 0 Then Return
+        If opening.Length = 0 Then
+            output.Append(value)
+            Return
         End If
 
-        Dim doc As Microsoft.Office.Interop.Word.Document = rng.Document
-        ' Keep a live end marker. Removing Word numbering and inserting Markdown prefixes
-        ' changes character positions; a fixed integer boundary can therefore skip later
-        ' paragraphs in the same selection. Word Range positions track those edits.
-        Dim logicalEndMarker As Microsoft.Office.Interop.Word.Range = doc.Range(rng.End, rng.End)
-        Dim listBlockBaseLevel As System.Int32 = 0
-        Dim previousNormalizedLevel As System.Int32 = 0
-
-        ' 0) Headings & lists
-        For Each para As Microsoft.Office.Interop.Word.Paragraph In rng.Paragraphs
-            If para.Range.Start >= logicalEndMarker.Start Then Continue For
-
-            Dim styleName As System.String = CType(para.Style, Microsoft.Office.Interop.Word.Style).NameLocal
-
-            Select Case styleName
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleTitle).NameLocal
-                    para.Range.InsertBefore("# ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading1).NameLocal
-                    para.Range.InsertBefore("# ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading2).NameLocal
-                    para.Range.InsertBefore("## ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading3).NameLocal
-                    para.Range.InsertBefore("### ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading4).NameLocal
-                    para.Range.InsertBefore("#### ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading5).NameLocal
-                    para.Range.InsertBefore("##### ")
-                Case doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading6).NameLocal
-                    para.Range.InsertBefore("###### ")
-            End Select
-
-            Try
-                Dim listFormat As Microsoft.Office.Interop.Word.ListFormat = para.Range.ListFormat
-                If listFormat.ListType <> Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then
-                    Dim originalLevel As System.Int32 = System.Math.Max(1, listFormat.ListLevelNumber)
-                    Dim listType As Microsoft.Office.Interop.Word.WdListType = listFormat.ListType
-                    Dim listString As System.String = If(listFormat.ListString, "").Trim()
-
-                    If listBlockBaseLevel <= 0 Then
-                        listBlockBaseLevel = originalLevel
-                        previousNormalizedLevel = 0
-                    ElseIf originalLevel < listBlockBaseLevel Then
-                        ' The selection may begin inside a nested list and later reach a
-                        ' shallower source level. From that point onward, use the newly visible
-                        ' shallower level as the relative base; do not keep flattening its children.
-                        listBlockBaseLevel = originalLevel
-                    End If
-
-                    Dim prefix As System.String =
-                        BuildMarkdownListPrefix(
-                            IsOrderedWordList(listFormat, listType, listString),
-                            originalLevel,
-                            listBlockBaseLevel,
-                            previousNormalizedLevel)
-
-                    Dim leadingSpaces As System.Int32 = 0
-                    While leadingSpaces < prefix.Length AndAlso prefix(leadingSpaces) = " "c
-                        leadingSpaces += 1
-                    End While
-                    previousNormalizedLevel = (leadingSpaces \ 4) + 1
-
-                    listFormat.RemoveNumbers()
-
-                    Dim insertRange As Microsoft.Office.Interop.Word.Range = para.Range.Duplicate()
-                    insertRange.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseStart)
-                    insertRange.InsertBefore(prefix)
-
-                    Dim prefixRange As Microsoft.Office.Interop.Word.Range = insertRange.Duplicate
-                    prefixRange.End = prefixRange.Start + prefix.Length
-                    prefixRange.Font.Reset()
-                Else
-                    listBlockBaseLevel = 0
-                    previousNormalizedLevel = 0
-                End If
-            Catch ex As System.Exception
-                Throw New System.InvalidOperationException("Word could not convert the selected list.", ex)
-            End Try
-        Next
-
-        ' The private copy starts at zero. Include prefixes inserted before its first character.
-        rng.Start = 0
-        ' 1) Bold + Italic (Paragraph)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Bold = True
-                            f.Font.Italic = True
-                            f.Font.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineNone
-                            f.Text = "(*)^13"
-                            f.MatchWildcards = True
-                        End Sub,
-                        "***\1***^13",
-                        Sub(rep)
-                            rep.Bold = False
-                            rep.Italic = False
-                        End Sub)
-
-        ' 2) Bold + Italic (Inline)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Bold = True
-                            f.Font.Italic = True
-                            f.Font.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineNone
-                            f.Text = ""
-                            f.MatchWildcards = False
-                        End Sub,
-                        "***^&***",
-                        Sub(rep)
-                            rep.Bold = False
-                            rep.Italic = False
-                        End Sub)
-
-        ' 3) Bold only (Paragraph)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Bold = True
-                            f.Text = "(*)^13"
-                            f.MatchWildcards = True
-                        End Sub,
-                        "**\1**^13",
-                        Sub(rep)
-                            rep.Bold = False
-                        End Sub)
-
-        ' 4) Bold only (Inline)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Bold = True
-                            f.Text = ""
-                            f.MatchWildcards = False
-                        End Sub,
-                        "**^&**",
-                        Sub(rep)
-                            rep.Bold = False
-                        End Sub)
-
-        ' 5) Italic only (Paragraph)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Italic = True
-                            f.Text = "(*)^13"
-                            f.MatchWildcards = True
-                        End Sub,
-                        "*\1*^13",
-                        Sub(rep)
-                            rep.Italic = False
-                        End Sub)
-
-        ' 6) Italic only (Inline)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Italic = True
-                            f.Text = ""
-                            f.MatchWildcards = False
-                        End Sub,
-                        "*^&*",
-                        Sub(rep)
-                            rep.Italic = False
-                        End Sub)
-
-        ' 7) Underline (Paragraph)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineSingle
-                            f.Text = "(*)^13"
-                            f.MatchWildcards = True
-                        End Sub,
-                        "<u>\1</u>^13",
-                        Sub(rep)
-                            rep.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineNone
-                        End Sub)
-
-        ' 8) Underline (Inline)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineSingle
-                            f.Text = ""
-                            f.MatchWildcards = False
-                        End Sub,
-                        "<u>^&</u>",
-                        Sub(rep)
-                            rep.Underline = Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineNone
-                        End Sub)
-
-        ' 9) Strikethrough (Paragraph)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.StrikeThrough = True
-                            f.Text = "(*)^13"
-                            f.MatchWildcards = True
-                        End Sub,
-                        "~~\1~~^13",
-                        Sub(rep)
-                            rep.StrikeThrough = False
-                        End Sub)
-
-        '10) Strikethrough (Inline)
-        ReplaceWithinRange(rng,
-                        Sub(f)
-                            f.Font.StrikeThrough = True
-                            f.Text = ""
-                            f.MatchWildcards = False
-                        End Sub,
-                        "~~^&~~",
-                        Sub(rep)
-                            rep.StrikeThrough = False
-                        End Sub)
-
-        RemoveEmptyMarkdownFormattingMarkers(rng)
-
-        If expandedEndForParagraphMark AndAlso rng.End > rng.Start Then
-            rng.End = rng.End - 1
-        End If
-
-        Return rng.Text
-    End Function
-
-
-    Private Shared Sub RemoveEmptyMarkdownFormattingMarkers(rng As Word.Range)
-        If rng Is Nothing Then Return
-
-        Dim originalStart As Integer = rng.Start
-        Dim text As String = rng.Text
-
-        If String.IsNullOrEmpty(text) Then Return
-
-        Dim cleaned As String = CleanMarkdownTextForLlm(text)
-
-        If cleaned = text Then Return
-
-        rng.Text = cleaned
-        rng.SetRange(originalStart, originalStart + cleaned.Length)
-    End Sub
-
-    Private Shared Function CleanMarkdownTextForLlm(text As String) As String
-        If String.IsNullOrEmpty(text) Then Return text
-
-        Dim newline As String = vbCrLf
-        If text.Contains(vbCrLf) Then
-            newline = vbCrLf
-        ElseIf text.Contains(vbCr) Then
-            newline = vbCr
-        ElseIf text.Contains(vbLf) Then
-            newline = vbLf
-        End If
-
-        Dim normalized As String = text.Replace(vbCrLf, vbLf).Replace(vbCr, vbLf)
-        Dim lines As String() = normalized.Split(ControlChars.Lf)
-
-        For i As Integer = 0 To lines.Length - 1
-            Dim line As String = lines(i)
-            Dim trimmed As String = line.Trim()
-            Dim compact As String = Regex.Replace(trimmed, "[ \t]", "")
-
-            ' Remove lines that contain only generated Markdown markers.
-            ' Examples:
-            '   *
-            '   **
-            '   ***
-            '   ****
-            '   *** ***
-            '   ~~~~
-            '   <u></u>
-            If Regex.IsMatch(compact, "^(?:\*{1,12}|~{2,12}|<u></u>)$", RegexOptions.IgnoreCase) Then
-                lines(i) = ""
+        ' Leave spaces and structural characters outside the generated emphasis.
+        For Each part As System.String In System.Text.RegularExpressions.Regex.Split(value, "([\r\n\v\x07])")
+            Dim core As System.String = part.Trim()
+            If core.Length = 0 OrElse part = Microsoft.VisualBasic.ChrW(7).ToString() Then
+                output.Append(part)
                 Continue For
             End If
-
-            ' Remove generated empty bold/bold+italic/strike marker runs at line end.
-            ' Examples:
-            '   Text****
-            '   Text******
-            '   Text~~~~
-            line = Regex.Replace(line, "(\S)(?:\*{4,12}|~{4,12})([ \t]*)$", "$1$2")
-
-            lines(i) = line
+            Dim offset As System.Int32 = part.Length - part.TrimStart().Length
+            Dim tail As System.Int32 = offset + core.Length
+            output.Append(part, 0, offset).Append(opening).Append(core).Append(closing)
+            output.Append(part, tail, part.Length - tail)
         Next
+    End Sub
 
-        ' Move whitespace captured inside Word formatting runs outside Markdown markers.
-        ' E.g. "long-awaited** new Pro model**" -> "long-awaited **new Pro model**".
-        ' The shared HTML insertion path applies the same rule to model output.
-        Return Global.SharedLibrary.SharedLibrary.SharedMethods.NormalizeMarkdownEmphasisWhitespace(
-            String.Join(newline, lines))
+    ' An invisible field boundary can have a different font from its visible text.
+    ' Narrow the probe only while Word returns exactly the same selected text.
+    Private Shared Function MailStyleRange(mapped As InkyChatFormatting.TextRange, first As System.Int32,
+                                           finish As System.Int32) As Microsoft.Office.Interop.Word.Range
+        Dim probe As Microsoft.Office.Interop.Word.Range = mapped.Slice(first, finish)
+        Dim lower As System.Int32 = probe.Start
+        Dim upper As System.Int32 = probe.End
+        If upper - lower <= finish - first Then Return probe
+
+        Dim expected As System.String = mapped.Value.Substring(first, finish - first)
+        Dim limit As System.Int32 = upper - 1
+        While lower < limit
+            Dim pivot As System.Int32 = lower + (limit - lower + 1) \ 2
+            probe.SetRange(pivot, upper)
+            If System.String.Equals(probe.Text, expected, System.StringComparison.Ordinal) Then
+                lower = pivot
+            Else
+                limit = pivot - 1
+            End If
+        End While
+        limit = lower + 1
+        While limit < upper
+            Dim pivot As System.Int32 = limit + (upper - limit) \ 2
+            probe.SetRange(lower, pivot)
+            If System.String.Equals(probe.Text, expected, System.StringComparison.Ordinal) Then
+                upper = pivot
+            Else
+                limit = pivot + 1
+            End If
+        End While
+        probe.SetRange(lower, upper)
+        If probe.Start <> lower OrElse probe.End <> upper OrElse
+           Not System.String.Equals(probe.Text, expected, System.StringComparison.Ordinal) Then Throw New MailTargetChanged()
+        Return probe
     End Function
 
+    ' Use the same verified native positions as Inky Chat. Read only the four
+    ' Markdown properties. A change in colour, script or language needs no split.
+    Private Shared Sub ReadMailRuns(mapped As InkyChatFormatting.TextRange, first As System.Int32, finish As System.Int32,
+                                    passage As InkyChatFormatting.Passage)
+        Dim native As Microsoft.Office.Interop.Word.Font = MailStyleRange(mapped, first, finish).Font
+        Dim face As New InkyChatFormatting.Face With {
+            .Bold = native.Bold, .Italic = native.Italic,
+            .Strike = native.StrikeThrough, .Underline = CInt(native.Underline)
+        }
+        Const mixed As System.Int32 = CInt(Microsoft.Office.Interop.Word.WdConstants.wdUndefined)
+        Dim value As System.String = mapped.Value.Substring(first, finish - first)
+        If face.Bold <> mixed AndAlso face.Italic <> mixed AndAlso face.Strike <> mixed AndAlso face.Underline <> mixed Then
+            passage.Append(value, face)
+            Return
+        End If
+        Dim starts As System.Int32() = System.Globalization.StringInfo.ParseCombiningCharacters(value)
+        If starts.Length < 2 Then Throw New System.InvalidOperationException("Word returned mixed formatting for a single text element.")
+        Dim middle As System.Int32 = first + starts(starts.Length \ 2)
+        ReadMailRuns(mapped, first, middle, passage)
+        ReadMailRuns(mapped, middle, finish, passage)
+    End Sub
 
+    Private Shared Sub AppendMailSpan(probe As Microsoft.Office.Interop.Word.Range, first As System.Int32, finish As System.Int32,
+                                      plain As System.Text.StringBuilder, output As System.Text.StringBuilder)
+        If finish <= first Then Return
+        probe.SetRange(first, finish)
+        If probe.Start <> first OrElse probe.End <> finish Then Throw New System.InvalidOperationException("Word moved a selection boundary.")
+        Dim raw As System.String = If(probe.Text, System.String.Empty)
+        If System.String.IsNullOrWhiteSpace(raw) Then
+            plain.Append(raw)
+            output.Append(raw)
+            Return
+        End If
 
-    ''' <summary>
-    ''' Performs iterative find/replace operations within a constrained range; prevents replacements from exceeding original bounds.
-    ''' </summary>
-    Private Shared Sub ReplaceWithinRange(
-    ByVal rng As Word.Range,
-    ByVal configureFind As Action(Of Word.Find),
-    ByVal replacementText As String,
-    ByVal tweakReplacement As Action(Of Word.Font))
+        Dim mapped As New InkyChatFormatting.TextRange(probe, raw, Function(position) MailOffset(probe, raw, position))
+        Dim passage As New InkyChatFormatting.Passage()
+        Dim bodyLength As System.Int32 = raw.TrimEnd(Microsoft.VisualBasic.ControlChars.Cr, Microsoft.VisualBasic.ControlChars.Lf,
+                                                     Microsoft.VisualBasic.ChrW(11), Microsoft.VisualBasic.ChrW(7)).Length
+        If bodyLength > 0 Then ReadMailRuns(mapped, 0, bodyLength, passage)
+        For Each fragment As InkyChatFormatting.Fragment In passage.Source
+            Dim face As InkyChatFormatting.Face = passage.Faces(fragment.Style - 1)
+            Dim underline As System.Boolean = (face.Underline = CInt(Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineSingle))
+            Dim strike As System.String = If(face.Strike <> 0, "~~", "")
+            Dim emphasis As System.String = If(face.Bold <> 0, "**", "") & If(face.Italic <> 0, "*", "")
+            plain.Append(fragment.Text)
+            AppendMailEmphasis(output, fragment.Text, If(underline, "<u>", "") & strike & emphasis,
+                               emphasis & strike & If(underline, "</u>", ""))
+        Next
+        plain.Append(raw, bodyLength, raw.Length - bodyLength)
+        output.Append(raw, bodyLength, raw.Length - bodyLength)
+    End Sub
 
-        Dim doc As Word.Document = rng.Document
-        Dim originalStart As Long = rng.Start
-        Dim originalEnd As Long = rng.End
-        Dim currentPosition As Long = originalStart
+    Private Shared Function MailHeadingPrefix(paragraph As Microsoft.Office.Interop.Word.Paragraph,
+                                              cache As System.Collections.Generic.Dictionary(Of System.String, System.String)) As System.String
+        Dim style As Microsoft.Office.Interop.Word.Style = DirectCast(paragraph.Style, Microsoft.Office.Interop.Word.Style)
+        If Not style.BuiltIn Then Return System.String.Empty
+        Dim name As System.String = style.NameLocal
+        Dim prefix As System.String = Nothing
+        If cache.TryGetValue(name, prefix) Then Return prefix
+        Dim styles As Microsoft.Office.Interop.Word.Styles = paragraph.Range.Document.Styles
+        Select Case name
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleNormal).NameLocal
+                prefix = ""
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleTitle).NameLocal,
+                 styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading1).NameLocal
+                prefix = "# "
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading2).NameLocal
+                prefix = "## "
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading3).NameLocal
+                prefix = "### "
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading4).NameLocal
+                prefix = "#### "
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading5).NameLocal
+                prefix = "##### "
+            Case styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleHeading6).NameLocal
+                prefix = "###### "
+            Case Else
+                prefix = ""
+        End Select
+        cache.Add(name, prefix)
+        Return prefix
+    End Function
 
-        Do
-            ' Create a range from current position to the end of the original range
-            Dim searchRange As Word.Range = doc.Range(currentPosition, originalEnd)
-            Dim f As Word.Find = searchRange.Find
+    Private Shared Function ConvertRangeToMarkdown(source As Microsoft.Office.Interop.Word.Range, projected As System.String,
+                                                   spans As System.Collections.Generic.List(Of MailCommandLink)) As System.String
+        Dim output As New System.Text.StringBuilder()
+        Dim plain As New System.Text.StringBuilder()
+        Dim headings As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.Ordinal)
+        Dim probe As Microsoft.Office.Interop.Word.Range = source.Duplicate
+        Dim blockBase As System.Int32 = 0
+        Dim previousLevel As System.Int32 = 0
+        Dim linkIndex As System.Int32 = 0
+        Dim cursor As System.Int32 = source.Start
 
-            Debug.WriteLine($"Searchrange = '{searchRange.Text}'")
+        For Each paragraph As Microsoft.Office.Interop.Word.Paragraph In source.Paragraphs
+            Dim part As Microsoft.Office.Interop.Word.Range = paragraph.Range
+            Dim first As System.Int32 = System.Math.Max(source.Start, part.Start)
+            Dim finish As System.Int32 = System.Math.Min(source.End, part.End)
+            If first >= finish Then Continue For
+            If first <> cursor Then Throw New System.InvalidOperationException("Word returned discontinuous paragraphs.")
 
-            f.ClearFormatting()
-            f.Replacement.ClearFormatting()
-
-            configureFind(f)
-            f.Replacement.Text = replacementText
-            tweakReplacement(f.Replacement.Font)
-
-            f.Forward = True
-            f.Wrap = Word.WdFindWrap.wdFindStop
-            f.Format = True
-
-            ' If no more matches, exit
-            If Not f.Execute(Replace:=Word.WdReplace.wdReplaceOne) Then Exit Do
-
-            Debug.WriteLine($"Searchrange = '{searchRange.Text}' (after change)")
-
-            ' Replacement grows the live selection range together with the text.
-            ' Compare against that updated boundary, not the pre-replacement end.
-            If searchRange.Start < currentPosition OrElse searchRange.End > rng.End Then
-                Debug.WriteLine("Went too far!")
-                doc.Undo()
-                Exit Do
+            ' Word returns whole paragraphs even when the selection starts or ends inside one.
+            If first = part.Start Then
+                Dim list As Microsoft.Office.Interop.Word.ListFormat = part.ListFormat
+                Dim kind As Microsoft.Office.Interop.Word.WdListType = list.ListType
+                If kind = Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then
+                    blockBase = 0
+                    previousLevel = 0
+                Else
+                    Dim level As System.Int32 = System.Math.Max(1, list.ListLevelNumber)
+                    If blockBase = 0 OrElse level < blockBase Then blockBase = level
+                    Dim marker As System.String = If(kind = Microsoft.Office.Interop.Word.WdListType.wdListMixedNumbering, list.ListString, "")
+                    Dim prefix As System.String = BuildMarkdownListPrefix(IsOrderedWordList(list, kind, marker), level, blockBase, previousLevel)
+                    previousLevel = 1 + (prefix.Length - prefix.TrimStart().Length) \ 4
+                    output.Append(prefix)
+                End If
+                output.Append(MailHeadingPrefix(paragraph, headings))
             End If
 
-            ' Continue from end of this match
-            currentPosition = searchRange.End
-            originalEnd = rng.End
+            While linkIndex < spans.Count AndAlso spans(linkIndex).First < finish
+                Dim link As MailCommandLink = spans(linkIndex)
+                If link.First < cursor OrElse link.Finish > finish Then Throw New System.InvalidOperationException("A hyperlink crosses a paragraph boundary.")
+                AppendMailSpan(probe, cursor, link.First, plain, output)
+                plain.Append(link.Markdown)
+                output.Append(link.Markdown)
+                cursor = link.Finish
+                linkIndex += 1
+            End While
+            AppendMailSpan(probe, cursor, finish, plain, output)
+            cursor = finish
+        Next
 
-        Loop While currentPosition < originalEnd
-
-        rng.SetRange(originalStart, originalEnd)
-    End Sub
+        If cursor <> source.End OrElse linkIndex <> spans.Count OrElse
+           Not System.String.Equals(plain.ToString(), projected, System.StringComparison.Ordinal) Then
+            Throw New System.InvalidOperationException("The formatted text does not cover the exact selection.")
+        End If
+        Return output.ToString()
+    End Function
 
     ''' <summary>
     ''' Strips RTF control words, decodes hex escapes, converts \par markers to newline, returns plain UTF-16 text.

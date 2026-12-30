@@ -14,7 +14,8 @@
 '
 ' Architecture:
 '   - Surface: ThisAddIn (host partial/UI).
-'   - Entry points/helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
+'   - ReadMailCommandText supplies verified links and text to the read-only Markdown converter.
+'   - Other helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
 '     EscapeMarkdownLinkLabel.
 ' =============================================================================
 
@@ -28,9 +29,17 @@ Imports Microsoft.Office.Interop.Word
 
 Partial Public Class ThisAddIn
 
+    ' WordEditor positions and text lengths need not match. Keep each validated link
+    ' atomic and use the chat's verified text slices for the intervening text.
+    Private NotInheritable Class MailCommandLink
+        Friend First, Finish As System.Int32
+        Friend Markdown As System.String
+    End Class
+
     ' A duplicate range is still attached to the draft. Build plain text by reading
     ' document spans. Word positions can include invisible hyperlink field codes.
-    Private Shared Function MailLinkText(source As Microsoft.Office.Interop.Word.Range) As System.String
+    Private Shared Function MailLinkText(source As Microsoft.Office.Interop.Word.Range,
+                                         spans As System.Collections.Generic.List(Of MailCommandLink)) As System.String
         Dim original As System.String = If(source.Text, System.String.Empty)
         If source.Hyperlinks.Count = 0 Then Return original
         Dim links As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Hyperlink)()
@@ -48,83 +57,79 @@ Partial Public Class ThisAddIn
                area.Start < position OrElse area.End > source.End OrElse area.End < area.Start Then
                 Throw New System.InvalidOperationException("Select the entire hyperlink and try again.")
             End If
-            gap.SetRange(position, area.Start)
-            Dim prefix As System.String = gap.Text
+            Dim prefix As System.String = System.String.Empty
+            If position < area.Start Then
+                gap.SetRange(position, area.Start)
+                prefix = gap.Text
+            End If
             Dim display As System.String = If(area.Text, System.String.Empty)
             Dim url As System.String = If(link.Address, System.String.Empty)
             If Not System.String.IsNullOrEmpty(link.SubAddress) Then url &= "#" & link.SubAddress
             plain.Append(prefix).Append(display)
-            result.Append(prefix)
-            If System.String.IsNullOrEmpty(url) Then
-                result.Append(display)
-            Else
+            Dim encoded As System.String = display
+            If Not System.String.IsNullOrEmpty(url) Then
                 If display.Length = 0 Then display = url
-                result.Append("[").Append(EscapeMarkdownLinkLabel(display)).Append("](").Append(EscapeMarkdownLinkUrl(url)).Append(")")
+                encoded = "[" & EscapeMarkdownLinkLabel(display) & "](" & EscapeMarkdownLinkUrl(url) & ")"
             End If
+            result.Append(prefix).Append(encoded)
+            If spans IsNot Nothing Then spans.Add(New MailCommandLink With {.First = area.Start, .Finish = area.End, .Markdown = encoded})
             position = area.End
         Next
-        gap.SetRange(position, source.End)
-        Dim tail As System.String = gap.Text
+        Dim tail As System.String = System.String.Empty
+        If position < source.End Then
+            gap.SetRange(position, source.End)
+            tail = gap.Text
+        End If
         If Not System.String.Equals(plain.Append(tail).ToString(), original, System.StringComparison.Ordinal) Then
             Throw New System.InvalidOperationException("The hyperlink text could not be isolated.")
         End If
         Return result.Append(tail).ToString()
     End Function
 
-    Private Shared Function MatchingMailCopy(doc As Microsoft.Office.Interop.Word.Document,
-                                             expected As System.String, paragraphMark As System.String) As Microsoft.Office.Interop.Word.Range
-        Dim work As Microsoft.Office.Interop.Word.Range = doc.Content
-        ' Verify the copied paragraph mark separately from Word's mandatory final mark.
-        Dim snapshotText As System.String = expected & paragraphMark
-        If System.String.Equals(work.Text, snapshotText & vbCr, System.StringComparison.Ordinal) Then work.End -= 1
-        If Not System.String.Equals(work.Text, snapshotText, System.StringComparison.Ordinal) Then
-            Throw New System.InvalidOperationException("The text or hyperlinks of the formatted copy differ from the selection.")
-        End If
-        If paragraphMark.Length > 0 Then work.End -= 1
-        Return work
-    End Function
-
-    Private Shared Function ReadMailCommandText(source As Microsoft.Office.Interop.Word.Range, markdown As System.Boolean) As System.String
-        Dim worker As Microsoft.Office.Interop.Word.Application = Nothing
-        Dim scratch As Microsoft.Office.Interop.Word.Document = Nothing
+    ' Inspect WordEditor's actual selection. Never run Word Find/Replace, edit a
+    ' duplicate, or load the selection into a separate Word application.
+    Private Shared Function ReadMailCommandText(source As Microsoft.Office.Interop.Word.Range, markdown As System.Boolean,
+                                                elapsed As System.Diagnostics.Stopwatch) As System.String
+        Dim stage As System.String = "selection"
+        Dim beforeRead As System.Int64 = elapsed.ElapsedMilliseconds
+        Dim beforeFormatting As System.Int64 = -1
+        Dim beforeVerification As System.Int64 = -1
         Try
-            Dim projected As System.String = MailLinkText(source)
-            If Not markdown OrElse source.Start = source.End Then Return projected
-            Dim original As System.String = source.Text
-            Dim linkCount As System.Int32 = source.Hyperlinks.Count
-            Dim snapshot As Microsoft.Office.Interop.Word.Range = source.Duplicate
-            Dim paragraphMark As System.String = System.String.Empty
-            If ShouldExpandRangeToIncludeOwnParagraphMark(snapshot) Then
-                snapshot.End += 1
-                paragraphMark = source.Document.Range(source.End, snapshot.End).Text
-                If paragraphMark <> vbCr AndAlso paragraphMark <> vbLf Then Throw New System.InvalidOperationException("The selection boundary changed.")
+            Dim first As System.Int32 = source.Start
+            Dim finish As System.Int32 = source.End
+            Dim original As System.String = If(source.Text, System.String.Empty)
+            Dim spans As New System.Collections.Generic.List(Of MailCommandLink)()
+            stage = "hyperlinks"
+            Dim projected As System.String = MailLinkText(source, spans)
+            If Not markdown OrElse first = finish Then Return projected
+
+            beforeFormatting = elapsed.ElapsedMilliseconds
+            stage = "paragraphs and character formatting"
+            Dim result As System.String = ConvertRangeToMarkdown(source, projected, spans)
+            beforeVerification = elapsed.ElapsedMilliseconds
+            stage = "selection verification"
+            If source.Start <> first OrElse source.End <> finish OrElse
+               Not System.String.Equals(source.Text, original, System.StringComparison.Ordinal) OrElse
+               source.Hyperlinks.Count <> spans.Count OrElse
+               (spans.Count > 0 AndAlso Not System.String.Equals(MailLinkText(source, Nothing), projected, System.StringComparison.Ordinal)) Then
+                Throw New MailTargetChanged()
             End If
-            Dim xml As System.String = snapshot.WordOpenXML
-            If System.String.IsNullOrWhiteSpace(xml) Then Throw New System.InvalidOperationException("Word returned an empty copy.")
-            worker = New Microsoft.Office.Interop.Word.Application()
-            Global.SharedLibrary.SharedLibrary.SharedMethods.SecurePrivateWord(worker)
-            scratch = worker.Documents.Add(Visible:=False)
-            scratch.TrackRevisions = False
-            scratch.Content.InsertXML(xml)
-            Dim work As Microsoft.Office.Interop.Word.Range = MatchingMailCopy(scratch, original, paragraphMark)
-            If work.Hyperlinks.Count <> linkCount Then Throw New System.InvalidOperationException("The hyperlink count changed.")
-            If linkCount > 0 Then
-                EncodeHyperlinksAsMarkdown(work)
-                work = MatchingMailCopy(scratch, projected, paragraphMark)
-            End If
-            Return CleanMarkdownTextForLlm(ConvertRangeToMarkdown(work))
+            Return result
+        Catch ex As MailTargetChanged
+            Throw
         Catch ex As System.Exception
-            Throw New System.InvalidOperationException("Outlook could not safely copy the selected text and its formatting. The draft was left unchanged. " & ex.Message, ex)
+            System.Diagnostics.Trace.TraceWarning("Outlook command could not read {0} ({1}, 0x{2:X8}).", stage, ex.GetType().Name, ex.HResult)
+            Dim advice As System.String = If(stage = "hyperlinks", "Select complete links and try again.", "Reselect the text or use Inky Chat.")
+            Throw New System.InvalidOperationException("Outlook could not read the " & stage & ". Red Ink left the draft unchanged. " & advice, ex)
         Finally
+            ' Record cumulative times only. Keep message text, addresses and URLs out of the log.
             Try
-                If scratch IsNot Nothing Then scratch.Close(SaveChanges:=Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Catch closeError As System.Exception
-                System.Diagnostics.Trace.TraceWarning("Mail copy close failed. {0}", closeError.Message)
-            End Try
-            Try
-                If worker IsNot Nothing Then worker.Quit(SaveChanges:=Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Catch quitError As System.Exception
-                System.Diagnostics.Trace.TraceWarning("Private Word shutdown failed. {0}", quitError.Message)
+                If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
+                    Global.SharedLibrary.SharedLogger.Log(_context, _context.RDV,
+                        $"Outlook command input (ms) read={beforeRead} format={beforeFormatting} verify={beforeVerification} end={elapsed.ElapsedMilliseconds} stage={stage}")
+                End If
+            Catch logError As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Outlook input timing log failed (0x{0:X8}).", logError.HResult)
             End Try
         End Try
     End Function

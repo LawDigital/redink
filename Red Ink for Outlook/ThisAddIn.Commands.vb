@@ -2095,6 +2095,17 @@ Partial Public Class ThisAddIn
             End Try
         End Sub
 
+        ' Only inline comparisons need a new target. Never search backwards
+        ' through the draft or allow a comparison to overwrite the pasted text.
+        Friend Sub CaptureMarkupPosition()
+            CapturePosition()
+            If _first = _last Then Return
+            Dim insertionEnd As System.Int32 = _last
+            _selection.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
+            CapturePosition()
+            If _first <> insertionEnd OrElse _last <> insertionEnd Then Throw New MailTargetChanged()
+        End Sub
+
         Friend Function VerifiedSelection() As Microsoft.Office.Interop.Word.Selection
             Try
                 Dim live As Microsoft.Office.Interop.Word.Range = CurrentRange()
@@ -2128,6 +2139,7 @@ Partial Public Class ThisAddIn
     ''' optional markup generation via configured method, and insertion strategy.
     ''' </summary>
     Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3, Optional NativeCorrection As System.Boolean = False)
+        Dim inputClock As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
         Dim LLMResult As System.String = Nothing
         Dim insertionStarted As System.Boolean = False
         Try
@@ -2182,9 +2194,8 @@ Partial Public Class ThisAddIn
             End If
             Dim range As Microsoft.Office.Interop.Word.Range = selection.Range.Duplicate ' Duplicate to preserve original
 
-            ' Capture both authorities BEFORE ConvertRangeToMarkdown or any review/selection
-            ' operation can move/reshape the live Word Selection. InsertAfter must never derive
-            ' its font from the later mutable selection.
+            ' Capture the source boundaries and font before a review dialog or model request
+            ' can change the active selection.
             Dim originalInsertAfterFormattingSource As Microsoft.Office.Interop.Word.Range = Nothing
             Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot = Nothing
             Dim sourceParagraphFormatting As System.Collections.Generic.List(Of ParagraphFormattingSnapshot) = Nothing
@@ -2208,7 +2219,7 @@ Partial Public Class ThisAddIn
                 If KeepFormat Then
                     SelectedText = SLib.GetRangeHtml(range)
                 Else
-                    SelectedText = ReadMailCommandText(range, INI_MarkdownConvert)
+                    SelectedText = ReadMailCommandText(range, INI_MarkdownConvert, inputClock)
                 End If
             End If
 
@@ -2240,7 +2251,8 @@ Partial Public Class ThisAddIn
                 StripTrailingSpaces(SelectedText, selectedTextForProcessing, ignoredSelectedSpaces)
             End If
 
-            ' Call LLM function with selected text
+            ' Verify the same message and selection before sending and again before inserting.
+            If Not NativeCorrection AndAlso Not KeepFormat AndAlso INI_MarkdownConvert Then selection = site.VerifiedSelection()
             If NativeCorrection AndAlso INI_DoubleS Then SysCommand &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
             LLMResult = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
             Await EnsureUIThread()
@@ -2422,20 +2434,9 @@ Partial Public Class ThisAddIn
 
                     End If
 
-                    ' Use Find to locate the nearest line break backward and adjust selection
-                    range = selection.Range
-                    With range.Find
-                        .Text = vbCrLf
-                        .Forward = False
-                        .MatchWildcards = False
-                        If .Execute() Then
-                            selection.SetRange(range.Start, selection.End)
-                        End If
-                    End With
-
                     ' Perform markup comparison and insertion if necessary
                     If DoMarkup Then
-                        If MarkupMethod <> 3 Then site.CapturePosition()
+                        If MarkupMethod <> 3 Then site.CaptureMarkupPosition()
                         Select Case MarkupMethod
                             Case 2, 3
                                 CompareAndInsertText(SelectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True, site)
@@ -3404,20 +3405,9 @@ SkipPromptWin:
                     End If
                 End If
 
-                ' Adjust selection using backward line break find
-                Dim range As Microsoft.Office.Interop.Word.Range = selection.Range
-                With range.Find
-                    .Text = vbCrLf
-                    .Forward = False
-                    .MatchWildcards = False
-                    If .Execute() Then
-                        selection.SetRange(range.Start, selection.End)
-                    End If
-                End With
-
                 ' Markup comparison if requested
                 If DoMarkup Then
-                    If MarkupMethod <> 3 Then site.CapturePosition()
+                    If MarkupMethod <> 3 Then site.CaptureMarkupPosition()
                     Select Case MarkupMethod
                         Case 2, 3
                             CompareAndInsertText(selectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True, site)

@@ -5546,21 +5546,13 @@ Partial Public Class ThisAddIn
                 ' ---------------------------------------------------------------
                 Dim noText As Boolean = String.IsNullOrWhiteSpace(textBody0)
                 Dim promptCaption As String = AN & " Freestyle (for Browser)"
-                Dim wordInstalled As Boolean = False
+                ' Offer Word output when Office registers the server. Only start Word
+                ' when the user requests a document. Keep the existing result fallback.
+                Dim wordInstalled As System.Boolean = False
                 Try
-                    wordInstalled = Await SLib.PostToHostUiAsync(Of Boolean)(
-                        Function() As Boolean
-                            Try
-                                Dim wordApp As Object = CreateObject("Word.Application")
-                                wordApp.Quit()
-                                System.Runtime.InteropServices.Marshal.ReleaseComObject(wordApp)
-                                Return True
-                            Catch ex As System.Exception
-                                Return False
-                            End Try
-                        End Function).ConfigureAwait(False)
+                    wordInstalled = System.Type.GetTypeFromProgID("Word.Application", False) IsNot Nothing
                 Catch ex As System.Exception
-                    wordInstalled = False
+                    System.Diagnostics.Trace.TraceWarning("Browser Freestyle could not check the Word registration (0x{0:X8}).", ex.HResult)
                 End Try
                 Dim sb As New System.Text.StringBuilder()
                 If noText Then
