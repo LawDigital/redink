@@ -2283,6 +2283,7 @@ Public Class DiscussInky
                     hideSplash:=True,
                     hideLogWindow:=hideLog,
                     progressSink:=Sub(status) UpdateAssistantThinking(status, requestToken),
+                    skillNoticeSink:=DiscussionSkillNotices(requestToken),
                     semanticArchivePrepared:=archivePrepared,
                     cancellationToken:=requestToken).ConfigureAwait(False)
             Else
@@ -6005,6 +6006,7 @@ Public Class DiscussInky
                         triggerTools,
                         True,
                         fullPromptOverride:=sb.ToString(),
+                        skillNoticeSink:=DiscussionSkillNotices(requestToken),
                         hideSplash:=True,
                         hideLogWindow:=hideLog,
                         semanticArchivePrepared:=archivePrepared,
@@ -6309,6 +6311,15 @@ Public Class DiscussInky
         _lastThinkingId = "thinking-" & Guid.NewGuid().ToString("N")
         AppendHtml($"<div id=""{_lastThinkingId}"" class='msg assistant thinking'><span class='who'>{WebUtility.HtmlEncode(_currentPersonaName)}:</span><span class='content'>Thinking...</span></div>")
     End Sub
+
+    Private Function DiscussionSkillNotices(requestToken As System.Threading.CancellationToken) As System.Action(Of System.String)
+        If Not _agentMode.Active Then Return Nothing
+        Dim indicator = _lastThinkingId
+        Return Global.SharedLibrary.SharedLibrary.InkyConversationHost.SkillNoticeSink(
+            Me, requestToken, Sub(message)
+                                  If Not FormLifetimeEnded AndAlso indicator = _lastThinkingId Then AppendSystemMessage(message)
+                              End Sub)
+    End Function
 
     ''' <summary>
     ''' Updates the text of the current thinking placeholder, so the user gets meaningful feedback

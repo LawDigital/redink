@@ -352,9 +352,26 @@ Friend NotInheritable Class MailChatLayout
             Next
             If Scope = "selection" OrElse Scope = "rewrite" OrElse Scope = "replace" Then
                 Dim finish = first + Original.Length
-                If (Rows(0).Kind <> "" AndAlso first > 0 AndAlso draft(first - 1) <> Microsoft.VisualBasic.ChrW(13)) OrElse
-                   (Rows(Rows.Count - 1).Kind <> "" AndAlso finish < draft.Length AndAlso draft(finish) <> Microsoft.VisualBasic.ChrW(13)) Then
-                    Throw New MailLayoutException("Select whole paragraphs to convert them into a list.")
+                Dim splitFirst = Rows(0).Kind <> "" AndAlso first > 0 AndAlso draft(first - 1) <> Microsoft.VisualBasic.ChrW(13)
+                Dim splitLast = Rows(Rows.Count - 1).Kind <> "" AndAlso finish < draft.Length AndAlso draft(finish) <> Microsoft.VisualBasic.ChrW(13)
+                If splitFirst OrElse splitLast Then
+                    ' A replacement in the middle of a paragraph needs its own
+                    ' paragraph boundaries. Include them in preview and validation.
+                    ' Formatting alone must never split the user's paragraph.
+                    If plan.Kind <> "selection" OrElse (splitFirst AndAlso Rows(0).Level = 0) OrElse
+                       (splitLast AndAlso Rows(Rows.Count - 1).Level = 0) Then
+                        Throw New MailLayoutException("Select whole paragraphs to convert them into a list.")
+                    End If
+                    Dim lines As New System.Collections.Generic.List(Of System.String)(parts)
+                    If splitFirst Then
+                        Rows.Insert(0, New Row())
+                        lines.Insert(0, "")
+                    End If
+                    If splitLast Then
+                        Rows.Add(New Row())
+                        lines.Add("")
+                    End If
+                    parts = lines.ToArray()
                 End If
             End If
             NumberRows()
@@ -537,8 +554,8 @@ Friend NotInheritable Class MailChatLayout
     End Function
 End Class
 
-' Never edit an existing template. Build a document-local outline and apply
-' it only to complete paragraphs that were checked against the draft slice.
+' Apply native bullets directly. Only structured outlines and numbering need
+' a document-local template. Never change existing templates or galleries.
 Friend NotInheritable Class MailChatRenderer
     Private ReadOnly _layout As MailChatLayout
     Private ReadOnly _plain As System.Boolean
@@ -576,6 +593,9 @@ Friend NotInheritable Class MailChatRenderer
     End Sub
 
     Private Sub CreateTemplates(doc As Microsoft.Office.Interop.Word.Document)
+        ' WordEditor can apply its own bullets even when custom template
+        ' creation is unavailable. Keep whole nested outlines on one path.
+        Dim flat As System.Boolean = Not _layout.Rows.Exists(Function(row) row.Level > 1)
         Dim active As Microsoft.Office.Interop.Word.ListTemplate = Nothing
         Dim firstLevel As System.Int32 = 0
         Dim definitions(9) As MailChatLayout.Row
@@ -583,7 +603,7 @@ Friend NotInheritable Class MailChatRenderer
         For i As System.Int32 = 0 To _layout.Rows.Count - 1
             Dim item = _layout.Rows(i)
             Dim d = item.Level
-            If d = 0 Then
+            If d = 0 OrElse (flat AndAlso item.Kind = "bullets") Then
                 active = Nothing
                 Continue For
             End If
@@ -711,6 +731,19 @@ Friend NotInheritable Class MailChatRenderer
         Return True
     End Function
 
+    Private Shared Sub ApplyFlatBullet(hit As Microsoft.Office.Interop.Word.Range)
+        ' ApplyBulletDefault toggles existing bullets off. Inspect the actual
+        ' paragraph first, including formatting inherited at insertion time.
+        Dim form = hit.ListFormat
+        If form.ListType <> Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then
+            Dim level As System.Int32
+            If NativeKind(hit, level) = "bullets" AndAlso level = 1 Then Return
+            form.RemoveNumbers()
+        End If
+        Dim behavior As System.Object = Microsoft.Office.Interop.Word.WdDefaultListBehavior.wdWord9ListBehavior
+        hit.ListFormat.ApplyBulletDefault(behavior)
+    End Sub
+
     Private _prepared As System.Boolean
     Friend Sub Prepare(doc As Microsoft.Office.Interop.Word.Document)
         If _templates IsNot Nothing AndAlso Not _prepared Then
@@ -748,7 +781,7 @@ Friend NotInheritable Class MailChatRenderer
         End If
         token.ThrowIfCancellationRequested()
         If Not current() Then Return False
-        If _templates IsNot Nothing AndAlso _layout.OnlyFormatting Then Prepare(area.Document)
+        If _templates IsNot Nothing Then Prepare(area.Document)
         For i As System.Int32 = 0 To lines.Count - 1
             Dim hit = lines(i)
             If hit Is Nothing Then Continue For
@@ -761,6 +794,8 @@ Friend NotInheritable Class MailChatRenderer
             Dim size As System.Single = hit.Font.Size
             If item.Kind = "none" Then
                 If hit.ListFormat.ListType <> Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then hit.ListFormat.RemoveNumbers()
+            ElseIf item.Kind = "bullets" AndAlso item.Level = 1 AndAlso _templates(i) Is Nothing AndAlso _prepared Then
+                ApplyFlatBullet(hit)
             Else
                 Dim applyLevel As System.Object = item.Level
                 Dim carry As System.Boolean = i > 0 AndAlso _templates(i) Is _templates(i - 1)

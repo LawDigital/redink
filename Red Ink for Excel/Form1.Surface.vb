@@ -15,6 +15,10 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private Sub InkyBookSaved(book As Microsoft.Office.Interop.Excel.Workbook, success As System.Boolean) Handles Application.WorkbookAfterSave
+        If success AndAlso chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then chatForm.ExcelBookSaved(book)
+    End Sub
+
     Private Sub InkySheetActivated(sheet As System.Object) Handles Application.SheetActivate
         If chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then chatForm.RefreshExcelIdentity()
     End Sub
@@ -53,6 +57,56 @@ Partial Public Class frmAIChat
     Private _thinkingOffset As System.Int32 = -1
     Private _previousChatPrompt As System.String = ""
 
+    Private ReadOnly _programStatus As New System.Windows.Forms.Label With {
+        .AutoSize = True, .MaximumSize = New System.Drawing.Size(310, 0), .Visible = False, .UseMnemonic = False}
+    Private _programFailed As System.Boolean
+    Private _changingProgram As System.Boolean
+
+    Private Const RepeatActionsTip As System.String =
+        "Inky can repeat a calculation or edit across matching cells, for example doubling only positive values. No VBA is used."
+
+    Private Sub ProgramStatus(message As System.String, Optional failed As System.Boolean = False)
+        _programFailed = failed
+        _programStatus.Text = message
+        _programStatus.ForeColor = If(failed, System.Drawing.Color.Firebrick, System.Drawing.SystemColors.ControlText)
+        _programStatus.Visible = message.Length > 0
+        _conversation.Refresh()
+    End Sub
+
+    Private Sub ChangeProgramMode(box As System.Windows.Forms.CheckBox)
+        If _changingProgram OrElse ChatLifetimeEnded Then Return
+        Dim previous = My.Settings.ExcelChatPrograms
+        If box.Checked = previous Then Return
+        _changingProgram = True
+        Dim saving As System.Boolean = False
+        Try
+            If box.Checked Then
+                Dim turn As New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow(), False)
+                ThisAddIn.ChatActions.TestProgram(turn.Target, Function() Not ChatLifetimeEnded AndAlso turn.Current(False))
+            End If
+            saving = True
+            My.Settings.ExcelChatPrograms = box.Checked
+            My.Settings.Save()
+            ProgramStatus(If(box.Checked, "Test passed.", ""))
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_PROGRAM_TEST",
+                If(saving, "save ", "check ") & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
+            If saving Then My.Settings.ExcelChatPrograms = previous
+            box.Checked = previous
+            If saving Then
+                ProgramStatus("The setting could not be saved. The previous setting is still active.", True)
+            ElseIf TypeOf ex Is System.OperationCanceledException Then
+                ProgramStatus("Test cancelled. This option stays off.", True)
+            ElseIf TypeOf ex Is System.InvalidOperationException AndAlso ex.InnerException Is Nothing Then
+                ProgramStatus("Test failed. This option stays off. " & ex.Message, True)
+            Else
+                ProgramStatus("Test failed. This option stays off. Open a worksheet and retry.", True)
+            End If
+        Finally
+            _changingProgram = False
+        End Try
+    End Sub
+
     Private Sub PrepareExcelChat(table As System.Windows.Forms.TableLayoutPanel)
         _conversation = New Global.SharedLibrary.SharedLibrary.InkyConversationHost(Me, table, txtUserInput, btnSend,
             btnClear, chkStayOnTop, "excel", "Inky Chat", "Excel", AddressOf ExcelPresentation, AddressOf ExcelAction)
@@ -61,6 +115,29 @@ Partial Public Class frmAIChat
         _conversation.Bind("document", chkIncludeDocText, AddressOf chkIncludeDocText_Click)
         _conversation.Bind("write", chkPermitCommands, AddressOf chkPermitCommands_Click)
         _conversation.Bind("memory", chkInkyMemory, AddressOf chkInkyMemory_Click)
+        Dim programs As New System.Windows.Forms.CheckBox With {
+            .Text = ThisAddIn.ChatActions.RepeatActionsCaption, .AccessibleDescription = RepeatActionsTip,
+            .UseMnemonic = False, .AutoSize = True, .Checked = My.Settings.ExcelChatPrograms}
+        _toolTip.SetToolTip(programs, RepeatActionsTip)
+        AddHandler programs.CheckedChanged, Sub() ChangeProgramMode(programs)
+        AddHandler btnSend.EnabledChanged, Sub() programs.Enabled = btnSend.Enabled
+        Dim syncProgram As System.ComponentModel.PropertyChangedEventHandler =
+            Sub(sender, e)
+                If e.PropertyName <> NameOf(My.Settings.ExcelChatPrograms) OrElse programs.IsDisposed Then Return
+                If _changingProgram Then Return
+                programs.Checked = My.Settings.ExcelChatPrograms
+                ProgramStatus("")
+            End Sub
+        AddHandler My.Settings.PropertyChanged, syncProgram
+        AddHandler programs.Disposed, Sub() RemoveHandler My.Settings.PropertyChanged, syncProgram
+        pnlButtons.Controls.Add(programs)
+        pnlButtons.Controls.Add(_programStatus)
+        _conversation.Bind("programs", programs)
+        AddHandler _vbaSwitch.CheckedChanged, Sub() ChangeVbaMode()
+        AddHandler btnSend.EnabledChanged, Sub() _vbaSwitch.Enabled = Not _changingVba AndAlso (btnSend.Enabled OrElse _vbaSwitch.Checked)
+        pnlButtons.Controls.Add(_vbaSwitch)
+        pnlButtons.Controls.Add(_vbaStatus)
+        _conversation.Bind("vba", _vbaSwitch)
         _conversation.Bind("top", chkStayOnTop, AddressOf chkStayontop_Click)
         _conversation.Bind("persist", chkPersistContext)
         _conversation.Watch(btnLoadContext, btnSwitchModel, lblInstructions, lnkEditMemory)
@@ -73,6 +150,13 @@ Partial Public Class frmAIChat
         AddHandler _recentExcel.Click, Sub() ShowRecentExcelChat()
         AddHandler btnSend.EnabledChanged, Sub() _recentExcel.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
         AddHandler btnLoadContext.EnabledChanged, Sub() _recentExcel.Enabled = btnSend.Enabled AndAlso btnLoadContext.Enabled
+        AddHandler btnSend.EnabledChanged, Sub()
+                                             If btnSend.Enabled Then ScheduleSheetChat()
+                                         End Sub
+        AddHandler btnLoadContext.EnabledChanged, Sub()
+                                                    If btnLoadContext.Enabled Then ScheduleSheetChat()
+                                                End Sub
+        AddHandler _excelChatFrame.VisibleChanged, Sub() ScheduleSheetChat()
         pnlButtons.Controls.Add(_recentExcel)
         AddHandler Me.VisibleChanged, AddressOf ExcelOwnerChanged
     End Sub
@@ -143,10 +227,14 @@ Partial Public Class frmAIChat
             _pendingFinding = Nothing
             Return
         End If
+        If Not _restoringChat AndAlso btnSend.Enabled Then EnsureSheetChat(True)
         DispatchExcelFinding()
     End Sub
 
     Friend Sub RefreshExcelIdentity()
+        ' A transient VBA book must never become the owner of a transcript.
+        If ThisAddIn.ChatVba.Running Then Return
+        ScheduleSheetChat()
         UpdateExcelUndoButton()
         If _conversation IsNot Nothing Then _conversation.Refresh()
     End Sub
@@ -190,6 +278,8 @@ Partial Public Class frmAIChat
         End If
         Return New With {
             .name = title, .excelReviewAvailable = True, .library = _context.INI_PromptLib, .help = lblInstructions.Text,
+            .programTip = RepeatActionsTip, .programStatus = _programStatus.Text, .programFailed = _programFailed,
+            .vbaStatus = _vbaStatus.Text, .vbaFailed = _vbaFailed,
             .undoCount = WindowUndoCount(), .excelHistoryDays = ExcelHistoryDays(),
             .model = If(_useSecondApi, _context.INI_Model_2, _context.INI_Model), .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
@@ -278,24 +368,6 @@ Partial Public Class frmAIChat
             _excelChatFrame IsNot Nothing AndAlso Not _excelChatFrame.IsDisposed AndAlso _excelChatFrame.Visible
     End Function
 
-    Private Sub ShowRecentExcelChat()
-        If Not ExcelHistoryReady() Then Return
-        Dim picker As InkyRecentChats = Nothing
-        Try
-            picker = InkyRecentChats.Open(_excelChatFrame)
-            If picker Is Nothing Then Return
-            If _storedChat.Length > 0 Then
-                picker.AddChat("Current Excel chat", True, Nothing, Nothing, AddressOf DeleteSavedExcelChat)
-            End If
-            picker.AddOption("Keep for " & ExcelHistoryPeriod() & "…", AddressOf EditExcelHistoryPeriod)
-            picker.Finish("Excel reopens the latest chat across workbooks.")
-        Catch ex As System.Exception
-            picker?.Dispose()
-            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_MENU", ex.GetType().Name)
-            ExcelChatMessage("Excel could not open recent chats.")
-        End Try
-    End Sub
-
     Private Sub EditExcelHistoryPeriod()
         If Not ExcelHistoryReady() Then Return
         Try
@@ -303,7 +375,7 @@ Partial Public Class frmAIChat
             Dim days As System.Int32
             Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(_conversation.DialogOwner)
                 days = Global.SharedLibrary.SharedLibrary.SharedMethods.ChooseChatRetentionDays(current, "Excel chat history",
-                    "How many days after the last message should Excel keep the latest chat across workbooks? This applies to the saved transcript. The open chat and separately saved context are kept.",
+                    "How many days after its last message should Excel keep each worksheet chat? The open chat and separately saved text context are kept.",
                     "any saved Excel transcript")
             End Using
             If days = current OrElse Not ExcelHistoryReady() OrElse current <> ExcelHistoryDays() Then Return
@@ -316,94 +388,10 @@ Partial Public Class frmAIChat
         End Try
     End Sub
 
-    Private Sub SaveExcelHistoryDays(days As System.Int32)
-        If days < 1 OrElse days = ExcelHistoryDays() Then Return
-        Dim now As System.DateTime = System.DateTime.UtcNow
-        Dim limit As System.Int32 = System.Math.Min(days, ExcelHistoryDays())
-        Dim previous As System.Int32 = My.Settings.ExcelChatRetentionDays
-        Dim stamp As System.Int64 = My.Settings.ExcelChatModifiedUtc
-        Dim transcript As System.String = My.Settings.LastChatHistory
-        Dim roles As System.String = My.Settings.ExcelChatRoles
-        Try
-            If Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(stamp, now, limit) Then ClearSavedExcelTranscript()
-            My.Settings.ExcelChatRetentionDays = days
-            My.Settings.Save()
-        Catch
-            My.Settings.ExcelChatRetentionDays = previous
-            My.Settings.ExcelChatModifiedUtc = stamp
-            My.Settings.LastChatHistory = transcript
-            My.Settings.ExcelChatRoles = roles
-            Throw
-        End Try
-        ' An already expired open copy stays visible. Extending the period
-        ' later must not recreate it on close without a new message.
-        If Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(_lastExcelMessageUtc, now, limit) Then
-            _excelTranscriptExpired = True
-        End If
-    End Sub
-
-    Friend Shared Sub ExpireSavedExcelChat()
-        If Not Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(
-                My.Settings.ExcelChatModifiedUtc, System.DateTime.UtcNow, ExcelHistoryDays()) Then Return
-        ClearSavedExcelTranscript()
-        My.Settings.Save()
-    End Sub
-
-    Private Shared Sub ClearSavedExcelTranscript()
-        My.Settings.LastChatHistory = ""
-        My.Settings.ExcelChatRoles = ""
-        My.Settings.ExcelChatModifiedUtc = 0
-    End Sub
-
-    Private Function LoadExcelTranscript() As System.String
-        Dim text As System.String = My.Settings.LastChatHistory
-        If System.String.IsNullOrEmpty(text) Then Return ""
-        Dim now As System.DateTime = System.DateTime.UtcNow
-        Dim stamp As System.Int64 = My.Settings.ExcelChatModifiedUtc
-        Dim expired As System.Boolean = Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(stamp, now, ExcelHistoryDays())
-        If expired OrElse stamp <= 0 OrElse stamp > now.Ticks Then
-            If expired Then
-                ClearSavedExcelTranscript()
-            Else
-                ' Earlier versions stored no date. Give that transcript one
-                ' complete retention period, without renewing it on later opens.
-                stamp = now.Ticks
-                My.Settings.ExcelChatModifiedUtc = stamp
-            End If
+    Private Sub ReadExcelRoles(value As System.String, boundaries As System.String)
+        If Not System.String.IsNullOrEmpty(boundaries) Then
             Try
-                My.Settings.Save()
-            Catch ex As System.Exception
-                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("EXCEL_CHAT_HISTORY_SAVE", ex.GetType().Name)
-                ExcelChatMessage("Excel could not save the chat history update. Check your user settings.")
-            End Try
-            If expired Then Return ""
-        End If
-        _lastExcelMessageUtc = stamp
-        Return text
-    End Function
-
-    Private Sub SaveExcelTranscript()
-        Dim now As System.DateTime = System.DateTime.UtcNow
-        If _storedChat.Length = 0 OrElse _excelTranscriptExpired OrElse Global.SharedLibrary.SharedLibrary.SharedMethods.ChatHistoryExpired(
-                _lastExcelMessageUtc, now, ExcelHistoryDays()) Then
-            ClearSavedExcelTranscript()
-            Return
-        End If
-        If _lastExcelMessageUtc <= 0 Then _lastExcelMessageUtc = now.Ticks
-        Dim cut As System.Int32 = System.Math.Max(0, _storedChat.Length - _context.INI_ChatCap)
-        Dim retained As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)()
-        For Each entry In _chatRoles
-            If entry.Key >= cut Then retained.Add(entry.Key - cut, entry.Value)
-        Next
-        My.Settings.ExcelChatModifiedUtc = _lastExcelMessageUtc
-        My.Settings.LastChatHistory = _storedChat.ToString(cut, _storedChat.Length - cut)
-        My.Settings.ExcelChatRoles = Global.Newtonsoft.Json.JsonConvert.SerializeObject(retained)
-    End Sub
-
-    Private Sub ReadExcelRoles(value As System.String)
-        If Not System.String.IsNullOrEmpty(My.Settings.ExcelChatRoles) Then
-            Try
-                Dim saved = Global.Newtonsoft.Json.JsonConvert.DeserializeObject(Of System.Collections.Generic.SortedDictionary(Of System.Int32, System.String))(My.Settings.ExcelChatRoles)
+                Dim saved = Global.Newtonsoft.Json.JsonConvert.DeserializeObject(Of System.Collections.Generic.SortedDictionary(Of System.Int32, System.String))(boundaries)
                 Dim nextStart As System.Int32 = 0
                 For Each entry In saved
                     Dim prefix As System.String = ExcelPrefix(entry.Value)
@@ -427,8 +415,8 @@ Partial Public Class frmAIChat
         Next
     End Sub
 
-    Private Sub ReplayExcelHistory(value As System.String)
-        ReadExcelRoles(value)
+    Private Sub ReplayExcelHistory(value As System.String, boundaries As System.String)
+        ReadExcelRoles(value, boundaries)
         Dim start As System.Int32 = 0
         Dim role As System.String = ""
         Dim display As New System.Text.StringBuilder()
@@ -437,7 +425,13 @@ Partial Public Class frmAIChat
                 Dim part As System.String = value.Substring(start, boundary - start)
                 display.Append(ExcelDisplayText(part, role))
                 Dim body As System.String = part.Substring(ExcelPrefix(role).Length).TrimEnd(ChrW(10), ChrW(13))
-                If body.Length > 0 Then _conversation.AppendMessage(If(role = "responseError", "error", role), body)
+                If body.Length > 0 Then
+                    _conversation.AppendMessage(If(role = "responseError", "error", role), body)
+                    If role = "user" OrElse role = "assistant" Then
+                        _chatHistory.Add((role, body))
+                        If role = "user" Then _previousChatPrompt = body
+                    End If
+                End If
             End If
             If boundary < value.Length Then role = _chatRoles(boundary)
             start = boundary
@@ -448,6 +442,16 @@ End Class
 
 Namespace My
     Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("True")>
+        Public Property ExcelChatPrograms As System.Boolean
+            Get
+                Return CBool(Me(NameOf(ExcelChatPrograms)))
+            End Get
+            Set(value As System.Boolean)
+                Me(NameOf(ExcelChatPrograms)) = value
+            End Set
+        End Property
+
         <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("3")>
         Public Property ExcelChatRetentionDays As System.Int32
             Get

@@ -22,7 +22,12 @@ Partial Public Class ThisAddIn
         If MailAgentsBusy() Then
             Throw New System.InvalidOperationException("Agent busy.")
         End If
-        Dim available = GetAvailableTools(includeInteractiveM365Tools:=False)
+        ' Interactive mail chat has its own saved selection. Do not enter
+        ' Local Chat or enable its workspace/attachment dispatchers.
+        Dim available = GetAvailableTools(includeInteractiveM365Tools:=True)
+        available.RemoveAll(Function(t) t IsNot Nothing AndAlso
+            Global.SharedLibrary.SharedLibrary.M365ToolService.IsM365ToolName(t.ToolName) AndAlso
+            Not Global.SharedLibrary.SharedLibrary.M365ToolService.IsSourceRetrievalToolName(t.ToolName))
         ' Three commands require the host-specific Local Chat/AutoPilot attachment
         ' dispatcher. Never enter that dispatcher for a mail turn.
         For Each candidate In Global.SharedLibrary.Agents.WorkspaceTools.BuildAll()
@@ -65,7 +70,8 @@ Partial Public Class ThisAddIn
             $"{AN} - Select {ToolFriendlyName}",
             resetChecked:=False,
             preselectMany:=enabledNames,
-            instruction:="All agents and tools are selected by default. Uncheck entries to exclude them. Use Workspace to connect a folder or Agent files for individual files and results. OK applies input changes to this chat only.",
+            instruction:="All agents and tools are selected by default. Uncheck entries to exclude them. Use Workspace to connect a folder or Agent files for individual files and results. OK applies input changes to this chat only." &
+                System.Environment.NewLine & Global.SharedLibrary.SharedLibrary.M365ToolService.AgentSelectionHint(_context),
             toolSuffix:=Function(toolName) If(Global.SharedLibrary.Agents.WorkspaceTools.IsWorkspaceTool(toolName),
                 " (built-in)", Global.SharedLibrary.Agents.HostToolRegistration.GetSelectorDisplaySuffix(toolName)))
 
@@ -136,7 +142,7 @@ Partial Public Class ThisAddIn
                 Dim response = Await ExecuteToolingLoop(prompt, instruction, tools, useSecondAPI:=secondary,
                     addDocs:=True, insertDocs:=payload, progressSink:=progress, binaryOutputDirectory:=files.Root,
                     hideSplash:=True, hideLogWindow:=Not showLog, cancellationToken:=token,
-                    workflowId:=id, enforceSelectedToolScope:=True,
+                    workflowId:=id, enforceSelectedToolScope:=True, skillNoticeSink:=files.SkillNoticeSink,
                     finalResponseContract:=Global.SharedLibrary.Agents.ToolingFinalResponseContract.RawCallerText).ConfigureAwait(False)
                 token.ThrowIfCancellationRequested()
                 Dim state = _lastCompletedToolingRunState
@@ -201,6 +207,7 @@ Friend NotInheritable Class MailAgentFiles
     ' A reference on the current asynchronous call chain only. Other jobs on
     ' this host continue to use their own original resolver, even on the same thread.
     Friend Shared ReadOnly Flow As New System.Threading.AsyncLocal(Of MailAgentFiles)()
+    Friend SkillNoticeSink As System.Action(Of System.String)
     Friend Shared ReadOnly Property Current As MailAgentFiles
         Get
             Return Flow.Value

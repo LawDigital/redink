@@ -68,13 +68,13 @@ Friend NotInheritable Class MailChatPlan
         "For a request to create a new Word document from mail or selection, use action document with a separate short title and the complete finished document in text. " &
         "The host saves the title and text paragraphs as a DOCX. Give a separate concise message for the chat. Leave subject, quote, style, lists and formats empty. " &
         "This creates a file only. Never put a file path in your response. Use this action only for an explicit request for a document. " &
-        "insert adds text at the captured cursor between before and after, or at the top if no cursor. The gap is a position, even on an empty line. " &
-        "Use insert for a new list at that gap. Do not search for an empty string or replace nearby paragraphs. " &
+        "For insertions including lists, use selection to replace the selected text if present. Otherwise use insert at the captured gap between before and after, even on an empty line. " &
+        "The host binds insert to the captured selection or caret. If insertion is unavailable, ask for a position in the editable draft. Do not rewrite surrounding text. " &
         "replace requires a unique exact quote from the editable draft, copied verbatim. " &
         "selection replaces the captured selection. rewrite replaces the complete editable draft. " &
         "subject changes just the current subject using subject. In selection-only scope use only selection, format of selection, document from the selection or answer. " &
         "new creates a separate unsent message with subject and text. reply or forward creates a native draft from a received mail. " &
-        "In an existing reply or forward, use insert or rewrite. Never alter quoted correspondence or signatures. " &
+        "In an existing reply or forward, use selection, insert or rewrite as requested. Never alter quoted correspondence or signatures. " &
         "Never send, address or delete a message. Return only finished, concrete plain text in text, using line breaks, " &
         "no placeholders, HTML, Markdown fences, headers or invented facts. Ask for missing essentials. " &
         MailChatLayout.Guidance
@@ -90,7 +90,7 @@ Friend NotInheritable Class MailChatPlan
         Return result
     End Function
 
-    Friend Shared Function Decode(raw As System.String, rights As MailChatPermissions) As MailChatPlan
+    Friend Shared Function Decode(raw As System.String, rights As MailChatPermissions, hasSelection As System.Boolean) As MailChatPlan
         Dim value As System.String = Global.SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(If(raw, "")).Trim()
         If value.StartsWith("```", System.StringComparison.Ordinal) AndAlso value.EndsWith("```", System.StringComparison.Ordinal) Then
             Dim first = value.IndexOf(Microsoft.VisualBasic.ChrW(10))
@@ -131,6 +131,9 @@ Friend NotInheritable Class MailChatPlan
         If plan.Subject.Contains(Microsoft.VisualBasic.vbCr) OrElse plan.Subject.Length > 255 Then Throw New System.IO.InvalidDataException()
         plan.Title = Field(obj, "title").Trim()
         If plan.Kind = "docx" Then plan.Kind = "document"
+        ' Resolve the operation before permission checks, layout binding and review.
+        ' A model-proposed insertion must never collapse an actual selection.
+        If plan.Kind = "insert" AndAlso hasSelection Then plan.Kind = "selection"
         If Not rights.Allows(plan.Kind) Then Throw New System.UnauthorizedAccessException("Action unavailable in this mail scope.")
         If plan.Kind = "document" Then
             If plan.Title = "" OrElse plan.Title.Length > 255 OrElse plan.Title.Contains(Microsoft.VisualBasic.vbCr) OrElse
@@ -211,7 +214,13 @@ Partial Friend NotInheritable Class WordAutoPane
         Dim target = CaptureReply()
         If target Is Nothing Then Return Nothing
         selected = ""
-        If target.SelectionEnd > target.Position Then selected = If(Document.Range((target.Position), (target.SelectionEnd)).Text, "")
+        If target.SelectionEnd > target.Position Then
+            selected = If(Document.Range((target.Position), (target.SelectionEnd)).Text, "")
+            target.HasSelection = selected.TrimEnd(Microsoft.VisualBasic.ChrW(13)).Length > 0
+            If Not target.HasSelection AndAlso selected <> Microsoft.VisualBasic.vbCr Then
+                target.InsertionIssue = "Select the editable text again or place the cursor at the desired insertion point."
+            End If
+        End If
         Return target
     End Function
 

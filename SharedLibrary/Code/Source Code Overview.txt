@@ -42,7 +42,7 @@
 ' Language: VB.NET (.NET Framework 4.8); embedded HTML/CSS/JavaScript where noted.
 ' Targets:  Word, Outlook and Excel VSTO add-ins, SharedLibrary, and the optional
 '           SemanticArchive.Worker console executable.
-' Scope:    544 hand-maintained VB source files and the embedded Markdown editor.
+' Scope:    570 hand-maintained VB source files and the embedded Markdown editor.
 '           The 22 generated or designer-maintained VB files are listed separately.
 ' Headers:  Start each new or revised hand-maintained .vb file with the product,
 '           copyright and license notice, then a delimited block containing the
@@ -51,6 +51,15 @@
 '           or FileTools.vb as formatting examples. Retain additional license notices.
 '           Inventory new files and project membership changes in this overview.
 ' =============================================================================
+'
+' 2027-01-01 — V.010127. Outlook command input.
+'   ThisAddIn.Commands.vb verifies the draft before and after the model call.
+'   ThisAddIn.Processing.HyperlinkPlaceholders.vb maps complete links and checks
+'   the exact text. ThisAddIn.Processing.vb uses the existing InkyChatFormatting.vb
+'   link from Word and MailOffset from OutlookAutoHost.vb to read only selected runs.
+'   ThisAddIn.WebExtension.vb delays Word activation until document output.
+'   No changes to project membership, deployed dependencies, Chat or Auto formatting.
+'   Word and Excel receive the same release date.
 '
 ' 2026-12-27 — V.271226. Outlook list hierarchy and inline formatting (R18).
 '   Use R14 for Local Chat, AutoPilot and the shared library. The only
@@ -401,9 +410,9 @@
 '
 ' Project inventory (including linked sources in the Outlook project):
 '   SharedLibrary                  - 305 hand-maintained + 5 generated = 310 Compile entries.
-'   Red Ink for Word               - 105 hand-maintained + 6 generated = 111 Compile entries.
-'   Red Ink for Outlook            - 113 hand-maintained + 5 generated = 118 Compile entries.
-'   Red Ink for Excel              - 36 hand-maintained + 6 generated = 42 Compile entries.
+'   Red Ink for Word               - 108 hand-maintained + 6 generated = 114 Compile entries.
+'   Red Ink for Outlook            - 117 hand-maintained + 5 generated = 122 Compile entries.
+'   Red Ink for Excel              - 52 hand-maintained + 6 generated = 58 Compile entries.
 '   SemanticArchive.Worker         - 4 hand-maintained + 0 generated = 4 Compile entries.
 '   Word, Outlook and Excel link ThisAddIn.PdfFlatten.vb. It monitors rendering, validates page counts and stages complete PDFs. SharedLibrary owns Windows.Data.Pdf. Word and Outlook expose the renderer to agent tools.
 '   Word and Excel each compile the same linked file-conversion adapter from
@@ -976,14 +985,14 @@
 '   ThisAddIn.Commands.PSTConverter.vb          - Exports Outlook/PST mail and attachments to UTF-8 text with local-cache and server-coverage integration. Exposes the sandboxed MSG reader diagnostic to attachment callers.
 '   ThisAddIn.Commands.PSTServerExport.vb       - Complements Outlook/PST text export with server mail inventory, cache synchronization and missing-message retrieval.
 '   ThisAddIn.CalendarFromMail.vb               - Reads the originating Explorer or read/edit Inspector, validates dated quotes and opens same-language calendar drafts with event-specific summaries, optional Outlook conversation recaps with the source selection held through asynchronous processing and formatted appointment bodies and native room selection via Room Finder or Add Rooms.
-'   ThisAddIn.Commands.vb                       - Mail-processing commands and compose/reply helpers. Read-window clipboard conversion bypasses editor insertion.
+'   ThisAddIn.Commands.vb                       - Checks the draft and selection around model requests. Anchors inline comparisons after the result. Read-window clipboard conversion bypasses editor insertion.
 '   ThisAddIn.Commands.Correction.vb            - Native text-only proofreading for Outlook compose ranges with local formatting, guarded writeback, comparison and a single undo record.
 '   ThisAddIn.Helpers.vb                        - Shared Outlook helper routines for text diff, HTML/Markdown, and dialogs.
 '   ThisAddIn.KnowledgeStoreWiring.vb           - Outlook lifecycle wiring for Knowledge Store services.
 '   ThisAddIn.M365SearchForm.vb                 - M365 mail search UI; reviews all retrieved candidates within the 50-default/2500-max target, with +100 continuation.
-'   ThisAddIn.Processing.HyperlinkPlaceholders.vb - Preserves/restores hyperlinks during formatting flows.
+'   ThisAddIn.Processing.HyperlinkPlaceholders.vb - Verifies Outlook selection text and links, collects command input timings and encodes Markdown links.
 '   ThisAddIn.Processing.KnowledgeRAG.vb        - Knowledge Store-backed grounding for Outlook processing flows.
-'   ThisAddIn.Processing.vb                     - Text-processing helpers for Markdown, formatted insertion, RTF/plain text, and diffs.
+'   ThisAddIn.Processing.vb                     - Reads selected WordEditor runs and list levels without a worker. Handles formatted insertion, RTF and comparisons.
 '   ThisAddIn.Properties.vb                     - SharedContext bridge, `Override()` helpers, and startup-state flags.
 '   ThisAddIn.SemanticArchives.vb               - Outlook archive selection and requester-bound Semantic Archive authorization for unattended runs.
 '   ThisAddIn.Tooling.Logging.vb                - File-based tooling logger with nested-session depth support.
@@ -1006,7 +1015,7 @@
 '   ThisAddIn.WebExtension.InkyPlay.vb          - Security-awareness mini games served by the local web UI.
 '   ThisAddIn.WebExtension.ListenerAndPower.vb  - HttpListener lifecycle, suspend/resume, watchdog, and power handling.
 '   ThisAddIn.WebExtension.Security.vb          - Outlook-side security helpers for local web-extension access.
-'   ThisAddIn.WebExtension.vb                   - Local web UI, API route handling, file upload/extraction, and browser integration.
+'   ThisAddIn.WebExtension.vb                   - Local web UI, API routes, file upload/extraction and browser integration. Browser Freestyle checks Word registration before offering document output.
 '
 '   ThisAddIn.AutoPilot.PromptCoaching.Context.vb   - Bounded and read-only coaching context derived from the authorized parent run.
 '   ThisAddIn.AutoPilot.PromptCoaching.Delivery.vb  - Durable per-sender recommendation outbox, claim deduplication and send safety.
@@ -1109,8 +1118,8 @@
 ' NOTES
 ' =============================================================================
 '
-' - Inventory covers 572 VB files on disk and 585 Compile entries.
-'   These entries resolve to 570 distinct source paths after deduplicating linked project entries.
+' - Inventory covers 592 VB files on disk and 608 Compile entries.
+'   These entries resolve to 590 distinct source paths after deduplicating linked project entries.
 ' - On case-sensitive hosts, Outlook project reference ThisAddIn.Tooling.vb
 '   differs in case from on-disk ThisAddin.Tooling.vb; Windows lookup is case-insensitive.
 ' - Shared logic stays independent of Office host, organization, template and model;

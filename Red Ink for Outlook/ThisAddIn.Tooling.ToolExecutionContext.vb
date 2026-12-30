@@ -251,6 +251,7 @@ Partial Public Class ThisAddIn
         Public Property LogPrefix As String
         Public Property ExternalLogSink As Action(Of String, String)
         Public Property ProgressSink As Action(Of String)
+        Public Property SkillNoticeSink As System.Action(Of System.String)
 
         Private _lastProgressText As String = ""
         Private _lastProgressHeading As String = ""
