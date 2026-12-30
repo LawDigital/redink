@@ -1140,6 +1140,10 @@ Partial Public Class ThisAddIn
         Await EnsureUIThread()
         Dim selectedRange As Excel.Range = TryCast(Globals.ThisAddIn.Application.Selection, Excel.Range)
         Dim NoSelectedCells As Boolean = False
+        Dim selectedChart As Microsoft.Office.Interop.Excel.Chart = Nothing
+        If selectedRange Is Nothing AndAlso TypeOf Application.ActiveSheet Is Microsoft.Office.Interop.Excel.Worksheet Then
+            selectedChart = Application.ActiveChart
+        End If
         Dim DoClipboard As Boolean = False
         Dim DoFormulas As Boolean = True
         Dim DoBubbles As Boolean = False
@@ -1228,7 +1232,8 @@ SkipPromptWin:
             .Heading = "What would you like Red Ink to do?",
             .ModeCaption = "Processing",
             .ModelText = If(UseSecondAPI, INI_Model_2, INI_Model),
-            .ContextStatusText = If(NoSelectedCells, "No cells selected", "The current Excel selection will be used as context"),
+            .ContextStatusText = If(selectedChart IsNot Nothing, "Embedded chart selected. Select the data range instead to create a new chart.",
+                If(NoSelectedCells, "No cells selected", "The current Excel selection will be used as context")),
             .LastPrompt = My.Settings.LastPrompt,
             .PromptLibraryEnabled = INI_PromptLib,
             .Context = _context,
@@ -1688,6 +1693,10 @@ SkipPromptWin:
                     Return False
                 End If
             End If
+        End If
+        If selectedChart IsNot Nothing AndAlso Not SameExcelObject(selectedChart, Application.ActiveChart) Then
+            ShowCustomMessageBox("The selected chart changed. Select it again before running Freestyle.")
+            Return False
         End If
         If OtherPrompt.StartsWith(PurePrefix, StringComparison.OrdinalIgnoreCase) Then
             OtherPrompt = OtherPrompt.Substring(PurePrefix.Length).Trim()

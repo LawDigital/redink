@@ -2034,11 +2034,102 @@ Partial Public Class ThisAddIn
         End Try
     End Sub
 
+    Private NotInheritable Class MailTargetChanged
+        Inherits System.InvalidOperationException
+
+        Friend Sub New()
+            MyBase.New("The original message, selection or insertion point changed or is no longer available.")
+        End Sub
+    End Class
+
+    ' Keep the same envelope, editor and selection across model calls and modal previews.
+    ' Range.Duplicate follows edits. Store immutable coordinates and text as well.
+    Private NotInheritable Class MailCommandSite
+        Private ReadOnly _inspector As Microsoft.Office.Interop.Outlook.Inspector
+        Private ReadOnly _item As Microsoft.Office.Interop.Outlook.MailItem
+        Private ReadOnly _editor As Microsoft.Office.Interop.Word.Document
+        Private ReadOnly _selection As Microsoft.Office.Interop.Word.Selection
+        Private _anchor As Microsoft.Office.Interop.Word.Range
+        Private _first, _last As System.Int32
+        Private _source As System.String
+
+        Friend Sub New(inspector As Microsoft.Office.Interop.Outlook.Inspector, item As Microsoft.Office.Interop.Outlook.MailItem,
+                       editor As Microsoft.Office.Interop.Word.Document, selection As Microsoft.Office.Interop.Word.Selection)
+            _inspector = inspector
+            _item = item
+            _editor = editor
+            _selection = selection
+            CapturePosition()
+        End Sub
+
+        Private Function CurrentRange() As Microsoft.Office.Interop.Word.Range
+            If Globals.ThisAddIn.Application.ActiveInspector() IsNot _inspector OrElse _inspector.CurrentItem IsNot _item OrElse
+               _inspector.WordEditor IsNot _editor Then Throw New MailTargetChanged()
+            Dim live As Microsoft.Office.Interop.Word.Range = _editor.Application.Selection.Range
+            Dim held As Microsoft.Office.Interop.Word.Range = _selection.Range
+            If live.Document IsNot _editor OrElse held.Document IsNot _editor OrElse
+               live.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+               held.StoryType <> live.StoryType OrElse live.Start <> held.Start OrElse live.End <> held.End Then Throw New MailTargetChanged()
+            Return live
+        End Function
+
+        Private Function SiteText(area As Microsoft.Office.Interop.Word.Range) As System.String
+            If area.Start <> area.End Then Return area.Text
+            ' Empty cursor ranges have no text to compare. Check their immediate neighbours.
+            Return _editor.Range(System.Math.Max(_editor.Content.Start, area.Start - 32),
+                                 System.Math.Min(_editor.Content.End, area.End + 32)).Text
+        End Function
+
+        ' After the command has inserted its own result, pin its new markup position.
+        Friend Sub CapturePosition()
+            Try
+                _anchor = CurrentRange().Duplicate
+                _first = _anchor.Start
+                _last = _anchor.End
+                _source = SiteText(_anchor)
+            Catch ex As MailTargetChanged
+                Throw
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Outlook target snapshot failed. {0}", ex.Message)
+                Throw New MailTargetChanged()
+            End Try
+        End Sub
+
+        Friend Function VerifiedSelection() As Microsoft.Office.Interop.Word.Selection
+            Try
+                Dim live As Microsoft.Office.Interop.Word.Range = CurrentRange()
+                If _anchor.Document IsNot _editor OrElse _anchor.StoryType <> live.StoryType OrElse
+                   _anchor.Start <> _first OrElse _anchor.End <> _last OrElse live.Start <> _first OrElse live.End <> _last OrElse
+                   Not System.String.Equals(SiteText(live), _source, System.StringComparison.Ordinal) Then Throw New MailTargetChanged()
+                Return _selection
+            Catch ex As MailTargetChanged
+                Throw
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Outlook target verification failed. {0}", ex.Message)
+                Throw New MailTargetChanged()
+            End Try
+        End Function
+    End Class
+
+    Private Sub PreserveMailCommandOutput(output As System.String, started As System.Boolean)
+        Dim reason As System.String = "The original message or selection changed. " &
+            If(started, "Part of the command may already be in the original draft. Check it before using this result.",
+                        "No result was inserted.")
+        If System.String.IsNullOrWhiteSpace(output) Then
+            SLib.ShowCustomMessageBox(reason)
+            Return
+        End If
+        Dim copy As System.String = SLib.ShowCustomWindow(reason, output, "You can review and copy the result here.", AN, False)
+        If Not System.String.IsNullOrEmpty(copy) Then SLib.PutInClipboard(copy)
+    End Sub
+
     ''' <summary>
     ''' Processes selected text (or markup) after selection using SysCommand prompt. Handles formatting preservation, in-place replacement,
     ''' optional markup generation via configured method, and insertion strategy.
     ''' </summary>
     Private Async Sub Command_InsertAfter(ByVal SysCommand As String, Optional ByVal DoMarkup As Boolean = False, Optional KeepFormat As Boolean = False, Optional Inplace As Boolean = False, Optional MarkupMethod As Integer = 3, Optional NativeCorrection As System.Boolean = False)
+        Dim LLMResult As System.String = Nothing
+        Dim insertionStarted As System.Boolean = False
         Try
             Await EnsureUIThread()
             Dim outlookApp As Microsoft.Office.Interop.Outlook.Application = Globals.ThisAddIn.Application
@@ -2085,6 +2176,7 @@ Partial Public Class ThisAddIn
 
             ' Get the selected text and range
             Dim selection As Microsoft.Office.Interop.Word.Selection = wordEditor.Application.Selection
+            If selection Is Nothing OrElse selection.Range.Document IsNot wordEditor Then Throw New MailTargetChanged()
             If Not NativeCorrection OrElse selection.Range.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
                 NormalizeOutlookSelectionTerminalBoundary(selection)
             End If
@@ -2097,6 +2189,7 @@ Partial Public Class ThisAddIn
             Dim sourceBoundaryFormatting As ReplacementBoundaryFormattingSnapshot = Nothing
             Dim sourceParagraphFormatting As System.Collections.Generic.List(Of ParagraphFormattingSnapshot) = Nothing
             Dim SelectedText As String
+            Dim site As MailCommandSite = Nothing
             Dim originalCorrection As System.String = Nothing
             Dim correctionSuffix As System.String = ""
             If NativeCorrection Then
@@ -2107,18 +2200,15 @@ Partial Public Class ThisAddIn
                 correctionSuffix = visible.Substring(SelectedText.Length)
                 KeepFormat = False
             Else
+                site = New MailCommandSite(inspector, mailItem, wordEditor, selection)
                 If Not Inplace Then originalInsertAfterFormattingSource = ResolveInsertionFormattingSourceBeforePosition(range)
                 sourceBoundaryFormatting = CaptureReplacementBoundaryFormatting(range)
-                If Not KeepFormat Then EncodeHyperlinksAsMarkdown(selection.Range)
                 If INI_KeepFormatCap > 0 AndAlso Len(selection.Text) > INI_KeepFormatCap Then KeepFormat = False
                 If Not KeepFormat AndAlso INI_MarkdownConvert Then sourceParagraphFormatting = CaptureParagraphFormatting(range)
                 If KeepFormat Then
-                    SelectedText = SLib.GetRangeHtml(selection.Range)
-                ElseIf INI_MarkdownConvert Then
-                    ConvertRangeToMarkdown(selection.Range)
-                    SelectedText = CleanMarkdownTextForLlm(selection.Text)
+                    SelectedText = SLib.GetRangeHtml(range)
                 Else
-                    SelectedText = selection.Text
+                    SelectedText = ReadMailCommandText(range, INI_MarkdownConvert)
                 End If
             End If
 
@@ -2152,7 +2242,7 @@ Partial Public Class ThisAddIn
 
             ' Call LLM function with selected text
             If NativeCorrection AndAlso INI_DoubleS Then SysCommand &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
-            Dim LLMResult As String = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
+            LLMResult = Await AwaitOutlookModelRequestAsync(Function() LLM(SysCommand & If(KeepFormat, " " & SP_Add_KeepHTMLIntact, SP_Add_KeepInlineIntact), "<TEXTTOPROCESS>" & selectedTextForProcessing & "</TEXTTOPROCESS>", "", "", 0))
             Await EnsureUIThread()
 
             If NativeCorrection Then
@@ -2213,6 +2303,11 @@ Partial Public Class ThisAddIn
                     Inplace = True
                 End If
 
+                If Not NativeCorrection Then
+                    selection = site.VerifiedSelection()
+                    range = selection.Range.Duplicate
+                    insertionStarted = True
+                End If
                 If NativeCorrection Then
                     ApplyMailCorrection(inspector, range, originalCorrection, CorrectionModelText(LLMResult).TrimEnd() & correctionSuffix,
                                         Inplace, DoMarkup, MarkupMethod)
@@ -2245,11 +2340,12 @@ Partial Public Class ThisAddIn
                         range.Collapse(WdCollapseDirection.wdCollapseEnd)
                         selection.SetRange(range.Start, selection.End)
 
+                        If MarkupMethod <> 3 Then site.CapturePosition()
                         Select Case MarkupMethod
                             Case 2, 3
-                                CompareAndInsertText(SelectedText, markupCompareText, MarkupMethod = 3, "This is the markup of the text inserted:", True)
+                                CompareAndInsertText(SelectedText, markupCompareText, MarkupMethod = 3, "This is the markup of the text inserted:", True, site)
                             Case Else
-                                CompareAndInsertTextCompareDocs(SelectedText, markupCompareText)
+                                CompareAndInsertTextCompareDocs(SelectedText, markupCompareText, site:=site)
                         End Select
                     End If
 
@@ -2339,11 +2435,12 @@ Partial Public Class ThisAddIn
 
                     ' Perform markup comparison and insertion if necessary
                     If DoMarkup Then
+                        If MarkupMethod <> 3 Then site.CapturePosition()
                         Select Case MarkupMethod
                             Case 2, 3
-                                CompareAndInsertText(SelectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True)
+                                CompareAndInsertText(SelectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True, site)
                             Case Else
-                                CompareAndInsertTextCompareDocs(SelectedText, LLMResult)
+                                CompareAndInsertTextCompareDocs(SelectedText, LLMResult, site:=site)
                         End Select
                     End If
 
@@ -2353,8 +2450,6 @@ Partial Public Class ThisAddIn
                 ShowCustomMessageBox("The LLM did not return any content to insert.")
             End If
 
-            ' Refresh the inspector to show updated content
-            If Not NativeCorrection Then inspector.Display()
 
             ' Release COM objects in reverse order of creation
             If range IsNot Nothing Then Marshal.ReleaseComObject(range) : range = Nothing
@@ -2364,6 +2459,8 @@ Partial Public Class ThisAddIn
             If inspector IsNot Nothing Then Marshal.ReleaseComObject(inspector) : inspector = Nothing
             'If outlookApp IsNot Nothing Then Marshal.ReleaseComObject(outlookApp) : outlookApp = Nothing
 
+        Catch ex As MailTargetChanged
+            PreserveMailCommandOutput(LLMResult, insertionStarted)
         Catch ex As System.Exception
             ReportOutlookCommandFailure("Command_InsertAfter", ex)
         End Try
@@ -2396,6 +2493,9 @@ Partial Public Class ThisAddIn
     ''' processes selected or empty context, inserts or displays result, and performs optional markup comparison.
     ''' </summary>
     Private Async Sub FreeStyle_InsertAfter()
+        Dim LLMResult As System.String = Nothing
+        Dim insertionStarted As System.Boolean = False
+        Dim UseSecondAPI As System.Boolean = False
         Try
             Await EnsureUIThread()
 
@@ -2415,7 +2515,6 @@ Partial Public Class ThisAddIn
             Dim MailChainText As String = ""
             Dim archivePrepared As Global.SharedLibrary.SharedLibrary.SemanticArchiveHostRequest = Nothing
 
-            Dim UseSecondAPI As Boolean = False
 
             Dim MarkupInstruct As String = $"start with '{MarkupPrefixAll}' for markups"
             Dim InplaceInstruct As String = $"use '{InPlacePrefix}' for replacing your current selection"
@@ -2486,7 +2585,9 @@ Partial Public Class ThisAddIn
 
             ' Get the selected text
             Dim selection As Microsoft.Office.Interop.Word.Selection = wordEditor.Application.Selection
+            If selection Is Nothing OrElse selection.Range.Document IsNot wordEditor Then Throw New MailTargetChanged()
             NormalizeOutlookSelectionTerminalBoundary(selection)
+            Dim site As New MailCommandSite(inspector, mailItem, wordEditor, selection)
             Dim selectedText As String = selection.Text
             If String.IsNullOrWhiteSpace(selectedText) Then
                 NoText = True
@@ -3145,7 +3246,6 @@ SkipPromptWin:
 
             ' Call LLM function with selected text
 
-            Dim LLMResult As String
             Dim SystemPrompt As String =
                 InterpolateAtRuntime(If(NoText, SP_FreestyleNoText, SP_FreestyleText)) &
                 If(INI_DoubleS, Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance, "") &
@@ -3184,6 +3284,7 @@ SkipPromptWin:
 
             If INI_DoubleS Then LLMResult = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(LLMResult, rich:=True)
             If Not DoNewDoc AndAlso Not DoClipboard Then
+                selection = site.VerifiedSelection()
                 Dim mailQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(selection.Range, mail:=True)
                 LLMResult = mailQuotes.FormatProse(LLMResult, rich:=True, original:=textToProcess)
             End If
@@ -3244,6 +3345,8 @@ SkipPromptWin:
                 End If
             Else
                 ' Collapse selection to end if not in-place
+                selection = site.VerifiedSelection()
+                insertionStarted = True
                 If Not DoInplace Then
                     Dim freestyleInsertRange As Microsoft.Office.Interop.Word.Range =
                         ResolveSafeInsertAfterRange(selection.Range)
@@ -3314,17 +3417,16 @@ SkipPromptWin:
 
                 ' Markup comparison if requested
                 If DoMarkup Then
+                    If MarkupMethod <> 3 Then site.CapturePosition()
                     Select Case MarkupMethod
                         Case 2, 3
-                            CompareAndInsertText(selectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True)
+                            CompareAndInsertText(selectedText, LLMResult, MarkupMethod = 3, "This is the markup of the text inserted:", True, site)
                         Case Else
-                            CompareAndInsertTextCompareDocs(selectedText, LLMResult)
+                            CompareAndInsertTextCompareDocs(selectedText, LLMResult, site:=site)
                     End Select
                 End If
             End If
 
-            ' Refresh the inspector to show updated content
-            inspector.Display()
 
             ' Release COM objects in reverse order of creation
             If selection IsNot Nothing Then Marshal.ReleaseComObject(selection) : selection = Nothing
@@ -3333,13 +3435,19 @@ SkipPromptWin:
             If inspector IsNot Nothing Then Marshal.ReleaseComObject(inspector) : inspector = Nothing
             'If outlookApp IsNot Nothing Then Marshal.ReleaseComObject(outlookApp) : outlookApp = Nothing
 
-            If UseSecondAPI And originalConfigLoaded Then
-                RestoreDefaults(_context, originalConfig)
-                originalConfigLoaded = False
-            End If
-
+        Catch ex As MailTargetChanged
+            PreserveMailCommandOutput(LLMResult, insertionStarted)
         Catch ex As System.Exception
             ReportOutlookCommandFailure("Freestyle_InsertAfter", ex)
+        Finally
+            If UseSecondAPI AndAlso originalConfigLoaded Then
+                Try
+                    RestoreDefaults(_context, originalConfig)
+                    originalConfigLoaded = False
+                Catch restoreError As System.Exception
+                    ReportOutlookCommandFailure("Freestyle restore", restoreError)
+                End Try
+            End If
         End Try
     End Sub
 

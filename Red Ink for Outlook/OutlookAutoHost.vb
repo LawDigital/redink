@@ -526,6 +526,9 @@ Partial Friend NotInheritable Class WordAutoPane
     Private ReadOnly _scopeHelp As New System.Windows.Forms.ToolTip()
     Private ReadOnly _scopeNote As System.Windows.Forms.Label = Caption("Open points paused. Enable 'Check entire reply' below.")
     Private ReadOnly _chooseText As System.Windows.Forms.Button = ActionButton("Choose review text…", AddressOf ToggleTextOptions)
+    Private ReadOnly _addTextOption As System.Windows.Forms.Button = ActionButton("Add selection to review", AddressOf AddReviewSelection)
+    Private ReadOnly _limitTextOption As System.Windows.Forms.Button = ActionButton("Set last paragraph of my message", AddressOf LimitToParagraph)
+    Private ReadOnly _originalTextOption As System.Windows.Forms.Button = ActionButton("Use selection as original email", AddressOf ChooseIncoming)
     Private ReadOnly _textOptions As New System.Collections.Generic.List(Of System.Windows.Forms.Control)()
     Private ReadOnly _replyHelp As System.Windows.Forms.Label = Caption("Place the cursor in your last paragraph, before your signature.")
     Private ReadOnly _sourceHelp As System.Windows.Forms.Label = Caption("Select the sender's message below your message to check for open points.")
@@ -653,7 +656,7 @@ Partial Friend NotInheritable Class WordAutoPane
         view.Bind("always", _openReplies, AddressOf SaveMailOptions)
         view.Bind("autoForward", _openForwards, AddressOf SaveMailOptions)
         view.Bind("answers", _answerCheck, AddressOf SaveMailOptions)
-        view.Watch(_reconnect, _summaryTile, _chooseText, _scopeNote)
+        view.Watch(_reconnect, _summaryTile, _chooseText, _scopeNote, _addArea)
         view.Watch(_textOptions.ToArray())
     End Sub
 
@@ -663,7 +666,8 @@ Partial Friend NotInheritable Class WordAutoPane
             For i As System.Int32 = 0 To _textOptions.Count - 1
                 Dim item = _textOptions(i)
                 If item.Visible Then options.Add(New With {
-                    .id = i, .caption = item.Text, .enabled = item.Enabled, .button = TypeOf item Is System.Windows.Forms.Button})
+                    .id = i, .caption = item.Text, .enabled = item.Enabled, .button = TypeOf item Is System.Windows.Forms.Button,
+                    .readsSelection = item Is _addTextOption OrElse item Is _limitTextOption OrElse item Is _originalTextOption})
             Next
         End If
         Dim points As New System.Collections.Generic.List(Of System.Object)()
@@ -677,6 +681,8 @@ Partial Friend NotInheritable Class WordAutoPane
             .reply = ReplyPresentation(), .isReply = _isReply,
             .retry = _reconnect.Visible, .canRetry = _reconnect.Enabled,
             .scopeNote = If(_scopeNote.Visible, _scopeNote.Text, ""),
+            .addArea = _addArea.Text, .areaTip = AreaTip, .canAddArea = Not _acting AndAlso Not _disconnected AndAlso Not _configuring,
+            .areaWarning = _historyWarning, .areaMessage = If(_areaError, _areaMessage, ""),
             .choose = _chooseText.Text, .canChoose = _chooseText.Enabled, .options = options,
             .scopeTip = _scopeHelp.GetToolTip(_rest), .answersTip = _scopeHelp.GetToolTip(_answerCheck),
             .coverage = If(_summaryTile.Visible, _pointStatus, ""), .points = points}
@@ -704,10 +710,13 @@ Partial Friend NotInheritable Class WordAutoPane
                 ReplyAction(key, data)
             Case "retry"
                 If _reconnect.Visible AndAlso _reconnect.Enabled Then _reconnect.PerformClick()
+            Case "addReviewArea"
+                If Not _configuring AndAlso Not _disconnected Then AddReviewSelection(_addArea, System.EventArgs.Empty)
             Case "chooseText"
                 If _configuring AndAlso _chooseText.Visible AndAlso _chooseText.Enabled Then _chooseText.PerformClick()
             Case "textOption"
-                If Not _configuring OrElse Not _choosingText OrElse Not IsTarget() Then Return
+                ' Each command verifies its own bound editor, including when undocked.
+                If Not _configuring OrElse Not _choosingText OrElse _disconnected Then Return
                 Dim index As System.Int32 = CInt(data("id"))
                 If index < 0 OrElse index >= _textOptions.Count Then Return
                 Dim button = TryCast(_textOptions(index), System.Windows.Forms.Button)
@@ -754,6 +763,9 @@ Partial Friend NotInheritable Class WordAutoPane
         _track.Checked = False
         _track.Visible = False
         _rest.Text = "Check entire reply"
+        _rest.Parent.Controls.Add(_addArea)
+        _rest.Parent.Controls.SetChildIndex(_addArea, _rest.Parent.Controls.GetChildIndex(_rest) + 1)
+        _scopeHelp.SetToolTip(_addArea, AreaTip)
         _options.Controls.Add(_openNewMail)
         _options.Controls.Add(_openReplies)
         _options.Controls.Add(_openForwards)
@@ -762,11 +774,14 @@ Partial Friend NotInheritable Class WordAutoPane
         _scopeHelp.SetToolTip(_rest, "Content uses quoted correspondence as read-only context. When off, only the current paragraph is reviewed. Open points require the whole reply.")
         _options.Controls.Add(_scopeNote)
         _options.Controls.Add(_chooseText)
+        _textOptions.Add(Caption("Inky Auto also checks paragraphs you edit below your message. For other text, select it in the mail and add it here. Repeat for more selections."))
+        _textOptions.Add(_addTextOption)
+        _textOptions.Add(_clearAreas)
         _textOptions.Add(_replyHelp)
-        _textOptions.Add(ActionButton("Set last paragraph of my message", AddressOf LimitToParagraph))
+        _textOptions.Add(_limitTextOption)
         _textOptions.Add(_sourceHelp)
-        _textOptions.Add(ActionButton("Use selection as original email", AddressOf ChooseIncoming))
-        _textOptions.Add(Caption("Undo both choices for this draft."))
+        _textOptions.Add(_originalTextOption)
+        _textOptions.Add(Caption("Clear added selections and restore the message and original email boundaries."))
         _textOptions.Add(ActionButton("Restore automatic detection", AddressOf DetectAgain))
         For Each item As System.Windows.Forms.Control In _textOptions
             item.Visible = False
@@ -800,7 +815,7 @@ Partial Friend NotInheritable Class WordAutoPane
         RefreshAutoOpenChoices()
         _answerCheck.Visible = _isReply
         _answerCheck.Checked = _isReply AndAlso My.Settings.InkyAutoCheckAnswers
-        _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
+        UpdateAreaOptions()
         If _replyLimit Is Nothing OrElse _followDraftEnd Then
             _replyHelp.Text = "Signature included by mistake? Place the cursor in your last paragraph."
         Else
@@ -839,7 +854,7 @@ Partial Friend NotInheritable Class WordAutoPane
                 My.Settings.InkyAutoCheckAnswers = _answerCheck.Checked
                 My.Settings.Save()
                 Globals.ThisAddIn.UpdateReplyWatch()
-                _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
+                UpdateAreaOptions()
                 If _proof.Supplement IsNot Nothing Then _proof.ClearRequest()
                 If _deep.Supplement IsNot Nothing Then _deep.ClearRequest()
                 ResetPoints()
@@ -868,7 +883,7 @@ Partial Friend NotInheritable Class WordAutoPane
         If _closing Then Return
         _replyPanel.Visible = Not _configuring
         If _cards.Visible AndAlso _choosingText Then SetTextOptions(False)
-        _scopeNote.Visible = _isReply AndAlso _answerCheck.Checked AndAlso Not _rest.Checked
+        UpdateAreaOptions()
         If Not _rest.Checked OrElse Not _on.Checked Then ResetPoints()
         _summaryTile.Visible = _cards.Visible AndAlso _rest.Checked AndAlso _answerCheck.Checked AndAlso _on.Checked AndAlso _pointStatus.Length > 0
     End Sub
@@ -922,6 +937,8 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Function MailIdleStatus() As System.String
         Dim noun As System.String = If(_isReply, "reply", "mail")
+        If _historyWarning <> "" Then Return _historyWarning
+        If _reviewWindows IsNot Nothing AndAlso _rest.Checked Then Return "Waiting for changes"
         If _lastReplyEnd <= 0 Then Return "Edit your " & noun & " to start checking."
         If _cursorOutside AndAlso Not _rest.Checked Then Return "Click in your " & noun & " or use Settings > Choose review text."
         If Not _rest.Checked Then
@@ -973,7 +990,7 @@ Partial Friend NotInheritable Class WordAutoPane
         While index < common AndAlso previous(index) = current(index)
             index += 1
         End While
-        If _baselineReady AndAlso finish = _length Then _changeRevision += 1
+        If _baselineReady AndAlso (finish = _length OrElse _reviewWindows IsNot Nothing) Then _changeRevision += 1
         If current.Length = limit Then
             _pendingReviewPosition = System.Math.Min(index, finish - 1)
         Else
@@ -1067,6 +1084,9 @@ Partial Friend NotInheritable Class WordAutoPane
             System.Diagnostics.Trace.WriteLine("MailAuto.Events: " & ex.GetType().Name)
         End Try
         _contentBackground = Nothing
+        _addedAreas.Clear()
+        ClearHistoryWatch()
+        _reviewWindows = Nothing
         _incoming = Nothing
         _nativeLimit = Nothing
         _replyLimit = Nothing
@@ -1097,6 +1117,7 @@ Partial Friend NotInheritable Class WordAutoPane
             System.Diagnostics.Trace.WriteLine("MailAuto: embedded window unavailable. Retry on explicit selection request.")
         End Try
         FindReplyLimit()
+        StartHistoryWatch()
         If IsPlainMail() Then _on.Text = "On · Plain text"
     End Sub
 
@@ -1558,12 +1579,17 @@ Partial Friend NotInheritable Class WordAutoPane
             _replyLimit = Nothing
             _incoming = Nothing
             FindReplyLimit()
+            _addedAreas.Clear()
+            _areaMessage = ""
+            _areaError = False
+            _manualOriginal = False
             StopReading()
             ResetReview()
+            _reviewWindows = Nothing
+            If _historyAt <> ReviewEnd() Then StartHistoryWatch()
             _lastReplyEnd = -1
             RenderAfterBoundary()
             RefreshHostOptions()
-            _manualOriginal = False
             _status.Text = If(_followDraftEnd, "Checking the entire draft.", If(_replyLimit Is Nothing, "Message detected.", "Using the cursor paragraph as the end."))
         Catch ex As System.Exception
             _nativeLimit = previousLimit
@@ -1581,14 +1607,17 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Sub ChooseIncoming(sender As System.Object, e As System.EventArgs)
         Try
-            If Not IsTarget() Then Return
-            Dim selection = ReviewSelection()
-            If selection Is Nothing OrElse selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
-                selection.Start <= 0 OrElse selection.End <= selection.Start OrElse selection.End - selection.Start > IncomingLimit() Then
-                _status.Text = "Select the original email below your message (up to " & IncomingLimit().ToString("N0") & " characters)."
+            Dim issue As System.String = ""
+            Dim selection = RequestedMailRange(issue)
+            If selection Is Nothing Then
+                AreaNotice(issue)
                 Return
             End If
-            _incoming = selection.Range.Duplicate
+            If selection.Start <= 0 OrElse selection.End - selection.Start > IncomingLimit() Then
+                AreaNotice("Select the original email below your message (up to " & IncomingLimit().ToString("N0") & " characters).")
+                Return
+            End If
+            _incoming = selection
             If _unconfirmedLimit Then
                 _replyLimit = Nothing
                 _followDraftEnd = True
@@ -1597,26 +1626,31 @@ Partial Friend NotInheritable Class WordAutoPane
             _manualOriginal = True
             StopReading()
             ResetReview()
+            _reviewWindows = Nothing
+            If _historyAt <> ReviewEnd() Then StartHistoryWatch()
             _lastReplyEnd = -1
             RenderAfterBoundary()
             RefreshHostOptions()
-            _status.Text = "Received message selected."
+            AreaNotice("Received message selected.", False)
         Catch ex As System.Exception
-            _status.Text = "Cannot use that selection."
+            AreaNotice("Cannot use that selection.")
             System.Diagnostics.Trace.WriteLine("MailAuto.Source: " & ex.GetType().Name)
         End Try
     End Sub
 
-    Private Sub SetParagraphLimit(Optional allowFirst As System.Boolean = False)
-        Dim selected As Microsoft.Office.Interop.Word.Selection = Nothing
-        Try
-            selected = ReviewSelection()
-        Catch ex As System.Runtime.InteropServices.COMException When allowFirst
-            System.Diagnostics.Trace.WriteLine("MailAuto.Scope: editor has no selection")
-        End Try
+    Private Sub SetParagraphLimit(Optional allowFirst As System.Boolean = False, Optional area As Microsoft.Office.Interop.Word.Range = Nothing)
+        If allowFirst Then
+            ' Automatic boundary detection keeps the existing focus guard.
+            Try
+                Dim selected = ReviewSelection()
+                If selected IsNot Nothing AndAlso selected.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then area = selected.Range
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("MailAuto.Scope: editor has no selection")
+            End Try
+        End If
         Dim paragraph As Microsoft.Office.Interop.Word.Range
-        If selected IsNot Nothing AndAlso selected.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
-            paragraph = selected.Range.Paragraphs.First.Range.Duplicate
+        If area IsNot Nothing AndAlso area.Document Is Document AndAlso area.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+            paragraph = area.Paragraphs.First.Range.Duplicate
         ElseIf allowFirst Then
             paragraph = Document.Paragraphs.First.Range.Duplicate
         Else
@@ -1632,16 +1666,23 @@ Partial Friend NotInheritable Class WordAutoPane
 
     Private Sub LimitToParagraph(sender As System.Object, e As System.EventArgs)
         Try
-            If Not IsTarget() Then Return
-            SetParagraphLimit()
+            Dim issue As System.String = ""
+            Dim area = RequestedMailRange(issue, allowCaret:=True)
+            If area Is Nothing Then
+                AreaNotice(issue)
+                Return
+            End If
+            SetParagraphLimit(area:=area)
             StopReading()
             ResetReview()
+            _reviewWindows = Nothing
+            If _historyAt <> ReviewEnd() Then StartHistoryWatch()
             _lastReplyEnd = -1
             RenderAfterBoundary()
             RefreshHostOptions()
-            _status.Text = "Message boundary updated."
+            AreaNotice("Message boundary updated.", False)
         Catch ex As System.Exception
-            _status.Text = "Click in the last paragraph of your message first."
+            AreaNotice("Click in the last paragraph of your message first.")
             System.Diagnostics.Trace.WriteLine("MailAuto.Scope: " & ex.GetType().Name)
         End Try
     End Sub
@@ -2029,16 +2070,21 @@ Partial Friend NotInheritable Class WordAutoPane
         If _pointsRevision >= 0 AndAlso _pointsRevision <> _changeRevision Then MarkPointsPending()
         Dim now = System.DateTime.UtcNow
         Dim publishing As System.Boolean = _deep.Pending IsNot Nothing AndAlso _deep.Pending.IsCompleted AndAlso _deep.Publishing Is Nothing
-        If Not publishing AndAlso _baselineReady AndAlso _lastReplyEnd >= 0 AndAlso _limitStamp = input.Stamp AndAlso now < _checkLimitAfter Then Return True
+        If Not publishing AndAlso _baselineReady AndAlso _lastReplyEnd >= 0 AndAlso _limitStamp = input.Stamp AndAlso
+            now < _checkLimitAfter AndAlso _historyWork Is Nothing AndAlso Not HistoryProbeDue(input.Stamp) Then Return True
         RefreshReplyBoundary(_manualScan AndAlso Not _baselineReady)
         Dim finish As System.Int32 = ReviewEnd()
+        If Not RefreshHistoryAreas(finish, input.Stamp) Then Return False
+        RefreshReviewWindows(finish)
         If finish <> _lastReplyEnd Then
             ' The next probe reindexes completed passages within the fresh mail
             ' boundary. Do not discard a clean paragraph merely shifted to the left.
-            For Each block As Passage In _blocks.Values.Where(Function(p) p.Sample.Finish > finish).ToArray()
-                Dim pin As Microsoft.Office.Interop.Word.Range = Nothing
-                If Not FullDocumentReview() OrElse (_anchors.TryGetValue(block.Sample, pin) AndAlso pin.End > finish) Then Forget(block.Sample)
-            Next
+            If _reviewWindows Is Nothing Then
+                For Each block As Passage In _blocks.Values.Where(Function(p) p.Sample.Finish > finish).ToArray()
+                    Dim pin As Microsoft.Office.Interop.Word.Range = Nothing
+                    If Not FullDocumentReview() OrElse (_anchors.TryGetValue(block.Sample, pin) AndAlso pin.End > finish) Then Forget(block.Sample)
+                Next
+            End If
             _probeAfter = System.DateTime.MinValue
             _lastReplyEnd = finish
         End If
@@ -2050,6 +2096,7 @@ Partial Friend NotInheritable Class WordAutoPane
             If finish > DraftProbeLimit AndAlso input.Stamp <> _limitStamp AndAlso _restAt >= finish AndAlso
                 _sweepAfter > now AndAlso BodyHasInput(_hwnd) Then _sweepAfter = now
             CheckDraftText(finish)
+            If _reviewWindows IsNot Nothing AndAlso _changeRevision = 0 Then _changeRevision += 1
         End If
         _limitStamp = input.Stamp
         _checkLimitAfter = now.AddSeconds(2)
@@ -2059,10 +2106,10 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Function SourceBounds(sample As AutoSource) As Microsoft.Office.Interop.Word.Range
         Dim pinned As Microsoft.Office.Interop.Word.Range = Nothing
         If Not _anchors.TryGetValue(sample, pinned) Then
-            If sample.Finish > ReviewEnd() Then Return Nothing
-            Return Document.Range((sample.First), (sample.Finish))
+            If sample.First < 0 OrElse sample.Finish > Document.Content.End Then Return Nothing
+            pinned = Document.Range((sample.First), (sample.Finish))
         End If
-        If pinned.Document IsNot Document OrElse pinned.End > ReviewEnd() Then Return Nothing
+        If Not InsideReview(pinned) Then Return Nothing
         Return pinned.Duplicate
     End Function
 
@@ -2094,7 +2141,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function ReviewText(area As Microsoft.Office.Interop.Word.Range) As System.String
-        If area.Document IsNot Document OrElse area.End > ReviewEnd() Then Throw New System.InvalidOperationException("Outside the reply.")
+        If Not InsideReview(area) Then Throw New System.InvalidOperationException("Outside the current review area.")
         Return ThisAddIn.ReadAutoMailText(area)
     End Function
 
@@ -2117,7 +2164,7 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function RevealReviewPassage(hit As Microsoft.Office.Interop.Word.Range) As System.Boolean
-        If hit Is Nothing OrElse Not IsTarget() OrElse hit.Document IsNot Document OrElse hit.End > ReviewEnd() Then Return False
+        If Not IsTarget() OrElse Not InsideReview(hit) Then Return False
         Dim wasActing = _acting
         _acting = True
         Try
@@ -2200,9 +2247,8 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function EditableReply(hit As Microsoft.Office.Interop.Word.Range) As System.Boolean
-        _editStep = "The quoted text is outside the current draft"
-        If hit.Document IsNot Document OrElse hit.End > ReviewEnd() OrElse hit.Start >= hit.End OrElse
-            hit.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then Return False
+        _editStep = "The quoted text is outside the current review area"
+        If Not InsideReview(hit) OrElse hit.Start >= hit.End Then Return False
         _editStep = "This passage contains a link, field or object"
         If hit.Fields.Count > 0 OrElse hit.InlineShapes.Count > 0 OrElse hit.Hyperlinks.Count > 0 Then Return False
         If Not RevisionAllowsEdit(hit) Then Return False
@@ -2234,7 +2280,8 @@ Partial Friend NotInheritable Class WordAutoPane
             Dim first As System.Int32 = area.Start
             Dim last As System.Int32 = area.End
             Dim oldEnd As System.Int32 = Document.Content.End
-            If Not IsTarget() OrElse ReviewText(area) <> h.Source.Text OrElse hit.Text <> h.Quote Then Return state
+            Dim pins = ReviewEditAnchors(editStart, editEnd)
+            If Not IsTarget() OrElse Not InsideReview(hit) OrElse ReviewText(area) <> h.Source.Text OrElse hit.Text <> h.Quote Then Return state
             _editStep = "New keyboard input interrupted the correction"
             If KeyPending() Then Return state
             state = Outcome.Unclear
@@ -2246,9 +2293,16 @@ Partial Friend NotInheritable Class WordAutoPane
                 ThisAddIn.ApplyReviewedQuote(hit, h.Quote, h.Replacement)
             End If
             Dim finish As System.Int32 = last + Document.Content.End - oldEnd
-            If Not IsTarget() OrElse finish < first OrElse finish > ReviewEnd() Then Return state
+            If Not IsTarget() OrElse finish < first OrElse finish > Document.Content.End Then Return state
             Dim verified = Document.Range((first), (finish))
-            If ReviewText(verified) <> expected Then Return state
+            If pins.Count > 0 Then
+                If ThisAddIn.ReadAutoMailText(verified) <> expected Then Return state
+                For Each pin In pins
+                    pin.Area.SetRange(pin.First, pin.Finish + (finish - last))
+                Next
+                _historyStamp = Nothing
+            End If
+            If Not InsideReview(verified) OrElse ThisAddIn.ReadAutoMailText(verified) <> expected Then Return state
             If returnTo IsNot Nothing Then returnTo.Adjust(editStart, editEnd, finish - last)
             RefreshAfterChange(h, verified, expected)
             Return Outcome.Verified

@@ -874,7 +874,8 @@ Partial Public Class ThisAddIn
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
         Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
         Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing,
-        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing,
+        Optional skillNoticeSink As System.Action(Of System.String) = Nothing) As System.Threading.Tasks.Task(Of String)
 
         ' Check for power transition BEFORE starting (matches RunLlmAsync pattern)
         If System.Threading.Interlocked.CompareExchange(powerChanging, 0, 0) <> 0 Then
@@ -1462,6 +1463,7 @@ Partial Public Class ThisAddIn
             effectiveProgressSink = Sub(message As System.String) ApDashboardLog(message, "step")
         End If
         context.ProgressSink = effectiveProgressSink
+        context.SkillNoticeSink = If(skillNoticeSink, context.ParentToolingContext?.SkillNoticeSink)
         context.ReportProgress("Preparing request: determining language, context and workflow...")
 
         If Not subAgentMode AndAlso Not resumeWorkflowFromCheckpoint Then
@@ -6692,7 +6694,8 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Function ExpandAllowedToolNamesForRegistry(requestedToolNames As IEnumerable(Of String),
-                                                   registry As SharedLibrary.Agents.ToolRegistry) As List(Of String)
+                                                   registry As SharedLibrary.Agents.ToolRegistry,
+                                                   Optional unmatched As System.Collections.Generic.List(Of System.String) = Nothing) As List(Of String)
         If requestedToolNames Is Nothing Then
             Return Nothing
         End If
@@ -6730,7 +6733,9 @@ Partial Public Class ThisAddIn
                 expandedNames = {token}
             End If
 
+            Dim matched As System.Boolean = False
             For Each expandedName As String In expandedNames
+                matched = True
                 Dim normalized As String = If(expandedName, "").Trim()
                 If normalized = "" Then Continue For
 
@@ -6738,6 +6743,7 @@ Partial Public Class ThisAddIn
                     result.Add(normalized)
                 End If
             Next
+            If Not matched AndAlso unmatched IsNot Nothing Then unmatched.Add(token)
         Next
 
         Return result
@@ -6807,10 +6813,11 @@ Partial Public Class ThisAddIn
                 requestedToolNames.Add(toolName)
             Next
 
+            Dim unmatched As New System.Collections.Generic.List(Of System.String)()
             Dim expandedToolNames As List(Of String) =
             ExpandAllowedToolNamesForRegistry(
                 requestedToolNames,
-                context.AllowedToolRegistry)
+                context.AllowedToolRegistry, unmatched)
 
             expandedToolNames =
                 SharedLibrary.Agents.ToolingRuntimePrimitives.AddAvailableRequiredRuntimePrimitives(
@@ -6828,8 +6835,11 @@ Partial Public Class ThisAddIn
                 SharedLibrary.Agents.SkillInvokeTool.ResolveSkillToolAvailability(
                     expandedToolNames,
                     Function(name) EnsureVisibleToolLoaded(name, context) IsNot Nothing)
+            Dim notice = If(context.SkillNoticeSink Is Nothing, "",
+                SharedLibrary.Agents.SkillInvokeTool.SkillToolNotice(obj, availability, unmatched))
             obj("skill_tool_availability") = availability
             skillResponse.Response = obj.ToString(Newtonsoft.Json.Formatting.None)
+            If notice.Length > 0 AndAlso context.SkillNoticeSink IsNot Nothing Then context.SkillNoticeSink.Invoke(notice)
             context.Log("Skill allowed-tool scope enforced: declared=" &
                         allowedToolsToken.ToString(Newtonsoft.Json.Formatting.None) &
                         "; resolved=" & availability.ToString(Newtonsoft.Json.Formatting.None), "diag")
@@ -8321,7 +8331,7 @@ Partial Public Class ThisAddIn
                 ' M365 tools are allowed in interactive/local scenarios, but never in AutoPilot.
                 ' They may trigger an interactive MSAL sign-in on the user's machine.
                 If Not _apActive Then
-                    response = Await ExecuteInternalM365Tool(toolCall, context)
+                    response = Await ExecuteInternalM365Tool(toolCall, context, cancellationToken)
                     ToolingFileLogger.LogRawResponseStub($"Internal tool ({toolCall.ToolName})", response.Response)
                 Else
                     response.Success = False
@@ -8573,7 +8583,7 @@ __AfterDispatch:
             tools.Add(pythonExecuteTool)
         End If
 
-        ' M365 tools are interactive-only. Show them for Local Chat Agent source
+        ' M365 tools are interactive-only. Show them for mail chat and Local Chat source
         ' selection and execution, but never for AutoPilot.
         If (includeInteractiveM365Tools OrElse _chatAgentActive) AndAlso Not _apActive Then
             tools.AddRange(SharedLibrary.SharedLibrary.M365ToolService.GetTools(_context, InternalToolSuffix))

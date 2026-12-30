@@ -74,6 +74,59 @@ Partial Public Class ThisAddIn
             End If
         End Sub
 
+        Private Shared Function ContentType(value As System.Object) As System.TypeCode
+            If TypeOf value Is System.String Then Return System.TypeCode.String
+            If TypeOf value Is System.Double OrElse TypeOf value Is System.Decimal Then Return System.TypeCode.Double
+            Return System.TypeCode.Empty
+        End Function
+
+        ' Excel General follows the result of a formula, even after recalculation.
+        ' For a new cell consult matching neighbours on the same axis. An
+        ' ambiguous pair is not evidence for either format.
+        Private Shared Function Neighbours(cell As Microsoft.Office.Interop.Excel.Range, kind As System.TypeCode,
+                                          alongColumn As System.Boolean) As System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Range)
+            Dim matches As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Range)()
+            For Each delta As System.Int32 In {-1, 1}
+                Dim row = cell.Row + If(alongColumn, delta, 0)
+                Dim column = cell.Column + If(alongColumn, 0, delta)
+                If row < 1 OrElse column < 1 OrElse row > cell.Worksheet.Rows.Count OrElse column > cell.Worksheet.Columns.Count Then Continue For
+                Dim neighbour = DirectCast(cell.Worksheet.Cells.Item(row, column), Microsoft.Office.Interop.Excel.Range)
+                If Not CBool(neighbour.MergeCells) AndAlso ContentType(neighbour.Value2) = kind Then matches.Add(neighbour)
+            Next
+            Return matches
+        End Function
+
+        Friend Sub ApplyDefaults(cell As Microsoft.Office.Interop.Excel.Range)
+            If _formula IsNot Nothing OrElse _literal IsNot Nothing Then Return
+            Dim general = CInt(Microsoft.Office.Interop.Excel.XlHAlign.xlHAlignGeneral)
+            Dim bottom = CInt(Microsoft.Office.Interop.Excel.XlVAlign.xlVAlignBottom)
+            Dim kind = ContentType(cell.Value2)
+            Dim top = CInt(Microsoft.Office.Interop.Excel.XlVAlign.xlVAlignTop)
+            If CInt(_vertical) = bottom AndAlso FormatCode = "General" Then cell.VerticalAlignment = top
+            If kind = System.TypeCode.Empty OrElse CBool(cell.MergeCells) Then Return
+            Dim peers = Neighbours(cell, kind, True)
+            If peers.Count = 0 Then peers = Neighbours(cell, kind, False)
+            If peers.Count = 0 Then Return
+            Dim first = peers(0)
+            If CInt(_horizontal) = general Then
+                Dim horizontal = CInt(first.HorizontalAlignment)
+                If horizontal <> general AndAlso peers.All(Function(p) CInt(p.HorizontalAlignment) = horizontal) Then
+                    cell.HorizontalAlignment = horizontal
+                End If
+            End If
+            If CInt(_vertical) = bottom AndAlso FormatCode = "General" Then
+                Dim vertical = CInt(first.VerticalAlignment)
+                If peers.All(Function(p) CInt(p.VerticalAlignment) = vertical) Then cell.VerticalAlignment = vertical
+            End If
+            If FormatCode <> "General" OrElse CStr(cell.NumberFormat) <> "General" Then Return
+            Dim code = CStr(first.NumberFormat)
+            If code = "General" OrElse (code = "@" AndAlso kind <> System.TypeCode.String) Then Return
+            If peers.All(Function(p) System.String.Equals(CStr(p.NumberFormat), code, System.StringComparison.Ordinal)) Then
+                cell.NumberFormat = code
+                If Not System.String.Equals(code, CStr(cell.NumberFormat), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Excel did not confirm the inherited format.")
+            End If
+        End Sub
+
         Private Function SameContent(other As ChatCellImage) As System.Boolean
             Return System.String.Equals(_formula, other._formula, System.StringComparison.Ordinal) AndAlso System.Object.Equals(_literal, other._literal)
         End Function
@@ -149,6 +202,18 @@ Partial Public Class ThisAddIn
             Return 0
         End Try
     End Function
+
+    ' A free VBA operation has no comparable snapshot. Never offer a stale
+    ' undo for that sheet, even if VBA subsequently reports a partial failure.
+    Friend Sub StartChatVba(sheet As Microsoft.Office.Interop.Excel.Worksheet)
+        If _undoingChat Then Throw New System.InvalidOperationException("Wait for Undo to finish.")
+        RequireSingleChatSheet(sheet)
+        Dim removed = _chatSteps.RemoveAll(Function(item) SameExcelObject(item.Sheet, sheet))
+        Dim name = sheet.Name
+        removed += undoStates.RemoveAll(Function(item) If(item.ChatSheet IsNot Nothing,
+            SameExcelObject(item.ChatSheet, sheet), System.String.Equals(item.WorksheetName, name, System.StringComparison.OrdinalIgnoreCase)))
+        If removed > 0 Then UpdateChatUndo()
+    End Sub
 
     Friend Sub SaveChatStep(batch As ChatUndoStep)
         If batch.Actions.Count = 0 Then Return

@@ -140,6 +140,8 @@ Partial Public Class ThisAddIn
         Public OldFormula As String
         Friend Layout As ChatLayout
         Friend ChatSheet As Microsoft.Office.Interop.Excel.Worksheet
+        Friend CommandBook As Microsoft.Office.Interop.Excel.Workbook
+        Friend OriginalFormula2 As System.String
         Friend OldHorizontal As System.Object
         Friend OldVertical As System.Object
     End Structure

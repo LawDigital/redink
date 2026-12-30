@@ -70,6 +70,7 @@ Partial Public Class ThisAddIn
     ' EnableEvents or run a review inside another subscriber's Excel event.
     Private Sub AutoCellsChanged(sheet As System.Object, target As Microsoft.Office.Interop.Excel.Range) Handles Application.SheetChange
         chatForm?.ObserveExcelChange(sheet)
+        ObserveFreestyleChange(sheet)
         For Each panel In _sheetReviews.ToArray()
             If Not panel.Observes(sheet) Then Continue For
             Dim primary = SameExcelObject(panel.Target, sheet)

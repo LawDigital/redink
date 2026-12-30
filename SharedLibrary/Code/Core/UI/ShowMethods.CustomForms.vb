@@ -2711,8 +2711,19 @@ Namespace SharedLibrary
     Optional ReturnPlainText As Boolean = False
                 ) As String
 
+            Return ShowEditableWindow(introLine, bodyText, finalRemark, header, Nothing, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText)
+        End Function
+
+        Public Shared Function ShowEditableWindow(
+                introLine As System.String, bodyText As System.String, finalRemark As System.String,
+                header As System.String, paneText As System.Action(Of System.String),
+                Optional NoRTF As System.Boolean = False, Optional Getfocus As System.Boolean = False,
+                Optional InsertMarkdown As System.Boolean = False, Optional TransferToPane As System.Boolean = False,
+                Optional parentWindowHwnd As System.IntPtr = Nothing, Optional PreserveLiterals As System.Boolean = False,
+                Optional ReturnPlainText As System.Boolean = False) As System.String
+
             If Not SharedMethods.IsOnHostUiThread AndAlso Not SharedMethods.IsOnHostNeutralSta Then
-                Return RunOnStaThread(Function() ShowCustomWindow(introLine, bodyText, finalRemark, header, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText), "Red Ink text window", alwaysUseWorker:=True)
+                Return RunOnStaThread(Function() ShowEditableWindow(introLine, bodyText, finalRemark, header, paneText, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText), "Red Ink text window", alwaysUseWorker:=True)
             End If
 
             ' Store original body text.
@@ -3065,8 +3076,9 @@ Namespace SharedLibrary
             If TransferToPane Then
                 AddHandler btnPane.Click,
             Sub()
-                If bodyTextBox.Text.Trim() = OriginalTextBox.Trim() OrElse
+                If paneText IsNot Nothing OrElse bodyTextBox.Text.Trim() = OriginalTextBox.Trim() OrElse
                    ShowCustomYesNoBox($"Your changes will be lost and the pane will again show the original text (unless you put it in the clipboard manually). Continue?", "Yes", "No") = 1 Then
+                    If paneText IsNot Nothing Then paneText.Invoke(bodyTextBox.Text)
                     returnValue = "Pane"
                     styledForm.DialogResult = DialogResult.OK
                     styledForm.Close()

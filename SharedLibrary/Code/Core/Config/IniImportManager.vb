@@ -33,7 +33,7 @@
 '
 '  - Backup/rollback:
 '     * CommitDryRunPlan creates a timestamped full backup (*.bak) and optionally a removed-content backup.
-'     * IsRecognizedIniBackupFile limits rollback candidates to module-created full backups (excludes *_removed_*).
+'     * TryReadBackupName limits rollback candidates to module-created full backups (excludes *_removed_*).
 '
 ' Notes:
 '  - This module restricts import availability (CanUseImportFeature) based on configuration source rules.
@@ -74,7 +74,7 @@ Public NotInheritable Class IniImportManager
     ''' Matches: anyname.ini_yyyyMMdd_HHmmss.bak or anyname.ini_yyyyMMdd_HHmmss_fff.bak
     ''' </summary>
     Private Shared ReadOnly BAK_SIGNATURE_REGEX As New System.Text.RegularExpressions.Regex(
-    "^.+\.ini_\d{8}_\d{6}(_\d{3})?\.bak$",
+    "^(?<original>.+\.ini)_(?<stamp>\d{8}_\d{6}(?:_\d{3})?)\.bak$",
     System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant
 )
 
@@ -186,16 +186,10 @@ Public NotInheritable Class IniImportManager
         End If
 
         Dim latestBak As System.IO.FileInfo = Nothing
+        Dim latestStamp As System.DateTime
+        Dim originalIniName As System.String = Nothing
         Try
-            Dim di As New System.IO.DirectoryInfo(configDir)
-            For Each fi As System.IO.FileInfo In di.GetFiles("*.bak", System.IO.SearchOption.TopDirectoryOnly)
-                If fi Is Nothing Then Continue For
-                If Not IsRecognizedIniBackupFile(fi.Name) Then Continue For
-
-                If latestBak Is Nothing OrElse fi.LastWriteTimeUtc > latestBak.LastWriteTimeUtc Then
-                    latestBak = fi
-                End If
-            Next
+            latestBak = LatestIniBackup(configDir, latestStamp, originalIniName)
         Catch ex As System.Exception
             ShowCustomMessageBox("Could not scan configuration directory: " & ex.Message)
             Return False
@@ -203,13 +197,6 @@ Public NotInheritable Class IniImportManager
 
         If latestBak Is Nothing Then
             ShowCustomMessageBox("No recognizable backup (.bak) file was found in:" & System.Environment.NewLine & configDir)
-            Return False
-        End If
-
-        ' Determine the original INI filename from the backup name
-        Dim originalIniName As System.String = ExtractOriginalIniName(latestBak.Name)
-        If System.String.IsNullOrWhiteSpace(originalIniName) Then
-            ShowCustomMessageBox("Could not determine the original file name from backup: " & latestBak.Name)
             Return False
         End If
 
@@ -238,7 +225,7 @@ Public NotInheritable Class IniImportManager
             "  " & targetIniPath & System.Environment.NewLine & System.Environment.NewLine &
             "Latest backup found:" & System.Environment.NewLine &
             "  " & latestBak.FullName & System.Environment.NewLine &
-            "  (" & latestBak.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss") & ")" & System.Environment.NewLine & System.Environment.NewLine &
+            "  (" & latestStamp.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) & ")" & System.Environment.NewLine & System.Environment.NewLine &
             If(targetExists, "Proceed with rollback? The current file will be backed up first.", "Proceed with rollback? The file will be created from the backup.")
 
         Dim decision As System.Int32 = ShowCustomYesNoBox(msg, "Yes, rollback", "No, cancel", TITLE_IMPORT)
@@ -246,7 +233,7 @@ Public NotInheritable Class IniImportManager
             Return False
         End If
 
-        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")
+        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", System.Globalization.CultureInfo.InvariantCulture)
         Dim safetyBackup As System.String = System.IO.Path.Combine(configDir, originalIniName & "_rollback_" & ts & ".bak")
 
         If targetExists Then
@@ -258,31 +245,14 @@ Public NotInheritable Class IniImportManager
             End Try
         End If
 
-        Dim tmpPath As System.String = targetIniPath & ".tmp"
-
         Try
-            System.IO.File.Copy(latestBak.FullName, tmpPath, overwrite:=True)
-
-            Try
-                If targetExists Then
-                    System.IO.File.Replace(tmpPath, targetIniPath, Nothing, True)
-                Else
-                    System.IO.File.Move(tmpPath, targetIniPath)
-                End If
-            Catch
-                Try
-                    If System.IO.File.Exists(targetIniPath) Then System.IO.File.Delete(targetIniPath)
-                Catch
-                End Try
-                System.IO.File.Move(tmpPath, targetIniPath)
-            End Try
-
+            PublishIniFile(targetIniPath, targetExists,
+                Sub(output)
+                    Using source As System.IO.FileStream = System.IO.File.OpenRead(latestBak.FullName)
+                        source.CopyTo(output)
+                    End Using
+                End Sub)
         Catch ex As System.Exception
-            Try
-                If System.IO.File.Exists(tmpPath) Then System.IO.File.Delete(tmpPath)
-            Catch
-            End Try
-
             ShowCustomMessageBox("Rollback failed: " & ex.Message)
             Return False
         End Try
@@ -322,29 +292,35 @@ Public NotInheritable Class IniImportManager
 
     End Function
 
-    ''' <summary>
-    ''' Extracts the original INI filename from a recognized backup filename.
-    ''' For example: "allmodels.ini_20251230_120000.bak" returns "allmodels.ini"
-    ''' </summary>
-    ''' <param name="bakFileName">Backup file name (no directory).</param>
-    ''' <returns>Original INI filename, or Nothing if not recognized.</returns>
-    Private Shared Function ExtractOriginalIniName(bakFileName As System.String) As System.String
-        If System.String.IsNullOrWhiteSpace(bakFileName) Then Return Nothing
-        If Not IsRecognizedIniBackupFile(bakFileName) Then Return Nothing
+    Private Shared Function TryReadBackupName(fileName As System.String, ByRef original As System.String,
+                                              ByRef stamp As System.DateTime) As System.Boolean
+        If System.String.IsNullOrWhiteSpace(fileName) Then Return False
+        Dim match As System.Text.RegularExpressions.Match = BAK_SIGNATURE_REGEX.Match(fileName)
+        If Not match.Success Then Return False
+        If Not System.DateTime.TryParseExact(match.Groups("stamp").Value,
+                New System.String() {"yyyyMMdd_HHmmss", "yyyyMMdd_HHmmss_fff"},
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, stamp) Then Return False
+        original = match.Groups("original").Value
+        Return True
+    End Function
 
-        ' Pattern: anyname.ini_yyyyMMdd_HHmmss.bak or anyname.ini_yyyyMMdd_HHmmss_fff.bak
-        ' We need to extract "anyname.ini" from this.
-        Dim rx As New System.Text.RegularExpressions.Regex(
-            "^(.+\.ini)_\d{8}_\d{6}(_\d{3})?\.bak$",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant
-        )
-
-        Dim m As System.Text.RegularExpressions.Match = rx.Match(bakFileName)
-        If m.Success AndAlso m.Groups.Count >= 2 Then
-            Return m.Groups(1).Value
-        End If
-
-        Return Nothing
+    ' Copy retains the source modification time. The filename records the backup time.
+    Private Shared Function LatestIniBackup(directory As System.String, ByRef latest As System.DateTime,
+                                             ByRef original As System.String) As System.IO.FileInfo
+        Dim winner As System.IO.FileInfo = Nothing
+        Dim di As New System.IO.DirectoryInfo(directory)
+        For Each candidate As System.IO.FileInfo In di.GetFiles("*.bak", System.IO.SearchOption.TopDirectoryOnly)
+            Dim stamp As System.DateTime
+            Dim target As System.String = Nothing
+            If Not TryReadBackupName(candidate.Name, target, stamp) Then Continue For
+            If winner Is Nothing OrElse stamp > latest OrElse
+               (stamp = latest AndAlso System.String.CompareOrdinal(candidate.Name, winner.Name) > 0) Then
+                winner = candidate
+                latest = stamp
+                original = target
+            End If
+        Next
+        Return winner
     End Function
 
     ''' <summary>
@@ -363,22 +339,6 @@ Public NotInheritable Class IniImportManager
         End Using
     End Function
 
-    ''' <summary>
-    ''' Returns True if a file name matches the full-backup naming convention used by this module.
-    ''' Rollback safety backups (*_rollback_*) are intentionally excluded to prevent restoring
-    ''' the state that was just rolled back from.
-    ''' </summary>
-    ''' <param name="fileName">Backup file name (no directory).</param>
-    Private Shared Function IsRecognizedIniBackupFile(fileName As System.String) As System.Boolean
-        If System.String.IsNullOrWhiteSpace(fileName) Then Return False
-
-        ' Only full backups are rollback candidates; removed-content backups and rollback safety
-        ' backups are excluded. The regex requires the pattern: name.ini_YYYYMMDD_HHMMSS[_fff].bak
-        ' which excludes *_rollback_* and *_removed_* patterns.
-        If Not fileName.EndsWith(".bak", System.StringComparison.OrdinalIgnoreCase) Then Return False
-
-        Return BAK_SIGNATURE_REGEX.IsMatch(fileName)
-    End Function
 
 
     ' =========================================================================================
@@ -653,7 +613,7 @@ Public NotInheritable Class IniImportManager
             End If
         End If
 
-        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss")
+        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture)
 
         If configUpdates.Count > 0 Then
             Try
@@ -677,12 +637,12 @@ Public NotInheritable Class IniImportManager
 
                 If entry.WillOverwrite Then
                     Dim fileBaseName As System.String = System.IO.Path.GetFileNameWithoutExtension(entry.TargetPath)
-                    Dim configBaseExt As System.String = System.IO.Path.GetExtension(activeIniPath)
+                    Dim configBaseExt As System.String = System.IO.Path.GetExtension(entry.TargetPath)
                     Dim fileBackup As System.String = System.IO.Path.Combine(targetDir, fileBaseName & configBaseExt & "_" & ts & ".bak")
                     System.IO.File.Copy(entry.TargetPath, fileBackup, overwrite:=False)
                 End If
 
-                System.IO.File.WriteAllText(entry.TargetPath, entry.DownloadedContent, System.Text.Encoding.UTF8)
+                PublishIniText(entry.TargetPath, entry.WillOverwrite, entry.DownloadedContent)
 
             Catch ex As System.Exception
                 errors.Add("Could not save '" & entry.FriendlyName & "': " & ex.Message)
@@ -705,22 +665,7 @@ Public NotInheritable Class IniImportManager
 
                 ApplyMainIniKeyReplaceAppend(plan, existingLines, configUpdates, replaceExisting:=True)
 
-                Dim tmpPath As System.String = activeIniPath & ".tmp"
-                System.IO.File.WriteAllText(
-                    tmpPath,
-                    System.String.Join(System.Environment.NewLine, plan.NewFileLines),
-                    System.Text.Encoding.UTF8
-                )
-
-                Try
-                    System.IO.File.Replace(tmpPath, activeIniPath, Nothing, True)
-                Catch
-                    Try
-                        System.IO.File.Delete(activeIniPath)
-                    Catch
-                    End Try
-                    System.IO.File.Move(tmpPath, activeIniPath)
-                End Try
+                PublishIniText(activeIniPath, True, System.String.Join(System.Environment.NewLine, plan.NewFileLines))
 
                 mainIniChanged = True
 
@@ -1616,7 +1561,7 @@ Public NotInheritable Class IniImportManager
         Next
 
         If allRemovedLines.Count > 0 Then
-            Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss")
+            Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture)
             Dim baseName As System.String = System.IO.Path.GetFileNameWithoutExtension(targetIniPath)
             Dim baseExt As System.String = System.IO.Path.GetExtension(targetIniPath)
             Dim dir As System.String = System.IO.Path.GetDirectoryName(targetIniPath)
@@ -2897,7 +2842,7 @@ Public NotInheritable Class IniImportManager
             Throw New System.Exception("Target directory does not exist: " & targetDir)
         End If
 
-        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")
+        Dim ts As System.String = System.DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", System.Globalization.CultureInfo.InvariantCulture)
 
         Dim baseName As System.String = System.IO.Path.GetFileNameWithoutExtension(targetPath)
         Dim extensionWithDot As System.String = System.IO.Path.GetExtension(targetPath)
@@ -2905,7 +2850,8 @@ Public NotInheritable Class IniImportManager
         Dim fullBackup As System.String =
             System.IO.Path.Combine(targetDir, baseName & extensionWithDot & "_" & ts & ".bak")
 
-        If System.IO.File.Exists(targetPath) Then
+        Dim existed As System.Boolean = System.IO.File.Exists(targetPath)
+        If existed Then
             System.IO.File.Copy(targetPath, fullBackup, overwrite:=False)
         End If
 
@@ -2923,35 +2869,46 @@ Public NotInheritable Class IniImportManager
             )
         End If
 
-        Dim tmpPath As System.String =
-            System.IO.Path.Combine(
-                targetDir,
-                baseName & "_tmp_" & System.Guid.NewGuid().ToString("N") & extensionWithDot
-            )
+        PublishIniText(targetPath, existed, System.String.Join(System.Environment.NewLine, plan.NewFileLines))
+    End Sub
 
-        System.IO.File.WriteAllText(
-            tmpPath,
-            System.String.Join(System.Environment.NewLine, plan.NewFileLines),
-            System.Text.Encoding.UTF8
-        )
+    Private Shared Sub PublishIniText(target As System.String, existed As System.Boolean, text As System.String)
+        PublishIniFile(target, existed,
+            Sub(output)
+                Using writer As New System.IO.StreamWriter(output, System.Text.Encoding.UTF8, 4096, True)
+                    writer.Write(text)
+                End Using
+            End Sub)
+    End Sub
 
+    ' Decide between create and replace before staging. Never delete the destination on failure.
+    Private Shared Sub PublishIniFile(target As System.String, existed As System.Boolean,
+                                      write As System.Action(Of System.IO.Stream))
+        Dim stage As System.String = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(target),
+            System.Guid.NewGuid().ToString("N") & ".tmp")
+        Dim owned As System.Boolean = False
         Try
-            If System.IO.File.Exists(targetPath) Then
-                System.IO.File.Replace(tmpPath, targetPath, Nothing, True)
+            Using output As New System.IO.FileStream(stage, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                owned = True
+                write(output)
+            End Using
+            If existed Then
+                System.IO.File.Replace(stage, target, Nothing, True)
             Else
-                System.IO.File.Move(tmpPath, targetPath)
+                System.IO.File.Move(stage, target)
             End If
-        Catch
-            If System.IO.File.Exists(targetPath) Then
+            owned = False
+        Catch ex As System.Exception
+            Throw New System.IO.IOException("Could not save '" & target & "'. " & ex.Message, ex)
+        Finally
+            If owned Then
                 Try
-                    System.IO.File.Delete(targetPath)
-                Catch
+                    System.IO.File.Delete(stage)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("INI staging cleanup failed. {0}", cleanup.Message)
                 End Try
             End If
-
-            System.IO.File.Move(tmpPath, targetPath)
         End Try
-
     End Sub
 
     ''' <summary>

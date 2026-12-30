@@ -133,8 +133,13 @@ textarea::placeholder{color:#818087}
 .item input[type=number]{border:1px solid var(--edge);padding:5px;border-radius:6px;width:79px;flex:none}
 #help,#models,#thinking,#status,.note{white-space:pre-wrap;overflow-wrap:anywhere;font-size:calc(12px * var(--text-scale,.95));color:var(--muted)}
 #help,#models,.note{margin:12px 0}
+#programStatus,#vbaStatus{margin:0 0 8px}
+#programStatus.failed,#vbaStatus.failed{color:var(--red)}
 #thinking{margin:6px var(--gap);max-height:18vh;overflow:auto;flex-shrink:0}
 #reviewProgress{margin:4px var(--gap) 0;flex:none;font-size:calc(12px * var(--text-scale,.95));color:var(--muted)}
+#reviewActionIssue{display:flex;align-items:flex-start;gap:6px;flex:none;margin:5px var(--gap);padding:6px 8px;border-left:3px solid var(--red);background:var(--light);color:var(--ink);font-size:calc(13px * var(--text-scale,.95))}
+#reviewActionMessage{flex:1;min-width:0;max-height:18vh;overflow:auto;overflow-wrap:anywhere}
+#dismissReviewIssue{flex:none;min-height:0;padding:1px 6px}
 #progressRow{display:flex;align-items:center;height:max(24px,1.8em);gap:4px}
 #status{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);align-items:center;font-variant-numeric:tabular-nums;white-space:nowrap}
 #status.pair{grid-template-columns:repeat(2,minmax(0,1fr));max-width:27em;gap:6px}
@@ -366,6 +371,7 @@ textarea::placeholder{color:#818087}
  </div>
  <div id="progressDetails" hidden tabindex="0" role="region" aria-label="Review details"></div>
 </div>
+<div id="reviewActionIssue" hidden><span id="reviewActionMessage" role="alert"></span><button type="button" id="dismissReviewIssue" aria-label="Dismiss action message">×</button></div>
 <section id="passageDetails" hidden aria-label="Open checks">
  <div id="passageNote" role="status"></div>
  <div class="reviewRow">
@@ -428,7 +434,8 @@ textarea::placeholder{color:#818087}
  <section><button class="primary finish" id="finish"></button></section>
 </section>
 <div id="reviewFoot" hidden>
- <div class="reviewRow" id="reviewScope"><button id="pause"></button></div>
+ <div class="reviewRow" id="reviewScope"><button id="addReviewArea" type="button" hidden></button><button id="pause"></button></div>
+ <div class="note" id="areaNotice" role="status" hidden></div>
  <div id="replyGrip" hidden tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Generate area height" aria-controls="replyBox" aria-valuemin="0" aria-valuemax="300" title="Drag down for more review space or up to enlarge the input area. Click to fold or reopen."></div>
  <div id="replyBox" hidden>
   <textarea id="replyInput" rows="2" maxlength="8000" spellcheck="true" aria-label="Mail instructions or notes" placeholder="Add notes or leave blank for a reply…" title="Enter for a new line · Ctrl+Enter to generate"></textarea>
@@ -487,7 +494,7 @@ function toast(s){clearTimeout(timer);$('toast').textContent=s;visible('toast',t
 function menu(open){visible('moreMenu',open);$('more').setAttribute('aria-expanded',open);if(resultMode)placeEditor()}
 $('more').onclick=()=>menu($('moreMenu').hidden)
 document.addEventListener('click',e=>{if(!e.target.closest('#more'))menu(false)})
-for(const key of ['retry','chooseText','persona','mission','archive','editPersona','manageDocs','manageIndexes','autoRespond','sortOut','sendDoc','hide','detach','importChat','copyall','copylast','clear','model','tools','reset','pause','reviewAll'])$(key).onclick=()=>post(key)
+for(const key of ['retry','chooseText','addReviewArea','persona','mission','archive','editPersona','manageDocs','manageIndexes','autoRespond','sortOut','sendDoc','hide','detach','importChat','copyall','copylast','clear','model','tools','reset','pause','reviewAll'])$(key).onclick=()=>post(key)
 $('mailHistory').onclick=()=>post(state?.mailChat?'importChat':'recentChats')
 $('historyPeriod').onclick=()=>post('historyPeriod')
 $('clearNow').onclick=()=>{
@@ -629,6 +636,15 @@ function layout(){
  $('finish').textContent=review?'Done':discuss?'Back to discussion':'Back to chat'
 }
 function initFlags(){
+ if(review&&mail){
+  // A button in the Outlook review pane can have native focus on another
+  // thread. Report only focus ownership, independently of the chat editor.
+  const report=()=>post('reviewPaneFocus',{value:!document.hidden&&document.hasFocus()})
+  window.addEventListener('focus',report)
+  window.addEventListener('blur',()=>post('reviewPaneFocus',{value:false}))
+  document.addEventListener('visibilitychange',report)
+  report()
+ }
  if(review){
   document.getElementById('intervalTitle').textContent='Minimum seconds between repeat scans'
   document.getElementById('intervalNote').textContent=mail
@@ -648,7 +664,7 @@ function initFlags(){
  const groups=state.sheetReview?{reviewFlags:['compare'],criteria:['typeLanguage','content'],reviewScope:['rest']}:review?{reviewFlags:mail?['autoNew','always','autoForward','answers',...paneLayout].filter(k=>flags[k]):['always',...paneLayout],criteria:['content',...Object.keys(flags).filter(k=>k.startsWith('type'))],reviewScope:mail?['rest']:['track','rest']}:
  state.mailChat?{contextFlags:['persist'],agentFlags:['log'],preferences:['memory',...paneLayout]}:
  helpMode?{preferences:['top']}:
- excel?{contextFlags:['persist'],preferences:['memory','top']}:
+ excel?{contextFlags:['persist'],preferences:['memory','top',...['programs','vba'].filter(k=>flags[k])]}:
  discuss?{contextFlags:['persist'],agentFlags:['agents','advanced','log'],preferences:['memory']}:
  {contextFlags:['others','persist'],agentFlags:['log'],preferences:['format','memory','top',...paneLayout]}
  for(const [group,keys] of Object.entries(groups)){
@@ -659,6 +675,23 @@ function initFlags(){
    if(group==='reviewScope')row.append(box,caption)
    else row.append(caption,box)
    root.insertBefore(row,end)
+   if(key==='programs'||key==='vba'){
+    const status=elem('div',null,'note')
+    status.id=key==='vba'?'vbaStatus':'programStatus'
+    status.setAttribute('role','status')
+    status.hidden=true
+    let describedBy=status.id
+    if(key==='programs'&&state.programTip){
+     row.title=box.title=state.programTip
+     const tip=elem('span',state.programTip)
+     tip.id='programTip'
+     tip.hidden=true
+     root.insertBefore(tip,end)
+     describedBy=tip.id+' '+status.id
+    }
+    box.setAttribute('aria-describedby',describedBy)
+    root.insertBefore(status,end)
+   }
    if(key==='memory'){
     let edit=elem('button','Edit')
     edit.id='editmem';edit.onclick=e=>{e.preventDefault();post('editmem')}
@@ -797,11 +830,21 @@ document.addEventListener('visibilitychange',()=>{
 $('replyMic').onclick=()=>{
  if(mail?.reply?.mic&&!options&&!replyStarting&&!$('replyMic').disabled)post('replyDictate',replyPayload())
 }
+// A mail-selection command reads the native editor. Keep the browser's
+// default mouse focus change out of the click. Keyboard activation is unchanged.
+function keepMailSelection(e){if(e.button===0)e.preventDefault()}
+$('addReviewArea').onmousedown=keepMailSelection
 let lastCoverage,lastOptions
 function renderMail(){
  renderReply(mail.reply)
  $('replyInput').placeholder=mail.isReply===false?'Add notes or draft from context…':'Add notes or leave blank for a reply…'
  $('rest').parentElement.title=mail.scopeTip
+ const add=$('addReviewArea')
+ visible('addReviewArea',!!mail.addArea)
+ add.textContent=mail.addArea||'';add.title=mail.areaTip||'';add.disabled=!mail.canAddArea
+ const message=mail.areaMessage||mail.areaWarning||''
+ if($('areaNotice').textContent!==message)$('areaNotice').textContent=message
+ visible('areaNotice',!!message)
  $('answers').parentElement.title=mail.answersTip
  $('answers').parentElement.hidden=mail.isReply===false
  visible('retry',mail.retry);$('retry').disabled=!mail.canRetry
@@ -817,6 +860,7 @@ function renderMail(){
    const item=elem(option.button?'button':'p',option.caption,option.button?'':'note')
    if(option.button){
     item.disabled=!option.enabled
+    if(option.readsSelection)item.onmousedown=keepMailSelection
     item.onclick=()=>post('textOption',{id:option.id})
    }
    root.append(item)
@@ -932,7 +976,7 @@ function render(s,f){
    $('pane').classList.toggle('excel',true)
    $('clear').innerHTML=icon('trash')
    $('clear').append(document.createTextNode('Delete saved chat…'))
-   setTitle($('clear'),'Delete the single saved Excel chat and its text context across workbooks')
+   setTitle($('clear'),'Delete the current worksheet chat')
    $('clear').onclick=()=>post('deleteSavedExcel')
    initWordScrolling()
    $('document').innerHTML=icon('file')
@@ -968,7 +1012,7 @@ function render(s,f){
   const blocked=!s.canSend||!s.canLoad
   const history=$('mailHistory'),edit=$('historyPeriod')
   setTitle(history,s.mailChat?'Continue or delete Outlook chats. Your current chat is saved before switching.':
-   excel?'Excel reopens the latest chat across workbooks. Manage the saved chat.':
+   excel?'Manage worksheet chats or continue a copy on this worksheet.':
    'Continue or delete Word chats. Your current chat is saved before switching.')
   history.disabled=blocked
   if(days>0){
@@ -1076,6 +1120,14 @@ function renderOffice(s,opening){
   if(!excel)$('agentTitle').textContent=s.tools
   $('tools').disabled=!s.canChoose
   if(flags.memory)visible('editmem',flags.memory.value)
+  if(excel)for(const key of ['program','vba']){
+   const status=$(key+'Status')
+   if(!status)continue
+   const text=s[key+'Status']||''
+   if(status.textContent!==text)status.textContent=text
+   status.classList.toggle('failed',!!s[key+'Failed'])
+   status.hidden=!text
+  }
   visible('mic',s.dictate)
   $('importChat').disabled=!s.canSend||!s.canLoad
   $('clearNow').disabled=$('clear').disabled=!s.canClear
@@ -1094,14 +1146,14 @@ function draftData(){
  const crlf=t=>t.replace(/\n/g,'\r\n')
  const caret=crlf(input.value.slice(0,input.selectionStart)).length
  const length=crlf(input.value.slice(input.selectionStart,input.selectionEnd)).length
- return {version,text:crlf(input.value),caret,length}
+ return {version,text:crlf(input.value),caret,length,...(excel?{draftSession:excelDraftSession}:{})}
 }
 function draft(key){
  // A host edit (dictation, slash or recall) can start the next draft before Word replies.
  if(wordSend&&version===wordSend.version)version++
  post(key,draftData())
 }
-let excelDraftEdited=false
+let excelDraftEdited=false,excelDraftSession=''
 $('undoExcel').onclick=()=>{if(excel&&!$('undoExcel').disabled)post('undoExcel')}
 input.oninput=()=>{if(excel)excelDraftEdited=true;version++;fit();draft('draft')}
 // Word may deliver Return as an accelerator, a DOM key or a text edit.
@@ -1403,7 +1455,14 @@ $('progressInfo').onclick=()=>showProgressDetails($('progressDetails').hidden)
 $('reviewProgress').addEventListener('keydown',event=>{
  if(event.key==='Escape'&&!$('progressDetails').hidden)showProgressDetails(false)
 })
+function reportReviewIssue(message){
+ $('reviewActionMessage').textContent=message||''
+ visible('reviewActionIssue',!!message&&!options)
+}
+$('dismissReviewIssue').onclick=()=>reportReviewIssue('')
 function renderProgress(s){
+ if(!flags.on.value)reportReviewIssue('')
+ else visible('reviewActionIssue',!options&&!!$('reviewActionMessage').textContent)
  const root=$('status'),issue=s.openChecks,p=s.progress,info=$('progressInfo')
  const text=s.status==='Settings'?'':s.status||''
  const detail=p?.detail||text
@@ -1575,7 +1634,10 @@ window.chrome.webview.addEventListener('message',({data})=>{
  else if(typeof data.wordTranscript==='string')appendTranscript(data.wordTranscript,null,true)
  else if(typeof data.mailTranscript==='string')appendTranscript(data.mailTranscript,null,true)
  else if(data.fragment)appendTranscript(data.fragment,data.userDraftVersion)
- else if(data.draft!=null&&data.version===version){
+ else if(data.draft!=null&&(data.version===version||(excel&&data.draftSession&&data.draftSession!==excelDraftSession))){
+  if(excel&&data.draftSession&&data.draftSession!==excelDraftSession){
+   excelDraftSession=data.draftSession;version=data.version;excelDraftEdited=false;sentVersion=-1
+  }
   if(wordSend?.entry&&wordSend.version===version)return
   if(excel&&input.value&&!data.draft)excelDraftEdited=false
   input.value=data.draft
@@ -1589,6 +1651,7 @@ window.chrome.webview.addEventListener('message',({data})=>{
   if(!focusAfterEnable)input.focus()
  }
  else if(data.target!=null)renderCards(data)
+ else if(review&&typeof data.reviewActionIssue==='string')reportReviewIssue(data.reviewActionIssue)
  else if(data.toast)toast(data.toast)
 })
 post('ready')

@@ -1425,7 +1425,8 @@ Partial Friend NotInheritable Class OutlookMailChat
                 .allowNewDraft = rights.AllowNewDraft, .allowReplyForward = rights.AllowReplyForward, .allowDocument = rights.AllowDocument,
                 .readOnlyMailCount = If(captured Is Nothing, 0, captured.Length),
                 .readOnlyMails = If(captured IsNot Nothing AndAlso captured.Length > 1, captured, Nothing),
-                .insertion = If(selectionOnly OrElse Not composing, "", If(target.HasCursor, "cursor between before and after", "top of draft")),
+                .insertion = If(Not composing, "", If(target.InsertionIssue <> "", "unavailable",
+                    If(target.HasSelection, "replace the selected text", If(target.HasCursor, "cursor between before and after", "empty draft")))),
                 .listContext = listContext, .selectionOnly = selectionOnly, .selection = selected, .richText = composing AndAlso Review.ChatRichText(),
                 .subject = If(selectionOnly, "", subject), .before = If(selectionOnly, "", target?.Before),
                 .after = If(selectionOnly, "", target?.After), .readOnlyThread = If(selectionOnly, "", thread),
@@ -1525,7 +1526,14 @@ Partial Friend NotInheritable Class OutlookMailChat
                         System.Diagnostics.Trace.WriteLine("MailChat.Progress " & ex.GetType().Name)
                     End Try
                 End Sub
-            If agent Then files = New MailAgentFiles(_mailInputs.Files.ToArray(), _mailInputs.Folder)
+            If agent Then
+                files = New MailAgentFiles(_mailInputs.Files.ToArray(), _mailInputs.Folder)
+                files.SkillNoticeSink = Global.SharedLibrary.SharedLibrary.InkyConversationHost.SkillNoticeSink(
+                    Me, token, Sub(message)
+                                   If Not _closing AndAlso _request Is sourceToken AndAlso _turnId = liveTurn AndAlso
+                                       _finishedModelTurn <> liveTurn Then Entry("system", message)
+                               End Sub)
+            End If
             phase = "model"
             Dim raw = Await ThisAddIn.QueueMailTurn(Function() app.RunMailChatAsync(instruction, payload, model, agent, showLog, memory, files, token, chosen, reportProgress, findingOnly, followUp), token)
             Await ThisAddIn.AutoUiThread()
@@ -1558,7 +1566,7 @@ Partial Friend NotInheritable Class OutlookMailChat
             Dim plan As MailChatPlan
             Try
                 If followUp Then _mailFinding.CheckReply(raw)
-                plan = MailChatPlan.Decode(raw, rights)
+                plan = MailChatPlan.Decode(raw, rights, composing AndAlso target.HasSelection)
                 If followUp Then
                     _mailFinding.CheckReply(plan.Message)
                     _mailFinding.CheckReply(plan.Text)
@@ -1604,14 +1612,15 @@ Partial Friend NotInheritable Class OutlookMailChat
                 Return
             End If
             phase = "scope"
-            ' An empty Word paragraph can be exposed as either a caret or a selected
-            ' paragraph mark. Never consume that mark, the next paragraph or a signature.
+            ' The final paragraph mark is structural. Never delete it or move
+            ' the insertion just because an editor exposes the mark as selected.
             If plan.Kind = "selection" AndAlso Not selectionOnly AndAlso target IsNot Nothing AndAlso target.HasCursor AndAlso
-               (selected = "" OrElse selected = Microsoft.VisualBasic.vbCr) AndAlso
-               (target.Before.Length = 0 OrElse target.Before.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal)) AndAlso
-               target.After.StartsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal) Then plan.Kind = "insert"
+               Not target.HasSelection AndAlso (selected = "" OrElse selected = Microsoft.VisualBasic.vbCr) Then plan.Kind = "insert"
             proposed = If(plan.Subject = "", "", plan.Subject & System.Environment.NewLine) & plan.Text
             If Not rights.Allows(plan.Kind) OrElse (composing AndAlso Not _allow.Checked) Then Throw New System.UnauthorizedAccessException()
+            If composing AndAlso (plan.Kind = "insert" OrElse plan.Kind = "selection") AndAlso target.InsertionIssue <> "" Then
+                Throw New MailLayoutException(target.InsertionIssue)
+            End If
             phase = "editor"
             Dim needsWindow = reviewChanges OrElse Not composing OrElse plan.Kind = "new" OrElse plan.Kind = "reply" OrElse plan.Kind = "forward"
             ' A model call, review dialog or drained keystroke can all leave
@@ -1702,7 +1711,7 @@ Partial Friend NotInheritable Class OutlookMailChat
                 End Try
             End If
             phase = "commit-" & plan.Kind
-            If composing AndAlso plan.Kind = "insert" Then
+            If composing AndAlso (plan.Kind = "insert" OrElse plan.Kind = "selection") Then
                 ' A queued keystroke is not evidence that the target moved. Give Office
                 ' a bounded opportunity to drain its queue, then revalidate the ORIGINAL
                 ' snapshot. Never move the target and never repeat a write.

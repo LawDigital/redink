@@ -17,16 +17,15 @@
 '     - Bracket parsing uses depth tracking (FindMatchingBracket, ExtractBracketContent).
 '
 '   Application:
-'     - ApplyLLMInstructions iterates parsed instruction blocks, resolves target cell,
-'       records prior state (CellState) into undoStates (external collection), and applies
-'       a formula, numeric value, text value (with cleaning), or threaded comment.
+'     - ApplyLLMInstructions translates the editable legacy directives into the
+'       same typed ChatActions and undo transaction used by Excel JSON plans.
 '     - Temporarily disables Excel autocorrect/list expansion/autocomplete features and
 '       restores them afterward. Escape key aborts processing.
 '     - Uses external helpers: DecodeTextLiterals, CleanExcelFormulaStrings, ShowCustomMessageBox,
 '       GetAsyncKeyState, AN / AN5 constants, SplashScreen class.
 '
 '   Formula Localization:
-'     - SetFormulaSafe attempts Formula2, then Formula2Local, then FormulaLocal with localized
+'     - SetFormulaSafe supports Formula2, Formula, Formula2Local and FormulaLocal with localized
 '       list separator. If #NAME? persists it calls ConvertFormulaToLocale, replaces separators,
 '       and retries. Reports COM or general errors.
 '     - ConvertFormulaToLocale opens a temporary workbook, assigns an English formula to A1,
@@ -42,8 +41,7 @@
 '     - ReleaseObject releases COM objects and forces GC.
 '
 ' External Dependencies (by usage, not defined here):
-'     - undoStates (collection of CellState)
-'     - CellState class
+'     - ChatActions and ChatUndoStep
 '     - AN / AN5 constants for comment tagging
 '     - DecodeTextLiterals, CleanExcelFormulaStrings, ShowCustomMessageBox, GetAsyncKeyState
 '     - SplashScreen
@@ -120,7 +118,7 @@ Partial Public Class ThisAddIn
     ' Unknown names may refer to external workbooks, custom code or data functions in any language.
     Private Shared ReadOnly LocalFormulaFunctions As New System.Collections.Generic.HashSet(Of System.String)(
         ("SUM SUMME SOMME SOMMA SUMIF SUMIFS SUMMEWENN SUMMEWENNS AVERAGE MITTELWERT MOYENNE MEDIA COUNT COUNTA COUNTIF COUNTIFS ANZAHL ANZAHL2 ZÄHLENWENN ZÄHLENWENNS " &
-         "MIN MAX MEDIAN STDEV VAR ABS SIGN SQRT WURZEL ROUND ROUNDUP ROUNDDOWN RUNDEN AUFRUNDEN ABRUNDEN INT MOD REST POWER POTENZ EXP LOG LN PI SIN COS TAN " &
+         "MIN MAX MINIFS MAXIFS MINWENNS MAXWENNS AVERAGEIF AVERAGEIFS MITTELWERTWENN MITTELWERTWENNS MEDIAN STDEV VAR ABS SIGN SQRT WURZEL ROUND ROUNDUP ROUNDDOWN RUNDEN AUFRUNDEN ABRUNDEN INT MOD REST POWER POTENZ EXP LOG LN PI SIN COS TAN " &
          "IF WENN SI SE IFS WENNS IFERROR WENNFEHLER SIERREUR IFNA AND UND ET OR ODER OU NOT NICHT NON ISBLANK ISTLEER ISNUMBER ISTZAHL ISERROR ISTFEHLER " &
          "DATE DATUM TODAY HEUTE NOW JETZT YEAR JAHR MONTH MONAT DAY TAG TIME ZEIT WEEKDAY WOCHENTAG EOMONTH " &
          "TEXT VALUE WERT CONCAT CONCATENATE TEXTJOIN VERKETTEN TEXTVERKETTEN LEFT LINKS RIGHT RECHTS MID TEIL LEN LÄNGE TRIM GLÄTTEN UPPER LOWER SUBSTITUTE WECHSELN FIND SEARCH " &
@@ -138,10 +136,26 @@ Partial Public Class ThisAddIn
         Return column <= 16384 AndAlso System.Int32.Parse(address.Groups(2).Value, System.Globalization.CultureInfo.InvariantCulture) <= 1048576
     End Function
 
-    Private Shared Function FormulaNeedsApproval(formula As System.String) As System.Boolean
+    Private Shared Function FormulaNeedsApproval(formula As System.String, Optional sheetName As System.String = "") As System.Boolean
         If System.String.IsNullOrWhiteSpace(formula) OrElse Not formula.StartsWith("=", System.StringComparison.Ordinal) Then Return True
-        If formula.Length > 8192 OrElse System.Text.RegularExpressions.Regex.IsMatch(formula, "[\[\]|\\!']|://") Then Return True
-        Dim tokens As System.String = System.Text.RegularExpressions.Regex.Replace(formula, """(?:[^""]|"""")*""", " ").Replace("$", "")
+        If formula.Length > 8192 OrElse System.Text.RegularExpressions.Regex.IsMatch(formula, "[\[\]|\\]|://") Then Return True
+        Dim tokens As System.String = System.Text.RegularExpressions.Regex.Replace(formula, """(?:[^""]|"""")*""", " ")
+        ' Only elide an exact destination-sheet qualifier on a direct A1
+        ' reference, and only in the validation copy. Leave external/3D
+        ' references, named items and functions for the approval gate.
+        If tokens.Contains("!") AndAlso Not System.String.IsNullOrEmpty(sheetName) Then
+            tokens = System.Text.RegularExpressions.Regex.Replace(tokens,
+                "(?<=[=,(;+\-*/^&<>])(\s*)(?<sheet>'(?:[^']|'')+'|[\p{L}0-9_.]+)!(?<cell>\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6})(?=\s*(?:$|[:,;)+\-*/^%&<>=]))",
+                Function(hit As System.Text.RegularExpressions.Match) As System.String
+                    Dim name = hit.Groups("sheet").Value
+                    If name.StartsWith("'", System.StringComparison.Ordinal) Then name = name.Substring(1, name.Length - 2).Replace("''", "'")
+                    Dim address = hit.Groups("cell").Value
+                    If Not System.String.Equals(name, sheetName, System.StringComparison.OrdinalIgnoreCase) OrElse
+                        Not IsLocalCellAddress(address.Replace("$", "")) Then Return hit.Value
+                    Return hit.Groups(1).Value & address
+                End Function, System.Text.RegularExpressions.RegexOptions.CultureInvariant, System.TimeSpan.FromSeconds(1))
+        End If
+        tokens = tokens.Replace("$", "")
         If tokens.Contains("""") OrElse System.Text.RegularExpressions.Regex.IsMatch(tokens, "[^\p{L}0-9_.,;:$=+*/^%()<>&\s{}@-]") Then Return True
         For Each token As System.Text.RegularExpressions.Match In System.Text.RegularExpressions.Regex.Matches(tokens, "[\p{L}_][\p{L}0-9_.]*")
             Dim name As System.String = token.Value
@@ -155,14 +169,15 @@ Partial Public Class ThisAddIn
         Return False
     End Function
 
-    Private Shared Function ApproveFormula(cell As Microsoft.Office.Interop.Excel.Range, formula As System.String) As System.Boolean
+    Private Shared Function ApproveFormula(cell As Microsoft.Office.Interop.Excel.Range, formula As System.String, Optional planned As System.Boolean = False) As System.Boolean
         If System.String.IsNullOrWhiteSpace(formula) OrElse Not formula.StartsWith("=", System.StringComparison.Ordinal) OrElse
-            formula.Length > 8192 OrElse formula.IndexOf(ChrW(0)) >= 0 Then Throw New System.FormatException("Use [Formula: =expression] for a valid Excel formula.")
-        If Not FormulaNeedsApproval(formula) Then Return True
+            formula.Length > 8192 OrElse formula.IndexOf(ChrW(0)) >= 0 Then Throw New System.FormatException("An Excel formula must start with = and fit the Excel length limit.")
+        If Not FormulaNeedsApproval(formula, cell.Worksheet.Name) Then Return True
         If Global.SharedLibrary.SharedLibrary.SharedMethods.IsHeadlessExecution Then Return False
         Dim question As System.String = "This formula may access external data, a defined name or an unverified function. Excel may send data when it calculates." &
-            System.Environment.NewLine & cell.Worksheet.Name & "!" & cell.Address & System.Environment.NewLine & formula
-        Dim approved As System.Boolean = ShowCustomYesNoBox(question, "Skip this cell", "Allow this formula once", "Red Ink — Excel formula") = 2
+            System.Environment.NewLine & "Destination  " & cell.Worksheet.Name & "!" & cell.Address & System.Environment.NewLine & formula
+        Dim approved As System.Boolean = ShowCustomYesNoBox(question, If(planned, "Cancel changes", "Skip this cell"),
+            If(planned, "Allow in this range", "Allow this formula once"), "Red Ink — Excel formula") = 2
         System.Diagnostics.Trace.TraceInformation("Red Ink formula approval for one cell. Allowed={0}", approved)
         Return approved
     End Function
@@ -183,9 +198,10 @@ Partial Public Class ThisAddIn
 
     ' Chat plans must be complete before any cell or layout is edited. Walk
     ' whole directives so a quoted value containing [Cell: ...] stays data.
-    Friend Function ParseChatInstructions(response As System.String) As System.Collections.Generic.List(Of System.String)
+    Friend Function ParseChatInstructions(response As System.String, Optional ByRef visible As System.String = Nothing) As System.Collections.Generic.List(Of System.String)
         Dim result As New System.Collections.Generic.List(Of System.String)()
         Dim text = If(response, "").Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf).Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf)
+        Dim display As New System.Text.StringBuilder()
         Dim tags As New System.Text.RegularExpressions.Regex("\[(Cell|Formula|Value|Comment)\s*:",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
             System.TimeSpan.FromSeconds(1))
@@ -194,6 +210,7 @@ Partial Public Class ThisAddIn
         Do
             Dim token = tags.Match(text, cursor)
             If Not token.Success Then Exit Do
+            display.Append(text, cursor, token.Index - cursor)
             Dim last = FindMatchingBracket(text, token.Index)
             If last < 0 Then Throw New System.FormatException("Unclosed Excel instruction.")
             Dim part = text.Substring(token.Index, last - token.Index + 1)
@@ -211,6 +228,7 @@ Partial Public Class ThisAddIn
             cursor = last + 1
         Loop
         If address IsNot Nothing Then Throw New System.FormatException("A cell instruction has no action.")
+        visible = display.Append(text, cursor, text.Length - cursor).ToString().Trim()
         Return result
     End Function
 
@@ -296,25 +314,30 @@ Partial Public Class ThisAddIn
                              Optional chatUndo As ChatUndoStep = Nothing,
                              Optional current As System.Func(Of System.Boolean) = Nothing)
 
-        Dim instruction As String
-        Dim cellAddress As String
-        Dim formulaOrValue As String
-        Dim actionKind As CellInstructionKind
-        Dim ii As Integer
+        completed = False
+        Dim sheet = If(chatSheet, TryCast(Globals.ThisAddIn.Application.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet))
+        If sheet Is Nothing Then Throw New System.InvalidOperationException("No worksheet available.")
+        Dim plan = ChatActions.FromLegacy(Me, instructions)
+        plan.Execute(Me, sheet, current, chatUndo)
+        completed = True
+    End Sub
 
-        ' Get the active Excel application and sheet
-        Dim excelApp As Excel.Application = Globals.ThisAddIn.Application
-        If (current IsNot Nothing AndAlso Not current()) OrElse (chatSheet IsNot Nothing AndAlso excelApp.ActiveSheet IsNot chatSheet) Then Throw New System.InvalidOperationException("Return to the original worksheet.")
-        Dim activeSheet As Worksheet = If(chatSheet, GetActiveWorksheetSafe(excelApp))
-
-        If activeSheet Is Nothing Then
-            ShowCustomMessageBox("No worksheet available to apply instructions.")
-            Exit Sub
+    Private Sub AddExcelComment(cell As Microsoft.Office.Interop.Excel.Range, commentText As System.String, batch As ChatUndoStep)
+        Dim commentTarget As System.Object = cell
+        Dim parentNote As System.Object = commentTarget.CommentThreaded
+        Dim added As System.Object
+        If parentNote Is Nothing Then
+            added = commentTarget.AddCommentThreaded(commentText)
+        Else
+            added = parentNote.AddReply(commentText)
         End If
+        If batch IsNot Nothing Then batch.NoteAdded(added)
+    End Sub
 
-        ii = 0
-        If chatUndo Is Nothing Then undoStates.Clear()
-
+    Private Sub RunWorksheetInstructions(chatUndo As ChatUndoStep, current As System.Func(Of System.Boolean), actions As ChatActions)
+        Dim activeSheet As Microsoft.Office.Interop.Excel.Worksheet = chatUndo.Sheet
+        Dim excelApp As Microsoft.Office.Interop.Excel.Application = activeSheet.Application
+        RequireSingleChatSheet(activeSheet)
         ' Read every option before changing Excel or unlocking the sheet.
         Dim prevAutoFillFormulasInLists As System.Boolean = excelApp.AutoCorrect.AutoFillFormulasInLists
         Dim prevAutoExpandListRange As System.Boolean = excelApp.AutoCorrect.AutoExpandListRange
@@ -325,155 +348,14 @@ Partial Public Class ThisAddIn
         Try
             splash.Show()
             splash.Refresh()
-            If current IsNot Nothing AndAlso Not current() Then
-                completed = False
-                Return
-            End If
+            If current IsNot Nothing AndAlso Not current() Then Throw New System.InvalidOperationException("The original Excel window or write permission changed.")
             excelApp.AutoCorrect.AutoFillFormulasInLists = False
             excelApp.AutoCorrect.AutoExpandListRange = False
             excelApp.EnableAutoComplete = False
             excelApp.ExtendList = False
             lockInfo = TryLiftProtection(activeSheet)
-
-            ' Loop through the parsed instructions and ask for confirmation before applying
-            For Each instruction In instructions
-                If (current IsNot Nothing AndAlso Not current()) OrElse (chatSheet IsNot Nothing AndAlso excelApp.ActiveSheet IsNot chatSheet) Then
-                    completed = False
-                    Exit For
-                End If
-
-                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And &H8000) <> 0 Then
-                    completed = False
-                    Exit For
-                End If
-                If (GetAsyncKeyState(System.Windows.Forms.Keys.Escape) And 1) <> 0 Then
-                    completed = False
-                    Exit For
-                End If
-
-                cellAddress = GetCellFromInstruction(instruction)
-                formulaOrValue = ParseCellDirective(instruction, actionKind)
-                If actionKind = CellInstructionKind.Missing OrElse System.String.IsNullOrWhiteSpace(formulaOrValue) Then
-                    completed = False
-                    Continue For
-                End If
-
-                'If Not String.IsNullOrWhiteSpace(cellAddress) AndAlso Not String.IsNullOrWhiteSpace(formulaOrValue) Then
-                If Not String.IsNullOrWhiteSpace(cellAddress) Then
-                    ii += 1
-
-                    Try
-                        If activeSheet IsNot Nothing AndAlso IsLocalCellAddress(cellAddress) Then
-                            Dim targetRange As Range
-                            Try
-                                ' Ensure the address is valid before accessing it
-                                If Regex.IsMatch(cellAddress, "^[A-Z]+\d+$") Then
-                                    targetRange = activeSheet.Range(cellAddress)
-
-                                    If targetRange.MergeCells Then targetRange = CType(targetRange.MergeArea.Cells(1, 1), Microsoft.Office.Interop.Excel.Range)
-                                    Dim priorCell As ChatCellImage = Nothing
-                                    Dim quoted As System.Boolean = False
-                                    If actionKind <> CellInstructionKind.Annotation Then
-                                        formulaOrValue = UnwrapDirective(formulaOrValue, quoted)
-                                        If actionKind = CellInstructionKind.Calculation Then
-                                            formulaOrValue = CleanExcelFormulaStrings(formulaOrValue)
-                                            If Not ApproveFormula(targetRange, formulaOrValue) Then
-                                                completed = False
-                                                Continue For
-                                            End If
-                                            If current IsNot Nothing AndAlso Not current() Then
-                                                completed = False
-                                                Exit For
-                                            End If
-                                        End If
-                                        If chatUndo IsNot Nothing Then
-                                            priorCell = New ChatCellImage(targetRange)
-                                        Else
-                                            undoStates.Add(New CellState With {
-                                                .WorksheetName = targetRange.Worksheet.Name,
-                                                .ChatSheet = chatSheet,
-                                                .OldHorizontal = If(chatSheet Is Nothing, Nothing, targetRange.HorizontalAlignment),
-                                                .OldVertical = If(chatSheet Is Nothing, Nothing, targetRange.VerticalAlignment),
-                                                .CellAddress = targetRange.Address,
-                                                .OldValue = targetRange.Value2,
-                                                .OldNumberFormat = CStr(targetRange.NumberFormat),
-                                                .HadFormula = CBool(targetRange.HasFormula),
-                                                .OldFormula = If(CBool(targetRange.HasFormula), CStr(targetRange.Formula), "")})
-                                        End If
-                                    End If
-
-                                    Try
-                                        If actionKind = CellInstructionKind.Annotation Then
-
-                                            ' Add a comment to the cell
-                                            Dim commentText As String = formulaOrValue.Trim()
-                                            commentText = DecodeTextLiterals(commentText)
-                                            If commentText <> $"{AN5}: " Then
-                                                Dim commentTarget As System.Object = targetRange
-                                                Dim parentNote As System.Object = commentTarget.CommentThreaded
-                                                Dim added As System.Object
-                                                If parentNote Is Nothing Then
-                                                    added = commentTarget.AddCommentThreaded(commentText)
-                                                Else
-                                                    added = parentNote.AddReply(commentText)
-                                                End If
-                                                If chatUndo IsNot Nothing Then chatUndo.NoteAdded(added)
-                                            End If
-
-                                        ElseIf actionKind = CellInstructionKind.Calculation Then
-                                            If chatSheet Is Nothing OrElse CStr(targetRange.NumberFormat) = "@" Then targetRange.NumberFormat = "General"
-                                            AssignApprovedFormula(targetRange, formulaOrValue, excelApp)
-                                            If chatSheet IsNot Nothing AndAlso Not CBool(targetRange.HasFormula) Then
-                                                Throw New System.InvalidOperationException("Excel did not confirm the formula.")
-                                            End If
-                                        Else
-                                            Dim number As System.Double
-                                            If Not quoted AndAlso System.Double.TryParse(formulaOrValue, System.Globalization.NumberStyles.Float Or System.Globalization.NumberStyles.AllowThousands,
-                                                System.Globalization.CultureInfo.CurrentCulture, number) AndAlso Not System.Double.IsNaN(number) AndAlso Not System.Double.IsInfinity(number) Then
-                                                targetRange.Value2 = number
-                                            Else
-                                                WriteLiteralCell(targetRange, DecodeTextLiterals(formulaOrValue))
-                                                If chatSheet IsNot Nothing Then
-                                                    Dim priorFormat As System.String = If(priorCell Is Nothing, undoStates(undoStates.Count - 1).OldNumberFormat, priorCell.FormatCode)
-                                                    If priorFormat <> "General" AndAlso priorFormat <> "@" Then targetRange.NumberFormat = priorFormat
-                                                End If
-                                            End If
-
-                                        End If
-                                        If chatSheet IsNot Nothing AndAlso actionKind <> CellInstructionKind.Annotation AndAlso formulaOrValue.Length > 0 Then
-                                            targetRange.HorizontalAlignment = Microsoft.Office.Interop.Excel.XlHAlign.xlHAlignLeft
-                                            targetRange.VerticalAlignment = Microsoft.Office.Interop.Excel.XlVAlign.xlVAlignTop
-                                        End If
-                                    Finally
-                                        If priorCell IsNot Nothing Then priorCell.Record(targetRange, chatUndo)
-                                    End Try
-                                Else
-                                    completed = False
-                                    Debug.WriteLine($"Invalid cell address: {cellAddress}")
-                                End If
-                            Catch ex As Exception
-                                completed = False
-                                If ex.Message.Contains("HRESULT: 0x800A03EC") Then
-                                    ShowCustomMessageBox($"Error: Excel rejected the formula or value '{formulaOrValue}' that {AN} tried to assign to the cell {cellAddress}.")
-                                Else
-                                    ShowCustomMessageBox($"An error occurred when trying to insert the formula or value '{formulaOrValue}' in cell {cellAddress}: {ex.Message}")
-                                End If
-                            End Try
-                        Else
-                            completed = False
-                            Debug.WriteLine($"Invalid or missing cell address: {cellAddress}")
-                        End If
-                    Catch ex As Exception
-                        completed = False
-                        If ex.Message.Contains("HRESULT: 0x800A03EC") Then
-                            ShowCustomMessageBox($"Error: Excel rejected the formula '{formulaOrValue}' that {AN} tried to assign to the cell {cellAddress}.")
-                        Else
-                            ShowCustomMessageBox($"An error occurred when trying to insert the formula '{formulaOrValue}' in cell {cellAddress}: {ex.Message}")
-                        End If
-                    End Try
-                End If
-            Next
-
+            If activeSheet.ProtectContents Then Throw New System.InvalidOperationException("The worksheet is protected.")
+            actions.Apply(Me, chatUndo, current)
         Finally
             ' A failing COM setter must not skip re-protection or other cleanup.
             Dim failures As New System.Collections.Generic.List(Of System.String)()
@@ -484,7 +366,6 @@ Partial Public Class ThisAddIn
             FinishExcelStep("ExtendList", Sub() excelApp.ExtendList = prevExtendList, failures)
             FinishExcelStep("progress window", Sub() splash.Close(), failures)
             If failures.Count > 0 Then
-                completed = False
                 Throw New System.InvalidOperationException("Check Excel. Could not restore " & System.String.Join(", ", failures) & ".")
             End If
         End Try
@@ -545,7 +426,8 @@ Partial Public Class ThisAddIn
         If ApproveFormula(cell, formulaOrValue) Then AssignApprovedFormula(cell, formulaOrValue, excelApp)
     End Sub
 
-    Private Sub AssignApprovedFormula(cell As Microsoft.Office.Interop.Excel.Range, formulaOrValue As System.String, excelApp As Microsoft.Office.Interop.Excel.Application)
+    Private Sub AssignApprovedFormula(cell As Microsoft.Office.Interop.Excel.Range, formulaOrValue As System.String,
+                                      excelApp As Microsoft.Office.Interop.Excel.Application, Optional strictPlan As System.Boolean = False)
         ' 0. Get the list separator (in DE it is ";")
         Dim localSep As String = CStr(excelApp.International(XlApplicationInternational.xlListSeparator))
 
@@ -555,16 +437,21 @@ Partial Public Class ThisAddIn
         Try
                     Dim assigned As System.Boolean = False
             Try
-                cell.Formula2 = englishFormula
+                Microsoft.VisualBasic.Interaction.CallByName(cell, "Formula2", Microsoft.VisualBasic.CallType.Let, englishFormula)
                 assigned = True
-            Catch ex1 As System.Runtime.InteropServices.COMException When ex1.ErrorCode = &H800A03EC
-                ' 0x800A03EC = locale error
-                ' → attempt Formula2Local
+            Catch ex1 As System.Exception When TypeOf ex1 Is System.MissingMemberException OrElse
+                    ex1.HResult = &H80020003 OrElse ex1.HResult = &H80020006 OrElse ex1.HResult = &H800A03EC
                 Try
-                    cell.Formula2Local = englishFormula
+                    cell.Formula = englishFormula
                     assigned = True
-                Catch ex2 As System.Runtime.InteropServices.COMException
-                    ' ignore, handled below
+                Catch invalid As System.Runtime.InteropServices.COMException When invalid.ErrorCode = &H800A03EC
+                    Try
+                        Microsoft.VisualBasic.Interaction.CallByName(cell, "Formula2Local", Microsoft.VisualBasic.CallType.Let, englishFormula)
+                        assigned = True
+                    Catch ex2 As System.Exception When TypeOf ex2 Is System.MissingMemberException OrElse
+                            TypeOf ex2 Is System.Runtime.InteropServices.COMException
+                        System.Diagnostics.Trace.WriteLine("Excel FormulaLocal fallback " & ex2.HResult.ToString("X8"))
+                    End Try
                 End Try
             End Try
 
@@ -596,12 +483,14 @@ Partial Public Class ThisAddIn
                         Try
                             cell.FormulaLocal = converted
                         Catch ex4 As System.Runtime.InteropServices.COMException
+                            If strictPlan Then Throw
                             ShowCustomMessageBox($"Failed to set converted formula: {ex4.Message}")
                         End Try
                     End If
 
                     ' 5. Final check
                     If Trim(cell.Text.ToString()) = "#NAME?" Then
+                        If strictPlan Then Throw New System.FormatException("Excel did not recognize the formula.")
                         ShowCustomMessageBox(
                         $"Excel rejected the formula '{englishFormula}' for cell {cell.Address}. Resulted in #NAME?."
                     )
@@ -611,10 +500,12 @@ Partial Public Class ThisAddIn
 
             ' 6. General COM error
         Catch comEx As System.Runtime.InteropServices.COMException
+            If strictPlan Then Throw
             ShowCustomMessageBox($"COM Error setting formula: {comEx.Message}")
 
             ' 7. Other errors
         Catch ex As System.Exception
+            If strictPlan Then Throw
             ShowCustomMessageBox($"General error setting formula: {ex.Message}")
         End Try
     End Sub

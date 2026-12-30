@@ -1239,6 +1239,9 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+                ' Preserve the source before both model requests. A Duplicate alone can drift with user edits.
+                Dim regexTarget As Microsoft.Office.Interop.Word.Range = If(MarkupMethod = 4, rng.Duplicate, Nothing)
+                Dim regexSource As System.String = If(regexTarget Is Nothing, Nothing, regexTarget.Text)
                 Dim LLMResult As String = ""
                 Dim swissFreestyle As System.Boolean = INI_DoubleS AndAlso
                     SysCommand.IndexOf("RED_INK_FREESTYLE_TYPOGRAPHY_R22", System.StringComparison.Ordinal) >= 0
@@ -1306,7 +1309,8 @@ Partial Public Class ThisAddIn
                                           End Sub,
                             pinnedWordDocumentName:=If(currentdoc Is Nothing, "", currentdoc.Name),
                             pinnedWordDocumentFullName:=GetSafeWordDocumentFullName(currentdoc),
-                            pinnedWordSelectionStart:=If(rng Is Nothing, -1, rng.Start),
+                            pinnedWordSelectionStart:=If(rng Is Nothing OrElse rng.Document IsNot currentdoc OrElse
+                                rng.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory, -1, rng.Start),
                             pinnedWordSelectionEnd:=If(rng Is Nothing, -1, rng.End))
                         Await EnsureUIThread()
                     Finally
@@ -1789,6 +1793,10 @@ Partial Public Class ThisAddIn
 
                         If DoShowModel Then LLMResult = $"Model: {ModelName}" & vbCrLf & vbCrLf & LLMResult
 
+                        RequireRegexSelection(regexTarget, selection.Range)
+                        If Not System.String.Equals(regexTarget.Text, regexSource, System.StringComparison.Ordinal) Then
+                            Throw New System.InvalidOperationException("The selected text changed during the request. Select it again before using markup.")
+                        End If
                         EndProcessingFocusLease(
                             application,
                             writebackRestoreWindow,
@@ -1801,7 +1809,7 @@ Partial Public Class ThisAddIn
 
                         If Not BeginProcessingFocusLease(
                             application,
-                            rng,
+                            regexTarget,
                             writebackRestoreWindow,
                             writebackRestoreSelection,
                             writebackOriginalScreenUpdating,
@@ -1809,12 +1817,12 @@ Partial Public Class ThisAddIn
                             Throw New System.InvalidOperationException("The Word document pinned for this Freestyle operation is no longer available for writeback.")
                         End If
                         selection = application.Selection
-                        rng = selection.Range
-
+                        RequireRegexSelection(regexTarget, selection.Range)
+                        If Not System.String.Equals(regexTarget.Text, regexSource, System.StringComparison.Ordinal) Then
+                            Throw New System.InvalidOperationException("The selected text changed during the request. Select it again before using markup.")
+                        End If
+                        rng = regexTarget
                         MarkupSelectedTextWithRegex(RegexResult)
-
-                        ' End Extended Selection Mode
-                        Globals.ThisAddIn.Application.Selection.Collapse(Word.WdCollapseDirection.wdCollapseEnd)
 
                     ElseIf NoSelectedText Then
 
@@ -3048,118 +3056,72 @@ Partial Public Class ThisAddIn
     ''' <param name="regexResult">String containing pattern/replacement pairs from LLM.</param>
     Public Sub MarkupSelectedTextWithRegex(regexResult As String)
         Dim regexList As List(Of (Pattern As String, Replacement As String)) = ParseRegexString(regexResult)
-        Dim errorCount As Integer = 0
 
         If regexList.Count = 0 Then
             ShowCustomMessageBox("The Regex markup method did Not work, As the the LLM delivered no valid regex patterns. You may want To retry.")
             Return
         End If
 
+        Dim document As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim restoreTracking As System.Boolean = False
+        Dim originalTracking As System.Boolean
+        Dim progressStarted As System.Boolean = False
+        Dim failure As System.String = Nothing
         Try
-            Dim app As Word.Application = Globals.ThisAddIn.Application
-            Dim selection As Microsoft.Office.Interop.Word.Selection = app.Selection
-
-            If selection Is Nothing OrElse selection.Range Is Nothing Then
-                Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error In MarkupSelectedTextWithRegex: No text selected (anymore). Can't proceed.", "Error")
-                Return
-            End If
-
-            'Dim splash As New Slib.Splashscreen("Applying changes... press 'Esc' to abort") 
-            'splash.Show()
-            'splash.Refresh()
-
+            Dim app As Microsoft.Office.Interop.Word.Application = Globals.ThisAddIn.Application
+            Dim selectedRange As Microsoft.Office.Interop.Word.Range = app.Selection.Range.Duplicate
+            RequireRegexSelection(selectedRange, app.Selection.Range)
+            document = selectedRange.Document
+            Dim marker As System.String = RegexMarkupMarker(selectedRange.Text, regexResult)
+            originalTracking = document.TrackRevisions
+            progressStarted = True
             ShowProgressBarInSeparateThread($"{AN} Regex Markup", "Applying changes...")
             ProgressBarModule.CancelOperation = False
-
-            ' Ensure Track Changes is enabled
-            Dim originalTrackChangesSetting As Boolean = app.ActiveDocument.TrackRevisions
-            Dim originalUserName As String = app.UserName
-            app.ActiveDocument.TrackRevisions = True
-            ' app.UserName = AN
-
-            ' Define the character to be replaced
-            Dim specialChar As String = ChrW(&HD83D)
-
-            Dim selectedRange As Range = selection.Range
-            Dim Exited As Boolean = False
-
-            Dim regexIndex As Integer = 0
-
+            restoreTracking = True
+            document.TrackRevisions = True
+            GlobalProgressMax = regexList.Count + 1
             Using BeginMarkupAuthorScope(app)
-                For Each regexPair In regexList
-                    Try
-
+                Try
+                    Dim index As System.Int32 = 0
+                    For Each pair As (Pattern As System.String, Replacement As System.String) In regexList
                         System.Windows.Forms.Application.DoEvents()
-
-                        If (GetAsyncKeyState(VK_ESCAPE) And &H8000) <> 0 Then
-                            Exited = True
-                            Exit For
-                        End If
-
-                        If (GetAsyncKeyState(VK_ESCAPE) And 1) <> 0 Then
-                            Exited = True
-                            Exit For
-                        End If
-
-                        selectedRange.Select()
-                        SearchAndReplace(regexPair.Pattern, regexPair.Replacement, True, specialChar)
-
-                        GlobalProgressMax = regexList.Count + 1
-
-                        ' Update the current progress value and status label.
-                        GlobalProgressValue = regexIndex + 1
-                        GlobalProgressLabel = $"Search & Replace command {regexIndex + 1} of {regexList.Count}"
-
-                        regexIndex += 1
-
-                    Catch ex As Exception
-                        errorCount += 1
-                    End Try
-                Next
-
-
-                selectedRange.Select()
-
-                If Not Exited Then
-
-                    GlobalProgressValue = regexIndex + 1
-                    GlobalProgressLabel = $"Cleaning up..."
-
-                    ' Loop through and replace occurrences of the character
-                    Dim replacementsMade As Boolean = False
-                    Do
-                        With selectedRange.Find
-                            .ClearFormatting()
-                            .Text = specialChar
-                            .Replacement.ClearFormatting()
-                            .Replacement.Text = "" ' Replace with empty string
-                            .Forward = True
-                            .Wrap = Word.WdFindWrap.wdFindStop ' Do not loop around
-                            If .Execute(Replace:=Word.WdReplace.wdReplaceOne) Then
-                                replacementsMade = True
-                            Else
-                                Exit Do
-                            End If
-                        End With
-                    Loop
-                End If
+                        If (GetAsyncKeyState(VK_ESCAPE) And &H8001) <> 0 Then Exit For
+                        If selectedRange.Start >= selectedRange.End Then Exit For
+                        If app.ActiveDocument IsNot document Then Throw New System.InvalidOperationException("The active Word document changed.")
+                        If Not SearchAndReplace(pair.Pattern, pair.Replacement, selectedRange, marker) Then Exit For
+                        index += 1
+                        GlobalProgressValue = index
+                        GlobalProgressLabel = $"Search & Replace command {index} of {regexList.Count}"
+                    Next
+                Finally
+                    ' Escape and errors must not leave internal characters in the user's text.
+                    RemoveRegexMarkers(selectedRange, marker)
+                End Try
             End Using
-
-            ProgressBarModule.CancelOperation = True
-
-            ' Restore original Track Changes setting
-            app.ActiveDocument.TrackRevisions = originalTrackChangesSetting
-            ' app.UserName = originalUserName
-
-            'splash.Close()
-
-            If errorCount > 0 Then
-                ShowCustomMessageBox($"Some markups were applied. However, in {errorCount} cases this did not work because the LLM did not return the correct results. You may want to retry.")
+            If app.ActiveDocument Is document Then selectedRange.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
+            If app.ActiveDocument Is document Then selectedRange.Select()
+        Catch ex As System.Exception
+            failure = "Word stopped the markup. Check the original selection. " & ex.Message
+        Finally
+            If restoreTracking Then
+                Try
+                    document.TrackRevisions = originalTracking
+                Catch ex As System.Exception
+                    failure &= System.Environment.NewLine & "Check Track Changes in the original document. " & ex.Message
+                End Try
             End If
-
-        Catch ex As Exception
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox($"Error in MarkupSelectedTextWithRegex: {ex.Message}", "Error")
+            If progressStarted Then
+                Try
+                    ProgressBarModule.CancelOperation = True
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("Word markup progress cleanup failed. {0}", ex.Message)
+                End Try
+            End If
         End Try
+        If Not System.String.IsNullOrEmpty(failure) Then
+            System.Diagnostics.Trace.TraceWarning("Regex markup. {0}", failure)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(failure.Trim(), "Error")
+        End If
     End Sub
 
     ''' <summary>
@@ -3189,117 +3151,102 @@ Partial Public Class ThisAddIn
         Return result
     End Function
 
-    ''' <summary>
-    ''' Searches for oldText in chunks, replaces with newText (plus optional marker), respecting tracked changes and selection boundaries.
-    ''' Advances search window after each replacement, restoring selection only if matches found.
-    ''' </summary>
-    ''' <param name="oldText">Text to find.</param>
-    ''' <param name="newText">Replacement text.</param>
-    ''' <param name="OnlySelection">Restrict to current selection.</param>
-    ''' <param name="Marker">Optional character to embed in replacement.</param>
-    Private Sub SearchAndReplace(oldText As String, newText As String, OnlySelection As Boolean, Marker As String)
-        Dim doc As Microsoft.Office.Interop.Word.Document = Globals.ThisAddIn.Application.ActiveDocument
-        Dim trackChangesEnabled As Boolean = doc.TrackRevisions
-        Dim originalAuthor As String = doc.Application.UserName
-
-        Try
-            ' 1) Define working area
-            Dim workRange As Microsoft.Office.Interop.Word.Range
-            If OnlySelection AndAlso doc.Application.Selection IsNot Nothing _
-           AndAlso doc.Application.Selection.Range.Text <> "" Then
-                workRange = doc.Application.Selection.Range.Duplicate
-            Else
-                workRange = doc.Content.Duplicate
-                OnlySelection = False
-            End If
-
-            ' 2) Insert marker into new text
-            Dim newTextWithMarker As String
-            If newText.Length > 2 AndAlso Marker <> "" Then
-                newTextWithMarker = newText.Substring(0, newText.Length - 2) & Marker & newText.Substring(newText.Length - 2)
-            Else
-                newTextWithMarker = newText
-            End If
-
-            ' 3) Remember original selection
-            Dim selectionStart As Integer = doc.Application.Selection.Start
-            Dim selectionEnd As Integer = doc.Application.Selection.End
-
-            ' 4) Long-chunk search
-            doc.Application.Selection.SetRange(workRange.Start, workRange.End)
-            Dim foundAny As Boolean = False
-
-            Do While Globals.ThisAddIn.FindLongTextInChunks(oldText, doc.Application.Selection)
-                If doc.Application.Selection Is Nothing Then Exit Do
-                ' Check escape key
-                If (GetAsyncKeyState(VK_ESCAPE) And 1) <> 0 Then Exit Do
-
-                foundAny = True
-                Dim selRange As Microsoft.Office.Interop.Word.Range = doc.Application.Selection.Range
-
-                ' Check for deletions
-                Dim isDeleted As Boolean = False
-                For Each rev As Microsoft.Office.Interop.Word.Revision In selRange.Revisions
-                    If rev.Type = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionDelete Then
-                        isDeleted = True
-                        Exit For
-                    End If
-                Next
-
-                ' Replace
-                Dim replaceStart As Integer = selRange.Start
-                Dim replaceEnd As Integer = selRange.End
-
-                If Not isDeleted Then
-                    selRange.Text = newTextWithMarker
-
-                    ' Advance replaceEnd and selectionEnd by inserted length
-                    replaceEnd = replaceStart + newTextWithMarker.Length
-                    selectionEnd += newTextWithMarker.Length
-
-                    ' Hard clamp after mutation
-                    selectionEnd = System.Math.Min(selectionEnd, doc.Content.End)
-                    replaceEnd = System.Math.Min(replaceEnd, doc.Content.End)
-                End If
-
-                ' Clamping and range advance
-                Dim newStart As Integer = System.Math.Max(doc.Content.Start, System.Math.Min(replaceEnd, doc.Content.End))
-
-                ' Ensure the next search window is valid and non-negative length
-                Dim desiredEnd As Integer = If(OnlySelection,
-                                           System.Math.Min(selectionEnd, doc.Content.End),
-                                           doc.Content.End)
-
-                ' Guarantee monotonic forward progress: end >= start
-                Dim newEnd As Integer = System.Math.Max(newStart, desiredEnd)
-
-                ' Final clamps
-                newStart = System.Math.Max(doc.Content.Start, System.Math.Min(newStart, doc.Content.End))
-                newEnd = System.Math.Max(doc.Content.Start, System.Math.Min(newEnd, doc.Content.End))
-
-                If newStart <= newEnd Then
-                    doc.Application.Selection.SetRange(newStart, newEnd)
-                Else
-                    Exit Do
-                End If
-            Loop
-
-            ' Restore selection only when matches found
-            If foundAny Then
-                selectionStart = System.Math.Max(doc.Content.Start, System.Math.Min(selectionStart, doc.Content.End))
-                selectionEnd = System.Math.Max(doc.Content.Start, System.Math.Min(selectionEnd, doc.Content.End))
-                If selectionStart <= selectionEnd Then
-                    doc.Application.Selection.SetRange(selectionStart, selectionEnd)
-                    doc.Application.Selection.Select()
-                End If
-            Else
-                Debug.WriteLine("Note: Term not found, restore skipped.")
-            End If
-
-        Catch ex As System.Exception
-            ShowCustomMessageBox("Error in SearchReplace: " & ex.Message)
-        End Try
+    Private Shared Sub RequireRegexSelection(expected As Microsoft.Office.Interop.Word.Range, actual As Microsoft.Office.Interop.Word.Range)
+        If expected Is Nothing OrElse actual Is Nothing OrElse expected.Start >= expected.End OrElse
+           expected.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+           expected.Document IsNot actual.Document OrElse actual.StoryType <> expected.StoryType OrElse
+           actual.Start <> expected.Start OrElse actual.End <> expected.End OrElse System.String.IsNullOrEmpty(actual.Text) Then
+            Throw New System.InvalidOperationException("Select the original main text before using regex markup.")
+        End If
     End Sub
+
+    Private Shared Function RegexMarkupMarker(source As System.String, pairs As System.String) As System.String
+        ' Use one complete, unused code point. A surrogate can also be part of an emoji.
+        For value As System.Int32 = &HE000I To &HF8FFI
+            Dim candidate As System.Char = Microsoft.VisualBasic.ChrW(value)
+            If source.IndexOf(candidate) < 0 AndAlso pairs.IndexOf(candidate) < 0 Then Return candidate.ToString()
+        Next
+        Throw New System.InvalidOperationException("A temporary markup marker could not be reserved.")
+    End Function
+
+    Private Shared Sub RemoveRegexMarkers(scope As Microsoft.Office.Interop.Word.Range, marker As System.String)
+        Dim limit As System.Int32 = scope.End
+        While limit > scope.Start
+            Dim hit As Microsoft.Office.Interop.Word.Range = scope.Duplicate
+            hit.SetRange(scope.Start, limit)
+            With hit.Find
+                .ClearFormatting()
+                .Text = marker
+                .Forward = False
+                .MatchWildcards = False
+                .MatchWholeWord = False
+                .Wrap = Microsoft.Office.Interop.Word.WdFindWrap.wdFindStop
+                If Not .Execute() Then Exit While
+            End With
+            If hit.Start < scope.Start OrElse hit.End > limit OrElse hit.Start >= hit.End OrElse
+               hit.StoryType <> scope.StoryType OrElse hit.Document IsNot scope.Document OrElse
+               Not System.String.Equals(hit.Text, marker, System.StringComparison.Ordinal) Then
+                Throw New System.InvalidOperationException("Word could not verify the markup marker inside the selection.")
+            End If
+            limit = hit.Start
+            hit.Text = System.String.Empty
+        End While
+    End Sub
+
+    ' A collapsed range means "continue to the end" to the general search helper.
+    ' Never pass one from a selection-only operation.
+    Private Function SearchAndReplace(oldText As System.String, newText As System.String,
+                                      scope As Microsoft.Office.Interop.Word.Range, marker As System.String) As System.Boolean
+        If System.String.IsNullOrEmpty(oldText) Then Return True
+        Dim doc As Microsoft.Office.Interop.Word.Document = scope.Document
+        Dim first As System.Int32 = scope.Start
+        Dim limit As System.Int32 = scope.End
+        Dim cursor As System.Int32 = first
+        Dim replacement As System.String = newText
+        If replacement.Length > 2 Then
+            Dim split As System.Int32 = replacement.Length - 2
+            If System.Char.IsLowSurrogate(replacement(split)) Then split -= 1
+            replacement = replacement.Insert(split, marker)
+        End If
+        While cursor < limit
+            If doc.Application.ActiveDocument IsNot doc OrElse scope.Start <> first OrElse scope.End <> limit OrElse
+               scope.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
+                Throw New System.InvalidOperationException("The original Word selection changed during markup.")
+            End If
+            Dim remaining As Microsoft.Office.Interop.Word.Range = scope.Duplicate
+            remaining.SetRange(cursor, limit)
+            Dim hit As Microsoft.Office.Interop.Word.Range = Nothing
+            If Not WordSearchHelper.FindLongTextAnchoredFastRange(remaining, oldText, hit, skipDeleted:=True,
+                    viewOverride:=doc.Application.ActiveWindow.View) Then Exit While
+            If (GetAsyncKeyState(VK_ESCAPE) And &H8001) <> 0 Then Return False
+            If hit Is Nothing OrElse hit.Document IsNot doc OrElse hit.StoryType <> scope.StoryType OrElse
+               hit.Start < cursor OrElse hit.End > limit OrElse hit.End <= hit.Start OrElse doc.Application.ActiveDocument IsNot doc OrElse
+               scope.Start <> first OrElse scope.End <> limit Then
+                Throw New System.InvalidOperationException("Word returned a match outside the original selection.")
+            End If
+            Dim deleted As System.Boolean = False
+            For Each revision As Microsoft.Office.Interop.Word.Revision In hit.Revisions
+                If revision.Type = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionDelete Then
+                    deleted = True
+                    Exit For
+                End If
+            Next
+            cursor = hit.End
+            If deleted Then Continue While
+            Dim before As System.Int32 = doc.Content.End
+            Dim matchStart As System.Int32 = hit.Start
+            hit.Text = replacement
+            ' Tracked deletions can keep their physical positions. Use the actual story delta.
+            Dim delta As System.Int32 = doc.Content.End - before
+            limit += delta
+            cursor += delta
+            If cursor < matchStart OrElse cursor > limit OrElse limit > doc.Content.End Then
+                Throw New System.InvalidOperationException("Word could not verify the new selection boundary.")
+            End If
+            scope.SetRange(first, limit)
+        End While
+        Return True
+    End Function
 
 
     ''' <summary>

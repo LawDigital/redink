@@ -53,34 +53,19 @@ Partial Public Class ThisAddIn
 
     ''' <summary>
     ''' Compares two text inputs using Word.CompareDocuments, applies static formatting for insertions (blue underline) and deletions (red strikethrough),
-    ''' accepts revisions, and pastes the result into the active Outlook compose window.
+    ''' accepts revisions, then uses the verified command site or a separate comparison file.
     ''' </summary>
-    Private Sub CompareAndInsertTextCompareDocs(input1 As String, input2 As String, Optional comparisonFile As System.String = Nothing)
+    Private Sub CompareAndInsertTextCompareDocs(input1 As System.String, input2 As System.String, Optional comparisonFile As System.String = Nothing,
+                                                Optional site As MailCommandSite = Nothing)
 
         Dim splash As New SplashScreen("Creating markup using the Word compare functionality (ignore any flickering and press 'No' if prompted) ...")
         splash.Show()
         splash.Refresh()
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
-        Dim inspector As Microsoft.Office.Interop.Outlook.Inspector = Nothing
         Try
-            Dim wordDoc As Microsoft.Office.Interop.Word.Document = Nothing
             If comparisonFile Is Nothing Then
-                inspector = ComRetry(Function() Globals.ThisAddIn.Application.ActiveInspector())
-                If inspector Is Nothing Then
-                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active inspector.", "Error")
-                    Return
-                End If
-                Dim current As System.Object = Nothing
-                Try
-                    current = ComRetry(Function() inspector.CurrentItem)
-                Catch ex As System.Runtime.InteropServices.COMException
-                    System.Diagnostics.Trace.TraceWarning("Could not read the comparison inspector. {0}", ex.Message)
-                End Try
-                If Not TypeOf current Is Microsoft.Office.Interop.Outlook.MailItem Then
-                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: No active email item.", "Error")
-                    Return
-                End If
-                wordDoc = DirectCast(ComRetry(Function() inspector.WordEditor), Microsoft.Office.Interop.Word.Document)
+                If site Is Nothing Then Throw New MailTargetChanged()
+                site.VerifiedSelection()
             End If
 
             ' Create a new temporary Word application for comparison
@@ -117,12 +102,15 @@ Partial Public Class ThisAddIn
             Next
 
             If comparisonFile Is Nothing Then
+                site.VerifiedSelection()
                 compareResult.Content.Copy()
-                wordDoc.Application.Selection.PasteAndFormat(WdRecoveryType.wdFormatOriginalFormatting)
+                site.VerifiedSelection().PasteAndFormat(Microsoft.Office.Interop.Word.WdRecoveryType.wdFormatOriginalFormatting)
             Else
                 compareResult.SaveAs2(comparisonFile, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatRTF, AddToRecentFiles:=False)
             End If
 
+        Catch ex As MailTargetChanged
+            Throw
         Catch ex As System.Exception
             If comparisonFile IsNot Nothing Then Throw
             Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in CompareAndInsertTextCompareDocs: " & ex.Message, "Error")
@@ -133,7 +121,6 @@ Partial Public Class ThisAddIn
             Catch ex As System.Exception
                 System.Diagnostics.Trace.TraceWarning("Could not close the Word comparison session. {0}", ex.Message)
             Finally
-                If inspector IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(inspector)
                 splash.Close()
             End Try
 
@@ -144,7 +131,10 @@ Partial Public Class ThisAddIn
     ''' Produces an inline word-level diff between two texts using DiffPlex, encodes changes with custom pseudo tags,
     ''' normalizes line break markers, and inserts or displays formatted result.
     ''' </summary>
-    Private Sub CompareAndInsertText(text1 As String, text2 As String, Optional ShowInWindow As Boolean = False, Optional TextforWindow As String = "A text with these changes will be inserted ('Esc' to abort):", Optional DoNotWait As Boolean = False)
+    Private Sub CompareAndInsertText(text1 As System.String, text2 As System.String,
+                                     Optional ShowInWindow As System.Boolean = False,
+                                     Optional TextforWindow As System.String = "A text with these changes will be inserted ('Esc' to abort):",
+                                     Optional DoNotWait As System.Boolean = False, Optional site As MailCommandSite = Nothing)
         Dim diffBuilder As New InlineDiffBuilder(New Differ())
         Dim sText As String = String.Empty
 
@@ -197,7 +187,7 @@ Partial Public Class ThisAddIn
 
         ' Insert formatted text into the Word editor
         If Not ShowInWindow Then
-            InsertFormattedTextFast(sText)
+            InsertFormattedTextFast(sText, site)
         Else
             Dim htmlContent As String = ConvertMarkupToRTF(TextforWindow & "\r\r" & sText)
             System.Threading.Tasks.Task.Run(Sub()
@@ -292,7 +282,7 @@ Partial Public Class ThisAddIn
     ''' Converts Word paragraphs and character formatting in a range to Markdown equivalents
     ''' while normalizing Word list numbering to Markdown-safe markers.
     ''' </summary>
-    Private Shared Sub ConvertRangeToMarkdown(WorkingRange As Microsoft.Office.Interop.Word.Range)
+    Private Shared Function ConvertRangeToMarkdown(WorkingRange As Microsoft.Office.Interop.Word.Range) As System.String
 
         Dim rng As Microsoft.Office.Interop.Word.Range = WorkingRange.Duplicate
         Dim expandedEndForParagraphMark As System.Boolean = False
@@ -377,12 +367,12 @@ Partial Public Class ThisAddIn
                     previousNormalizedLevel = 0
                 End If
             Catch ex As System.Exception
-                listBlockBaseLevel = 0
-                previousNormalizedLevel = 0
-                System.Diagnostics.Debug.WriteLine("Error during list conversion: " & ex.ToString())
+                Throw New System.InvalidOperationException("Word could not convert the selected list.", ex)
             End Try
         Next
 
+        ' The private copy starts at zero. Include prefixes inserted before its first character.
+        rng.Start = 0
         ' 1) Bold + Italic (Paragraph)
         ReplaceWithinRange(rng,
                         Sub(f)
@@ -515,8 +505,8 @@ Partial Public Class ThisAddIn
             rng.End = rng.End - 1
         End If
 
-        rng.Select()
-    End Sub
+        Return rng.Text
+    End Function
 
 
     Private Shared Sub RemoveEmptyMarkdownFormattingMarkers(rng As Word.Range)
@@ -669,7 +659,7 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Fast insertion of markup: converts pseudo tags to HTML spans and inserts as an HTML fragment at current selection.
     ''' </summary>
-    Private Sub InsertFormattedTextFast(ByVal inputText As String)
+    Private Sub InsertFormattedTextFast(ByVal inputText As System.String, site As MailCommandSite)
 
         ' 1. Convert the pseudo-tags to plain HTML
         Dim markup As String = System.Net.WebUtility.HtmlEncode(inputText)
@@ -685,27 +675,10 @@ Partial Public Class ThisAddIn
                 "<span style=""color:#FF0000;text-decoration:line-through;"">") _
                    .Replace("[DEL_END]", "</span>")
 
-        ' 2. Get the current Outlook inspector / Word selection
-        Dim inspector As Microsoft.Office.Interop.Outlook.Inspector =
-        ComRetry(Function() TryCast(Globals.ThisAddIn.Application.ActiveInspector,
-                Microsoft.Office.Interop.Outlook.Inspector))
-
-        If inspector Is Nothing Then
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("No open mail item found.", "InsertFormattedTextFast")
-            Exit Sub
-        End If
-
-        Dim wordDoc As Microsoft.Office.Interop.Word.Document =
-        ComRetry(Function() TryCast(inspector.WordEditor,
-                Microsoft.Office.Interop.Word.Document))
-
-        If wordDoc Is Nothing Then
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Unable to access the Word editor.", "InsertFormattedTextFast")
-            Exit Sub
-        End If
-
-        Dim app As Microsoft.Office.Interop.Word.Application = wordDoc.Application
-        Dim selRange As Microsoft.Office.Interop.Word.Range = app.Selection.Range
+        ' Use the original command site, even if another Inspector has opened.
+        If site Is Nothing Then Throw New MailTargetChanged()
+        Dim selRange As Microsoft.Office.Interop.Word.Range = site.VerifiedSelection().Range
+        Dim app As Microsoft.Office.Interop.Word.Application = selRange.Document.Application
 
         ' 3. Insert the fragment in one shot
         Dim oldScreenUpdating As Boolean = app.ScreenUpdating
@@ -728,19 +701,7 @@ Partial Public Class ThisAddIn
             ' Restore Word UI state
             app.ScreenUpdating = oldScreenUpdating
 
-            ' 4. Clean up COM objects in reverse order of creation
-            If selRange IsNot Nothing Then
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(selRange)
-                selRange = Nothing
-            End If
-            If wordDoc IsNot Nothing Then
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(wordDoc)
-                wordDoc = Nothing
-            End If
-            If inspector IsNot Nothing Then
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(inspector)
-                inspector = Nothing
-            End If
+            If selRange IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(selRange)
         End Try
     End Sub
 

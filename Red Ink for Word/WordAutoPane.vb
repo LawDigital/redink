@@ -403,6 +403,14 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Sub ReportApplied(done As System.Int32, requested As System.Int32, suffix As System.String)
         _notice = "Applied: " & done.ToString() & ". " & suffix
         _noticeIsConfirmation = done > 0 AndAlso done = requested AndAlso suffix.Length = 0
+        If Not _noticeIsConfirmation Then
+            Dim reason = If(suffix.Length > 0, suffix, "The review context changed. Check the current suggestion.")
+            Dim summary = If(done = 0, "No correction confirmed. ", done.ToString() & " of " & requested.ToString() & " corrections confirmed. ")
+            ReviewTrace("Apply " & done.ToString() & "/" & requested.ToString() & " " & reason)
+            ReportCardIssue(summary & reason)
+        Else
+            ReportCardIssue("")
+        End If
     End Sub
     ' Only the presentation queue owns this low-priority WinForms timer.
     ' Never poll Office, the keyboard, the selection or a worker from it.
@@ -1297,6 +1305,17 @@ Partial Friend NotInheritable Class WordAutoPane
         Return button
     End Function
 
+    ' The progress lane may be replaced on the next timer tick. A user
+    ' action needs independent, dismissible feedback that does not take focus.
+    Private Sub ReportCardIssue(message As System.String)
+        If _closing OrElse IsDisposed Then Return
+        If _reviewView IsNot Nothing AndAlso _reviewView.Active Then
+            _reviewView.Post(New With {.reviewActionIssue = message})
+        ElseIf message.Length > 0 Then
+            _status.Text = message
+        End If
+    End Sub
+
     Private Sub QueueCard(h As AutoSuggestion, command As System.Action)
         If _closing OrElse _acting OrElse _cardPending OrElse IsDisposed Then Return
         _cardPending = True
@@ -1307,11 +1326,15 @@ Partial Friend NotInheritable Class WordAutoPane
         _cardPending = False
         If _closing OrElse _acting OrElse _configuring OrElse Not _accepted OrElse IsDisposed OrElse Not Me.Visible Then Return
         Try
-            If Not IsTarget() OrElse Not _hints.Contains(h) Then Return
+            If Not IsTarget() OrElse Not _hints.Contains(h) Then
+                ReportCardIssue("This suggestion is no longer active. Check the document and the current card.")
+                Return
+            End If
             command.Invoke()
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("WordAuto.Card: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
             _status.Text = "Cannot run this action."
+            ReportCardIssue(_status.Text)
         End Try
     End Sub
 
@@ -1670,9 +1693,12 @@ Partial Friend NotInheritable Class WordAutoPane
         If Not IsWordCorrection(h) OrElse Not IsTarget() Then Return False
         Dim prior = h.Source
         Dim pin As Microsoft.Office.Interop.Word.Range = Nothing
-        If Not _anchors.TryGetValue(prior, pin) OrElse pin.Document IsNot Document OrElse pin.Start >= ReviewEnd() Then Return False
+        If Not _anchors.TryGetValue(prior, pin) OrElse pin.Document IsNot Document Then Return False
+        Dim first As System.Int32 = 0
+        Dim finish As System.Int32 = PassageEnd()
+        If pin.Start >= finish OrElse Not ReviewWindow(pin.Start, first, finish) Then Return False
         Dim area = pin.Paragraphs.First.Range.Duplicate
-        area.SetRange(area.Start, System.Math.Min(area.End, ReviewEnd()))
+        area.SetRange(System.Math.Max(first, area.Start), System.Math.Min(finish, area.End))
         If area.Start <> pin.Start OrElse area.End - area.Start > 3000 + WordAutoReview.SentenceLimit Then Return False
         Dim current As System.String = ReviewText(area)
         If RelocatedOffset(h, current) < 0 Then Return False
@@ -1785,8 +1811,13 @@ Partial Friend NotInheritable Class WordAutoPane
             _last = Shift(_last, editStart, editEnd, delta)
         End Sub
 
-        Friend Sub Restore()
+        Friend Sub Restore(current As Microsoft.Office.Interop.Word.Selection)
+            ' Re-selecting an unchanged comment anchor can scroll the editor
+            ' back to the comment. Never activate the comments story on Apply.
+            If Anchor.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdCommentsStory Then Return
             If _mainStory Then Anchor.SetRange(_first, _last)
+            If current IsNot Nothing AndAlso current.Document Is Anchor.Document AndAlso current.StoryType = Anchor.StoryType AndAlso
+               current.Start = Anchor.Start AndAlso current.End = Anchor.End Then Return
             Anchor.Select()
         End Sub
     End Class
@@ -1810,7 +1841,7 @@ Partial Friend NotInheritable Class WordAutoPane
             Dim root As System.IntPtr = GetAncestor(_hwnd, 2UI)
             If root = System.IntPtr.Zero OrElse GetForegroundWindow() <> root OrElse Not IsTarget() OrElse
                 saved.Anchor.Document IsNot Document OrElse KeyPending() OrElse YieldLiveReview(editorOnly:=True) Then Return
-            saved.Restore()
+            saved.Restore(ReviewSelection())
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("InkyAuto.RestorePosition: " & ex.HResult.ToString("X8"))
             _status.Text &= " Could not restore the cursor."
@@ -1964,9 +1995,14 @@ Partial Friend NotInheritable Class WordAutoPane
                 If _closing OrElse Not _accepted OrElse Not Me.Visible OrElse _configuring Then Exit For
                 Dim latest As System.UInt32
                 IdleMilliseconds(latest)
-                If (done > 0 AndAlso (latest <> stamp OrElse WaitingInput())) OrElse Globals.ThisAddIn.AutoForegroundBusy() Then
+                If Globals.ThisAddIn.AutoForegroundBusy() Then
                     returnTo = Nothing
-                    suffix = "Stopped for new input or another command."
+                    suffix = "Another command is running. Wait for it to finish."
+                    Exit For
+                End If
+                If done > 0 AndAlso (latest <> stamp OrElse WaitingInput()) Then
+                    returnTo = Nothing
+                    suffix = "Stopped for new input."
                     Exit For
                 End If
                 If scoped AndAlso Not _rest.Checked Then

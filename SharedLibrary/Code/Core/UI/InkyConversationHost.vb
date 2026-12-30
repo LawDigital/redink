@@ -301,6 +301,32 @@ Namespace SharedLibrary
     End Class
 
     Public NotInheritable Class InkyConversationHost
+        ' Created once per request, also shared with its child agents. A
+        ' diagnostic is a system message, never an assistant answer or command.
+        Public Shared Function SkillNoticeSink(owner As System.Windows.Forms.Control, cancel As System.Threading.CancellationToken,
+                                               display As System.Action(Of System.String)) As System.Action(Of System.String)
+            Dim seen As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Return Sub(message)
+                       If cancel.IsCancellationRequested OrElse System.String.IsNullOrWhiteSpace(message) Then Return
+                       SyncLock seen
+                           If Not seen.Add(message) Then Return
+                       End SyncLock
+                       Try
+                           owner.BeginInvoke(New System.Action(
+                               Sub()
+                                   If cancel.IsCancellationRequested OrElse owner.IsDisposed OrElse owner.Disposing Then Return
+                                   Try
+                                       display(message)
+                                   Catch ex As System.Exception
+                                       System.Diagnostics.Trace.WriteLine("Skill notice display " & ex.HResult.ToString("X8"))
+                                   End Try
+                               End Sub))
+                       Catch ex As System.InvalidOperationException
+                           System.Diagnostics.Trace.WriteLine("Skill notice owner " & ex.HResult.ToString("X8"))
+                       End Try
+                   End Sub
+        End Function
+
         Private ReadOnly _form As System.Windows.Forms.Form
         Private ReadOnly _frame As New System.Windows.Forms.Panel With {.Dock = System.Windows.Forms.DockStyle.Fill}
         Private ReadOnly _native As System.Windows.Forms.Control
@@ -519,13 +545,31 @@ Namespace SharedLibrary
             If Not _reading Then PublishInput()
         End Sub
 
+        ' A new transcript has a different draft owner. Queued messages from
+        ' the previous editor cannot overwrite or send the new draft.
+        Private _draftSession As System.String = ""
+        Public Sub ReplaceConversationDraft(value As System.String)
+            If _closing OrElse _input.IsDisposed Then Return
+            _draftSession = System.Guid.NewGuid().ToString("N")
+            _reading = True
+            Try
+                _input.Text = value
+                _input.Select(_input.TextLength, 0)
+                _input.ClearUndo()
+            Finally
+                _reading = False
+            End Try
+            PublishInput()
+        End Sub
+
         Public Sub PublishInput()
             If Not Modern OrElse _closing Then Return
-            _view.Post(New With {.draft = _input.Text, .version = _version,
+            _view.Post(New With {.draft = _input.Text, .version = _version, .draftSession = _draftSession,
                                   .caret = _input.SelectionStart, .length = _input.SelectionLength})
         End Sub
 
         Private Function ReadDraft(data As Newtonsoft.Json.Linq.JObject) As System.Boolean
+            If _draftSession.Length > 0 AndAlso _draftSession <> CStr(data("draftSession")) Then Return False
             Dim version As System.Int64 = CLng(data("version"))
             If version < _version OrElse Not _input.Enabled Then Return False
             _version = version

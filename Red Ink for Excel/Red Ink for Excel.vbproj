@@ -46,7 +46,7 @@
     <LoadBehavior>3</LoadBehavior>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.9.9.700</ApplicationVersion>
+    <ApplicationVersion>1.9.11.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/excel/</InstallUrl>
     <ProductName>Red Ink for Excel %28Develop%29</ProductName>
@@ -364,7 +364,17 @@
     </Compile>
     <Compile Include="Form1.Designer.vb" />
     <Compile Include="Form1.Surface.vb" />
+    <Compile Include="Form1.SheetHistory.vb" />
     <Compile Include="ThisAddIn.ChatLayout.vb" />
+    <Compile Include="ThisAddIn.ChatActions.vb" />
+    <Compile Include="ThisAddIn.ChatObjects.vb" />
+    <Compile Include="ThisAddIn.ChatComments.vb" />
+    <Compile Include="ThisAddIn.ChatCharts.vb" />
+    <Compile Include="ThisAddIn.ChatProgram.vb" />
+    <Compile Include="ThisAddIn.ChatVba.vb" />
+    <Compile Include="ThisAddIn.ChatAnalysis.vb" />
+    <Compile Include="ThisAddIn.ChatChartParts.vb" />
+    <Compile Include="ThisAddIn.ChatMove.vb" />
     <Compile Include="ThisAddIn.ChatUndo.vb" />
     <Compile Include="ThisAddIn.ChatContext.vb" />
     <Compile Include="ThisAddIn.InkyAuto.vb" />

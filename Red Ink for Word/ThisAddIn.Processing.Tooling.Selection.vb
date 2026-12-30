@@ -626,7 +626,8 @@ Partial Public Class ThisAddIn
             $"{AN} - Select {ToolFriendlyName}",
             resetChecked:=False,
             preselectMany:=enabledNames,
-            instruction:="All available agents, sources, skills and tools are selected by default. Uncheck individual entries to exclude them from Agentic Mode.")
+            instruction:="All available agents, sources, skills and tools are selected by default. Uncheck individual entries to exclude them from Agentic Mode." &
+                System.Environment.NewLine & Global.SharedLibrary.SharedLibrary.M365ToolService.AgentSelectionHint(_context))
 
             selector.ConfigureGrouping(Global.SharedLibrary.SharedLibrary.SelectorGroupingStore.ForResourceRoots(
                 _context.INI_AgentResourcesPath, _context.INI_AgentResourcesPathLocal))
