@@ -280,7 +280,11 @@ Partial Friend NotInheritable Class WordAutoPane
                     _guidance.Text = guidance
                 End If
             Case "apply", "card"
-                If _configuring OrElse _acting OrElse Not _accepted OrElse Not IsTarget() Then Return
+                If _configuring OrElse _acting OrElse Not _accepted Then Return
+                If Not IsTarget() Then
+                    ReportCardIssue("Return to the document you were reviewing and try again.")
+                    Return
+                End If
                 If key = "apply" Then
                     If data("spellingRevision") IsNot Nothing AndAlso CLng(data("spellingRevision")) = _spellingRevision AndAlso
                        _all.Visible Then
@@ -292,7 +296,11 @@ Partial Friend NotInheritable Class WordAutoPane
                     End If
                 Else
                     Dim button As System.Windows.Forms.Button = Nothing
-                    If _cardActions.TryGetValue(CLng(data("id")), button) AndAlso Not button.IsDisposed Then button.PerformClick()
+                    If _cardActions.TryGetValue(CLng(data("id")), button) AndAlso Not button.IsDisposed Then
+                        button.PerformClick()
+                    Else
+                        ReportCardIssue("The suggestions have changed. Choose the current card.")
+                    End If
                 End If
             Case Else
                 ReviewHostAction(key, data)

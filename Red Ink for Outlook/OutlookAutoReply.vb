@@ -267,6 +267,8 @@ Partial Friend NotInheritable Class WordAutoPane
         Friend Position, Limit, StoryEnd, SelectionEnd As System.Int32
         Friend AtTop, HasCursor As System.Boolean
         Friend Problem As System.String = ""
+        Friend InsertionIssue As System.String = ""
+        Friend HasSelection As System.Boolean
         Friend Before, After, Remainder, Subject, ModelKey As System.String
         Friend HistoryStart As System.Int32
     End Class
@@ -308,14 +310,35 @@ Partial Friend NotInheritable Class WordAutoPane
             .ModelKey = ModelStamp(), .Subject = If(MailDraft.Subject, ""),
             .HistoryStart = If(_incoming Is Nothing, -1, _incoming.Start)}
         If result.Limit < 0 OrElse result.Limit > result.StoryEnd Then Return Nothing
-        ' Mail and Generate can both use the verified top of the draft.
-        ' StartTurn rejects an empty selection in Selection mode before
-        ' building the payload. Never borrow a cursor from another window.
+        ' Capture the CHAT target once, before the model request or review dialog.
+        ' A background review can legitimately have no live window selection.
         Dim pos As System.Int32 = -1
-        If result.Limit > 0 Then
+        If Not forGenerate Then
+            Dim issue As System.String = ""
+            Dim area = RequestedMailRange(issue, allowCaret:=True, chat:=True)
+            If Not MailOwnsInput() OrElse Not ReplyOwnerMatches(chat:=True) Then Return Nothing
+            If area IsNot Nothing Then
+                Dim first As System.Int32 = area.Start
+                Dim last As System.Int32 = area.End
+                pos = ReplyPosition(first, last, result.Limit)
+                If first = 0 AndAlso last = 0 AndAlso result.Limit = 0 Then pos = 0
+                If pos >= 0 Then
+                    result.SelectionEnd = last
+                Else
+                    result.InsertionIssue = "Place the cursor or selection entirely inside the editable draft, above the signature and the quoted mail."
+                End If
+            ElseIf result.Limit > 1 OrElse (result.Limit = 1 AndAlso
+                   If(Document.Range((0), (1)).Text, "") <> Microsoft.VisualBasic.vbCr) Then
+                ' Keep the draft available for questions and separately anchored edits.
+                ' Only a genuinely empty draft has a single possible insertion point.
+                result.InsertionIssue = issue
+            End If
+            If result.InsertionIssue <> "" Then
+                Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_SITE", "available=False knownRange=" & (area IsNot Nothing).ToString())
+            End If
+        ElseIf result.Limit > 0 Then
             Try
                 Dim selection = ReviewSelection()
-                If Not forGenerate AndAlso Not MailOwnsInput() Then Return Nothing
                 If selection IsNot Nothing AndAlso selection.Document Is Document AndAlso
                    selection.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
                     Dim first As System.Int32 = selection.Start
@@ -325,10 +348,9 @@ Partial Friend NotInheritable Class WordAutoPane
                 End If
             Catch ex As System.Runtime.InteropServices.COMException
                 System.Diagnostics.Trace.WriteLine("MailAuto.Capture: selection unavailable " & ex.HResult.ToString("X8"))
-                If Not forGenerate AndAlso Not MailOwnsInput() Then Return Nothing
             End Try
         End If
-        If pos < 0 Then System.Diagnostics.Trace.WriteLine("MailAuto.Capture: using start of draft.")
+        If pos < 0 AndAlso result.InsertionIssue = "" Then System.Diagnostics.Trace.WriteLine("MailAuto.Capture: using start of draft.")
         result.HasCursor = pos >= 0
         result.AtTop = pos <= 0
         result.Position = System.Math.Max(0, pos)
@@ -361,6 +383,10 @@ Partial Friend NotInheritable Class WordAutoPane
     End Function
 
     Private Function ValidReplySite(target As ReplyTarget, Optional chat As System.Boolean = False) As System.Boolean
+        If chat AndAlso target IsNot Nothing AndAlso (target.InsertionIssue <> "" OrElse target.HasSelection) Then
+            target.Problem = If(target.HasSelection, "The selected text must be reviewed as a replacement.", target.InsertionIssue)
+            Return False
+        End If
         If Not SameReplySnapshot(target, chat) Then Return False
         target.Problem = "Click in an editable paragraph outside fields, links, objects and protected revisions."
         Dim point = Document.Range((target.Position), (target.Position))

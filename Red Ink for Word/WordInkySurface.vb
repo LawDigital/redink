@@ -119,6 +119,7 @@ Friend NotInheritable Class WordInkySurface
     Private _started, _ready, _failed, _queued, _navigated As System.Boolean
     Private _last As System.String
     Private _classic, _editorFocused As System.Boolean
+    Private _reviewPaneFocused As System.Boolean
     Private ReadOnly _classicBar As New System.Windows.Forms.FlowLayoutPanel With {
         .AutoSize = True, .AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink, .Dock = System.Windows.Forms.DockStyle.Top, .Visible = False}
     Private ReadOnly _modernButton As New System.Windows.Forms.Button With {
@@ -156,7 +157,7 @@ Friend NotInheritable Class WordInkySurface
     Friend ReadOnly Property HasEditorInput As System.Boolean
         Get
             Return Active AndAlso _web.IsHandleCreated AndAlso _web.Visible AndAlso
-                (_web.Focused OrElse _editorFocused) AndAlso
+                (_web.Focused OrElse _editorFocused OrElse _reviewPaneFocused) AndAlso
                 Global.SharedLibrary.SharedLibrary.NativeMethods.IsWindowVisible(_web.Handle)
         End Get
     End Property
@@ -354,6 +355,7 @@ Friend NotInheritable Class WordInkySurface
         _refitQueued = False
         _queued = False
         _editorFocused = False
+        _reviewPaneFocused = False
         If Not _closed Then _deadline.Stop()
     End Sub
 
@@ -361,6 +363,7 @@ Friend NotInheritable Class WordInkySurface
         If _classic OrElse Not IsCurrent(_web) OrElse Not _parent.IsHandleCreated Then Return
         If Not _parent.Visible Then
             _editorFocused = False
+            _reviewPaneFocused = False
             _deadline.Stop()
             Return
         End If
@@ -400,6 +403,7 @@ Friend NotInheritable Class WordInkySurface
         _queued = False
         _refitQueued = False
         _editorFocused = False
+        _reviewPaneFocused = False
         _pending.Clear()
         _last = Nothing
         RemoveHandler _web.PreviewKeyDown, AddressOf PreviewEditorKey
@@ -463,6 +467,7 @@ Friend NotInheritable Class WordInkySurface
     Private Sub ShowClassic()
         If Not Active Then Return
         _editorFocused = False
+        _reviewPaneFocused = False
         _classic = True
         RememberView(True)
         _web.TabStop = False
@@ -740,6 +745,11 @@ Friend NotInheritable Class WordInkySurface
                     Return
                 Case "classic"
                     ShowClassic()
+                    Return
+                Case "reviewPaneFocus"
+                    ' A review button can own WebView focus without the chat
+                    ' input owning Enter. Do not route keys to the composer.
+                    _reviewPaneFocused = Active AndAlso _parent.Visible AndAlso CBool(data("value"))
                     Return
                 Case "editor"
                     _editorFocused = Active AndAlso CBool(data("value"))

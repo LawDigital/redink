@@ -53,7 +53,7 @@ Partial Friend NotInheritable Class OutlookMailChat
         Else
             Select Case plan.Kind
                 Case "new", "reply", "forward", "insert"
-                    ' An insertion never consumes the selected text or the quoted thread.
+                    ' Insertions over selected text have already been bound as selection.
                 Case "selection"
                     original = selected.TrimEnd(Microsoft.VisualBasic.ChrW(13))
                     If original.Length = 0 Then Throw New System.InvalidOperationException()

@@ -505,6 +505,7 @@ Partial Public Class frmAIChat
         MoveWordProperty(item, "matchFormat", "match_format")
         MoveWordProperty(item, "asParagraph", "as_paragraph")
         MoveWordProperty(item, "anchorScope", "anchor_scope")
+        MoveWordProperty(item, "paragraphRole", "paragraph_role")
         MoveWordProperty(item, "joinBefore", "join_before")
         MoveWordProperty(item, "joinAfter", "join_after")
         If name = "format" Then

@@ -129,16 +129,19 @@ Partial Public Class ThisAddIn
         If d Is Nothing Then Return Err_("not_found", "Document not found.")
         If WordSearchHelper.ContainsChatObjectMark(text) Then Return Err_("protected_object", "An inline object cannot be inserted as text.")
         Dim rng As Word.Range
-        Select Case If(location, "end").ToLowerInvariant()
-            Case "start" : rng = d.Range(0, 0)
+        Select Case If(location, "").Trim().ToLowerInvariant()
+            Case "start"
+                rng = d.Range(0, 0)
             Case "cursor"
                 rng = ResolvePinnedCursorRange(d)
                 If rng Is Nothing Then
-                    rng = d.Content
-                    rng.Collapse(Word.WdCollapseDirection.wdCollapseEnd)
+                    Return Err_("no_cursor", "The original main-text cursor is unavailable. Ask the user to select the position again.")
                 End If
+            Case "", "end"
+                rng = d.Content
+                rng.Collapse(Microsoft.Office.Interop.Word.WdCollapseDirection.wdCollapseEnd)
             Case Else
-                rng = d.Content : rng.Collapse(Word.WdCollapseDirection.wdCollapseEnd)
+                Return Err_("invalid_location", "Choose start, end or cursor.")
         End Select
         Dim prevTrack As Boolean = d.TrackRevisions
         Try
@@ -153,6 +156,7 @@ Partial Public Class ThisAddIn
     Public Function ReplaceJson(target As String, find As String, replacement As String,
                                   onlyFirst As Boolean, trackChanges As Boolean, matchScope As String) As String _
                                   Implements IWordDocumentHost.ReplaceJson
+        If Not onlyFirst Then Return Err_("unsupported_scope", "This tool supports one match per call. No text was changed.")
         Dim d = ResolveDoc(target)
         If d Is Nothing Then Return Err_("not_found", "Document not found.")
         If String.IsNullOrEmpty(find) Then Return Err_("missing_find", "find is required.")
@@ -207,38 +211,70 @@ Partial Public Class ThisAddIn
         If rng Is Nothing Then
             Return Err_("no_match", "No match for 'find'.")
         End If
-        Try
-            If Not String.IsNullOrWhiteSpace(styleId) Then
-                Try
-                    Dim styleObj As Object = d.Styles(styleId)
-                    rng.Style = styleObj
-                Catch
-                End Try
-            End If
-        Catch
-        End Try
-        If bold.HasValue Then rng.Font.Bold = If(bold.Value, -1, 0)
-        If italic.HasValue Then rng.Font.Italic = If(italic.Value, -1, 0)
-        If underline.HasValue Then rng.Font.Underline = If(underline.Value, Word.WdUnderline.wdUnderlineSingle, Word.WdUnderline.wdUnderlineNone)
-        If sizePt > 0 Then rng.Font.Size = sizePt
-        If Not String.IsNullOrWhiteSpace(color) Then
+        Dim styleObj As System.Object = Nothing
+        If Not System.String.IsNullOrWhiteSpace(styleId) Then
             Try
-                Dim hex = color.TrimStart("#"c)
-                Dim n = Convert.ToInt32(hex, 16)
-                ' Word uses BGR
-                Dim r = (n >> 16) And &HFF
-                Dim g = (n >> 8) And &HFF
-                Dim b = n And &HFF
-                rng.Font.Color = CType((b << 16) Or (g << 8) Or r, Word.WdColor)
-            Catch
+                styleObj = d.Styles(styleId)
+            Catch ex As System.Exception
+                Return Err_("invalid_style", "Word could not resolve the requested style. " & ex.Message)
             End Try
+            If styleObj Is Nothing Then Return Err_("invalid_style", "Word did not find the requested style.")
         End If
-        Select Case If(align, "").ToLowerInvariant()
-            Case "left" : rng.ParagraphFormat.Alignment = Word.WdParagraphAlignment.wdAlignParagraphLeft
-            Case "center" : rng.ParagraphFormat.Alignment = Word.WdParagraphAlignment.wdAlignParagraphCenter
-            Case "right" : rng.ParagraphFormat.Alignment = Word.WdParagraphAlignment.wdAlignParagraphRight
-            Case "justify" : rng.ParagraphFormat.Alignment = Word.WdParagraphAlignment.wdAlignParagraphJustify
+        Dim paint As System.Nullable(Of Microsoft.Office.Interop.Word.WdColor)
+        If Not System.String.IsNullOrWhiteSpace(color) Then
+            Dim code As System.String = color.Trim()
+            If code.StartsWith("#", System.StringComparison.Ordinal) Then code = code.Substring(1)
+            If code.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase) Then code = code.Substring(2)
+            Dim number As System.Int32
+            If code.Length <> 6 OrElse Not System.Int32.TryParse(code, System.Globalization.NumberStyles.AllowHexSpecifier,
+                System.Globalization.CultureInfo.InvariantCulture, number) Then Return Err_("invalid_color", "Use a six-digit RGB color such as #336699.")
+            paint = CType(((number And &HFF) << 16) Or (number And &HFF00) Or ((number >> 16) And &HFF), Microsoft.Office.Interop.Word.WdColor)
+        End If
+        Dim position As System.Nullable(Of Microsoft.Office.Interop.Word.WdParagraphAlignment)
+        Select Case If(align, "").Trim().ToLowerInvariant()
+            Case ""
+            Case "left" : position = Microsoft.Office.Interop.Word.WdParagraphAlignment.wdAlignParagraphLeft
+            Case "center" : position = Microsoft.Office.Interop.Word.WdParagraphAlignment.wdAlignParagraphCenter
+            Case "right" : position = Microsoft.Office.Interop.Word.WdParagraphAlignment.wdAlignParagraphRight
+            Case "justify" : position = Microsoft.Office.Interop.Word.WdParagraphAlignment.wdAlignParagraphJustify
+            Case Else : Return Err_("invalid_alignment", "Choose left, center, right or justify.")
         End Select
+        If sizePt < 0 Then Return Err_("invalid_size", "Use a positive font size.")
+        Dim applied As New System.Collections.Generic.List(Of System.String)()
+        Try
+            If styleObj IsNot Nothing Then
+                rng.Style = styleObj
+                applied.Add("style")
+            End If
+            If bold.HasValue Then
+                rng.Font.Bold = If(bold.Value, -1, 0)
+                applied.Add("bold")
+            End If
+            If italic.HasValue Then
+                rng.Font.Italic = If(italic.Value, -1, 0)
+                applied.Add("italic")
+            End If
+            If underline.HasValue Then
+                rng.Font.Underline = If(underline.Value, Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineSingle, Microsoft.Office.Interop.Word.WdUnderline.wdUnderlineNone)
+                applied.Add("underline")
+            End If
+            If sizePt > 0 Then
+                rng.Font.Size = sizePt
+                applied.Add("size")
+            End If
+            If paint.HasValue Then
+                rng.Font.Color = paint.Value
+                applied.Add("color")
+            End If
+            If position.HasValue Then
+                rng.ParagraphFormat.Alignment = position.Value
+                applied.Add("align")
+            End If
+        Catch ex As System.Exception
+            Dim done As System.String = If(applied.Count = 0, "", " Completed attributes: " & System.String.Join(", ", applied) & ".")
+            Return Err_("format_failed", "Check the matched range before retrying." & done & " " & ex.Message)
+        End Try
+        If applied.Count = 0 Then Return Err_("missing_format", "Specify at least one formatting attribute.")
         Return JsonConvert.SerializeObject(New With {Key .target = d.Name, Key .formatted = True})
     End Function
 
@@ -298,6 +334,8 @@ Partial Public Class ThisAddIn
                 reason = "The edit includes a protected inline object. Use separate text anchors on either side."
             ElseIf rng.Font.Hidden <> 0 Then
                 reason = "The located text spans hidden content. Use a smaller visible anchor."
+            ElseIf Not trackChanges AndAlso (TouchesReferenceField(rng) OrElse frmAIChat.HasNativeNote(rng)) Then
+                reason = "An untracked edit would overwrite a field or note reference. Use a smaller text anchor or tracked changes."
             ElseIf Not trackChanges AndAlso BuildSurgicalTrackedDeletionSpans(rng).Count > 0 Then
                 reason = "An untracked edit would overwrite existing tracked deletions. Use a smaller anchor or enable tracked changes."
             End If
@@ -318,6 +356,7 @@ Partial Public Class ThisAddIn
             End If
         Catch ex As System.Exception
             Debug.WriteLine("ApplyEdit failed: " & ex.Message)
+            reason = "Word could not verify or apply this change. Check the original range. " & ex.Message
             Return False
         End Try
         Return True
@@ -390,7 +429,9 @@ Partial Public Class ThisAddIn
                 Return Nothing
             End If
 
-            Dim pos As Integer = System.Math.Max(d.Content.Start, System.Math.Min(context.PinnedWordSelectionStart, d.Content.End))
+            If pinnedFullName = "" AndAlso pinnedName = "" Then Return Nothing
+            Dim pos As System.Int32 = context.PinnedWordSelectionStart
+            If pos < d.Content.Start OrElse pos > d.Content.End Then Return Nothing
             Return d.Range(pos, pos)
         Catch
             Return Nothing

@@ -1830,6 +1830,10 @@ Public Class frmAIChat
                         hideSplash:=True,
                         hideLogWindow:=Not chkShowToolingLog.Checked,
                         progressSink:=reportProgress,
+                        skillNoticeSink:=If(agentTurn, Global.SharedLibrary.SharedLibrary.InkyConversationHost.SkillNoticeSink(
+                            Me, requestToken, Sub(message)
+                                                  If acceptProgress AndAlso Not ChatLifetimeEnded Then AppendSystemMessage(message)
+                                              End Sub), Nothing),
                         wordChatRequest:=retrievalUserPrompt,
                         wordChatAllowsEdits:=requestAllowsCommands,
                         acceptHostActions:=Sub() hostActionsAccepted = True,
@@ -3707,6 +3711,8 @@ Public Class frmAIChat
         Public Property JoinBefore As System.String
         Public Property JoinAfter As System.String
         Public Property AnchorScope As System.String
+        Friend Property BodyParagraph As System.Boolean
+        Friend Property StartsNewParagraph As System.Boolean
         Public Property Runs As System.Collections.Generic.List(Of WordTextRun)
         ' Only insert_table uses these structured, prevalidated native Word table cells.
         Public Property TableRows As System.Collections.Generic.List(Of System.Collections.Generic.List(Of System.String))
@@ -4230,7 +4236,7 @@ Public Class frmAIChat
             value.IndexOf(Microsoft.VisualBasic.ChrW(2)) >= 0)
     End Function
 
-    Private Shared Function HasNativeNote(r As Microsoft.Office.Interop.Word.Range) As System.Boolean
+    Friend Shared Function HasNativeNote(r As Microsoft.Office.Interop.Word.Range) As System.Boolean
         If r.Start >= r.End Then Return False
         For Each item As Microsoft.Office.Interop.Word.Footnote In r.Footnotes
             Dim mark As Microsoft.Office.Interop.Word.Range = item.Reference
@@ -5631,6 +5637,8 @@ Public Class frmAIChat
                        existing.JoinBefore = parsed.JoinBefore AndAlso
                        existing.JoinAfter = parsed.JoinAfter AndAlso
                        existing.AnchorScope = parsed.AnchorScope AndAlso
+                       existing.BodyParagraph = parsed.BodyParagraph AndAlso
+                       existing.StartsNewParagraph = parsed.StartsNewParagraph AndAlso
                        SameWordRuns(existing.Runs, parsed.Runs) AndAlso
                        existingFormatKey = parsedFormatKey AndAlso
                        existingMatchFormatKey = parsedMatchFormatKey AndAlso
@@ -9966,6 +9974,8 @@ Public Class frmAIChat
                 If selection.Start <> replacementStart OrElse selection.End <> replacementEnd OrElse ThisAddIn.HasChatInlineObject(selection.Range) Then Return False
                 If ThisAddIn.TouchesReferenceField(selection.Range) OrElse ThisAddIn.ChatBookmarkAtRisk(selection.Range) Then Return False
                 ValidateNativeInsertion(doc, command, actualText)
+                Dim paragraph = CursorParagraph(doc, selection.Range, command, If(scopeStart >= 0, scopeStart, doc.Content.Start),
+                    If(scopeStart >= 0, scopeEnd, doc.Content.End))
                 Dim beforeInsertDocEnd As System.Int32 = doc.Content.End
                 If CreatesList(command) Then
                     TraceWordPlan("List write type=" & command.FormatSpec.ListType & " items=" &
@@ -9975,10 +9985,14 @@ Public Class frmAIChat
                 selection.Text = actualText
 
                 Dim insertedEnd As System.Int32 = replacementEnd + (doc.Content.End - beforeInsertDocEnd)
-                FinishChatInsertion(doc, replacementStart, insertedEnd, actualText, command, Nothing)
+                FinishChatInsertion(doc, replacementStart, insertedEnd, actualText, command, paragraph)
                 ' Do not collapse the next insertion to the beginning of the
                 ' previous Word selection. Preserve the verified last-change range.
-                If command IsNot Nothing AndAlso (command.FormatSpec IsNot Nothing OrElse command.Runs IsNot Nothing) Then
+                If command IsNot Nothing AndAlso (command.BodyParagraph OrElse command.FormatSpec IsNot Nothing OrElse command.Runs IsNot Nothing) Then
+                    ' Markdown conversion may have changed the length of a new body paragraph.
+                    If command.BodyParagraph AndAlso command.FormatSpec Is Nothing AndAlso command.Runs Is Nothing Then
+                        insertedEnd = replacementEnd + (doc.Content.End - beforeInsertDocEnd)
+                    End If
                     selection.SetRange(insertedEnd, insertedEnd)
                 End If
             End Using

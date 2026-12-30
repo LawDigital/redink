@@ -322,6 +322,29 @@ Partial Friend NotInheritable Class WordAutoPane
     Private _pendingReviewPosition As System.Int32 = -1
     Private _cursor As System.Int32 = -1
     Private _length As System.Int32
+    ' Optional disjoint intervals in absolute editor coordinates. The default
+    ' remains one continuous range from zero to the host's normal boundary.
+    Private _reviewWindows As (First As System.Int32, Finish As System.Int32)()
+
+    Private Function PassageEnd() As System.Int32
+        If _reviewWindows Is Nothing Then Return ReviewEnd()
+        Return _reviewWindows(_reviewWindows.Length - 1).Finish
+    End Function
+
+    ' On a gap, advance directly to the next approved interval. Do not
+    ' inspect a paragraph or derive a model passage from the intervening text.
+    Private Function ReviewWindow(position As System.Int32, ByRef first As System.Int32, ByRef finish As System.Int32) As System.Boolean
+        If _reviewWindows Is Nothing Then Return True
+        For Each part In _reviewWindows
+            If position >= part.Finish Then Continue For
+            first = part.First
+            finish = System.Math.Min(finish, part.Finish)
+            Return position >= first AndAlso position < finish
+        Next
+        first = finish
+        Return False
+    End Function
+
     Private _changeRevision As System.Int64
     Private _layoutVersion As System.Int64
     Private _localVisit As System.Int64
@@ -1556,9 +1579,21 @@ Partial Friend NotInheritable Class WordAutoPane
     ' draft adapter. The whole Word story enters via the detached snapshot.
     Private Function CapturePassage(position As System.Int32, priority As System.Boolean, Optional recent As System.Boolean = False) As System.Int32
         If position < 0 OrElse position >= _length OrElse _reviewInterrupted OrElse WaitingInput() Then Return position
+        Dim first As System.Int32 = 0
+        Dim finish As System.Int32 = _length
+        If Not ReviewWindow(position, first, finish) Then
+            If priority AndAlso Not _rest.Checked AndAlso _localStart >= 0 Then
+                _proof.ClearRequest()
+                _deep.ClearRequest()
+                _localStart = -1
+                _localEnd = 0
+                _nearby = -1
+            End If
+            Return first
+        End If
         Dim paragraph As Microsoft.Office.Interop.Word.Range = Document.Range((position), (position)).Paragraphs.First.Range
-        Dim first As System.Int32 = paragraph.Start
-        Dim finish As System.Int32 = System.Math.Min(_length, paragraph.End)
+        first = System.Math.Max(first, paragraph.Start)
+        finish = System.Math.Min(finish, paragraph.End)
         If priority AndAlso ContinuousReview() Then
             _editorFirst = first
             _editorEnd = finish
@@ -1764,7 +1799,7 @@ Partial Friend NotInheritable Class WordAutoPane
     ' frontier and clean passages. A structural change still uses the full indexer.
     Private Function ShiftEditedParagraph(selection As Microsoft.Office.Interop.Word.Selection,
                                           newLength As System.Int32) As System.Boolean
-        If Not ContinuousReview() OrElse _editorFirst < 0 Then Return False
+        If _reviewWindows IsNot Nothing OrElse Not ContinuousReview() OrElse _editorFirst < 0 Then Return False
         If selection Is Nothing Then
             If _reviewExistingText OrElse _pendingReviewPosition < 0 Then Return False
         ElseIf selection.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse selection.Document IsNot Document Then
@@ -1863,7 +1898,7 @@ Partial Friend NotInheritable Class WordAutoPane
         ' Never ask Outlook for a live selection to check the whole message.
         ' In paragraph mode keep the last verified scope while using Inky.
         If Not _reviewExistingText AndAlso Not _rest.Checked AndAlso YieldLiveReview(editorOnly:=True) Then Return
-        Dim newLength As System.Int32 = ReviewEnd()
+        Dim newLength As System.Int32 = PassageEnd()
         If _reviewExistingText Then
             If InputChanged(stamp) Then Return
         ElseIf YieldLiveReview() Then

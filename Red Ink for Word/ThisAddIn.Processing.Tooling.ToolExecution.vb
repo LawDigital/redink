@@ -600,7 +600,7 @@ Partial Public Class ThisAddIn
                 ToolingFileLogger.LogRawResponseStub($"Internal tool ({toolCall.ToolName})", response.Response)
 
             ElseIf SharedLibrary.SharedLibrary.M365ToolService.IsM365ToolName(toolCall.ToolName) Then
-                response = Await ExecuteInternalM365Tool(toolCall, context)
+                response = Await ExecuteInternalM365Tool(toolCall, context, cancellationToken)
                 ToolingFileLogger.LogRawResponseStub($"Internal tool ({toolCall.ToolName})", response.Response)
 
             Else

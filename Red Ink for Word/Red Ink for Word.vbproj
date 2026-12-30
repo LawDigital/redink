@@ -47,7 +47,7 @@
   </PropertyGroup>
   <!-- SharedLibrary owns the Windows SDK references for PDF rendering. -->
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Develop'">
-    <ApplicationVersion>1.9.15.700</ApplicationVersion>
+    <ApplicationVersion>1.9.17.700</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\develop\word\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/develop/word/</InstallUrl>
     <ProductName>Red Ink for Word %28Develop%29</ProductName>

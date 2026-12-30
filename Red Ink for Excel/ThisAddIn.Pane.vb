@@ -31,6 +31,79 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
 
+    ' The same read-only Excel notification as chat. A closed pane does not
+    ' keep a workbook alive. Multiple windows can have pending requests.
+    Private ReadOnly _freestyleReaders As New System.Collections.Generic.List(Of System.WeakReference(Of ChatTurn))()
+
+    Private Function FreestyleOwner(sheet As Microsoft.Office.Interop.Excel.Worksheet) As ChatTurn
+        Dim turn As New ChatTurn(Application, Application.ActiveWindow, captureCells:=False)
+        If turn.Target IsNot sheet Then Throw New System.InvalidOperationException("Return to the worksheet where you started Freestyle.")
+        _freestyleReaders.RemoveAll(Function(reference)
+                                         Dim reader As ChatTurn = Nothing
+                                         Return Not reference.TryGetTarget(reader)
+                                     End Function)
+        _freestyleReaders.Add(New System.WeakReference(Of ChatTurn)(turn))
+        Return turn
+    End Function
+
+    Private Sub ObserveFreestyleChange(sheet As System.Object)
+        For Each reference In _freestyleReaders
+            Dim reader As ChatTurn = Nothing
+            If reference.TryGetTarget(reader) Then reader.SheetChanged(sheet)
+        Next
+    End Sub
+
+    Private Shared Function PreviewText(value As System.String) As System.String
+        Return If(value, "").Replace(Microsoft.VisualBasic.vbCrLf, Microsoft.VisualBasic.vbLf).Replace(Microsoft.VisualBasic.vbCr, Microsoft.VisualBasic.vbLf).Trim()
+    End Function
+
+    Private Sub ReviewFreestyleActions(plan As ChatActions, description As System.String, turn As ChatTurn, pane As System.Boolean, Optional commentsOnly As System.Boolean = False)
+        turn.ValidateInputs()
+        If Not turn.Current(True) Then Throw New System.InvalidOperationException("Return to the original window and ungroup worksheets.")
+        Dim rows As System.String = plan.Preview()
+        Dim intro As System.String = "Edit and review changes to " & turn.Target.Name
+        Dim suffix = If(System.String.IsNullOrWhiteSpace(description), "", Microsoft.VisualBasic.vbLf & Microsoft.VisualBasic.vbLf &
+            "--- Explanation ---" & Microsoft.VisualBasic.vbLf & PreviewText(description))
+        Dim body As System.String = rows & suffix
+        Dim remark As System.String = "Edit the numbered lines above the explanation. Use 'text' or numbers with a decimal point. Apply all or select complete lines. Moves require the full plan."
+        Dim retryText As System.String = Nothing
+        Dim used As System.Boolean = False
+        Dim apply As IntelligentMergeCallback =
+            Sub(selection As System.String)
+                Try
+                    If used Then Throw New System.InvalidOperationException("This preview was already applied. Request a fresh preview for more changes.")
+                    Dim edited = PreviewText(selection)
+                    If suffix.Length > 0 AndAlso edited.EndsWith(suffix, System.StringComparison.Ordinal) Then edited = edited.Substring(0, edited.Length - suffix.Length)
+                    Dim chosen = plan.SelectPreview(edited)
+                    If commentsOnly Then chosen.RequireCommentsOnly()
+                    turn.ValidateInputs()
+                    If Not turn.Current(True) Then Throw New System.InvalidOperationException("Return to the original Excel window and worksheet.")
+                    Dim receipt = chosen.Execute(Me, turn.Target, Function() turn.Current(True), scope:=turn.Objects)
+                    used = True
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(receipt)
+                Catch ex As System.OperationCanceledException
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(ex.Message)
+                Catch ex As System.FormatException
+                    retryText = selection
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Check the numbered lines. " & ex.Message)
+                Catch ex As System.Exception
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Excel stopped the operation. " & ex.Message)
+                End Try
+            End Sub
+        If Not pane Then
+            Dim choice = Global.SharedLibrary.SharedLibrary.SharedMethods.ShowEditableWindow(intro, body,
+                remark, AN, NoRTF:=True, TransferToPane:=True, ReturnPlainText:=True, paneText:=Sub(text) body = text)
+            If choice <> "Pane" Then
+                If Not System.String.IsNullOrWhiteSpace(choice) Then apply.Invoke(choice)
+                If retryText Is Nothing Then Return
+                body = retryText
+            End If
+        End If
+        SP_MergePrompt_Cached = ""
+        ShowPaneAsync(intro, body, remark, AN, True, True, True, reviewCallback:=apply)
+    End Sub
+
+
     ''' <summary>
     ''' Asynchronously shows the custom pane via PaneManager.ShowMyPane. Marshals to UI thread if required.
     ''' </summary>
@@ -49,25 +122,27 @@ Partial Public Class ThisAddIn
                           Optional NoRtf As Boolean = False,
                           Optional insertMarkdown As Boolean = False,
                           Optional PreserveLiterals As Boolean = False,
-                          <Global.System.Runtime.CompilerServices.CallerMemberNameAttribute()> Optional caller As System.String = ""
+                          <Global.System.Runtime.CompilerServices.CallerMemberNameAttribute()> Optional caller As System.String = "",
+                          Optional reviewCallback As IntelligentMergeCallback = Nothing
                         )
         Try
 
             ' Ensure we're on the UI thread for the pane operation
             Dim result As String = ""
+            Dim callback As IntelligentMergeCallback = If(reviewCallback, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge))
             If mainThreadControl.InvokeRequired Then
                 result = Await CType(mainThreadControl.Invoke(
-                    New Func(Of Task(Of String))(
-                        Function() As Task(Of String)
-                            Return PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals, office:="Excel", feature:=caller)
+                    New System.Func(Of System.Threading.Tasks.Task(Of System.String))(
+                        Function() As System.Threading.Tasks.Task(Of System.String)
+                            Return PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, callback, PreserveLiterals, office:="Excel", feature:=caller)
                         End Function
                     )
-                ), Task(Of String))
+                ), System.Threading.Tasks.Task(Of System.String))
             Else
-                result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, New IntelligentMergeCallback(AddressOf HandleIntelligentMerge), PreserveLiterals, office:="Excel", feature:=caller)
+                result = Await PaneManager.ShowMyPane(introLine, bodyText, finalRemark, header, NoRtf, insertMarkdown, callback, PreserveLiterals, office:="Excel", feature:=caller)
             End If
 
-        Catch ex As Exception
+        Catch ex As System.Exception
             Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in ShowPaneAsync: " & ex.Message)
         End Try
     End Sub
@@ -89,25 +164,25 @@ Partial Public Class ThisAddIn
     ''' Parses instruction text, applies instructions, shows completion message, updates ribbon undo button. Marshals to UI thread if required.
     ''' </summary>
     ''' <param name="newtext">Raw instruction text returned from pane interaction.</param>
-    Public Async Sub IntelligentMerge(newtext As String)
-        ' Ensure we're on UI thread for Excel COM operations
+    Public Sub IntelligentMerge(newtext As System.String)
         If mainThreadControl.InvokeRequired Then
-            mainThreadControl.Invoke(
-            Sub()
-                Dim instructions As New List(Of String)
-                instructions = ParseLLMResponse(newtext)
-                ApplyLLMInstructions(instructions, True)  ' Always DoBubbles
-                ShowCustomMessageBox("Implementation of the instructions completed (to the extent possible). They are also in the clipboard.")
-                Dim result = Globals.Ribbons.Ribbon1.UpdateUndoButton()
-            End Sub
-        )
-        Else
-            Dim instructions As New List(Of String)
-            instructions = ParseLLMResponse(newtext)
-            ApplyLLMInstructions(instructions, True)  ' Always DoBubbles
-            ShowCustomMessageBox("Implementation of the instructions completed (to the extent possible). They are also in the clipboard.")
-            Dim result = Globals.Ribbons.Ribbon1.UpdateUndoButton()
+            mainThreadControl.Invoke(New System.Action(Sub() IntelligentMerge(newtext)))
+            Return
         End If
+        ApplyFreestyleSelection(newtext, Nothing)
+    End Sub
+
+    Private Sub ApplyFreestyleSelection(newtext As System.String, ByRef owner As ChatTurn)
+        Try
+            If owner IsNot Nothing Then owner.ValidateInputs()
+            Dim turn As ChatTurn = owner
+            ApplyLLMInstructions(ParseLLMResponse(newtext), True, If(turn Is Nothing, Nothing, turn.Target),
+                                 current:=Function() turn Is Nothing OrElse turn.Current(True))
+            If owner IsNot Nothing Then owner = FreestyleOwner(owner.Target)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Excel changes applied.")
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Excel stopped the operation. " & ex.Message)
+        End Try
     End Sub
 
 End Class

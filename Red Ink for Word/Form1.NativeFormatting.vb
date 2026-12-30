@@ -14,7 +14,7 @@ Option Infer On
 
 Partial Public Class frmAIChat
     Private Const NativeFormattingGuidance As System.String =
-        " WORD NATIVE FORMATTING EXTENSION V1. This extends and supersedes earlier field lists and insertion formatting advice. " &
+        " WORD NATIVE FORMATTING EXTENSION V2. This extends and supersedes earlier field lists and insertion formatting advice. " &
         "For existing text use op=format with exact search and occurrence, or target=selection for the entire nonempty editable selection, or a valid recent change. Never retype unchanged text just to restyle it. " &
         "For removing highlighting from ALL plain-text numbered cross-references, issue ONE format command per literal label in the editable text. " &
         "Use reference_label instead of search, target, part or occurrence. Supply the exact label WITHOUT the number. " &
@@ -33,9 +33,11 @@ Partial Public Class frmAIChat
         "For mixed emphasis use a single runs array with paragraph breaks between items and the same list format. " &
         "For mixed emphasis replace text with runs, an ordered array of objects with text and optional character-only format. Preserve spaces inside runs. Example {""op"":""insert"",""runs"":[{""text"":""Note: "",""format"":{""bold"":true}},{""text"":""Details."",""format"":{""bold"":false}}]}. " &
         "For a new paragraph use as_paragraph=true without extra outer breaks. Paragraph styles, spacing, alignment and lists need their own paragraph. " &
+        "For normal prose after a title or between sections set paragraph_role=body on insert, insert_before or insert_after. This implies a separate paragraph. Word resolves the document's body style locally. " &
+        "Use this even for a custom title or when inserting at the caret. Do not guess a style, hard-code Normal, copy heading formatting or replace the title to add prose. Specify a named or built-in paragraph style only if explicitly requested. Omit paragraph_role for inline additions or new headings. " &
         "For standalone content before or immediately below a native title or heading use insert_before or insert_after with anchor_scope=heading and one exact distinctive search in its text, excluding automatic numbering and the final paragraph mark. " &
-        "Count occurrence among matching headings only, excluding generated tables of contents. For a visually styled title without a native heading level use anchor_scope=paragraph and an exact unique anchor. Both scopes imply as_paragraph=true. " &
-        "Example {""op"":""insert_after"",""search"":""Scope"",""anchor_scope"":""heading"",""occurrence"":1,""text"":""New paragraph."",""format"":{""italic"":true}}. " &
+        "Count occurrence among matching headings only, excluding generated tables of contents. For custom titles or if the heading level is unknown, use anchor_scope=paragraph and an exact unique anchor. Both scopes imply as_paragraph=true. " &
+        "Example {""op"":""insert_after"",""search"":""Scope"",""anchor_scope"":""heading"",""paragraph_role"":""body"",""occurrence"":1,""text"":""New paragraph."",""format"":{""italic"":true}}. " &
         "For inline edits keep ordinary text anchors. Preserve existing command, scope and note safeguards."
 
     ' A visible reference is a phrase, not necessarily one Word highlight run.
@@ -479,6 +481,7 @@ Partial Public Class frmAIChat
             Dim head As ParsedCommand = If(output.Count = 0, Nothing, output(output.Count - 1))
             Dim merge As System.Boolean = numbered AndAlso ordinal = previous + 1 AndAlso CreatesList(head) AndAlso CreatesList(item) AndAlso
                 head.Command = item.Command AndAlso head.AnchorScope = item.AnchorScope AndAlso
+                head.BodyParagraph = item.BodyParagraph AndAlso head.StartsNewParagraph = item.StartsNewParagraph AndAlso
                 (item.Command = "insert" OrElse head.Argument1 = item.Argument1) AndAlso
                 head.MatchSpec?.GetDuplicateKey() = item.MatchSpec?.GetDuplicateKey() AndAlso
                 head.MatchFormatSpec?.GetDuplicateKey() = item.MatchFormatSpec?.GetDuplicateKey() AndAlso
@@ -556,15 +559,24 @@ Partial Public Class frmAIChat
         ExpandListItems(item)
         Dim cursor As System.Boolean = operation = "insert"
         pc.Command = operation.Replace("_", "")
+        Dim role = GetOptionalJsonString(item, "paragraph_role", number)
+        If role IsNot Nothing Then
+            Select Case role.Trim().ToLowerInvariant()
+                Case "body", "bodytext", "body_text"
+                    pc.BodyParagraph = True
+                Case Else
+                    Throw New System.InvalidOperationException("Use paragraph_role=body for ordinary text or omit paragraph_role.")
+            End Select
+        End If
         If cursor Then
-            ValidateJsonProperties(item, $"Word command #{number}", "op", "text", "runs", "format", "join_before", "join_after", "as_paragraph")
+            ValidateJsonProperties(item, $"Word command #{number}", "op", "text", "runs", "format", "join_before", "join_after", "as_paragraph", "paragraph_role")
         Else
             ValidateJsonProperties(item, $"Word command #{number}", "op", "search", "text", "runs", "format", "occurrence", "max_matches",
-                                   "match_format", "join_before", "join_after", "as_paragraph", "anchor_scope")
+                                   "match_format", "join_before", "join_after", "as_paragraph", "anchor_scope", "paragraph_role")
             pc.Argument1 = CleanJsonArgument(GetRequiredJsonString(item, "search", number))
             pc.MatchFormatSpec = ParseJsonMatchFormatSpec(item, number)
             pc.MatchSpec = ParseJsonMatchSpec(item, number, allowMaxMatches:=True)
-            pc.AnchorScope = If(GetOptionalJsonString(item, "anchor_scope", number), "text").Trim().ToLowerInvariant()
+            pc.AnchorScope = If(GetOptionalJsonString(item, "anchor_scope", number), If(pc.BodyParagraph, "paragraph", "text")).Trim().ToLowerInvariant()
             Select Case pc.AnchorScope
                 Case "text"
                 Case "heading", "paragraph"
@@ -670,7 +682,7 @@ Partial Public Class frmAIChat
         pc.JoinBefore = ParseJsonInsertJoinMode(item, "join_before", number)
         pc.JoinAfter = ParseJsonInsertJoinMode(item, "join_after", number)
         ApplyJsonParagraphInsertionIntent(item, pc, number)
-        If pc.AnchorScope = "heading" OrElse pc.AnchorScope = "paragraph" OrElse ParagraphSettings(pc.FormatSpec) Then
+        If pc.BodyParagraph OrElse pc.AnchorScope = "heading" OrElse pc.AnchorScope = "paragraph" OrElse ParagraphSettings(pc.FormatSpec) Then
             If (item.GetValue("as_paragraph", System.StringComparison.OrdinalIgnoreCase) IsNot Nothing AndAlso
                 Not item.GetValue("as_paragraph", System.StringComparison.OrdinalIgnoreCase).ToObject(Of System.Boolean)()) OrElse
                (pc.JoinBefore IsNot Nothing AndAlso pc.JoinBefore <> "paragraph_if_needed") OrElse
@@ -680,7 +692,16 @@ Partial Public Class frmAIChat
             pc.JoinBefore = "paragraph_if_needed"
             pc.JoinAfter = "paragraph_if_needed"
         End If
-        If (pc.FormatSpec IsNot Nothing OrElse pc.Runs IsNot Nothing OrElse pc.AnchorScope = "heading" OrElse pc.AnchorScope = "paragraph") AndAlso
+        ' Some commands supply just a leading paragraph mark or just the left join.
+        ' Keep their text verbatim. They only form a standalone block at a real
+        ' paragraph end. A literal join or as_paragraph=false opts out.
+        pc.StartsNewParagraph = (cursor OrElse pc.Command = "insertafter") AndAlso
+            item.GetValue("as_paragraph", System.StringComparison.OrdinalIgnoreCase) Is Nothing AndAlso
+            pc.JoinAfter Is Nothing AndAlso (pc.JoinBefore = "paragraph_if_needed" OrElse
+            (pc.JoinBefore Is Nothing AndAlso content.StartsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal))) AndAlso
+            Not System.String.IsNullOrWhiteSpace(content) AndAlso Not HasChatLayoutBreak(content) AndAlso
+            Not content.Contains(Microsoft.VisualBasic.ChrW(7).ToString())
+        If (pc.BodyParagraph OrElse pc.FormatSpec IsNot Nothing OrElse pc.Runs IsNot Nothing OrElse pc.AnchorScope = "heading" OrElse pc.AnchorScope = "paragraph") AndAlso
             (System.String.IsNullOrWhiteSpace(content) OrElse content.Contains(Microsoft.VisualBasic.ChrW(7).ToString()) OrElse HasChatLayoutBreak(content)) Then
             Throw New System.InvalidOperationException("Supply visible text without structural breaks.")
         End If
@@ -691,6 +712,7 @@ Partial Public Class frmAIChat
         Friend OriginalText As System.String
         Friend StyleName As System.String
         Friend BodyStyle As System.String
+        Friend ResetInherited As System.Boolean
     End Class
 
     Private Shared Function IsHeadingStyle(doc As Microsoft.Office.Interop.Word.Document, style As Microsoft.Office.Interop.Word.Style) As System.Boolean
@@ -711,22 +733,199 @@ Partial Public Class frmAIChat
         Return hit.Paragraphs.Count = 1 AndAlso IsHeadingParagraph(hit.Paragraphs(1))
     End Function
 
+    ' Resolve styles from Word objects, never from the wording, language,
+    ' font size or appearance of the anchor. A following style is a Variant.
+    Private Function FollowingParagraphStyle(doc As Microsoft.Office.Interop.Word.Document,
+            source As Microsoft.Office.Interop.Word.Style) As Microsoft.Office.Interop.Word.Style
+        Try
+            Dim key As System.Object = source.NextParagraphStyle
+            Dim following = TryCast(key, Microsoft.Office.Interop.Word.Style)
+            If following IsNot Nothing Then Return following
+            If key Is Nothing OrElse (TypeOf key Is System.String AndAlso System.String.IsNullOrWhiteSpace(CStr(key))) Then Return Nothing
+            Return doc.Styles(key)
+        Catch ex As System.Runtime.InteropServices.COMException
+            TraceWordPlan("Cannot resolve Word's following style. HRESULT=" & ex.HResult.ToString("X8"))
+            Return Nothing
+        End Try
+    End Function
+
+    Private Shared Function CanUseBodyStyle(doc As Microsoft.Office.Interop.Word.Document, style As Microsoft.Office.Interop.Word.Style,
+            excluded As System.String) As System.Boolean
+        If style Is Nothing OrElse System.String.IsNullOrWhiteSpace(style.NameLocal) OrElse
+            System.String.Equals(style.NameLocal, excluded, System.StringComparison.OrdinalIgnoreCase) Then Return False
+        Select Case style.Type
+            Case Microsoft.Office.Interop.Word.WdStyleType.wdStyleTypeCharacter,
+                 Microsoft.Office.Interop.Word.WdStyleType.wdStyleTypeTable,
+                 Microsoft.Office.Interop.Word.WdStyleType.wdStyleTypeList
+                Return False
+        End Select
+        Return Not IsHeadingStyle(doc, style)
+    End Function
+
+    ' Only a real body paragraph is a local example. Ignore empty separators.
+    ' Do not search past a different structure or outside the authorised scope.
+    Private Function AdjacentBodyStyle(doc As Microsoft.Office.Interop.Word.Document,
+            origin As Microsoft.Office.Interop.Word.Paragraph, forward As System.Boolean, excluded As System.String,
+            lower As System.Int32, upper As System.Int32) As Microsoft.Office.Interop.Word.Style
+        Try
+            Dim current = origin
+            Dim previousStart As System.Int32 = -1
+            Do
+                Dim neighbor = If(forward, current.Next(), current.Previous())
+                If neighbor Is Nothing Then Return Nothing
+                Dim area = neighbor.Range
+                Try
+                    If area.Start = previousStart OrElse area.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+                       area.Start < lower OrElse area.End - 1 > upper OrElse area.End <= area.Start OrElse
+                       CBool(area.Information(Microsoft.Office.Interop.Word.WdInformation.wdWithInTable)) OrElse
+                       IsInsideToc(area, doc) OrElse IsHeadingParagraph(neighbor) OrElse
+                       area.ListFormat.ListType <> Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then Return Nothing
+                    Dim text = ThisAddIn.GetChatVisibleText(area)
+                    If HasChatLayoutBreak(text) OrElse text.Contains(Microsoft.VisualBasic.ChrW(7).ToString()) Then Return Nothing
+                    If Not System.String.IsNullOrWhiteSpace(text) Then
+                        Dim candidate = TryCast(neighbor.Style, Microsoft.Office.Interop.Word.Style)
+                        If Not CanUseBodyStyle(doc, candidate, excluded) Then Return Nothing
+                        If Not candidate.BuiltIn Then Return candidate
+                        ' A built-in caption, header or other special style is not a body sample.
+                        For Each key In {Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleNormal,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyText,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyText2,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyText3,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyTextFirstIndent,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyTextFirstIndent2,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyTextIndent,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyTextIndent2,
+                                         Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleBodyTextIndent3}
+                            If candidate.NameLocal = doc.Styles((key)).NameLocal Then Return candidate
+                        Next
+                        Return Nothing
+                    End If
+                    previousStart = area.Start
+                    If forward Then
+                        If area.End >= upper Then Return Nothing
+                        lower = area.End
+                    Else
+                        If area.Start <= lower Then Return Nothing
+                        upper = area.Start
+                    End If
+                Finally
+                    ReleaseWordRange(area)
+                End Try
+                current = neighbor
+            Loop
+        Catch ex As System.Runtime.InteropServices.COMException
+            TraceWordPlan("Cannot read adjacent paragraph style. HRESULT=" & ex.HResult.ToString("X8"))
+            Return Nothing
+        End Try
+    End Function
+
+    Private Function ResolveBodyStyle(doc As Microsoft.Office.Interop.Word.Document,
+            para As Microsoft.Office.Interop.Word.Paragraph, source As Microsoft.Office.Interop.Word.Style,
+            pc As ParsedCommand, lower As System.Int32, upper As System.Int32) As System.String
+        ' Explicit paragraph styles take precedence. A character style is applied later.
+        If Not System.String.IsNullOrEmpty(pc.FormatSpec?.BuiltinStyle) Then Return Nothing
+        If Not System.String.IsNullOrEmpty(pc.FormatSpec?.StyleName) Then
+            Dim key As System.Object = pc.FormatSpec.StyleName
+            If doc.Styles(key).Type <> Microsoft.Office.Interop.Word.WdStyleType.wdStyleTypeCharacter Then Return Nothing
+        End If
+        Dim following = FollowingParagraphStyle(doc, source)
+        Dim validNext = CanUseBodyStyle(doc, following, source.NameLocal)
+        ' With no stated role and no recognised heading, only Word's own
+        ' explicit transition justifies a change of style after a paragraph.
+        If Not validNext AndAlso Not pc.BodyParagraph AndAlso Not IsHeadingParagraph(para) Then Return Nothing
+        Dim normal = doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleNormal)
+        If validNext AndAlso following.NameLocal <> normal.NameLocal Then
+            TraceWordPlan("New paragraph uses the configured following style.")
+            Return following.NameLocal
+        End If
+        Dim forward As System.Boolean = pc.Command <> "insertbefore"
+        Dim example = AdjacentBodyStyle(doc, para, forward, source.NameLocal, lower, upper)
+        If example Is Nothing Then example = AdjacentBodyStyle(doc, para, Not forward, source.NameLocal, lower, upper)
+        If example IsNot Nothing Then
+            TraceWordPlan("New paragraph uses the local body paragraph style.")
+            Return example.NameLocal
+        End If
+        If IsHeadingStyle(doc, normal) Then Throw New System.InvalidOperationException("No safe body paragraph style was found.")
+        TraceWordPlan("No distinct following or nearby body style. Using the document's Normal style.")
+        Return normal.NameLocal
+    End Function
+
+    ' The cursor path must never move a user's caret to the end of an anchor.
+    ' At an exact edge we can additionally verify the unchanged title after writing.
+    Private Function CursorParagraph(doc As Microsoft.Office.Interop.Word.Document, point As Microsoft.Office.Interop.Word.Range,
+            pc As ParsedCommand, lower As System.Int32, upper As System.Int32) As InsertionParagraph
+        If pc Is Nothing OrElse (Not pc.StartsNewParagraph AndAlso
+            (pc.JoinBefore <> "paragraph_if_needed" OrElse pc.JoinAfter <> "paragraph_if_needed")) Then Return Nothing
+        Dim para = point.Paragraphs(1)
+        Dim heading = IsHeadingParagraph(para)
+        If Not heading AndAlso Not pc.BodyParagraph AndAlso pc.Command = "insertbefore" Then Return Nothing
+        Dim area = para.Range
+        Try
+            Dim atStart As System.Boolean = point.Start = area.Start
+            Dim atEnd As System.Boolean = point.End = area.End - 1
+            If pc.StartsNewParagraph AndAlso (Not heading OrElse Not atEnd OrElse atStart OrElse point.Start <> point.End) Then Return Nothing
+            If Not pc.BodyParagraph AndAlso Not atEnd AndAlso Not (atStart AndAlso heading) Then Return Nothing
+            If Not pc.BodyParagraph AndAlso Not heading AndAlso atStart Then Return Nothing
+            If point.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory OrElse
+               CBool(point.Information(Microsoft.Office.Interop.Word.WdInformation.wdWithInTable)) OrElse IsInsideToc(area, doc) Then
+                If Not pc.BodyParagraph Then Return Nothing
+                Throw New System.InvalidOperationException("Choose a body paragraph outside a table or table of contents.")
+            End If
+            Dim source = DirectCast(para.Style, Microsoft.Office.Interop.Word.Style)
+            Dim result As New InsertionParagraph With {.Before = atStart, .StyleName = source.NameLocal, .ResetInherited = True}
+            If Not heading AndAlso atStart AndAlso Not atEnd AndAlso CanUseBodyStyle(doc, source, "") AndAlso
+                area.ListFormat.ListType = Microsoft.Office.Interop.Word.WdListType.wdListNoNumbering Then
+                ' The caret is already at the start of the existing text after a title.
+                result.BodyStyle = source.NameLocal
+            ElseIf atStart AndAlso atEnd AndAlso Not heading Then
+                Dim prior As Microsoft.Office.Interop.Word.Paragraph = Nothing
+                If area.Start > lower Then prior = para.Previous()
+                If prior IsNot Nothing AndAlso IsHeadingParagraph(prior) Then
+                    result.BodyStyle = ResolveBodyStyle(doc, prior, DirectCast(prior.Style, Microsoft.Office.Interop.Word.Style), pc, lower, upper)
+                ElseIf prior IsNot Nothing AndAlso DirectCast(prior.Style, Microsoft.Office.Interop.Word.Style).NameLocal = source.NameLocal Then
+                    result.BodyStyle = ResolveBodyStyle(doc, para, source, pc, lower, upper)
+                Else
+                    result.BodyStyle = source.NameLocal
+                End If
+            Else
+                result.BodyStyle = ResolveBodyStyle(doc, para, source, pc, lower, upper)
+            End If
+            If Not heading AndAlso Not pc.BodyParagraph AndAlso result.BodyStyle Is Nothing Then Return Nothing
+            If point.Start = point.End AndAlso atStart <> atEnd AndAlso area.Start >= lower AndAlso area.End - 1 <= upper Then
+                result.OriginalText = ThisAddIn.GetChatVisibleText(area)
+            End If
+            Return result
+        Finally
+            ReleaseWordRange(area)
+        End Try
+    End Function
+
     Private Function ResolveInsertionParagraph(doc As Microsoft.Office.Interop.Word.Document, anchor As Microsoft.Office.Interop.Word.Range,
             pc As ParsedCommand, ByRef position As System.Int32, lower As System.Int32, upper As System.Int32) As InsertionParagraph
-        If pc Is Nothing OrElse pc.JoinBefore <> "paragraph_if_needed" OrElse pc.JoinAfter <> "paragraph_if_needed" Then Return Nothing
+        If pc Is Nothing OrElse (Not pc.StartsNewParagraph AndAlso
+            (pc.JoinBefore <> "paragraph_if_needed" OrElse pc.JoinAfter <> "paragraph_if_needed")) Then Return Nothing
         Dim explicitScope As System.Boolean = pc.AnchorScope = "heading" OrElse pc.AnchorScope = "paragraph"
         If anchor.Paragraphs.Count <> 1 Then
-            If explicitScope Then Throw New System.InvalidOperationException("Choose an anchor within one paragraph.")
+            If explicitScope OrElse pc.BodyParagraph Then Throw New System.InvalidOperationException("Choose an anchor within one paragraph.")
             Return Nothing
         End If
         Dim para As Microsoft.Office.Interop.Word.Paragraph = anchor.Paragraphs(1)
         Dim heading As System.Boolean = IsHeadingParagraph(para)
-        If Not heading AndAlso Not explicitScope Then Return Nothing
+        If pc.StartsNewParagraph OrElse (Not heading AndAlso Not explicitScope) Then
+            If Not pc.BodyParagraph AndAlso pc.Command <> "insertafter" Then Return Nothing
+            Dim point As Microsoft.Office.Interop.Word.Range = doc.Range((position), (position))
+            Try
+                Return CursorParagraph(doc, point, pc, lower, upper)
+            Finally
+                ReleaseWordRange(point)
+            End Try
+        End If
         If Not heading AndAlso pc.AnchorScope = "heading" Then Throw New System.InvalidOperationException(WordFormatHit)
         Dim area As Microsoft.Office.Interop.Word.Range = para.Range
         Try
             Dim text As System.String = ThisAddIn.GetChatVisibleText(area)
-            If Not text.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal) OrElse
+            If (pc.BodyParagraph AndAlso CBool(area.Information(Microsoft.Office.Interop.Word.WdInformation.wdWithInTable))) OrElse
+               Not text.EndsWith(Microsoft.VisualBasic.vbCr, System.StringComparison.Ordinal) OrElse
                text.Contains(Microsoft.VisualBasic.ChrW(7).ToString()) OrElse HasChatLayoutBreak(text) OrElse
                IsInsideToc(area, doc) OrElse area.Start >= area.End - 1 Then
                 _insertionIssue = "Word could not confirm a safe paragraph boundary for this anchor."
@@ -740,18 +939,9 @@ Partial Public Class frmAIChat
             End If
             Dim style As Microsoft.Office.Interop.Word.Style = DirectCast(para.Style, Microsoft.Office.Interop.Word.Style)
             Dim result As New InsertionParagraph With {.Before = before, .OriginalText = text, .StyleName = style.NameLocal}
-            If heading AndAlso System.String.IsNullOrEmpty(pc.FormatSpec?.BuiltinStyle) AndAlso System.String.IsNullOrEmpty(pc.FormatSpec?.StyleName) Then
-                Dim nextValue As System.Object = style.NextParagraphStyle
-                Dim following As Microsoft.Office.Interop.Word.Style = TryCast(nextValue, Microsoft.Office.Interop.Word.Style)
-                If following Is Nothing AndAlso Not System.String.IsNullOrWhiteSpace(TryCast(nextValue, System.String)) Then
-                    following = doc.Styles(nextValue)
-                End If
-                If following IsNot Nothing AndAlso Not IsHeadingStyle(doc, following) Then
-                    result.BodyStyle = following.NameLocal
-                Else
-                    result.BodyStyle = doc.Styles(Microsoft.Office.Interop.Word.WdBuiltinStyle.wdStyleNormal).NameLocal
-                    TraceWordPlan("Heading has no usable following body style. Using the document's Normal style for the new paragraph.")
-                End If
+            If heading OrElse pc.BodyParagraph OrElse Not before Then
+                result.BodyStyle = ResolveBodyStyle(doc, para, style, pc, lower, upper)
+                result.ResetInherited = heading OrElse pc.BodyParagraph OrElse result.BodyStyle IsNot Nothing
             End If
             TraceWordPlan($"Paragraph anchor [{area.Start}..{area.End}) heading={heading} before={before} boundary={position}.")
             Return result
@@ -778,7 +968,7 @@ Partial Public Class frmAIChat
     End Function
 
     Private Sub ValidateNativeInsertion(doc As Microsoft.Office.Interop.Word.Document, pc As ParsedCommand, actual As System.String)
-        If pc Is Nothing OrElse (pc.FormatSpec Is Nothing AndAlso pc.Runs Is Nothing) Then Return
+        If pc Is Nothing OrElse (Not pc.BodyParagraph AndAlso pc.FormatSpec Is Nothing AndAlso pc.Runs Is Nothing) Then Return
         Dim skipped As System.Int32
         Dim payload As System.String = ContentForFormatting(pc, skipped)
         If payload.Length = 0 OrElse actual.IndexOf(payload, System.StringComparison.Ordinal) < 0 Then
@@ -818,7 +1008,7 @@ Partial Public Class frmAIChat
 
     Private Sub FinishChatInsertion(doc As Microsoft.Office.Interop.Word.Document, first As System.Int32, finish As System.Int32,
             actual As System.String, pc As ParsedCommand, paragraph As InsertionParagraph)
-        Dim native As System.Boolean = pc IsNot Nothing AndAlso (pc.FormatSpec IsNot Nothing OrElse pc.Runs IsNot Nothing)
+        Dim native As System.Boolean = pc IsNot Nothing AndAlso (pc.BodyParagraph OrElse pc.FormatSpec IsNot Nothing OrElse pc.Runs IsNot Nothing)
         If Not native AndAlso paragraph Is Nothing Then
             RememberLastActionRange(first, finish)
             If chkConvertMarkdown.Checked AndAlso actual.Length > 0 Then ConvertChatMarkdown(doc, first, finish, actual)
@@ -833,6 +1023,11 @@ Partial Public Class frmAIChat
                Not System.String.Equals(map.Text, actual, System.StringComparison.Ordinal) Then Throw New System.IO.InvalidDataException(WordUnconfirmedEdit)
             Dim skipped As System.Int32
             Dim payload As System.String = ContentForFormatting(pc, skipped)
+            If paragraph IsNot Nothing AndAlso pc.StartsNewParagraph Then
+                Dim trimmed = payload.TrimStart(Microsoft.VisualBasic.ChrW(13))
+                skipped += payload.Length - trimmed.Length
+                payload = trimmed.TrimEnd(Microsoft.VisualBasic.ChrW(13))
+            End If
             Dim offset As System.Int32 = actual.IndexOf(payload, System.StringComparison.Ordinal)
             body = ProjectInsertedRange(doc, map, offset, payload)
             If (paragraph IsNot Nothing OrElse ParagraphSettings(pc.FormatSpec)) AndAlso
@@ -844,13 +1039,20 @@ Partial Public Class frmAIChat
                 TraceWordPlan("List before format items=" & expected.ToString() & " paragraphs=" & body.Paragraphs.Count.ToString())
                 If body.Paragraphs.Count <> expected Then Throw New System.IO.InvalidDataException("Word could not isolate every list paragraph.")
             End If
-            If paragraph IsNot Nothing AndAlso Not System.String.IsNullOrEmpty(paragraph.BodyStyle) Then
-                Dim styleName As System.Object = paragraph.BodyStyle
-                body.Paragraphs.Style = styleName
+            If paragraph IsNot Nothing AndAlso paragraph.ResetInherited Then
+                If Not System.String.IsNullOrEmpty(paragraph.BodyStyle) Then
+                    Dim styleName As System.Object = paragraph.BodyStyle
+                    body.Paragraphs.Style = styleName
+                End If
                 body.ParagraphFormat.Reset()
                 body.Font.Reset()
-                If Not RangeMatchesFormatSpec(body, New ParsedCommandFormat With {.StyleName = paragraph.BodyStyle}) Then
-                    Throw New System.IO.InvalidDataException("Word did not confirm the following body style.")
+                If Not System.String.IsNullOrEmpty(paragraph.BodyStyle) Then
+                    For i As System.Int32 = 1 To body.Paragraphs.Count
+                        Dim styled = TryCast(body.Paragraphs(i).Style, Microsoft.Office.Interop.Word.Style)
+                        If styled Is Nothing OrElse Not System.String.Equals(styled.NameLocal, paragraph.BodyStyle, System.StringComparison.OrdinalIgnoreCase) Then
+                            Throw New System.IO.InvalidDataException("Word did not confirm the body style on every new paragraph.")
+                        End If
+                    Next
                 End If
             End If
             If pc.FormatSpec IsNot Nothing AndAlso Not ApplyFormatSpecToRange(body, pc.FormatSpec, remember:=False) Then
@@ -881,8 +1083,11 @@ Partial Public Class frmAIChat
                 TraceWordPlan("List verified items=" & expected.ToString() & " type=" & pc.FormatSpec.ListType)
             End If
             RememberLastActionRange(body.Start, body.End)
-            If Not native AndAlso chkConvertMarkdown.Checked AndAlso Not IsPlainChatReplacement(payload) Then ConvertChatMarkdown(doc, body.Start, body.End, payload)
-            If paragraph IsNot Nothing Then
+            ' A paragraph role selects the base style only. Explicit formats and
+            ' runs still carry literal text and must never be parsed a second time.
+            If pc.FormatSpec Is Nothing AndAlso pc.Runs Is Nothing AndAlso chkConvertMarkdown.Checked AndAlso
+               Not IsPlainChatReplacement(payload) Then ConvertChatMarkdown(doc, body.Start, body.End, payload)
+            If paragraph IsNot Nothing AndAlso paragraph.OriginalText IsNot Nothing Then
                 Dim boundary As System.Int32 = If(paragraph.Before, whole.End, first - 1)
                 Dim adjacent As Microsoft.Office.Interop.Word.Range = doc.Range((boundary), (boundary + 1))
                 Try

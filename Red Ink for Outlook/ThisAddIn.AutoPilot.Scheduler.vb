@@ -281,7 +281,7 @@ Partial Public Class ThisAddIn
         End SyncLock
     End Function
 
-    ''' <summary>Serializes and writes the schedule file atomically (write-to-temp then move).</summary>
+    ''' <summary>Serializes and writes the schedule file atomically (stage and replace).</summary>
     Private Sub WriteScheduleFile(schedule As ScheduleFile)
         SyncLock _apScheduleFileGate
             Dim tempPath As String = Nothing
@@ -290,16 +290,17 @@ Partial Public Class ThisAddIn
                 Dim dir As String = Path.GetDirectoryName(filePath)
                 If Not Directory.Exists(dir) Then Directory.CreateDirectory(dir)
 
+                Dim existed As System.Boolean = System.IO.File.Exists(filePath)
                 Dim json As String = JsonConvert.SerializeObject(schedule, Formatting.Indented)
                 tempPath = filePath & ".tmp." & Guid.NewGuid().ToString("N")
                 File.WriteAllText(tempPath, json, Encoding.UTF8)
 
-                ' Preserve the existing scheduler storage semantics for broad Windows/volume
-                ' compatibility. The process-wide gate above prevents concurrent read/modify/write
-                ' loss between AutoPilot, Scheduler and Local Agent callers, while the unique temp
-                ' name prevents one writer from trampling another writer's staging file.
-                If File.Exists(filePath) Then File.Delete(filePath)
-                File.Move(tempPath, filePath)
+                ' Keep the last committed schedule intact if the destination is busy or unavailable.
+                If existed Then
+                    System.IO.File.Replace(tempPath, filePath, Nothing)
+                Else
+                    System.IO.File.Move(tempPath, filePath)
+                End If
                 tempPath = Nothing
 
                 ApDashboardLog($"📅 Schedule saved to: {filePath} ({schedule.Tasks.Count} task(s))", "step")
