@@ -163,9 +163,11 @@ public static class LocalFileLock
                 Thread.Sleep(wait);
                 wait = Math.Min(wait * 2, 200);
             }
-            catch (IOException)
+            catch (IOException e)
             {
-                throw new JailException("STORE_BUSY", "Another Ask Inky window is just saving this setting. Please try again.");
+                var busy = new JailException("STORE_BUSY", "Another Ask Inky window is just saving this setting. Please try again.");
+                busy.Data["cause"] = e.GetType().Name + " 0x" + e.HResult.ToString("X8");     // the real reason for the log and the tests
+                throw busy;
             }
         }
     }

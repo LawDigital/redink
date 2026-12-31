@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Part of "Red Ink" (Ask Inky). Copyright (c) LawDigital AG, Switzerland.
+     File: Dialogs.wxs
+     2.1.44: the windows of the installer, written for Ask Inky: licence, progress, end (with "Ask Inky jetzt starten"), repair/remove,
+     cancel, files in use, no space, error. No dialog, text or picture of the WiX Toolset is used. The names ErrorText, A, C, I, N, O, R, Y,
+     FilesInUse and FileInUseProcess are fixed by Windows Installer. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <Binary Id="AskInkyPicture" SourceFile="$(var.SourceDir)\RedInk.ico" />
+    <Property Id="DefaultUIFont" Value="AskInkyText" />
+    <Property Id="ErrorDialog" Value="SetupErrorDlg" />
+    <Property Id="STARTASKINKY" Value="1" />
+    <Property Id="SETUPTASK" Value="Install" />
+
+    <UI Id="AskInkyUi">
+      <TextStyle Id="AskInkyText" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="AskInkyTitle" FaceName="Segoe UI" Size="14" Bold="yes" Red="180" Green="35" Blue="45" />
+      <ProgressText Action="CloseAskInky" Message="Ask Inky wird geschlossen" />
+
+      <!-- First installation and update -->
+      <Dialog Id="SetupLicenseDlg" Width="370" Height="270" Title="Ask Inky">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="Title" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Text="{\AskInkyTitle}Ask Inky installieren" />
+        <Control Id="Intro" Type="Text" X="48" Y="33" Width="306" Height="14" Transparent="yes" NoPrefix="yes" Text="Bitte zuerst die Lizenzbedingungen lesen." />
+        <Control Id="License" Type="ScrollableText" X="16" Y="52" Width="338" Height="150" Sunken="yes">
+          <Text SourceFile="$(var.SourceDir)\License.rtf" />
+        </Control>
+        <Control Id="Accept" Type="CheckBox" X="16" Y="208" Width="338" Height="16" Property="LICENSEACCEPTED" CheckBoxValue="1" Text="Ich &amp;akzeptiere die Lizenzbedingungen" />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Install" Type="PushButton" X="208" Y="241" Width="70" Height="18" Default="yes" Text="&amp;Installieren"
+                 EnableCondition="LICENSEACCEPTED = &quot;1&quot;" DisableCondition="NOT (LICENSEACCEPTED = &quot;1&quot;)">
+          <Publish Event="SpawnDialog" Value="SetupNoSpaceDlg" Order="1" Condition="OutOfDiskSpace = 1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" Condition="NOT (OutOfDiskSpace = 1)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="284" Y="241" Width="70" Height="18" Cancel="yes" Text="Abbrechen">
+          <Publish Event="SpawnDialog" Value="SetupCancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- This version is installed already -->
+      <Dialog Id="SetupChangeDlg" Width="370" Height="270" Title="Ask Inky">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="Title" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Text="{\AskInkyTitle}Ask Inky ist bereits installiert" />
+        <Control Id="Repair" Type="PushButton" X="48" Y="64" Width="90" Height="18" Default="yes" Text="&amp;Reparieren">
+          <Publish Property="SETUPTASK" Value="Repair" Order="1" />
+          <Publish Event="ReinstallMode" Value="ecmus" Order="2" />
+          <Publish Event="Reinstall" Value="ALL" Order="3" />
+          <Publish Event="EndDialog" Value="Return" Order="4" />
+        </Control>
+        <Control Id="RepairText" Type="Text" X="48" Y="86" Width="306" Height="26" Transparent="yes" NoPrefix="yes" Text="Stellt fehlende oder beschädigte Programmdateien und Einträge wieder her." />
+        <Control Id="Remove" Type="PushButton" X="48" Y="126" Width="90" Height="18" Text="&amp;Entfernen">
+          <Publish Property="SETUPTASK" Value="Remove" Order="1" />
+          <Publish Event="Remove" Value="ALL" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="RemoveText" Type="Text" X="48" Y="148" Width="306" Height="26" Transparent="yes" NoPrefix="yes" Text="Entfernt Ask Inky und die gespeicherte Unterhaltung von diesem Computer." />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Cancel" Type="PushButton" X="284" Y="241" Width="70" Height="18" Cancel="yes" Text="Abbrechen">
+          <Publish Event="SpawnDialog" Value="SetupCancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupProgressDlg" Width="370" Height="270" Title="Ask Inky" Modeless="yes">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="InstallTitle" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\AskInkyTitle}Ask Inky wird installiert"
+                 ShowCondition="SETUPTASK = &quot;Install&quot;" />
+        <Control Id="RepairTitle" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\AskInkyTitle}Ask Inky wird repariert"
+                 ShowCondition="SETUPTASK = &quot;Repair&quot;" />
+        <Control Id="RemoveTitle" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\AskInkyTitle}Ask Inky wird entfernt"
+                 ShowCondition="SETUPTASK = &quot;Remove&quot;" />
+        <Control Id="Intro" Type="Text" X="48" Y="64" Width="306" Height="26" Transparent="yes" NoPrefix="yes" Text="Das kann einige Minuten dauern. Ein laufendes Ask Inky wird dabei geschlossen." />
+        <Control Id="Step" Type="Text" X="48" Y="100" Width="306" Height="14" Transparent="yes" NoPrefix="yes">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="Bar" Type="ProgressBar" X="48" Y="118" Width="306" Height="10" Text="Fortschritt">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Cancel" Type="PushButton" X="284" Y="241" Width="70" Height="18" Default="yes" Cancel="yes" Text="Abbrechen">
+          <Publish Event="SpawnDialog" Value="SetupCancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupDoneDlg" Width="370" Height="270" Title="Ask Inky">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="InstalledTitle" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\AskInkyTitle}Ask Inky ist bereit"
+                 ShowCondition="SETUPTASK &lt;&gt; &quot;Remove&quot;" />
+        <Control Id="RemovedTitle" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\AskInkyTitle}Ask Inky wurde entfernt"
+                 ShowCondition="SETUPTASK = &quot;Remove&quot;" />
+        <Control Id="Start" Type="CheckBox" X="48" Y="64" Width="306" Height="16" Hidden="yes" Property="STARTASKINKY" CheckBoxValue="1" Text="Ask Inky jetzt &amp;starten"
+                 ShowCondition="SETUPTASK &lt;&gt; &quot;Remove&quot;" />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="284" Y="241" Width="70" Height="18" Default="yes" Cancel="yes" Text="&amp;Fertig">
+          <Publish Event="DoAction" Value="LaunchAskInkyUi" Order="1" Condition="STARTASKINKY = &quot;1&quot; AND SETUPTASK &lt;&gt; &quot;Remove&quot;" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupStoppedDlg" Width="370" Height="270" Title="Ask Inky">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="Title" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Text="{\AskInkyTitle}Abgebrochen" />
+        <Control Id="Explain" Type="Text" X="48" Y="64" Width="306" Height="40" Transparent="yes" NoPrefix="yes" Text="Der Vorgang wurde nicht abgeschlossen. Für einen neuen Versuch die Installationsdatei noch einmal öffnen." />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="284" Y="241" Width="70" Height="18" Default="yes" Cancel="yes" Text="&amp;Schliessen">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupFailedDlg" Width="370" Height="270" Title="Ask Inky">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="Title" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Text="{\AskInkyTitle}Das hat nicht geklappt" />
+        <Control Id="Explain" Type="Text" X="48" Y="64" Width="306" Height="54" Transparent="yes" NoPrefix="yes" Text="Wegen eines Fehlers wurden die Änderungen rückgängig gemacht. Bitte Ask Inky beenden und die Installationsdatei noch einmal öffnen. Bleibt der Fehler, hilft die Administratorin oder der Administrator weiter." />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="284" Y="241" Width="70" Height="18" Default="yes" Cancel="yes" Text="&amp;Schliessen">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupCancelDlg" Width="260" Height="85" Title="Ask Inky">
+        <Control Id="Question" Type="Text" X="16" Y="16" Width="228" Height="28" Transparent="yes" NoPrefix="yes" Text="Wirklich abbrechen?" />
+        <Control Id="No" Type="PushButton" X="134" Y="56" Width="70" Height="18" Default="yes" Cancel="yes" Text="&amp;Nein">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Yes" Type="PushButton" X="56" Y="56" Width="70" Height="18" Text="&amp;Ja">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="SetupNoSpaceDlg" Width="260" Height="85" Title="Ask Inky">
+        <Control Id="Explain" Type="Text" X="16" Y="12" Width="228" Height="38" Transparent="yes" NoPrefix="yes" Text="Auf dem Laufwerk ist zu wenig Platz frei. Bitte Platz schaffen und dann noch einmal auf «Installieren» klicken." />
+        <Control Id="Ok" Type="PushButton" X="95" Y="56" Width="70" Height="18" Default="yes" Cancel="yes" Text="&amp;OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <!-- Shown by Windows Installer itself when program files are still locked -->
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="Ask Inky" KeepModeless="yes">
+        <Control Id="Picture" Type="Icon" X="16" Y="12" Width="24" Height="24" IconSize="32" FixedSize="yes" ToolTip="Ask Inky" Text="AskInkyPicture" />
+        <Control Id="Title" Type="Text" X="48" Y="12" Width="306" Height="20" Transparent="yes" NoPrefix="yes" Text="{\AskInkyTitle}Dateien sind noch in Gebrauch" />
+        <Control Id="Explain" Type="Text" X="48" Y="40" Width="306" Height="40" Transparent="yes" NoPrefix="yes" Text="Bitte diese Programme schliessen und dann «Wiederholen» wählen. Mit «Ignorieren» ist danach vielleicht ein Neustart von Windows nötig." />
+        <Control Id="List" Type="ListBox" X="48" Y="86" Width="306" Height="120" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+        <Control Id="Line" Type="Line" X="0" Y="232" Width="370" Height="0" />
+        <Control Id="Retry" Type="PushButton" X="132" Y="241" Width="70" Height="18" Default="yes" Text="&amp;Wiederholen">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="208" Y="241" Width="70" Height="18" Text="&amp;Ignorieren">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="284" Y="241" Width="70" Height="18" Cancel="yes" Text="Abbrechen">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Messages of Windows Installer; it shows only the buttons that fit the message and puts them in place -->
+      <Dialog Id="SetupErrorDlg" Width="270" Height="105" Title="Ask Inky" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="16" Y="12" Width="238" Height="60" TabSkip="no" Transparent="yes" NoPrefix="yes" Text="Fehler" />
+        <Control Id="A" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="Abbrechen"><Publish Event="EndDialog" Value="ErrorAbort" /></Control>
+        <Control Id="C" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="Abbrechen"><Publish Event="EndDialog" Value="ErrorCancel" /></Control>
+        <Control Id="I" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="&amp;Ignorieren"><Publish Event="EndDialog" Value="ErrorIgnore" /></Control>
+        <Control Id="N" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="&amp;Nein"><Publish Event="EndDialog" Value="ErrorNo" /></Control>
+        <Control Id="O" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="&amp;OK"><Publish Event="EndDialog" Value="ErrorOk" /></Control>
+        <Control Id="R" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="&amp;Wiederholen"><Publish Event="EndDialog" Value="ErrorRetry" /></Control>
+        <Control Id="Y" Type="PushButton" X="107" Y="80" Width="56" Height="17" TabSkip="yes" Text="&amp;Ja"><Publish Event="EndDialog" Value="ErrorYes" /></Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="SetupLicenseDlg" Before="SetupProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="SetupChangeDlg" Before="SetupProgressDlg" Condition="Installed AND NOT Preselected" />
+        <Show Dialog="SetupProgressDlg" Before="ExecuteAction" Condition="1" />
+        <Show Dialog="SetupDoneDlg" OnExit="success" />
+        <Show Dialog="SetupStoppedDlg" OnExit="cancel" />
+        <Show Dialog="SetupFailedDlg" OnExit="error" />
+      </InstallUISequence>
+    </UI>
+  </Fragment>
+</Wix>

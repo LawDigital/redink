@@ -25,6 +25,7 @@ Public NotInheritable Class AssistantContext
     Private form As AssistantForm
     Private settingsForm As SettingsForm
     Private config As ClientConfig
+    Private keptSession As SavedSession        ' W1040 round 6, N1: from before the update, until the question window exists
     Private capturing As Boolean
     Private busy As Boolean
     Private exiting As Boolean
@@ -38,6 +39,8 @@ Public NotInheritable Class AssistantContext
     Private pendingAutoRegistered As ClientConfig
 
     Private ReadOnly startedByAutostart As Boolean
+    Private ReadOnly startedByUpdate As Boolean
+    Private updateOutcome As String = ""
     ' 2.1.15 W911 (DARO UID 2225): dictation from the person's own Inky Prompter phone (off by default).
     Private dictationItem As System.Windows.Forms.ToolStripMenuItem
     Private dictationEnterItem As System.Windows.Forms.ToolStripMenuItem
@@ -45,9 +48,11 @@ Public NotInheritable Class AssistantContext
     Private dictationIndicator As DictationIndicator
     Private dictationAccount As String = ""
 
-    Public Sub New(Optional autostart As Boolean = False)
+    Public Sub New(Optional autostart As Boolean = False, Optional afterUpdate As Boolean = False)
         startedByAutostart = autostart
+        startedByUpdate = afterUpdate
         config = ConfigStore.Load()
+        keptSession = SavedSession.Take(SavedSession.DefaultPath)      ' at every start: never longer on disk than needed
         initialConfigurationNeeded = Not ConfigStore.LoadFailed AndAlso Not ConfigStore.HasSavedHelperHost AndAlso
             String.IsNullOrEmpty(config.ApiKeyProtected) AndAlso String.IsNullOrEmpty(config.DeviceTokenProtected)
         ' A new HelperLink outranks saved credentials; an applied one-time link is never fetched again.
@@ -85,14 +90,16 @@ Public NotInheritable Class AssistantContext
         AddHandler uiHeartbeatTimer.Tick, AddressOf PulseUi
         uiHeartbeatTimer.Start()
         uiStallMonitor = New System.Threading.Timer(AddressOf CheckUiHeartbeat, Nothing, 10000, 5000)
-        ' P18 W367 (DARO UID 569): start with Windows as set (first start: installer default, else on).
+        ' P18 W367 (DARO UID 569): the installed copy starts with Windows as set (first start: installer default, else on).
         ApplyAutostartSetting()
         ' P18 W367/W430: self-update check a minute after start, then every 5 minutes a cheap look whether a check
         ' (20-hour rhythm), a retry (1 hour after an unreachable Helper) or a waiting install (idle moment) is due.
         FinishUpdateBookkeeping()
         Dim updateTimer As New System.Windows.Forms.Timer With {.Interval = 60000}
         AddHandler updateTimer.Tick, Sub(sender As Object, e As System.EventArgs)
+                                         If updateTimer.Interval <> 300000 Then HelperModern.CleanupUpdates(True)   ' the update helper has ended by now
                                          updateTimer.Interval = 300000
+                                         TellRestartWanted()
                                          CheckForUpdateAsync()
                                      End Sub
         updateTimer.Start()
@@ -301,6 +308,7 @@ Public NotInheritable Class AssistantContext
             ' The question window is always opened by the person (hotkey, tray, start, after their sign-in).
             Dim how As String = WindowFront.Bring(form, True)
             If how <> "direct" Then ClientLog.Write("assistant.foreground." & how)
+            If capture Then form.SourceIsBehind()
             form.FocusQuestion()
         Catch ex As System.Exception
             ClientLog.Write("assistant.open.failed", ex)
@@ -340,6 +348,7 @@ Public NotInheritable Class AssistantContext
             If png Is Nothing Then Return
             ClientLog.Write("ocr.capture.selected.bytes=" & png.Length.ToString(System.Globalization.CultureInfo.InvariantCulture))
             Dim text As String
+            Dim askedBy As Integer = AccountNumber
             Using progress As New OcrProgressForm()
                 progress.Show()
                 progress.Refresh()
@@ -349,7 +358,7 @@ Public NotInheritable Class AssistantContext
                     progress.Close()
                 End Try
             End Using
-            If exiting Then Return
+            If exiting OrElse askedBy <> AccountNumber Then Return
             If form Is Nothing OrElse form.IsDisposed Then form = New AssistantForm(Me)
             form.LoadSelection(text)
             form.Show()
@@ -495,6 +504,7 @@ Public NotInheritable Class AssistantContext
     Private Sub OpenOnStart(sender As Object, e As System.EventArgs)
         RemoveHandler System.Windows.Forms.Application.Idle, AddressOf OpenOnStart
         If exiting Then Return
+        TellUpdateOutcome()
         ' The startup registry check runs first (it may sign Ask Inky in, or opens the sign-in itself).
         If startupRegistrationPending OrElse (startupRegistryCheckNeeded AndAlso startupInitializationStarted) Then
             Dim retry As New System.Windows.Forms.Timer With {.Interval = 400}
@@ -508,7 +518,7 @@ Public NotInheritable Class AssistantContext
         If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed Then Return ' first-run sign-in already open
         ' 2.1.13 (BUG-11906): started by a set-up or connect link: that link asks first and then opens the right window.
         If System.IO.File.Exists(Program.PendingSetupPath) OrElse System.IO.File.Exists(Program.PendingConnectPath) Then Return
-        If startedByAutostart AndAlso Not NeedsSignIn() Then Return
+        If Not UpdateWatch.OpensAtStart(startedByAutostart, startedByUpdate, updateOutcome, NeedsSignIn()) Then Return
         OpenForPerson()
     End Sub
 
@@ -545,6 +555,7 @@ Public NotInheritable Class AssistantContext
             ocrHotkeys.TryApply(OcrShortcutConfig(previous), False)
             Throw
         End Try
+        If SavedSession.OtherAccount(config, candidate) Then ForgetConversation()
         config = candidate
         ApplyMenuLanguage()
         initialConfigurationNeeded = False
@@ -560,6 +571,35 @@ Public NotInheritable Class AssistantContext
         Return True
     End Function
 
+    Friend Sub KeepSession(session As SavedSession)
+        keptSession = session
+    End Sub
+
+    ' For the new question window; afterwards the window holds it and no file stays.
+    Friend Function TakeKeptSession() As SavedSession
+        Dim session As SavedSession = keptSession
+        keptSession = Nothing
+        If session IsNot Nothing Then SavedSession.Discard(SavedSession.DefaultPath)
+        Return session
+    End Function
+
+    ' O1: counts sign-outs and account changes. An answer, a file or a screen region that was asked for before is dropped.
+    Private accountChanges As Integer
+
+    Friend ReadOnly Property AccountNumber As Integer
+        Get
+            Return accountChanges
+        End Get
+    End Property
+
+    ' W1040 round 6, N1: signed out or another account: nothing of the first person stays, in no place.
+    Private Sub ForgetConversation()
+        accountChanges += 1
+        keptSession = Nothing
+        SavedSession.Discard(SavedSession.DefaultPath)
+        If form IsNot Nothing AndAlso Not form.IsDisposed Then form.ForgetConversation()
+    End Sub
+
     Friend Sub CommitCredentials(registered As ClientConfig)
         ' One-time registration must survive closing settings, independent of unsaved hotkey edits.
         Dim candidate As ClientConfig = ConfigStore.Clone(config)
@@ -572,6 +612,7 @@ Public NotInheritable Class AssistantContext
         candidate.DeviceTokenProtected = registered.DeviceTokenProtected
         candidate.AppliedRegistryLinkFingerprint = registered.AppliedRegistryLinkFingerprint
         ConfigStore.Save(candidate)
+        If SavedSession.OtherAccount(config, candidate) Then ForgetConversation()
         config = candidate
         ApplyMenuLanguage()
         initialConfigurationNeeded = False
@@ -602,7 +643,7 @@ Public NotInheritable Class AssistantContext
     ' (/askinky/update.json answers 404 otherwise, also on every older Helper).
     ' P18 W430 (DARO UID 651, BUG-4881..4883): fully automatic. No question to the user: a newer version that the
     ' Helper offers and that passes size, SHA-256 and the Authenticode signer check is installed silently while Ask
-    ' Inky is idle (no open window, no running request); otherwise the install waits a few minutes. Ask Inky restarts
+    ' Inky is idle (no open window, no running request, no dictation); otherwise the install waits a few minutes. Ask Inky restarts
     ' itself after the install (AUTOSTARTAFTERINSTALL=1). A version that does not install is tried at most 3 times.
     Private updateCheckRunning As Boolean
     Private nextUpdateTryUtc As System.DateTime = System.DateTime.MinValue
@@ -611,7 +652,7 @@ Public NotInheritable Class AssistantContext
     Private Const MaxUpdateAttempts As Integer = 3
 
     Private Function UserIsActive() As Boolean
-        If busy OrElse capturing Then Return True
+        If busy OrElse capturing OrElse WindowFront.DictationTyping Then Return True
         If form IsNot Nothing AndAlso Not form.IsDisposed AndAlso form.Visible Then Return True
         If settingsForm IsNot Nothing AndAlso Not settingsForm.IsDisposed AndAlso settingsForm.Visible Then Return True
         Return False
@@ -625,7 +666,7 @@ Public NotInheritable Class AssistantContext
         Try
             ' A verified installer is already waiting for an idle moment.
             If pendingUpdatePath.Length > 0 AndAlso System.IO.File.Exists(pendingUpdatePath) Then
-                TryInstallPending()
+                Await TryInstallPending()
                 Return
             End If
             If System.DateTime.UtcNow - config.LastUpdateCheckUtc < System.TimeSpan.FromHours(20) Then Return
@@ -654,7 +695,7 @@ Public NotInheritable Class AssistantContext
             ClientLog.Write("update.verified version=" & info.Version)
             pendingUpdatePath = path
             pendingUpdateVersion = info.Version
-            TryInstallPending()
+            Await TryInstallPending()
         Catch ex As System.Exception
             ' Refused package (signature/hash) or download failure: logged, no dialog, next try after the 20-hour pause.
             ClientLog.Write("update.failed", ex)
@@ -663,33 +704,98 @@ Public NotInheritable Class AssistantContext
         End Try
     End Sub
 
-    Private Sub TryInstallPending()
-        If exiting Then Return
-        If UserIsActive() Then
-            ClientLog.Write("update.deferred.user-active version=" & pendingUpdateVersion)
-            nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(4)   ' next 5-minute tick tries again
-            Return
+    Private announcedUpdateVersion As String = ""
+
+    ' 2.1.28 (DARO UID 2546, BUG-18930): first the message at the tray icon, then time to read it, then the installation
+    ' without a window. Before, the message disappeared at once, because Ask Inky ended right after it.
+    Private Async Function TryInstallPending() As System.Threading.Tasks.Task
+        If exiting OrElse DeferUpdate() Then Return
+        If announcedUpdateVersion <> pendingUpdateVersion Then
+            announcedUpdateVersion = pendingUpdateVersion      ' once per version, also when the person becomes active meanwhile
+            TellUpdate("desktop.updateInstalling", pendingUpdateVersion, System.Windows.Forms.ToolTipIcon.None)
+            Await System.Threading.Tasks.Task.Delay(8000)
+            If exiting Then Return
+            If DeferUpdate() Then
+                announcedUpdateVersion = ""                    ' the later installation is announced again
+                Return
+            End If
         End If
+        ' W1040 round 5, U1: closing the question window only hides it. Its question, answers and conversation go on in the next
+        ' version; when they cannot be kept, there is no update now.
         Dim attempt As ClientConfig = ConfigStore.Clone(config)
         attempt.UpdateAttemptCount = If(attempt.UpdateAttemptVersion = pendingUpdateVersion, attempt.UpdateAttemptCount + 1, 1)
         attempt.UpdateAttemptVersion = pendingUpdateVersion
-        ConfigStore.Save(attempt)
+        Try
+            If form IsNot Nothing AndAlso Not form.IsDisposed Then
+                SavedSession.Save(form.CurrentSession(), SavedSession.DefaultPath)
+            ElseIf keptSession IsNot Nothing Then
+                SavedSession.Save(keptSession, SavedSession.DefaultPath)       ' two updates before the window was opened
+            End If
+            ConfigStore.Save(attempt)
+        Catch ex As System.Exception
+            ClientLog.Write("update.deferred.not-kept", ex)
+            SavedSession.Discard(SavedSession.DefaultPath)                     ' Ask Inky goes on: no file stays
+            announcedUpdateVersion = ""
+            nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(55)
+            Return
+        End Try
         config = attempt
         ClientLog.Write("update.install.start version=" & pendingUpdateVersion & " attempt=" & attempt.UpdateAttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        Dim package As String = pendingUpdatePath
+        pendingUpdatePath = ""
         Try
-            TrayNotice(4000, "Ask Inky", UiStrings.GetText("desktop.updateInstalling", config.UiLanguage).Replace("{version}", pendingUpdateVersion), System.Windows.Forms.ToolTipIcon.None, alwaysBalloon:=True)   ' W945 (UID 2310): no big blue info circle
+            UpdateWatch.Start(package)
+        Catch ex As System.Exception
+            ' W1040 round 5, U3: neither the helper process nor the installer can be started. Ask Inky goes on; next try with the
+            ' next daily check, at most MaxUpdateAttempts times.
+            ClientLog.Write("update.install.start.failed", ex)
+            SavedSession.Discard(SavedSession.DefaultPath)
+            TellUpdate(If(config.UpdateAttemptCount >= MaxUpdateAttempts, "desktop.updateStopped", "desktop.updateFailed"), pendingUpdateVersion, System.Windows.Forms.ToolTipIcon.Warning)
+            Return
+        End Try
+        ExitThread()
+    End Function
+
+    Private Function DeferUpdate() As Boolean
+        If Not UserIsActive() Then Return False
+        ClientLog.Write("update.deferred.user-active version=" & pendingUpdateVersion)
+        nextUpdateTryUtc = System.DateTime.UtcNow.AddMinutes(4)   ' next 5-minute tick tries again
+        Return True
+    End Function
+
+    Private Sub TellUpdate(key As String, version As String, icon As System.Windows.Forms.ToolTipIcon)
+        Try
+            TrayNotice(8000, "Ask Inky", UiStrings.GetText(key, config.UiLanguage).Replace("{version}", version).Replace("{current}", HelperModern.ClientVersion), icon, alwaysBalloon:=True)   ' W945 (UID 2310): no big blue info circle
         Catch ex As System.Exception
             ClientLog.Write("update.balloon.failed", ex)
         End Try
-        HelperModern.StartInstaller(pendingUpdatePath)
-        pendingUpdatePath = ""
-        ExitThread()
+    End Sub
+
+    Private updateOutcomeTold As Boolean
+    Private updateOutcomeVersion As String = ""
+
+    ' One message at the tray icon after the restart; a failed update is told once, not at every start.
+    Private Sub TellUpdateOutcome()
+        If updateOutcomeTold OrElse updateOutcome.Length = 0 Then Return
+        updateOutcomeTold = True
+        TellUpdate(If(updateOutcome = "done", "desktop.updateDone", If(updateOutcome = "failed", "desktop.updateFailed", "desktop.updateStopped")),
+                   If(updateOutcome = "done", HelperModern.ClientVersion, updateOutcomeVersion),
+                   If(updateOutcome = "done", System.Windows.Forms.ToolTipIcon.None, System.Windows.Forms.ToolTipIcon.Warning))
+    End Sub
+
+    ' 2.1.44: the update is installed, but Windows has to be restarted. One message; Ask Inky never restarts Windows.
+    Private Sub TellRestartWanted()
+        If exiting OrElse Not UpdateWatch.TakeRestartNote(UpdateWatch.RestartNotePath, System.DateTime.UtcNow.AddMilliseconds(-System.Environment.TickCount64)) Then Return
+        TellUpdate("desktop.updateRestart", HelperModern.ClientVersion, System.Windows.Forms.ToolTipIcon.None)
     End Sub
 
     ' Called once at start: a finished update clears its attempt counter, old installers are removed.
     Private Sub FinishUpdateBookkeeping()
         Try
-            If config.UpdateAttemptVersion.Length > 0 AndAlso Not HelperModern.IsNewer(config.UpdateAttemptVersion, HelperModern.ClientVersion) Then
+            updateOutcomeVersion = config.UpdateAttemptVersion
+            updateOutcome = UpdateWatch.Outcome(config.UpdateAttemptVersion, config.UpdateAttemptCount, HelperModern.ClientVersion, startedByUpdate, MaxUpdateAttempts)
+            If updateOutcome = "failed" OrElse updateOutcome = "stopped" Then ClientLog.Write("update.failed." & updateOutcome & " version=" & config.UpdateAttemptVersion)
+            If updateOutcome = "done" Then
                 Dim done As ClientConfig = ConfigStore.Clone(config)
                 ClientLog.Write("update.installed version=" & HelperModern.ClientVersion)
                 done.UpdateAttemptVersion = ""
@@ -705,9 +811,10 @@ Public NotInheritable Class AssistantContext
 
     Private Sub ApplyAutostartSetting()
         Try
-            ' Not chosen yet: follow the installer default on every start without writing config.json
-            ' (an early config.json would end the first-run setup).
-            Autostart.Apply(If(config.StartWithWindows.HasValue, config.StartWithWindows.Value, Autostart.InstallerDefault()))
+            ' 2.1.44 (BUG-19507): settings that can not be read: what Windows does now counts as the choice, so the next saving
+            ' does not switch it on again.
+            If ConfigStore.LoadFailed Then config.StartWithWindows = Autostart.Current.IsEnabled()
+            Autostart.Current.AtStart(config.StartWithWindows, ConfigStore.LoadFailed)
         Catch ex As System.Exception
             ClientLog.Write("autostart.startup.failed", ex)
         End Try
@@ -1001,6 +1108,8 @@ Public NotInheritable Class AssistantContext
             dictation = New DictationReceiver(Function() config)
             AddHandler dictation.StateChanged, AddressOf DictationStateChanged
             AddHandler dictation.RestDropped, AddressOf DictationRestDropped           ' W951 (P43-P010)
+            AddHandler dictation.RestLost, AddressOf DictationRestLost                 ' 2.1.28 (P44-P040)
+            SelectionReader.Warm()                                                      ' tells two fields of a web page apart (P44-P003)
             dictationIndicator = New DictationIndicator(config.UiLanguage, config.DarkMode)
             AddHandler dictationIndicator.TurnOff, Sub()
                                                        If config.DictationReceiver Then ToggleDictation()
@@ -1019,6 +1128,7 @@ Public NotInheritable Class AssistantContext
         If dictation IsNot Nothing Then
             RemoveHandler dictation.StateChanged, AddressOf DictationStateChanged
             RemoveHandler dictation.RestDropped, AddressOf DictationRestDropped
+            RemoveHandler dictation.RestLost, AddressOf DictationRestLost
             dictation.Stop()
             dictation = Nothing
         End If
@@ -1090,11 +1200,20 @@ Public NotInheritable Class AssistantContext
     ' 2.1.20 W951 (P43-P010, BUG-16041): raised on the receiver's thread when the rest of a dictated segment was not
     ' typed because another window or field has the focus now. Short hint in the dictation window (no focus change).
     Private Sub DictationRestDropped()
+        ShowDictationNotice("desktop.dictation.restDropped", False)
+    End Sub
+
+    ' 2.1.28 (P44-P040): confirmed text was not typed at all. The person must repeat it, so this hint is never suppressed.
+    Private Sub DictationRestLost()
+        ShowDictationNotice("desktop.dictation.restLost", True)
+    End Sub
+
+    Private Sub ShowDictationNotice(textKey As String, warning As Boolean)
         Dim target As DictationIndicator = dictationIndicator
         If target Is Nothing OrElse target.IsDisposed Then Return
         Try
             target.BeginInvoke(Sub()
-                                   If Not target.IsDisposed Then target.ShowNotice("desktop.dictation.restDropped")
+                                   If Not target.IsDisposed Then target.ShowNotice(textKey, warning)
                                End Sub)
         Catch ex As System.Exception
             ClientLog.Write("dictation.indicator.notice.failed", ex)
