@@ -13269,7 +13269,7 @@
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Outlook (Preview)"
         "ProductCode" = "8:{1B573562-DA6E-442F-8560-C8A864020EBE}"
-        "PackageCode" = "8:{19BFF063-946F-4E3B-BDA6-E756FC1B3661}"
+        "PackageCode" = "8:{E527D7ED-5704-4FAF-BB90-E0F9FFA73ECF}"
         "UpgradeCode" = "8:{99732F52-349F-4A11-9CBC-20DF77F0750E}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"

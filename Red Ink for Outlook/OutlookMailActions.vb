@@ -210,7 +210,9 @@ End Class
 
 Partial Friend NotInheritable Class WordAutoPane
     Friend Function ChatSnapshot(ByRef selected As System.String) As ReplyTarget
-        If _closing OrElse _disconnected OrElse _acting OrElse Not IsTarget() Then Return Nothing
+        ' CaptureReply validates the pinned editor. Do not resolve the foreground
+        ' window again while the chat pane has focus or a review tick is yielding.
+        If Not MailSessionOpen() OrElse _acting OrElse _inTick Then Return Nothing
         Dim target = CaptureReply()
         If target Is Nothing Then Return Nothing
         selected = ""

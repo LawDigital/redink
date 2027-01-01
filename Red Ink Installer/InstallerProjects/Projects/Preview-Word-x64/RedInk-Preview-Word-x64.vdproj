@@ -13226,7 +13226,7 @@
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Word (Preview)"
         "ProductCode" = "8:{71A81BE4-F1B2-4587-927C-8C258C2E6DB7}"
-        "PackageCode" = "8:{0519375D-B0A0-4905-94FE-50029A9E1172}"
+        "PackageCode" = "8:{9F0623F9-0514-4C36-A7BE-8778DF76511E}"
         "UpgradeCode" = "8:{81F25B89-B8B0-4F54-8650-05EC11F20C89}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"

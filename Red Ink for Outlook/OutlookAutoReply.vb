@@ -302,7 +302,7 @@ Partial Friend NotInheritable Class WordAutoPane
     Private Function CaptureReply(Optional forGenerate As System.Boolean = False) As ReplyTarget
         If forGenerate Then
             If Not ReplyOwnerMatches(chat:=False) Then Return Nothing
-        ElseIf Not MailOwnsInput() OrElse Not IsTarget() Then
+        ElseIf Not MailOwnsInput() OrElse Not ChatTargetValid() Then
             Return Nothing
         End If
         RefreshReplyBoundary()

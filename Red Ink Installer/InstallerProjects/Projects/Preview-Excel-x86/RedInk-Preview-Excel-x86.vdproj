@@ -12879,7 +12879,7 @@
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Excel (Preview)"
         "ProductCode" = "8:{375EE1CF-68D1-40CA-942F-5113A86A59B0}"
-        "PackageCode" = "8:{798C4236-6D6F-4673-808E-20EFD46DEB74}"
+        "PackageCode" = "8:{5E147A32-AE22-4638-BCF4-430FEEF854B6}"
         "UpgradeCode" = "8:{71903376-5275-44CA-9A5E-30AEC2282B47}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
