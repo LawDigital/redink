@@ -1321,17 +1321,31 @@ Partial Friend NotInheritable Class OutlookMailChat
                                    Optional ByRef unavailable As System.Boolean = False) As System.Boolean
         unavailable = False
         If Not Showing Then Return False
-        If afterRequest AndAlso Review IsNot Nothing Then
-            Return Review.MailOwner Is WindowOwner AndAlso Review.MailDraft Is Source AndAlso Review.ChatTargetValid(unavailable)
-        End If
-        If Globals.ThisAddIn.Application.ActiveWindow() IsNot WindowOwner Then Return False
         If Review Is Nothing Then
+            If Globals.ThisAddIn.Application.ActiveWindow() IsNot WindowOwner Then Return False
             Dim current As New MailChatSelection(WindowOwner)
             Return current.SameAs(_readMails)
         End If
-        Dim draft As Microsoft.Office.Interop.Outlook.MailItem = Nothing
-        Dim editor = Globals.ThisAddIn.DraftEditor(WindowOwner, draft)
-        Return draft Is Source AndAlso editor IsNot Nothing AndAlso editor Is Review.Document AndAlso Review.CanResumeMail(draft)
+        ' An Auto pane can precede its first WordEditor. Bind only that exact
+        ' unsent item, never another active window, and never rebind after Send.
+        If Source Is Nothing OrElse Review.MailOwner IsNot WindowOwner OrElse
+           Review.MailDraft IsNot Source OrElse Not Review.MailSessionOpen() Then Return False
+        If Not afterRequest AndAlso Review.Document Is Nothing Then
+            Dim editor = Globals.ThisAddIn.PinnedDraftEditor(WindowOwner, Source, unavailable)
+            If editor Is Nothing Then Return False
+            If Not Review.BindMailEditor(editor) Then
+                unavailable = Review.MailSessionOpen() AndAlso Review.Document Is Nothing
+                Return False
+            End If
+        End If
+        Return Review.ChatTargetValid(unavailable)
+    End Function
+
+    Private Function BeginMailRequest(app As ThisAddIn) As System.Threading.CancellationTokenSource
+        Dim pending = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(app.HostWindowLifetimeToken)
+        _request = pending
+        _turnId = System.Guid.NewGuid().ToString("N")
+        Return pending
     End Function
 
     Private Function MailWindowActive() As System.Boolean
@@ -1381,7 +1395,7 @@ Partial Friend NotInheritable Class OutlookMailChat
         Dim proposed As System.String = ""
         Dim target As WordAutoPane.ReplyTarget = Nothing
         Dim phase As System.String = "capture"
-        Dim preflight = "Select the original message or return to the draft and try again."
+        Dim preflight = "Inky could not prepare this request. Nothing was sent."
         Try
             If _request IsNot Nothing OrElse _loading OrElse Not Showing OrElse (Not findingOnly AndAlso System.String.IsNullOrWhiteSpace(_input.Text)) Then Return
             app = Globals.ThisAddIn
@@ -1406,20 +1420,65 @@ Partial Friend NotInheritable Class OutlookMailChat
                     Throw New System.InvalidOperationException()
                 End If
                 _readMails = reading
-            ElseIf MailInputProtected() Then
-                preflight = "Finish your entry, then return to Inky Chat and send your request again."
-                Throw New System.InvalidOperationException()
-            ElseIf Not CurrentSource() Then
-                Throw New System.InvalidOperationException()
+            ElseIf findingOnly Then
+                preflight = "Reopen this suggestion from Inky Auto in the original draft. Nothing was sent."
+                If MailInputProtected() OrElse Not CurrentSource() Then Throw New System.InvalidOperationException()
             End If
             Dim selected As System.String = ""
             Dim subject As System.String = ""
             Dim thread As System.String = ""
             If composing Then
-                subject = If(Source.Subject, "")
-                target = Review.ChatSnapshot(selected)
-                If target Is Nothing Then Throw New System.InvalidOperationException()
+                ' Only the read-only capture may retry. A request, a review dialog
+                ' or a write must never be replayed, even if Outlook becomes busy.
+                CheckAge()
+                Dim promptAtSend = _input.Text
+                Dim versionAtSend = _version
+                Dim scopeAtSend = _selection.Checked
+                sourceToken = BeginMailRequest(app)
+                For attempt As System.Int32 = 0 To 20
+                    sourceToken.Token.ThrowIfCancellationRequested()
+                    If Not Showing OrElse _request IsNot sourceToken OrElse Not Review.MailSessionOpen() Then Throw New System.OperationCanceledException()
+                    phase = "draft-editor"
+                    If Not Review.MailOwnsInput() OrElse (attempt > 0 AndAlso Not OwnsMailInput()) Then
+                        preflight = "Return to Inky Chat when you have finished typing in Outlook. Nothing was sent."
+                        Throw New System.InvalidOperationException()
+                    End If
+                    Dim unavailable As System.Boolean = False
+                    Try
+                        If CurrentSource(unavailable:=unavailable) Then
+                            phase = "draft-snapshot"
+                            target = Review.ChatSnapshot(selected)
+                        ElseIf Not unavailable Then
+                            preflight = "The original draft or its editor has changed. Reopen Inky Chat in the draft. Nothing was sent."
+                            Throw New System.InvalidOperationException()
+                        End If
+                    Catch ex As System.Runtime.InteropServices.COMException
+                        System.Diagnostics.Trace.WriteLine("MailChat.Capture " & phase & " " & ex.HResult.ToString("X8"))
+                    End Try
+                    If _version <> versionAtSend OrElse _selection.Checked <> scopeAtSend OrElse
+                       Not System.String.Equals(_input.Text, promptAtSend, System.StringComparison.Ordinal) Then
+                        preflight = "The request or scope changed while Outlook was opening the draft. Check it and send again. Nothing was sent."
+                        Throw New System.InvalidOperationException()
+                    End If
+                    If target IsNot Nothing Then Exit For
+                    If attempt = 20 Then
+                        preflight = "Outlook could not read this draft yet. Nothing was sent. Please retry when the editor is ready."
+                        Throw New System.InvalidOperationException()
+                    End If
+                    If attempt = 0 Then
+                        Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OUTLOOK_CHAT_CAPTURE_WAIT", "turn=" & _turnId & " phase=" & phase)
+                        _status.Text = "Waiting for Outlook to finish opening the draft…"
+                        UpdateCommands()
+                    End If
+                    Await System.Threading.Tasks.Task.Delay(250, sourceToken.Token)
+                    Await ThisAddIn.AutoUiThread()
+                Next
+                sourceToken.Token.ThrowIfCancellationRequested()
+                If Not Showing OrElse _request IsNot sourceToken Then Throw New System.OperationCanceledException()
+                subject = target.Subject
                 thread = target.Remainder
+                phase = "draft-context"
+                preflight = "Inky could not prepare the draft context. Nothing was sent."
             ElseIf Not findingOnly Then
                 Dim position As System.Int32 = 0
                 Try
@@ -1440,7 +1499,7 @@ Partial Friend NotInheritable Class OutlookMailChat
                 preflight = "Select text in the editable part of this draft or choose Mail."
                 Throw New System.InvalidOperationException()
             End If
-            CheckAge()
+            If Not composing Then CheckAge()
             Dim instruction = If(findingOnly, "", _input.Text.Trim())
             Dim received = singleSource IsNot Nothing AndAlso singleSource.Sent
             Dim rights As New MailChatPermissions(composing, _allow.Checked, selectionOnly, received)
@@ -1494,10 +1553,9 @@ Partial Friend NotInheritable Class OutlookMailChat
                 RefreshReading()
                 Throw New System.InvalidOperationException()
             End If
-            sourceToken = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(app.HostWindowLifetimeToken)
+            If sourceToken Is Nothing Then sourceToken = BeginMailRequest(app)
             Dim token = sourceToken.Token
-            _request = sourceToken
-            _turnId = System.Guid.NewGuid().ToString("N")
+            token.ThrowIfCancellationRequested()
             If Not findingOnly Then
                 _version = version
                 _lastPrompt = instruction
