@@ -71,6 +71,8 @@ Namespace Agents
             "SOURCE EVIDENCE RULE: Technical extraction success, a converted status, a complete text-layer pass or a file hash does not establish that the source contains the evidence needed for the requested task. " &
             "Check the material actually read against the requested scope. If it is already known to contain only metadata or repeated marginal text and lacks the required body content, report the source as insufficient or incomplete using the existing caller response contract; do not present an empty findings list as a completed review or infer absence from unread content. " &
             "Use an authorized recovery path when available; if necessary evidence remains unavailable, identify that limitation instead of claiming completion. Unknown extraction metadata alone is not a reason to block; a task asking only for metadata can be satisfied by adequate metadata. " &
+            "For a failed or partial batch, credit only individually identified sources for which readable content actually returned. Apply the same evidence rule to partial and blocked answers. A name, an error or an attempted call supplies no source content. " &
+            "When several candidate files may form one requested source, use the requester's grouping and inspect accessible titles or contents before selecting or ruling out that source. Attachment order alone does not establish relevance. " &
             "For each expressly requested research topic or designated source, check what the inspected material actually supports. One source may cover several topics. A URL by itself supplies no article content. " &
             "Acknowledge a newly received file only from this turn's host inventory or a confirmed retrieval linked to this turn. Distinguish earlier retained sources and names quoted in a message. For comparisons, identify which sources were actually inspected. " &
             "When delegating source-dependent work, pass the relevant inspected content or an accessible source reference using the existing source contract. Identify uncovered topics in the result. If the sole required source remains unavailable, report the dependent part as blocked. " &
@@ -284,7 +286,8 @@ Namespace Agents
         Private Function BuildFallbackRequiredGuardPrompt(untriedFallbackToolNames As IReadOnlyList(Of String)) As String
             Dim sb As New StringBuilder()
             sb.AppendLine("HOST FALLBACK REVIEW: No requested deliverable has been produced. The following untried tools are possible alternatives; their presence does not prove suitability or current exposure.")
-            sb.AppendLine("Review these candidates. Invoke an authorized suitable alternative if one can satisfy the remaining requirement; use the normal loader if needed. If none is usable, return blocked with the concrete limitation. Do not claim completion or promise future work.")
+            sb.AppendLine("Check whether one candidate or a sequence of authorized tools can meet the original requirements. For example, when reconstruction is permitted, a complete source read followed by creation and verification in the requested format may work. Preserve required structure and layout. Do not repeat completed writes.")
+            sb.AppendLine("If a suitable path exists, make its first necessary tool call now, using the normal loader if needed. Otherwise identify the concrete constraint that prevents using these candidates before returning blocked. Do not claim completion or promise future work.")
 
             For Each name As String In untriedFallbackToolNames
                 If String.IsNullOrWhiteSpace(name) Then Continue For

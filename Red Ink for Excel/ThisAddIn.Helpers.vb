@@ -12,8 +12,7 @@
 ' - AreAllCellsBlocked/CellProtected: Determines if cells are protected considering
 '   worksheet protection, cell lock status, and AllowEditRanges
 ' - GetNumberOfWords: Counts Unicode word tokens, ignoring purely numeric or symbol entries
-' - UndoAction: Restores cell states from undoStates collection using multiple fallback
-'   strategies for formulas (Formula, Formula2, FormulaR1C1) and values
+' - UndoAction: Restores confirmed entries on their original sheet, retaining failures.
 ' - InterpolateAtRuntime: Replaces placeholders in templates with ThisAddIn field/property values
 ' - VBAModuleWorking: Validates VBA helper module availability and version
 ' =============================================================================
@@ -122,164 +121,176 @@ Partial Public Class ThisAddIn
         Return True
     End Function
 
-    ''' <summary>
-    ''' Restores cells to their previous state from the undoStates collection.
-    ''' Uses multiple fallback strategies for formula restoration and disables
-    ''' calculation/events during the operation.
-    ''' </summary>
-    Public Sub UndoAction()
-        Try
-            Dim app As Excel.Application = Globals.ThisAddIn.Application
-            Dim totalCount As Integer = undoStates.Count
-            Dim restoredCount As Integer = 0
+    ' Only the legacy export and cell undo change application-wide state.
+    Private NotInheritable Class CommandExcelState
+        Private ReadOnly _app As Microsoft.Office.Interop.Excel.Application
+        Private ReadOnly _events, _screen As System.Boolean
+        Private ReadOnly _calculation As Microsoft.Office.Interop.Excel.XlCalculation
 
-            app.ScreenUpdating = False
-            app.EnableEvents = False
-            app.Calculation = Excel.XlCalculation.xlCalculationManual
+        Friend Sub New(app As Microsoft.Office.Interop.Excel.Application)
+            _app = app
+            _screen = app.ScreenUpdating
+            _events = app.EnableEvents
+            _calculation = app.Calculation
+        End Sub
 
-            Debug.WriteLine($"Starting undo of {undoStates.Count} states")
+        Friend Sub Pause()
+            _app.ScreenUpdating = False
+            _app.EnableEvents = False
+            If _calculation <> Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationManual Then
+                _app.Calculation = Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationManual
+            End If
+        End Sub
 
-            ' Process each saved state to restore the previous value or formula
-            For i As Integer = 0 To undoStates.Count - 1
-                Dim state = undoStates(i)
-                Try
-                    Dim ws As Excel.Worksheet = Nothing
-                    ' Get worksheet - use error handling to be safe
-                    Try
-                        ws = CType(app.ActiveWorkbook.Worksheets(CStr(state.WorksheetName)), Excel.Worksheet)
-                    Catch wsEx As Exception
-                        Debug.WriteLine($"Could not find worksheet {state.WorksheetName}: {wsEx.Message}")
-                        Continue For
-                    End Try
-
-                    ' Get the range on the worksheet
-                    Dim rng As Excel.Range = Nothing
-                    Try
-                        rng = ws.Range(state.CellAddress)
-                    Catch rngEx As Exception
-                        Debug.WriteLine($"Failed to get range {state.CellAddress}: {rngEx.Message}")
-                        Continue For
-                    End Try
-
-                    If rng IsNot Nothing Then
-                        Debug.WriteLine($"Processing {i + 1}/{totalCount}: {state.WorksheetName}!{state.CellAddress}")
-
-                        ' First, check if it's in a table
-                        Dim isTableCell As Boolean = False
-                        Try
-                            For Each tbl As Microsoft.Office.Interop.Excel.ListObject In ws.ListObjects
-                                If app.Intersect(tbl.Range, rng) IsNot Nothing Then
-                                    isTableCell = True
-                                    Debug.WriteLine($"  Cell is in table: {tbl.Name}")
-                                    Exit For
-                                End If
-                            Next
-                        Catch tableEx As Exception
-                            Debug.WriteLine($"  Table check error: {tableEx.Message}")
-                        End Try
-
-                        ' Now restore the value using different strategies
-                        If state.HadFormula Then
-                            Debug.WriteLine($"  Restoring formula: {state.OldFormula}")
-
-                            ' Try multiple approaches for formula restoration
-                            Dim success As Boolean = False
-
-                            ' Approach 1: Direct formula setting
-                            If Not success Then
-                                Try
-                                    rng.Formula = state.OldFormula
-                                    success = True
-                                    Debug.WriteLine("  Set using Formula")
-                                Catch ex As Exception
-                                    Debug.WriteLine($"  Formula method failed: {ex.Message}")
-                                End Try
-                            End If
-
-                            ' Approach 2: Formula2 (newer Excel versions)
-                            If Not success Then
-                                Try
-                                    rng.Formula2 = state.OldFormula
-                                    success = True
-                                    Debug.WriteLine("  Set using Formula2")
-                                Catch ex As Exception
-                                    Debug.WriteLine($"  Formula2 method failed: {ex.Message}")
-                                End Try
-                            End If
-
-                            ' Approach 3: FormulaR1C1 as fallback
-                            If Not success Then
-                                Try
-                                    rng.FormulaR1C1 = state.OldFormula
-                                    success = True
-                                    Debug.WriteLine("  Set using FormulaR1C1")
-                                Catch ex As Exception
-                                    Debug.WriteLine($"  FormulaR1C1 method failed: {ex.Message}")
-                                End Try
-                            End If
-
-                            ' Last resort: Set as value
-                            If Not success Then
-                                Try
-                                    rng.Value = state.OldValue
-                                    success = True
-                                    Debug.WriteLine("  Set using Value (fallback)")
-                                Catch ex As Exception
-                                    Debug.WriteLine($"  Value fallback failed: {ex.Message}")
-                                End Try
-                            End If
-
-                            If success Then restoredCount += 1
-                        Else
-                            Debug.WriteLine($"  Restoring value: {state.OldValue}")
-                            Try
-                                ' For non-formula cells, just set the value
-                                rng.Value = state.OldValue
-                                restoredCount += 1
-                            Catch ex As Exception
-                                Debug.WriteLine($"  Value restore error: {ex.Message}")
-                            End Try
-                        End If
-
-                        ' Force immediate update of this cell
-                        Try
-                            rng.Calculate()
-                        Catch ex As Exception
-                            ' Ignore calculation errors
-                        End Try
-                    End If
-                Catch ex As Exception
-                    Debug.WriteLine($"Error processing state {i}: {ex.Message}")
-                End Try
-
-                ' Force periodic UI refresh during long undos
-                If i Mod 5 = 0 Then
-                    app.ScreenUpdating = True
-                    System.Threading.Thread.Sleep(10)
-                    app.ScreenUpdating = False
-                End If
-            Next
-
-            Debug.WriteLine($"Undo complete: {restoredCount}/{totalCount} cells restored")
-            undoStates.Clear()
-            Dim result = Globals.Ribbons.Ribbon1.UpdateUndoButton()
-
-        Catch ex As System.Exception
-            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error during undo: " & ex.Message)
-        Finally
-            ' Always restore Excel's calculation settings
-            Dim app As Excel.Application = Globals.ThisAddIn.Application
-            app.ScreenUpdating = True
-            app.EnableEvents = True
-            app.Calculation = Excel.XlCalculation.xlCalculationAutomatic
-
-            ' Force a full recalculation to ensure all dependencies update
+        Friend Shared Sub Cleanup(errors As System.Collections.Generic.List(Of System.String), name As System.String, action As System.Action)
             Try
-                app.CalculateFull()
-            Catch ex As Exception
-                Debug.WriteLine($"Final calculation error: {ex.Message}")
+                action()
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Excel restore {0} failed. {1}", name, ex.Message)
+                errors.Add(name & " (" & ex.Message & ")")
             End Try
+        End Sub
+
+        Friend Sub Restore(errors As System.Collections.Generic.List(Of System.String), recalculate As System.Boolean)
+            If _calculation <> Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationManual Then
+                Cleanup(errors, "calculation", Sub() _app.Calculation = _calculation)
+            End If
+            If recalculate AndAlso _calculation = Microsoft.Office.Interop.Excel.XlCalculation.xlCalculationAutomatic Then
+                Cleanup(errors, "recalculation", Sub() _app.CalculateFull())
+            End If
+            Cleanup(errors, "events", Sub() _app.EnableEvents = _events)
+            Cleanup(errors, "screen updating", Sub() _app.ScreenUpdating = _screen)
+        End Sub
+    End Class
+
+    Private Shared Function CommandCellState(cell As Microsoft.Office.Interop.Excel.Range) As CellState
+        Dim sheet As Microsoft.Office.Interop.Excel.Worksheet = cell.Worksheet
+        Dim state As New CellState With {
+            .ChatSheet = sheet,
+            .CommandBook = DirectCast(sheet.Parent, Microsoft.Office.Interop.Excel.Workbook),
+            .WorksheetName = sheet.Name, .CellAddress = cell.Address,
+            .OldValue = cell.Value2, .OldNumberFormat = CStr(cell.NumberFormat),
+            .HadFormula = CBool(cell.HasFormula)
+        }
+        If state.HadFormula Then
+            state.OldFormula = CStr(cell.Formula)
+            Try
+                state.OriginalFormula2 = CStr(Microsoft.VisualBasic.Interaction.CallByName(cell, "Formula2", Microsoft.VisualBasic.CallType.Get))
+            Catch ex As System.Exception When TypeOf ex Is System.MissingMemberException OrElse TypeOf ex Is System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("Excel undo captured the A1 formula only. " & ex.HResult.ToString("X8"))
+            End Try
+        End If
+        Return state
+    End Function
+
+    Private Shared Sub RestoreCommandCell(state As CellState)
+        Dim cell As Microsoft.Office.Interop.Excel.Range = state.ChatSheet.Range(state.CellAddress)
+        If state.HadFormula Then
+            ' Never reinterpret A1 text as R1C1 or substitute the cached result.
+            If state.OriginalFormula2 IsNot Nothing Then
+                Microsoft.VisualBasic.Interaction.CallByName(cell, "Formula2", Microsoft.VisualBasic.CallType.Let, state.OriginalFormula2)
+            Else
+                cell.Formula = state.OldFormula
+            End If
+            If Not CBool(cell.HasFormula) OrElse Not System.String.Equals(CStr(cell.Formula), state.OldFormula, System.StringComparison.Ordinal) Then
+                Throw New System.InvalidOperationException("Excel did not restore the original formula.")
+            End If
+            If state.OriginalFormula2 IsNot Nothing AndAlso Not System.String.Equals(state.OriginalFormula2,
+                CStr(Microsoft.VisualBasic.Interaction.CallByName(cell, "Formula2", Microsoft.VisualBasic.CallType.Get)), System.StringComparison.Ordinal) Then
+                Throw New System.InvalidOperationException("Excel did not confirm the original Formula2.")
+            End If
+        ElseIf TypeOf state.OldValue Is System.String Then
+            WriteLiteralCell(cell, DirectCast(state.OldValue, System.String))
+        Else
+            cell.Value2 = state.OldValue
+            If CBool(cell.HasFormula) OrElse Not System.Object.Equals(cell.Value2, state.OldValue) Then
+                Throw New System.InvalidOperationException("Excel did not restore the original value.")
+            End If
+        End If
+        If state.OldNumberFormat IsNot Nothing Then
+            cell.NumberFormat = state.OldNumberFormat
+            If Not System.String.Equals(CStr(cell.NumberFormat), state.OldNumberFormat, System.StringComparison.Ordinal) Then
+                Throw New System.InvalidOperationException("Excel did not restore the original number format.")
+            End If
+        End If
+        If state.OldHorizontal IsNot Nothing Then cell.HorizontalAlignment = state.OldHorizontal
+        If state.OldVertical IsNot Nothing Then cell.VerticalAlignment = state.OldVertical
+    End Sub
+
+    Private Shared Sub CheckCommandUndoTarget(app As Microsoft.Office.Interop.Excel.Application)
+        Dim book As Microsoft.Office.Interop.Excel.Workbook = app.ActiveWorkbook
+        Dim sheet As Microsoft.Office.Interop.Excel.Worksheet = TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
+        Dim window As Microsoft.Office.Interop.Excel.Window = app.ActiveWindow
+        If window Is Nothing OrElse sheet Is Nothing OrElse window.SelectedSheets.Count <> 1 OrElse
+                Not SameExcelObject(window.ActiveSheet, sheet) Then
+            Throw New System.InvalidOperationException("Activate the original worksheet and ungroup sheets first.")
+        End If
+        For Each state As CellState In undoStates
+            If Not SameExcelObject(state.CommandBook, book) OrElse Not SameExcelObject(state.ChatSheet, sheet) OrElse
+                    Not SameExcelObject(state.ChatSheet.Parent, state.CommandBook) Then
+                Throw New System.InvalidOperationException("Return to the original workbook and worksheet before undoing this edit.")
+            End If
+        Next
+    End Sub
+
+    ' A BeforeClose event can still be cancelled. Only retire records for a workbook
+    ' that has actually left the live collection. Never redirect this click to chat undo.
+    Private Shared Function RetireClosedCommandBooks(app As Microsoft.Office.Interop.Excel.Application) As System.Int32
+        Dim openBooks As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Workbook)()
+        For Each book As Microsoft.Office.Interop.Excel.Workbook In app.Workbooks
+            openBooks.Add(book)
+        Next
+        Return undoStates.RemoveAll(Function(item) item.CommandBook IsNot Nothing AndAlso
+            Not openBooks.Exists(Function(book) SameExcelObject(book, item.CommandBook)))
+    End Function
+
+    Public Sub UndoAction()
+        If undoStates.Count = 0 Then
+            If HasChatUndo Then UndoChatEdit()
+            Return
+        End If
+        Dim settings As CommandExcelState = Nothing
+        Dim errors As New System.Collections.Generic.List(Of System.String)()
+        Dim total As System.Int32 = undoStates.Count
+        Dim restored As System.Int32 = 0
+        Try
+            Dim app As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
+            If RetireClosedCommandBooks(app) > 0 Then
+                Throw New System.InvalidOperationException("The original workbook was closed. Its undo entries have expired.")
+            End If
+            CheckCommandUndoTarget(app)
+            Dim last As CellState = undoStates(undoStates.Count - 1)
+            If last.Layout IsNot Nothing Then
+                last.Layout.Restore()
+                undoStates.RemoveAt(undoStates.Count - 1)
+                restored += 1
+            End If
+            If undoStates.Count > 0 Then
+                settings = New CommandExcelState(app)
+                settings.Pause()
+                For i As System.Int32 = undoStates.Count - 1 To 0 Step -1
+                    Dim state As CellState = undoStates(i)
+                    Try
+                        RestoreCommandCell(state)
+                        undoStates.RemoveAt(i)
+                        restored += 1
+                    Catch ex As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Red Ink undo failed at {0}. {1}", state.CellAddress, ex.Message)
+                        If errors.Count = 0 Then errors.Add(state.CellAddress & " — " & ex.Message)
+                    End Try
+                Next
+            End If
+        Catch ex As System.Exception
+            errors.Add(ex.Message)
+        Finally
+            If settings IsNot Nothing Then settings.Restore(errors, restored > 0)
+            UpdateChatUndo()
         End Try
+        If errors.Count > 0 Then
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox(
+                $"Red Ink undo restored {restored} of {total}. {undoStates.Count} pending." & System.Environment.NewLine &
+                System.String.Join(System.Environment.NewLine, errors))
+        End If
     End Sub
 
     ''' <summary>

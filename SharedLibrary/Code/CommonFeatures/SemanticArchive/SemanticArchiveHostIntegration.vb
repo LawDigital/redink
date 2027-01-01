@@ -119,12 +119,21 @@ Namespace SharedLibrary
             End Sub
         End Class
 
-        Public Shared Async Function PrepareAsync(context As SharedContext.ISharedContext,
+        Public Shared Function PrepareAsync(context As SharedContext.ISharedContext,
                                                   authoritativeRequest As System.String,
                                                   Optional scope As SemanticArchiveRunScope = Nothing,
                                                   Optional allowInteractiveSelection As System.Boolean = False,
                                                   Optional cancellationToken As System.Threading.CancellationToken = Nothing,
                                                   Optional conversation As System.String = Nothing) As System.Threading.Tasks.Task(Of SemanticArchiveHostRequest)
+            Return PrepareWithOwnerAsync(context, authoritativeRequest, scope, allowInteractiveSelection, cancellationToken, conversation, Nothing)
+        End Function
+
+        ' A view can dock, hide or close during retrieval. Do not retain a window
+        ' handle or a thread-local dialog scope across that asynchronous boundary.
+        Public Shared Async Function PrepareWithOwnerAsync(context As SharedContext.ISharedContext,
+                authoritativeRequest As System.String, scope As SemanticArchiveRunScope,
+                allowInteractiveSelection As System.Boolean, cancellationToken As System.Threading.CancellationToken,
+                conversation As System.String, resolveOwner As System.Func(Of System.Windows.Forms.IWin32Window)) As System.Threading.Tasks.Task(Of SemanticArchiveHostRequest)
             Dim result As New SemanticArchiveHostRequest With {
                 .AuthoritativeRequest = If(authoritativeRequest, ""),
                 .CleanPrompt = If(authoritativeRequest, ""),
@@ -156,7 +165,13 @@ Namespace SharedLibrary
             End Try
             If allowInteractiveSelection AndAlso
                System.String.Equals(archive.Status, "selection_required", System.StringComparison.OrdinalIgnoreCase) Then
-                Dim selected As SemanticArchiveRunScope = ShowArchiveScopePicker(context, scope)
+                Dim owner As System.Windows.Forms.IWin32Window = Nothing
+                If resolveOwner IsNot Nothing Then
+                    If Not SharedMethods.IsOnHostUiThread Then Await SharedMethods.SwitchToHostUiThread()
+                    cancellationToken.ThrowIfCancellationRequested()
+                    owner = resolveOwner.Invoke()
+                End If
+                Dim selected As SemanticArchiveRunScope = ShowArchiveScopePicker(context, scope, owner)
                 If selected IsNot Nothing Then
                     Try
                         archive = Await SemanticArchiveTriggerHelper.ResolveAsync(context, authoritativeRequest, selected, cancellationToken, maximumContextCharacters:=archiveBudget, conversation:=conversation)

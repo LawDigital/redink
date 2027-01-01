@@ -57,6 +57,20 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 ''' Provides tooling support helpers for model-agnostic tool/function calling in LLM interactions.
 ''' </summary>
 Partial Public Class ThisAddIn
+    ' Only the prompt transport may run off the Office thread. In particular
+    ' tool invocation, selection reads and progress windows stay on the host.
+    Private Shared Async Function InvokeToolingModelAsync(callModel As System.Func(Of System.Threading.Tasks.Task(Of System.String)),
+                                                           quiet As System.Boolean, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+        token.ThrowIfCancellationRequested()
+        If Not quiet OrElse Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then Return Await callModel()
+        Dim elapsed = System.Diagnostics.Stopwatch.StartNew()
+        Try
+            Return Await System.Threading.Tasks.Task.Run(Of System.String)(callModel, token)
+        Finally
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("Tooling", "Background model transport ms=" & elapsed.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        End Try
+    End Function
+
 
 
     Private _activeToolingContext As ToolExecutionContext = Nothing
@@ -281,7 +295,12 @@ Partial Public Class ThisAddIn
         Optional workflowContinuationRetentionDays As System.Int32 = 0,
         Optional effortEstimateSink As System.Action(Of System.String) = Nothing,
         Optional toolingOriginalRequest As SharedLibrary.Agents.ToolingOriginalRequestLog.Record = Nothing,
-        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing) As System.Threading.Tasks.Task(Of String)
+        Optional childOperationsSink As System.Action(Of Global.SharedLibrary.Agents.ExplicitOperationRegistry) = Nothing,
+        Optional completedWindowsSink As System.Action(Of Global.SharedLibrary.Agents.ContextProgressPolicy) = Nothing,
+        Optional wordChatRequest As System.String = Nothing,
+        Optional wordChatAllowsEdits As System.Boolean = False,
+        Optional acceptHostActions As System.Action = Nothing,
+        Optional skillNoticeSink As System.Action(Of System.String) = Nothing) As System.Threading.Tasks.Task(Of String)
 
 
         ' Capture the original host input before archive cleanup, prompt enrichment,
@@ -298,9 +317,12 @@ Partial Public Class ThisAddIn
         Try
 
         Dim parentToolingContext = _activeToolingContext
+        Dim delegatedWindows = If(subAgentMode AndAlso completedWindowsSink IsNot Nothing AndAlso
+            If(parentToolingContext?.SequencingState?.RequireWholeSources, False), New Global.SharedLibrary.Agents.ContextProgressPolicy(), Nothing)
         Dim parentStagingRoot As String = SharedLibrary.Agents.PathPolicy.SessionStagingRoot
         Dim workflowScope As IDisposable = Nothing
         Dim acceptedFinalStatus As String = ""
+        Dim completionDetail As System.String = System.String.Empty
         Dim wordDeliveryFailure As System.Exception = Nothing
 
         ' Load only an explicitly persisted Word workspace. An active document folder or
@@ -382,7 +404,8 @@ Partial Public Class ThisAddIn
 
                         Try
                             Dim pinnedSelection As Microsoft.Office.Interop.Word.Selection = Globals.ThisAddIn.Application.Selection
-                            If pinnedSelection IsNot Nothing Then
+                            If pinnedSelection IsNot Nothing AndAlso pinnedSelection.Document Is pinnedDoc AndAlso
+                               pinnedSelection.Range.StoryType = Microsoft.Office.Interop.Word.WdStoryType.wdMainTextStory Then
                                 context.PinnedWordSelectionStart = pinnedSelection.Start
                                 context.PinnedWordSelectionEnd = pinnedSelection.End
                             End If
@@ -455,6 +478,11 @@ Partial Public Class ThisAddIn
             End If
 
             context.SequencingState.HostOutputPublications = parentToolingContext.SequencingState.HostOutputPublications
+            If subAgentMode Then
+                context.SequencingState.UserSuppliedSourceFormatAuthority = parentToolingContext.SequencingState.UserSuppliedSourceFormatAuthority
+                context.SequencingState.UserSuppliedSourceFormatAuthorityReason = parentToolingContext.SequencingState.UserSuppliedSourceFormatAuthorityReason
+                context.SequencingState.RequestedDesign = parentToolingContext.SequencingState.RequestedDesign
+            End If
 
             ' ExpectedDeliverableSlots is intentionally NOT shared with nested runs.
             ' Expected output completeness is scoped to the current tooling run,
@@ -477,11 +505,12 @@ Partial Public Class ThisAddIn
                userLanguage.Trim(),
                "")
 
-        context.LatestUserRequestRaw =
-            ResolveLatestUserRequestRaw(
-                userText,
-                otherPrompt,
-                fullPromptOverride)
+        ' The chat supplies the exact current turn separately. Its assembled prompt
+        ' also contains untrusted document text and prior messages.
+        Dim chatTurn As System.Boolean = Not subAgentMode AndAlso wordChatRequest IsNot Nothing
+        Dim routingPrompt As System.String = If(chatTurn, wordChatRequest, fullPromptOverride)
+        context.LatestUserRequestRaw = If(chatTurn, wordChatRequest,
+            ResolveLatestUserRequestRaw(userText, otherPrompt, fullPromptOverride))
         If Not subAgentMode AndAlso preparedArchive IsNot Nothing AndAlso preparedArchive.HasTrigger Then
             context.LatestUserRequestRaw = preparedArchive.AuthoritativeRequest
         End If
@@ -489,7 +518,7 @@ Partial Public Class ThisAddIn
         ' Created-deliverable enforcement is metadata-driven only.
         ' Do not classify the user's text to decide whether an artifact is required.
 
-        context.HostTaskSummary =
+        context.HostTaskSummary = If(chatTurn, System.String.Empty,
             ResolveOptionalHostTaskSummary(
                 context.LatestUserRequestRaw,
                 userText,
@@ -497,15 +526,10 @@ Partial Public Class ThisAddIn
                 fullPromptOverride,
                 insertDocs,
                 slideInsert,
-                bubblesText)
+                bubblesText))
 
-        Dim toolSelectionHintText As String = BuildToolSelectionHintText(
-            userText,
-            fullPromptOverride,
-            otherPrompt,
-            insertDocs,
-            slideInsert,
-            bubblesText)
+        Dim toolSelectionHintText As System.String = If(chatTurn, context.LatestUserRequestRaw,
+            BuildToolSelectionHintText(userText, fullPromptOverride, otherPrompt, insertDocs, slideInsert, bubblesText))
 
         Try
             SharedLibrary.Agents.AgentResources.SetPaths(INI_AgentResourcesPath, INI_AgentResourcesPathLocal)
@@ -880,6 +904,7 @@ Partial Public Class ThisAddIn
         End If
 
         context.ProgressSink = effectiveProgressSink
+        context.SkillNoticeSink = If(skillNoticeSink, context.ParentToolingContext?.SkillNoticeSink)
         context.ReportProgress("Preparing request: determining language, context and workflow...")
 
         If Not subAgentMode AndAlso Not resumeWorkflowFromCheckpoint Then
@@ -940,7 +965,7 @@ Partial Public Class ThisAddIn
                 context.SequencingState.UserLanguage = Await ResolveToolingUserLanguageAsync(
                     userText,
                     otherPrompt,
-                    fullPromptOverride,
+                    routingPrompt,
                     useSecondAPI,
                     hideSplash)
                 context.Log("Fallback response-language resolution applied after bootstrap did not provide a usable language.", "diag")
@@ -951,7 +976,7 @@ Partial Public Class ThisAddIn
                     context,
                     userText,
                     otherPrompt,
-                    fullPromptOverride,
+                    routingPrompt,
                     useSecondAPI,
                     hideSplash,
                     memoryGroundingMode,
@@ -967,6 +992,7 @@ Partial Public Class ThisAddIn
             context.ReportProgress(If(subAgentMode, "Request prepared. Starting subagent workflow...", "Request prepared. Starting workflow..."))
 
             If Not subAgentMode Then
+                If chatTurn Then context.ReportProgress("Checking context…")
                 Await TryPrimeRecentMemoryStubsAsync(context, cancellationToken)
                 Await TryForceRequiredMemoryGetsAsync(context, cancellationToken)
 
@@ -1075,30 +1101,9 @@ Partial Public Class ThisAddIn
                            userLanguage))
             End If
 
-            Dim enhancedSysPrompt As String =
-                baseSysPrompt & Environment.NewLine & Environment.NewLine &
-                BuildToolInstructionsPromptForSession(
-                    context.SelectedTools,
-                    subAgentMode,
-                    context.FinalResponseContract)
-
-            ' Word-chat host actions are a final-response transport, not native tool calls.
-            ' The generic tooling contract is intentionally strict about raw JSON, so when the
-            ' Word command protocol is active we restate this host-specific exception AFTER the
-            ' generic tooling instructions. This prevents the tooling loop from suppressing valid
-            ' redInkWordCommands output while preserving TASK_STATUS as the literal final line.
-            If Not subAgentMode AndAlso
-               baseSysPrompt.IndexOf(SharedMethods.ChatWordCommandProtocolMarker, StringComparison.OrdinalIgnoreCase) >= 0 Then
-
-                enhancedSysPrompt &= Environment.NewLine & Environment.NewLine &
-                    "WORD CHAT HOST-ACTION OVERRIDE: The redInkWordCommands JSON object expressly authorized elsewhere in this system prompt is a host document-action envelope, not raw internal JSON and not a native tool call. It is allowed only in the final user-facing turn after all native tool work is complete. Keep normal user-facing prose before it. When TASK_STATUS is required, place redInkWordCommands immediately before the TASK_STATUS footer so TASK_STATUS remains the literal final line. Never place redInkWordCommands in an intermediate tool-call turn and never serialize a native tool call inside it."
-            End If
-
-            If Not String.IsNullOrWhiteSpace(languageContractFragment) Then
-                enhancedSysPrompt = enhancedSysPrompt & Environment.NewLine & Environment.NewLine &
-                                    languageContractFragment
-            End If
-
+            ' Reapply this suffix after every tool exposure change, including recovery.
+            Dim enhancedSysPrompt As System.String = System.String.Empty
+            Dim hostContract As System.String = WordChatActionGuidance(chatTurn, wordChatAllowsEdits)
 
             Dim toolDefinitions = BuildToolInstructionsForModel(context.SelectedTools, context.ToolingModel)
             INI_APICall_ToolInstructions_2 = toolDefinitions
@@ -1200,6 +1205,8 @@ Partial Public Class ThisAddIn
                                         languageContractFragment
                 End If
 
+                If hostContract.Length > 0 Then enhancedSysPrompt &= System.Environment.NewLine & System.Environment.NewLine & hostContract
+
                 Dim currentExposedToolSignature As String =
                     If(context.SelectedTools Is Nothing, "",
                        String.Join("|", context.SelectedTools.
@@ -1293,7 +1300,8 @@ Partial Public Class ThisAddIn
                         context.Log($"Heavy LLM timeout policy applied: timeoutMs={perCallTimeoutMs}.", "diag")
                     End If
 
-                    currentResponse = Await LLM(
+                    If chatTurn Then context.ReportProgress("Waiting for the model…")
+                    currentResponse = Await InvokeToolingModelAsync(Function() LLM(
                         sysPromptForThisCall,
                         userPromptForThisCall,
                         "", "", perCallTimeoutMs,
@@ -1303,7 +1311,7 @@ Partial Public Class ThisAddIn
                         fileObject,
                         ToolExecution:=True,
                         cancellationToken:=cancellationToken,
-                        EnsureUI:=True)
+                        EnsureUI:=True), hideSplash, cancellationToken)
 
                     cancellationToken.ThrowIfCancellationRequested()
                     modelPhaseStopwatch.Stop()
@@ -1383,12 +1391,21 @@ Partial Public Class ThisAddIn
 
                 If String.IsNullOrWhiteSpace(currentResponse) Then
                     SharedLibrary.Agents.ToolResultStore.RequestContextRecovery(context.WorkflowId)
+                    If Global.SharedLibrary.Agents.ToolCallSequencing.RetryInitialEmptyTurn(
+                            iteration, context.MaxIterations, subAgentMode, resumeWorkflowFromCheckpoint,
+                            context.AllToolResponses.Count, context.IsCancelled OrElse cancellationToken.IsCancellationRequested) Then
+                        context.Log("Empty initial response. Retrying planning once before any tool execution.", "diag")
+                        Continue While
+                    End If
                     Dim lastSuccess = GetLastSuccessfulToolResponse(context)
 
                     If Not subAgentMode AndAlso
                        lastSuccess IsNot Nothing AndAlso
                        context.SequencingState IsNot Nothing AndAlso
                        context.SequencingState.RequestRequiresCreatedDeliverable AndAlso
+                       Not Global.SharedLibrary.Agents.ToolCallSequencing.HasBlockingUnresolvedToolFailure(context.SequencingState) AndAlso
+                       Global.SharedLibrary.Agents.ToolCallSequencing.GetMissingExpectedDeliverableSlotKeys(context.SequencingState).Count = 0 AndAlso
+                       context.SequencingState.GetMissingRequiredSuccessfulTools().Count = 0 AndAlso
                        SharedLibrary.Agents.ToolCallSequencing.HasProducedUserDeliverable(context.SequencingState) AndAlso
                        SharedLibrary.Agents.ToolCallSequencing.IsSuccessfulDeliverableResult(
                            If(lastSuccess.Response, "")) Then
@@ -1553,6 +1570,21 @@ Partial Public Class ThisAddIn
                 End If
 
                 context.Log($"Response received ({currentResponse.Length} chars)")
+                If delegatedWindows IsNot Nothing Then
+                    For Each replayWindow As ToolResponse In context.AllToolResponses
+                        If replayWindow Is Nothing OrElse Not replayWindow.Success OrElse Not Global.SharedLibrary.Agents.ContextExpandTool.IsContextExpandTool(replayWindow.ToolName) Then Continue For
+                        delegatedWindows.ObserveSourceReplay(replayWindow.ToolName, replayWindow.Response, replayWindow.ModelReplayContent, replayWindow.PreservedResultRef)
+                    Next
+                End If
+                If context.SequencingState IsNot Nothing AndAlso context.SequencingState.RequireWholeSources Then
+                    For Each evidenceItem As ToolResponse In context.AllToolResponses
+                        If evidenceItem Is Nothing OrElse Not evidenceItem.Success Then Continue For
+                        context.ContextProgress.ObserveSourceReplay(evidenceItem.ToolName, evidenceItem.Response,
+                            evidenceItem.ModelReplayContent, evidenceItem.PreservedResultRef)
+                    Next
+                    context.SequencingState.MissingSourceRanges = context.ContextProgress.MissingRanges()
+                    If context.SequencingState.MissingSourceRanges <> "" Then context.Log("Whole-source gaps: " & context.SequencingState.MissingSourceRanges, "diag")
+                End If
 
                 Dim detectionPattern = context.ToolingModel.ToolCallDetectionPattern
 
@@ -1613,7 +1645,7 @@ Partial Public Class ThisAddIn
                         BuildTurnVisibleToolNameSet(context.SelectedTools)
 
                     For Each tc In toolCalls
-                        If context.IsCancelled Then Exit For
+                        If context.IsCancelled OrElse cancellationToken.IsCancellationRequested Then Exit For
 
                         Dim auditResponseStartIndex As System.Int32 =
                             If(context.AllToolResponses Is Nothing, 0, context.AllToolResponses.Count)
@@ -1680,7 +1712,7 @@ Partial Public Class ThisAddIn
 
                         context.ReportProgress(BuildFriendlyProgressText(tc, context))
 
-                        If context.IsCancelled Then
+                        If context.IsCancelled OrElse cancellationToken.IsCancellationRequested Then
                             auditAbortErrorCode = "cancelled"
                             Exit For
                         End If
@@ -2020,7 +2052,9 @@ Partial Public Class ThisAddIn
                                     "subagent_task_terminal",
                                     syntheticSubAgentTerminal.ErrorMessage,
                                     terminal:=True,
-                                    recoveryScopeKey:=recoveryScopeKey)
+                                    recoveryScopeKey:="terminal_preflight:" & subAgentTaskId,
+                                    retryCorrelationArguments:=tc.Arguments,
+                                    rejectedBeforeExecution:=True)
 
                                 context.PendingContinuationGuardPrompt =
                                     BuildToolFailureReassessmentGuardPrompt(tc.ToolName)
@@ -2449,6 +2483,11 @@ Partial Public Class ThisAddIn
                         End If
                         Dim toolResponse As ToolResponse = Nothing
                         Dim legacyCompatibilityRoots As System.Collections.Generic.List(Of String) = Nothing
+                        If context.SequencingState IsNot Nothing Then
+                            context.SequencingState.CompletedAnalysisContent = Nothing
+                            context.SequencingState.CompletedAnalysisSnapshot = Nothing
+                        End If
+                        Dim currentPublishedDeltas As New System.Collections.Generic.List(Of System.String)()
                         Dim legacyCompatibilitySnapshot As System.Collections.Generic.Dictionary(Of String, String) = Nothing
                         Dim legacyNormalizedExcludedPaths As System.Collections.Generic.List(Of String) = Nothing
 
@@ -2619,7 +2658,8 @@ Partial Public Class ThisAddIn
                                     legacyCompatibilityRoots,
                                     legacyCompatibilitySnapshot,
                                     excludedPaths:=legacyNormalizedExcludedPaths,
-                                    hostPublishedOutputPaths:=toolResponse.HostPublishedOutputPaths)
+                                    hostPublishedOutputPaths:=toolResponse.HostPublishedOutputPaths,
+                                    currentPublishedDeltas:=currentPublishedDeltas)
                             End If
                         End If
                         If toolResponse IsNot Nothing AndAlso
@@ -2648,8 +2688,11 @@ Partial Public Class ThisAddIn
                         toolResponse.OriginalCallJson = tc.RawJson
                         toolResponse.NormalizedCallSignature = normalizedToolCallSignature
                         If toolResponse.Success AndAlso Not toolResponse.WasDuplicateReplay AndAlso context.SequencingState IsNot Nothing Then
+                            If context.SequencingState.RequireWholeSources Then
+                                context.ContextProgress.RecordFullAnalysis(context.SequencingState.CompletedAnalysisContent, context.SequencingState.CompletedAnalysisSnapshot)
+                            End If
                             toolResponse.MutationTaskStatus = context.SequencingState.RecordBatchMutationResult(
-                                tc.ToolName, tc.Arguments, toolResponse.Response)
+                                tc.ToolName, tc.Arguments, toolResponse.Response, AddressOf ToolingFileLogger.LogDiag)
                         End If
                         AddToolResponseToHistory(context, toolResponse)
 
@@ -2686,7 +2729,8 @@ Partial Public Class ThisAddIn
                                                     rejectedBeforeExecution:=toolResponse.RejectedBeforeExecution,
                                                     serviceErrorDetails:=toolResponse.ServiceErrorDetails,
                                                     boundOutputTarget:=toolResponse.BoundOutputTarget,
-                                                    inputRead:=toolResponse.InputRead)
+                                                    inputRead:=toolResponse.InputRead,
+                                                    requireSameToolRecovery:=toolResponse.RequireSameToolRecovery)
                                     If ToolingFileLogger.IsEnabled Then
                                         ToolingFileLogger.LogDiag(context.SequencingState.DescribeFailureIncident(
                                             normalizedToolCallSignature, If(toolResponse.Response, toolResponse.ErrorMessage),
@@ -2706,7 +2750,7 @@ Partial Public Class ThisAddIn
                                             tc.ToolName,
                                             recoveryScopeKey,
                                             toolResponse.AlternativeRecoveryRequiredArtifactExtension,
-                                            "tool_declared_alternative_path")
+                                            "tool_declared_alternative_path", toolResponse.AlternativeOutputSet, toolResponse.AlternativeSourceRead)
                                         context.Log(
                                             $"Tool failure permits a validated alternative recovery path across opaque operation scopes. host={context.HostKind}; tool={tc.ToolName}; recoveryScope={recoveryScopeKey}",
                                             "diag")
@@ -2763,7 +2807,7 @@ Partial Public Class ThisAddIn
                                                 tc.ToolName, context.SequencingState, recoveryScopeKey, toolResponse.Response)
                                         End If
                                         context.SequencingState.NoteSuccessfulProgress(tc.ToolName, recoveryScopeKey, tc.Arguments,
-                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity)
+                                            Sub(record As System.String) context.LogWarn("Linked repair checked; " & record, visibleToUser:=False), toolResponse.VerifiedReads, toolResponse.CompletedReadIdentity, currentPublishedDeltas)
 
                                         Dim recoveredFailureSummary As System.String =
                                             SharedLibrary.Agents.ToolCallSequencing.ConsumeRecoveredFailureSummary(context.SequencingState)
@@ -3568,7 +3612,13 @@ Partial Public Class ThisAddIn
                             End If
                             currentResponse = StripTaskStatus(currentResponse)
                             acceptedFinalStatus = "complete"
-                            context.Log("Final complete response accepted.")
+                            completionDetail = Global.SharedLibrary.Agents.ToolCallSequencing.CompletionDetail(context.SequencingState, turnValidation)
+                            If completionDetail.Length > 0 Then
+                                ToolingFileLogger.LogDiag("Recovery evidence; " & completionDetail)
+                                context.Log("Final response accepted with limitations.")
+                            Else
+                                context.Log("Final complete response accepted.")
+                            End If
                             Exit While
 
                         Case SharedLibrary.Agents.ToolCallSequencing.ActiveToolingTurnKind.FinalBlockedTurn
@@ -3595,9 +3645,15 @@ Partial Public Class ThisAddIn
                             ' === Final-turn gate (P3a + P3b) — applies to 'blocked' branch.
                             ' 'blocked' must not pair with prose announcing a fallback (rule 8), and must
                             ' only be declared after authorized fallback tools have been attempted (rule 9).
+                            Dim sameToolOnlyOutput As System.Boolean =
+                                Not hasDeclaredTerminalOutcomeFailure AndAlso context.SequencingState IsNot Nothing AndAlso
+                                context.SequencingState.RequiresSameToolForOnlyOutput()
+                            If sameToolOnlyOutput Then
+                                context.Log("Blocked turn: same-tool recovery required for the sole output. Skipping generic alternative review.", "diag")
+                            End If
                             Dim _ftGateUntried_B As IReadOnlyList(Of String) =
                                     If(
-                                        hasDeclaredTerminalOutcomeFailure,
+                                        hasDeclaredTerminalOutcomeFailure OrElse sameToolOnlyOutput,
                                         CType(System.Array.Empty(Of System.String)(), IReadOnlyList(Of String)),
                                         CollectUntriedDeliverableFallbackToolNames(context))
                             Dim _ftGateNeedsDeliverable_B As Boolean =
@@ -3694,6 +3750,9 @@ Partial Public Class ThisAddIn
                                     currentResponse,
                                     turnValidation.InvalidReason)
 
+                            If SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceRepair(turnValidation.InvalidReason, 2) <> 0 Then
+                                invalidTurnSignature &= "|" & context.AllToolResponses.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            End If
                             If String.Equals(
                                 context.LastInvalidAssistantTurnSignature,
                                 invalidTurnSignature,
@@ -3726,7 +3785,10 @@ Partial Public Class ThisAddIn
                                 Exit While
                             End If
 
-                            If context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
+                            Dim evidenceRepair = SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceRepair(
+                                turnValidation.InvalidReason, context.LastInvalidTurnRepeatCount)
+                            If evidenceRepair = 2 Then context.Log("Stopping repeated completion without new tool evidence.", "diag")
+                            If evidenceRepair <> 2 AndAlso context.PrematureTextRetryCount < ToolExecutionContext.MaxContinuationRetries Then
                                 context.PrematureTextRetryCount += 1
                                 context.PendingContinuationGuardPrompt =
                                     If(
@@ -3736,6 +3798,8 @@ Partial Public Class ThisAddIn
                                             context.SequencingState,
                                             turnValidation.InvalidReason,
                                             turnValidation))
+                                If evidenceRepair = 1 Then context.PendingContinuationGuardPrompt &= System.Environment.NewLine &
+                                    SharedLibrary.Agents.ToolCallSequencing.RepeatedEvidenceReminder
                                 If SharedLibrary.Agents.ToolCallSequencing.TryBeginFooterOnlyRepair(
                                     context.SequencingState, currentResponse, turnValidation.InvalidReason) Then
                                     context.PendingContinuationGuardPrompt = SharedLibrary.Agents.ToolCallSequencing.BuildFooterOnlyRepairPrompt()
@@ -3892,7 +3956,13 @@ Partial Public Class ThisAddIn
                                     context.SequencingState,
                                     "host_exposure_recovery")
 
-                                context.Log("Forced no-tool final response accepted as complete.")
+                                completionDetail = Global.SharedLibrary.Agents.ToolCallSequencing.CompletionDetail(context.SequencingState, forcedValidation)
+                                If completionDetail.Length > 0 Then
+                                    ToolingFileLogger.LogDiag("Recovery evidence; " & completionDetail)
+                                    context.Log("Final response accepted with limitations.")
+                                Else
+                                    context.Log("Forced no-tool final response accepted as complete.")
+                                End If
 
                             Case SharedLibrary.Agents.ToolCallSequencing.ActiveToolingTurnKind.FinalBlockedTurn
                                 acceptedFinalStatus = "blocked"
@@ -4030,7 +4100,7 @@ Partial Public Class ThisAddIn
                 context.IsCancelled = True
                 If subAgentMode Then Throw New System.OperationCanceledException("The isolated tooling session was interrupted.", cancellationToken)
                 context.LogWarn("Session cancelled by user")
-                ShowCustomMessageBox("Tooling session was cancelled.")
+                If Not cancellationToken.IsCancellationRequested Then ShowCustomMessageBox("Tooling session was cancelled.")
                 ToolingFileLogger.EndSession(False, "Cancelled by user")
                 Return ""
             End If
@@ -4177,15 +4247,23 @@ Partial Public Class ThisAddIn
                                                     SharedLibrary.Agents.ToolCallSequencing.ToolNotExposedInCurrentTurnCode,
                                                     StringComparison.OrdinalIgnoreCase)).Count()
             context.Log($"Successful: {successCount}", If(failedCount = 0, "success", "step"))
+            Dim egressClock = System.Diagnostics.Stopwatch.StartNew()
             context.Log($"Failed: {failedCount}", If(failedCount = 0, "step", "warn"))
+            Dim summaryMs As System.Int64 = egressClock.ElapsedMilliseconds
+            Dim stripMs As System.Int64 = 0
+            Dim validationMs As System.Int64 = 0
+            Dim localizationMs As System.Int64 = 0
+            Dim scrubMs As System.Int64 = 0
+            Dim sourcesMs As System.Int64 = 0
             If deferredCount > 0 Then
                 context.Log($"Deferred (lazy-loaded, re-issued next turn): {deferredCount}", "diag")
             End If
 
             If SharedLibrary.Agents.ToolingFinalResponseContractHelpers.RequiresTaskStatusFooter(context.FinalResponseContract) Then
-                currentResponse =
-                    SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                        StripTaskStatus(currentResponse))
+                egressClock.Restart()
+                currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
+                stripMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
 
                 If Not context.FinalizationBlocked AndAlso
                    Not String.IsNullOrWhiteSpace(acceptedFinalStatus) AndAlso
@@ -4217,6 +4295,8 @@ Partial Public Class ThisAddIn
                         details:=$"host={context.HostKind}; previousFinalStatus={previousAcceptedFinalStatus}")
                 End If
 
+                validationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Post-egress localization of final prose when it does not match the
                 ' detected user language. Sub-agents never localize.
                 If Not subAgentMode Then
@@ -4252,16 +4332,18 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+                localizationMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 ' Defensive egress scrub: BuildBlockedToolingResultAsync may be invoked after the
                 ' earlier status-strip stage. Parent/user-facing responses must never expose the
                 ' internal TASK_STATUS protocol even in such late host-generated fallback paths.
                 If Not subAgentMode Then
-                    currentResponse =
-                        SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(
-                            StripTaskStatus(currentResponse))
+                    currentResponse = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(currentResponse)
                 End If
-
+                scrubMs = egressClock.ElapsedMilliseconds
+                egressClock.Restart()
                 currentResponse = AppendM365SourcesFooter(currentResponse, context.AllToolResponses)
+                sourcesMs = egressClock.ElapsedMilliseconds
             Else
                 context.Log("Returning raw caller-defined final response without user-facing post-processing.", "diag")
             End If
@@ -4272,8 +4354,12 @@ Partial Public Class ThisAddIn
                     context.EmptyMainModelResponse OrElse
                     String.Equals(acceptedFinalStatus, "blocked", StringComparison.OrdinalIgnoreCase)
 
+                Dim checkpointOnUi As System.Boolean = Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread
+                Dim checkpointTimer = System.Diagnostics.Stopwatch.StartNew()
+                context.Log($"Workflow final checkpoint started. summaryMs={summaryMs} stripMs={stripMs} validationMs={validationMs} localizationMs={localizationMs} scrubMs={scrubMs} sourcesMs={sourcesMs}", "diag")
+                Dim finalTiming As New SharedLibrary.Agents.WorkflowContinuity.FinalCheckpointTiming()
                 Dim finalCheckpointWritten As Boolean =
-                    SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatus(
+                    Await SharedLibrary.Agents.WorkflowContinuity.NoteFinalStatusAsync(
                         context.WorkflowId,
                         context.HostKind,
                         isBlockedFinal,
@@ -4282,9 +4368,13 @@ Partial Public Class ThisAddIn
                         currentResponse,
                         workflowContinuationKey,
                         workflowContinuationRetentionDays,
-                        blockedReason:=context.FinalizationBlockedReason)
+                        blockedReason:=context.FinalizationBlockedReason, timing:=finalTiming)
 
-                context.RuntimeState = SharedLibrary.Agents.WorkflowContinuity.GetState(context.WorkflowId)
+                If checkpointOnUi AndAlso Not Global.SharedLibrary.SharedLibrary.SharedMethods.IsOnHostUiThread Then
+                    Await Global.SharedLibrary.SharedLibrary.SharedMethods.SwitchToHostUiThread()
+                End If
+                context.Log($"Workflow final checkpoint finished in {checkpointTimer.ElapsedMilliseconds} ms. {finalTiming.Details()}", "diag")
+                context.RuntimeState = finalTiming.RuntimeState
                 context.Log($"Workflow final status recorded: {If(isBlockedFinal, "blocked", "complete")}; checkpointWritten={If(finalCheckpointWritten, "true", "false")}", "diag")
             End If
 
@@ -4306,8 +4396,18 @@ Partial Public Class ThisAddIn
             ' and must not be reported as a successful session, even when it carries
             ' substantive prose (which leaves context.FinalizationBlocked unset).
             Dim sessionSucceeded As Boolean = (Not context.EmptyMainModelResponse) AndAlso (Not context.FinalizationBlocked) AndAlso Not String.Equals(acceptedFinalStatus, "blocked", StringComparison.OrdinalIgnoreCase)
-            ToolingFileLogger.EndSession(sessionSucceeded, $"Iterations: {iteration}, Tool calls: {context.AllToolResponses.Count}, Success: {successCount}, Failed: {failedCount}" & If(deferredCount > 0, $", Deferred: {deferredCount}", ""))
+            If sessionSucceeded AndAlso delegatedWindows IsNot Nothing AndAlso Not cancellationToken.IsCancellationRequested AndAlso
+                System.String.Equals(context.WorkflowId, parentToolingContext.WorkflowId, System.StringComparison.Ordinal) Then
+                completedWindowsSink(delegatedWindows)
+            End If
+            ToolingFileLogger.EndSession(sessionSucceeded, $"Iterations: {iteration}, Tool calls: {context.AllToolResponses.Count}, Success: {successCount}, Failed: {failedCount}" &
+                If(deferredCount > 0, $", Deferred: {deferredCount}", "") &
+                If(sessionSucceeded AndAlso completionDetail.Length > 0, "; " & completionDetail, System.String.Empty))
 
+            If chatTurn AndAlso sessionSucceeded AndAlso Not cancellationToken.IsCancellationRequested AndAlso
+               System.String.Equals(acceptedFinalStatus, "complete", System.StringComparison.OrdinalIgnoreCase) Then
+                acceptHostActions?.Invoke()
+            End If
             Return currentResponse
 
         Catch ex As Global.SharedLibrary.SharedLibrary.LlmTransientTransportException
@@ -4355,6 +4455,10 @@ Partial Public Class ThisAddIn
         Catch ex As System.Exception
             context.FinalizationBlocked = True
             context.FinalizationBlockedReason = "tooling_exception"
+            Dim endpointFailure = TryCast(ex, Global.SharedLibrary.SharedLibrary.SharedMethods.SafeApiFailure)
+            If endpointFailure IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
+                context.SequencingState.FinalHttpStatus = endpointFailure.StatusCode
+            End If
             context.LogError($"Error in tooling loop: {ex.Message}", ex:=ex)
             If subAgentMode Then
                 Return SharedLibrary.Agents.ToolCallSequencing.BuildBlockedResultPayload(
@@ -4390,6 +4494,11 @@ Partial Public Class ThisAddIn
             If context IsNot Nothing AndAlso
                (context.FinalizationBlocked OrElse context.EmptyMainModelResponse OrElse
                 System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase)) Then
+                If context.SequencingState IsNot Nothing Then
+                    context.SequencingState.CaptureFinalOutcome(context.FinalizationBlockedReason, context.EmptyMainModelResponse,
+                        System.String.Equals(acceptedFinalStatus, "blocked", System.StringComparison.OrdinalIgnoreCase), False)
+                    context.Log("Finalization stopped. Reason=" & context.SequencingState.FinalOutcomeCode, "diag")
+                End If
                 Try
                     If Not subAgentMode Then
                         PreserveSuccessfulToolResults(context)
@@ -6250,7 +6359,8 @@ Partial Public Class ThisAddIn
     End Function
 
     Private Function ExpandAllowedToolNamesForRegistry(requestedToolNames As IEnumerable(Of String),
-                                                   registry As SharedLibrary.Agents.ToolRegistry) As List(Of String)
+                                                   registry As SharedLibrary.Agents.ToolRegistry,
+                                                   Optional unmatched As System.Collections.Generic.List(Of System.String) = Nothing) As List(Of String)
         If requestedToolNames Is Nothing Then
             Return Nothing
         End If
@@ -6288,7 +6398,9 @@ Partial Public Class ThisAddIn
                 expandedNames = {token}
             End If
 
+            Dim matched As System.Boolean = False
             For Each expandedName As String In expandedNames
+                matched = True
                 Dim normalized As String = If(expandedName, "").Trim()
                 If normalized = "" Then Continue For
 
@@ -6296,6 +6408,7 @@ Partial Public Class ThisAddIn
                     result.Add(normalized)
                 End If
             Next
+            If Not matched AndAlso unmatched IsNot Nothing Then unmatched.Add(token)
         Next
 
         Return result
@@ -6366,10 +6479,11 @@ Partial Public Class ThisAddIn
                 requestedToolNames.Add(toolName)
             Next
 
+            Dim unmatched As New System.Collections.Generic.List(Of System.String)()
             Dim expandedToolNames As List(Of String) =
             ExpandAllowedToolNamesForRegistry(
                 requestedToolNames,
-                context.AllowedToolRegistry)
+                context.AllowedToolRegistry, unmatched)
 
             expandedToolNames =
                 SharedLibrary.Agents.ToolingRuntimePrimitives.AddAvailableRequiredRuntimePrimitives(
@@ -6387,8 +6501,11 @@ Partial Public Class ThisAddIn
                 SharedLibrary.Agents.SkillInvokeTool.ResolveSkillToolAvailability(
                     expandedToolNames,
                     Function(name) EnsureVisibleToolLoaded(name, context) IsNot Nothing)
+            Dim notice = If(context.SkillNoticeSink Is Nothing, "",
+                SharedLibrary.Agents.SkillInvokeTool.SkillToolNotice(obj, availability, unmatched))
             obj("skill_tool_availability") = availability
             skillResponse.Response = obj.ToString(Newtonsoft.Json.Formatting.None)
+            If notice.Length > 0 AndAlso context.SkillNoticeSink IsNot Nothing Then context.SkillNoticeSink.Invoke(notice)
             context.Log("Skill allowed-tool scope enforced: declared=" &
                         allowedToolsToken.ToString(Newtonsoft.Json.Formatting.None) &
                         "; resolved=" & availability.ToString(Newtonsoft.Json.Formatting.None), "diag")
@@ -6957,6 +7074,23 @@ Partial Public Class ThisAddIn
         Return sb.ToString()
     End Function
 
+    ' Keep the active-document channel independent of installed skills and
+    ' optional project guidance. Reapply this contract after each prompt rebuild.
+    Private Shared Function WordChatActionGuidance(chatTurn As System.Boolean, allowEdits As System.Boolean) As System.String
+        If Not chatTurn Then Return System.String.Empty
+        If Not allowEdits Then
+            Return "Word chat has no live write permission for this turn. Give a read-only answer. Never edit an open document or emit host commands."
+        End If
+        Return "WORD CHAT HOST-ACTION OVERRIDE. For requested edits of the supplied active text use only the authorized redInkWordCommands v1 protocol, including formatting, paragraph insertions and multiple edits. " &
+            "For the open document this host instruction takes priority over project guidance about delegation or file workflows. " &
+            "Keep exact anchors, comments, formatting and paragraph boundaries together, including after research. No external editor, skill or project file is required. " &
+            "Plan against the original editable scope. Do not delegate these live writes or create a file in their place. Use tools only for required supporting work. " &
+            "After any tool work supply finished content, including concrete arguments even on a blank page. Use a coherent illustrative topic if the user leaves it open. Never substitute an outline or bracketed instructions. " &
+            frmAIChat.WordReplyGuidance & " Provide exactly one complete host envelope immediately before the required TASK_STATUS footer. " &
+            "The generic ban on internal JSON excludes this final host envelope. Keep exact anchors and escapes intact. Never put host commands in tool calls, intermediate turns or a blocked answer. " &
+            "Only the host can apply and verify the plan. Never claim that edits have already succeeded."
+    End Function
+
     ''' <summary>
     ''' Returns True only when the complete final text is the internal Word host-action
     ''' JSON envelope (optionally inside a JSON Markdown fence) and therefore contains no
@@ -7005,7 +7139,6 @@ Partial Public Class ThisAddIn
         detectionPattern As String,
         extractionMap As String) As Boolean
 
-        If Not ContainsToolCalls(response, detectionPattern) Then Return False
         If String.IsNullOrWhiteSpace(response) OrElse String.IsNullOrWhiteSpace(extractionMap) Then Return False
 
         ' IMPORTANT: this is deliberately a side-effect-free confirmation probe. Do not call
@@ -7031,9 +7164,13 @@ Partial Public Class ThisAddIn
                 Dim toolNameToken As Newtonsoft.Json.Linq.JToken = candidate.SelectToken(namePath)
                 If toolNameToken IsNot Nothing AndAlso
                    Not String.IsNullOrWhiteSpace(toolNameToken.ToString()) Then
-                    Return True
+                    ' A provider regex cannot turn ordinary mixed prose and
+                    ' host JSON into a tool call. Match only extractable candidates.
+                    Return ContainsToolCalls(response, detectionPattern)
                 End If
             Next
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            Throw
         Catch ex As System.Exception
             ' Not a response that can be extracted as a native provider tool call. This is
             ' an expected outcome for user-facing prose, TASK_STATUS, and Word command JSON.
@@ -7061,8 +7198,11 @@ Partial Public Class ThisAddIn
         If String.IsNullOrWhiteSpace(pattern) Then Return False
 
         Try
-            Return Regex.IsMatch(response, pattern, RegexOptions.Singleline Or RegexOptions.CultureInvariant)
-        Catch ex As Exception
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.MatchesToolResponse(response, pattern)
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            ToolingFileLogger.LogError("Tool response detection timed out. Stopping before dispatch.")
+            Throw
+        Catch ex As System.Exception
             ToolingFileLogger.LogError("Regex match error.", details:=$"pattern='{pattern}'", ex:=ex)
             Return False
         End Try
@@ -7217,6 +7357,7 @@ Partial Public Class ThisAddIn
             sb.AppendLine("When tool work is complete, return only the final raw text payload in the exact caller-defined format.")
         End If
 
+        sb.AppendLine(Global.SharedLibrary.Agents.ToolCallSequencing.FactualEvidenceInstruction)
         sb.AppendLine(SharedLibrary.Agents.ToolCallSequencing.DependentBatchingInstruction)
 
         sb.AppendLine()
@@ -7315,6 +7456,7 @@ Partial Public Class ThisAddIn
         sb.AppendLine("- Use tool_loader only when a needed tool is not yet declared in this turn.")
         sb.AppendLine("- Do NOT append any <TASK_STATUS> footer.")
         sb.AppendLine("- When the work is finished, return exactly one JSON object with keys ""summary"" and ""result"".")
+        sb.AppendLine(Global.SharedLibrary.Agents.ToolCallSequencing.FactualEvidenceInstruction)
         sb.AppendLine(SharedLibrary.Agents.ToolCallSequencing.DependentBatchingInstruction)
         sb.AppendLine()
         sb.AppendLine("Available tools:")
@@ -7759,7 +7901,7 @@ Partial Public Class ThisAddIn
             "IMPORTANT: A successful tool step already completed, but the model then repeated an invalid non-final response. " &
             "Do NOT call any more tools in this turn. " &
             "Do NOT repeat the previous invalid response format. " &
-            "Do NOT output internal protocol content, intermediate control text, raw structured data, or non-final status text. " &
+            "Do NOT output internal protocol content, intermediate control text, raw structured data, or non-final status text. Preserve any expressly authorized final host-action envelope. " &
             "Based only on the tool results already gathered, produce a concise user-facing answer now and append exactly one valid TASK_STATUS footer with status 'complete' or 'blocked'."
 
         context.LogWarn(

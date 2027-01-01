@@ -2446,7 +2446,7 @@ Namespace SharedLibrary
 
                 ElseIf param.Options IsNot Nothing AndAlso param.Options.Count > 0 AndAlso TypeOf rawValue Is String Then
                     Dim cb As New System.Windows.Forms.ComboBox() With {
-                        .DropDownStyle = ComboBoxStyle.DropDownList,
+                        .DropDownStyle = If(param.AllowCustomValue, System.Windows.Forms.ComboBoxStyle.DropDown, System.Windows.Forms.ComboBoxStyle.DropDownList),
                         .MaxDropDownItems = 5,
                         .IntegralHeight = False,
                         .Anchor = AnchorStyles.Left Or AnchorStyles.Right,
@@ -2454,7 +2454,12 @@ Namespace SharedLibrary
                         .MinimumSize = New Size(400, 0)
                     }
                     cb.Items.AddRange(param.Options.ToArray())
-                    If param.Options.Contains(CStr(rawValue)) Then cb.SelectedItem = rawValue
+                    If param.AllowCustomValue Then
+                        cb.DropDownHeight = System.Math.Min(14, cb.Items.Count) * cb.ItemHeight + 4
+                        cb.Text = CStr(rawValue)
+                    ElseIf param.Options.Contains(CStr(rawValue)) Then
+                        cb.SelectedItem = rawValue
+                    End If
 
                     ' Adjust dropdown width.
                     Dim maxItemWidth As Integer = 0
@@ -2476,7 +2481,7 @@ Namespace SharedLibrary
                             If tw > usable Then
                                 toolTip.SetToolTip(combo, t)
                             Else
-                                toolTip.SetToolTip(combo, Nothing)
+                                toolTip.SetToolTip(combo, If(param.AllowCustomValue, param.ToolTipText, Nothing))
                             End If
                         End Sub
                     AddHandler cb.SelectedIndexChanged, updateToolTip
@@ -2629,7 +2634,8 @@ Namespace SharedLibrary
                     Try
                         If TypeOf param.InputControl Is System.Windows.Forms.ComboBox Then
                             Dim cb = DirectCast(param.InputControl, System.Windows.Forms.ComboBox)
-                            param.Value = If(cb.SelectedItem IsNot Nothing, cb.SelectedItem.ToString(), cb.Text)
+                            ' Typed edits take precedence over any previous selection.
+                            param.Value = If(param.AllowCustomValue, cb.Text, If(cb.SelectedItem IsNot Nothing, cb.SelectedItem.ToString(), cb.Text))
                         ElseIf TypeOf param.Value Is Boolean Then
                             param.Value = CType(param.InputControl, System.Windows.Forms.CheckBox).Checked
                         ElseIf TypeOf param.Value Is Integer Then
@@ -2705,8 +2711,19 @@ Namespace SharedLibrary
     Optional ReturnPlainText As Boolean = False
                 ) As String
 
+            Return ShowEditableWindow(introLine, bodyText, finalRemark, header, Nothing, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText)
+        End Function
+
+        Public Shared Function ShowEditableWindow(
+                introLine As System.String, bodyText As System.String, finalRemark As System.String,
+                header As System.String, paneText As System.Action(Of System.String),
+                Optional NoRTF As System.Boolean = False, Optional Getfocus As System.Boolean = False,
+                Optional InsertMarkdown As System.Boolean = False, Optional TransferToPane As System.Boolean = False,
+                Optional parentWindowHwnd As System.IntPtr = Nothing, Optional PreserveLiterals As System.Boolean = False,
+                Optional ReturnPlainText As System.Boolean = False) As System.String
+
             If Not SharedMethods.IsOnHostUiThread AndAlso Not SharedMethods.IsOnHostNeutralSta Then
-                Return RunOnStaThread(Function() ShowCustomWindow(introLine, bodyText, finalRemark, header, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText), "Red Ink text window", alwaysUseWorker:=True)
+                Return RunOnStaThread(Function() ShowEditableWindow(introLine, bodyText, finalRemark, header, paneText, NoRTF, Getfocus, InsertMarkdown, TransferToPane, parentWindowHwnd, PreserveLiterals, ReturnPlainText), "Red Ink text window", alwaysUseWorker:=True)
             End If
 
             ' Store original body text.
@@ -3059,8 +3076,9 @@ Namespace SharedLibrary
             If TransferToPane Then
                 AddHandler btnPane.Click,
             Sub()
-                If bodyTextBox.Text.Trim() = OriginalTextBox.Trim() OrElse
+                If paneText IsNot Nothing OrElse bodyTextBox.Text.Trim() = OriginalTextBox.Trim() OrElse
                    ShowCustomYesNoBox($"Your changes will be lost and the pane will again show the original text (unless you put it in the clipboard manually). Continue?", "Yes", "No") = 1 Then
+                    If paneText IsNot Nothing Then paneText.Invoke(bodyTextBox.Text)
                     returnValue = "Pane"
                     styledForm.DialogResult = DialogResult.OK
                     styledForm.Close()
@@ -3150,6 +3168,9 @@ Namespace SharedLibrary
             ''' Optional list of allowed values (used for a ComboBox when <see cref="Value"/> is a string).
             ''' </summary>
             Public Property Options As System.Collections.Generic.List(Of System.String)
+
+            ''' <summary>Allow typing a value outside Options. The caller validates the submitted text.</summary>
+            Public Property AllowCustomValue As System.Boolean = False
 
             ''' <summary>
             ''' The WinForms control created for this parameter during dialog generation.

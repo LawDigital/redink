@@ -8,12 +8,12 @@
 '          text or an error string (depending on caller preference).
 '
 ' Architecture:
-'  - Text files: Normalizes the input path, validates existence, then reads UTF-8
-'    (with BOM detection) via `StreamReader`.
+'  - Read saved text and Office packages through shared, read-only handles.
+'    Verify input length and modification time before accepting the extracted data.
+'    Stage a temporary PDF only when a viewer prevents the normal file open.
 '  - RTF: Loads the file contents and uses a hidden `RichTextBox` to convert RTF
 '    markup to plain text.
-'  - Word: Uses Office interop; attempts to attach to an existing Word instance,
-'    otherwise creates an invisible instance; opens the document read-only and
+'  - Legacy Word: opens the file read-only in a private Word instance and
 '    returns `doc.Content.Text`.
 '  - PDF: Uses UglyToad.PdfPig to iterate pages and extract text with multiple
 '    fallback strategies. Selective OCR accepts a Windows recognizer and language
@@ -37,9 +37,6 @@
 
 ' The compiled version of Red Ink also ...
 '
-' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
-' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
-' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -59,7 +56,24 @@ Namespace SharedLibrary
         ''' </summary>
         Public Class FileReadResult
             Public Property PdfPageCoverage As System.String = System.String.Empty
+            Public Property UsedWindowsOcr As System.Boolean
             Public Property ReadError As System.String
+            Public Property ContentWarning As System.String = System.String.Empty
+
+            ' Readers return failures separately so genuine text can begin with "Error:".
+            Public Function ImportWarning() As System.String
+                If Not System.String.IsNullOrWhiteSpace(ContentWarning) Then Return ContentWarning
+                If Not System.String.IsNullOrWhiteSpace(PdfPageCoverage) Then Return PdfPageCoverage
+                If PdfMayBeIncomplete Then Return "The PDF may contain unreadable or scanned pages. Check the text and retry with OCR if needed."
+                Return System.String.Empty
+            End Function
+
+            Public Function ContextFailure() As System.String
+                If UserCancelled Then Return "Import cancelled."
+                If Not System.String.IsNullOrWhiteSpace(ReadError) Then Return ReadError
+                If System.String.IsNullOrWhiteSpace(Content) Then Return "Red Ink found no readable text in this file."
+                Return Nothing
+            End Function
             ' Populated only after an explicitly requested OCR cleanup. Never used by default.
             Public Property OcrCleanupRawContent As System.String = System.String.Empty
             Public Property OcrCleanupReport As System.String = System.String.Empty
@@ -286,13 +300,20 @@ Namespace SharedLibrary
         ''' Optional alternate-model task flag (e.g. "ImageExtraction", "AudioTranscription").
         ''' </param>
         ''' <returns>Text returned by the LLM, or an empty string on failure.</returns>
-        Public Shared Async Function ReadBinaryFileViaLLM(filePath As String,
+        Public Shared Function ReadBinaryFileViaLLM(filePath As String,
                                                           context As ISharedContext,
                                                           Optional systemPrompt As String = "",
                                                           Optional askUser As Boolean = True,
                                                           Optional taskFlag As String = Nothing,
                                                           Optional cancellationToken As System.Threading.CancellationToken = Nothing,
-                                                          Optional allowOcrEngineChoice As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+                                                          Optional allowOcrEngineChoice As System.Boolean = False) As System.Threading.Tasks.Task(Of System.String)
+            Return ReadBinaryMediaAsync(filePath, context, systemPrompt, askUser, taskFlag, cancellationToken, allowOcrEngineChoice)
+        End Function
+
+        Private Shared Async Function ReadBinaryMediaAsync(filePath As System.String, context As ISharedContext,
+                systemPrompt As System.String, askUser As System.Boolean, taskFlag As System.String,
+                cancellationToken As System.Threading.CancellationToken, allowOcrEngineChoice As System.Boolean,
+                Optional imageOcrPrompt As System.String = Nothing) As System.Threading.Tasks.Task(Of System.String)
             cancellationToken.ThrowIfCancellationRequested()
             askUser = askUser AndAlso Not IsHeadlessExecution
             If System.String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then Return System.String.Empty
@@ -305,7 +326,7 @@ Namespace SharedLibrary
                 If localText IsNot Nothing Then Return localText
             End If
 #End If
-            Dim propagateFailure As System.Boolean = TypeOf context Is IsolatedModelCallContext
+            Dim propagateFailure As System.Boolean = TypeOf context Is IsolatedModelCallContext OrElse imageOcrPrompt IsNot Nothing
 
             Try
                 If Not hasModel Then
@@ -333,17 +354,34 @@ Namespace SharedLibrary
                 End If
 
                 Dim sysPrompt As String =
-                    If(String.IsNullOrWhiteSpace(systemPrompt), context.SP_InsertClipboard, systemPrompt)
+                    If(String.IsNullOrWhiteSpace(systemPrompt), If(imageOcrPrompt, context.SP_InsertClipboard), systemPrompt)
 
-                Dim result As String =
-                    Await LLM(context, sysPrompt, "", "", "", timeOut * 2, useSecondAPI, Not askUser, "", filePath, cancellationToken)
-
+                Dim result As System.String = Nothing
+                Dim reason As System.String = "empty"
+                Try
+                    result = Await LLM(context, sysPrompt, "", "", "", If(IsWindowsOcrImage(ext), DocumentModelTimeout(timeOut), timeOut * 2), useSecondAPI, Not askUser, "", filePath, cancellationToken)
+                Catch ex As System.Exception When localImage AndAlso (TypeOf ex Is System.TimeoutException OrElse
+                        TypeOf ex Is LlmTransientTransportException OrElse TypeOf ex Is System.Net.Http.HttpRequestException)
+                    reason = ex.GetType().Name
+                End Try
+                cancellationToken.ThrowIfCancellationRequested()
+#If PDF_LAYOUT_WINRT Then
+                If localImage AndAlso System.String.IsNullOrWhiteSpace(result) Then
+                    System.Diagnostics.Trace.TraceWarning($"image_ocr_fallback: model={reason}, engine=windows")
+                    result = Await ReadWindowsImageOrSelectModelAsync(filePath, False, False, cancellationToken).ConfigureAwait(False)
+                    cancellationToken.ThrowIfCancellationRequested()
+                    If System.String.IsNullOrWhiteSpace(result) OrElse (New WindowsOcrReading(result)).Noisy Then
+                        Throw New System.IO.InvalidDataException("Windows OCR could not recover reliable image text.")
+                    End If
+                End If
+#End If
                 Return If(result, "")
 
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As System.Exception
                 If propagateFailure Then Throw
+                System.Diagnostics.Trace.TraceWarning("ReadBinaryFileViaLLM failed: " & ex.GetType().Name)
                 Debug.WriteLine("ReadBinaryFileViaLLM failed: " & ex.Message)
                 Return ""
             End Try
@@ -415,6 +453,104 @@ Namespace SharedLibrary
             Return System.String.Empty
         End Function
 
+        ' Read the saved file only. Sharing a handle with the editor never gives
+        ' the importer write access or permission to read an exclusive file.
+        Private Shared Function OpenSavedInput(source As System.String) As System.IO.FileStream
+            Return New System.IO.FileStream(source, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite Or System.IO.FileShare.Delete)
+        End Function
+
+        Private Shared Sub VerifySavedInput(source As System.String, input As System.IO.FileStream,
+                                           length As System.Int64, stamp As System.DateTime)
+            Dim current As New System.IO.FileInfo(source)
+            If Not current.Exists OrElse current.Length <> length OrElse input.Length <> length OrElse current.LastWriteTimeUtc <> stamp Then
+                Throw New System.IO.IOException("The file changed while Red Ink was reading it. Finish saving it and retry.")
+            End If
+        End Sub
+
+        Private Shared Function ReadSavedText(source As System.String) As System.String
+            Dim stamp = System.IO.File.GetLastWriteTimeUtc(source)
+            Using input As System.IO.FileStream = OpenSavedInput(source)
+                Dim length = input.Length
+                Using reader As New System.IO.StreamReader(input, System.Text.Encoding.UTF8, True)
+                    Dim text = reader.ReadToEnd()
+                    VerifySavedInput(source, input, length, stamp)
+                    Return text
+                End Using
+            End Using
+        End Function
+
+        Private Shared Sub ExtractSavedPackage(source As System.String, destination As System.String)
+            Dim stamp = System.IO.File.GetLastWriteTimeUtc(source)
+            Using input As System.IO.FileStream = OpenSavedInput(source)
+                Dim length = input.Length
+                Using archive As New System.IO.Compression.ZipArchive(input, System.IO.Compression.ZipArchiveMode.Read, True)
+                    System.IO.Compression.ZipFileExtensions.ExtractToDirectory(archive, destination)
+                End Using
+                VerifySavedInput(source, input, length, stamp)
+            End Using
+        End Sub
+
+        Private Shared Function SharingConflict(ex As System.IO.IOException) As System.Boolean
+            Return ex.HResult = &H80070020 OrElse ex.HResult = &H80070021
+        End Function
+
+        ' PDF parsing, image rendering and OCR can each reopen the same path.
+        ' Keep the normal path when possible. Only snapshot a sharing conflict.
+        Private Shared Function SharedPdfCopy(path As System.String, token As System.Threading.CancellationToken) As System.String
+            Try
+                Using probe As System.IO.FileStream = System.IO.File.OpenRead(path)
+                    Return Nothing
+                End Using
+            Catch ex As System.IO.IOException When SharingConflict(ex)
+                System.Diagnostics.Trace.WriteLine("PDF import: reading the saved version through a shared handle.")
+            End Try
+
+            Dim temporary = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ri_read_" & System.Guid.NewGuid().ToString("N") & ".pdf")
+            Dim created As System.Boolean = False
+            Try
+                Dim stamp = System.IO.File.GetLastWriteTimeUtc(path)
+                Using input As System.IO.FileStream = OpenSavedInput(path)
+                    Dim length = input.Length
+                    Using output As New System.IO.FileStream(temporary, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                        created = True
+                        Dim buffer(81919) As System.Byte
+                        Dim remaining As System.Int64 = length
+                        While remaining > 0
+                            token.ThrowIfCancellationRequested()
+                            Dim bytes = input.Read(buffer, 0, CInt(System.Math.Min(remaining, CLng(buffer.Length))))
+                            If bytes = 0 Then Throw New System.IO.EndOfStreamException("The PDF changed during import. Finish saving it and retry.")
+                            output.Write(buffer, 0, bytes)
+                            remaining -= bytes
+                        End While
+                    End Using
+                    VerifySavedInput(path, input, length, stamp)
+                End Using
+                token.ThrowIfCancellationRequested()
+                Return temporary
+            Catch
+                If created Then DeleteSharedPdfCopy(temporary)
+                Throw
+            End Try
+        End Function
+
+        Private Shared Sub DeleteSharedPdfCopy(temporary As System.String)
+            If temporary Is Nothing Then Return
+            Try
+                System.IO.File.Delete(temporary)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("PDF import cleanup failed, HRESULT {0}.", ex.HResult)
+            End Try
+        End Sub
+
+        Private Shared Function ImportError(ex As System.Exception) As System.String
+            If TypeOf ex Is System.IO.IOException AndAlso SharingConflict(DirectCast(ex, System.IO.IOException)) Then
+                Return "Another application blocks read access. Finish saving or close the file and try again."
+            End If
+            If TypeOf ex Is System.UnauthorizedAccessException Then Return "Access denied. Check whether you can read this file."
+            Return ex.Message
+        End Function
+
         Public Shared Function ReadTextFile(filePath As String, Optional ReturnErrorInsteadOfEmpty As Boolean = True, Optional ByRef readError As System.String = Nothing) As String
             readError = System.String.Empty
             Try
@@ -424,13 +560,9 @@ Namespace SharedLibrary
                     Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError("Error: File not found.", readError), SuppressLegacyTextReaderError("Error: File not found.", readError))
                 End If
 
-                ' Use StreamReader for reading
-                Using reader As New StreamReader(filePath, System.Text.Encoding.UTF8, True)
-                    Dim content As String = reader.ReadToEnd()
-                    Return content
-                End Using
+                Return ReadSavedText(filePath)
             Catch ex As System.Exception
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading file: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading file: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading file: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading file: {ImportError(ex)}", readError))
             End Try
         End Function
 
@@ -445,10 +577,10 @@ Namespace SharedLibrary
         Public Shared Function ReadRtfAsText(ByVal rtfPath As String, Optional ReturnErrorInsteadOfEmpty As Boolean = True, Optional ByRef readError As System.String = Nothing) As String
             readError = System.String.Empty
             Try
-                Dim rtfContent As String = File.ReadAllText(rtfPath)
+                Dim rtfContent As System.String = ReadSavedText(rtfPath)
                 Return RtfToPlainText(rtfContent)
             Catch ex As System.Exception
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading RTF: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading RTF: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading RTF: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading RTF: {ImportError(ex)}", readError))
             End Try
         End Function
 
@@ -492,6 +624,158 @@ Namespace SharedLibrary
                 End Function, "Red Ink RTF")
         End Function
 
+        ' Only call this with a new, private Word instance. Never change a user's running session.
+        Public Shared Sub SecurePrivateWord(app As Microsoft.Office.Interop.Word.Application)
+            If app Is Nothing Then Throw New System.InvalidOperationException("Word could not start a private worker.")
+            Dim policy = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            app.AutomationSecurity = policy
+            app.Options.UpdateLinksAtOpen = False
+            app.Options.UpdateLinksAtPrint = False
+            app.Options.ConfirmConversions = False
+            If app.AutomationSecurity <> policy OrElse app.Options.UpdateLinksAtOpen OrElse app.Options.UpdateLinksAtPrint Then
+                Throw New System.InvalidOperationException("Word could not disable macros and automatic link updates. Check the Office policies.")
+            End If
+            app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
+            app.Visible = False
+            app.ScreenUpdating = False
+        End Sub
+
+        ' Create every OPC part with an explicit relative name independent of the ZIP settings of the host.
+        ' Word replaces its working copy. Unattended callers publish new files only.
+        Public Shared Sub RepackOfficeDocument(sourceDirectory As System.String, outputPath As System.String,
+                                               overwrite As System.Boolean,
+                                               Optional ct As System.Threading.CancellationToken = Nothing)
+            Dim extension As System.String = System.IO.Path.GetExtension(outputPath).ToLowerInvariant()
+            Dim mainPart As System.String
+            Dim compression As System.IO.Compression.CompressionLevel = System.IO.Compression.CompressionLevel.Optimal
+            Select Case extension
+                Case ".docx"
+                    mainPart = "word/document.xml"
+                Case ".pptx"
+                    mainPart = "ppt/presentation.xml"
+                Case ".xlsx"
+                    mainPart = "xl/workbook.xml"
+                    compression = System.IO.Compression.CompressionLevel.Fastest
+                Case Else
+                    Throw New System.NotSupportedException("Unsupported Office package format.")
+            End Select
+
+            Dim root As System.String = System.IO.Path.GetFullPath(sourceDirectory).TrimEnd("\"c, "/"c) & System.IO.Path.DirectorySeparatorChar
+            Dim staged As System.String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & extension)
+            Dim ownsPackage As System.Boolean = False
+            Try
+                ct.ThrowIfCancellationRequested()
+                Using archive As System.IO.Compression.ZipArchive = System.IO.Compression.ZipFile.Open(staged, System.IO.Compression.ZipArchiveMode.Create)
+                    ownsPackage = True
+                    For Each part As System.String In System.IO.Directory.EnumerateFiles(root, "*", System.IO.SearchOption.AllDirectories)
+                        ct.ThrowIfCancellationRequested()
+                        Dim partName As System.String = part.Substring(root.Length).Replace("\"c, "/"c)
+                        System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(archive, part, partName, compression)
+                    Next
+                End Using
+                If extension = ".docx" Then
+                    CheckWordInput(staged, False, ".docx")
+                Else
+                    Using package As System.IO.Compression.ZipArchive = System.IO.Compression.ZipFile.OpenRead(staged)
+                        If package.GetEntry("[Content_Types].xml") Is Nothing OrElse package.GetEntry(mainPart) Is Nothing OrElse
+                           package.Entries.Any(Function(entry) entry.FullName.EndsWith("/vbaProject.bin", System.StringComparison.OrdinalIgnoreCase)) Then
+                            Throw New System.IO.InvalidDataException("Cannot verify the macro-free Office package.")
+                        End If
+                    End Using
+                End If
+                ct.ThrowIfCancellationRequested()
+                If overwrite Then
+                    System.IO.File.Copy(staged, outputPath, overwrite:=True)
+                Else
+                    PublishVerifiedOfficePackage(staged, outputPath, ct)
+                End If
+            Finally
+                If ownsPackage Then
+                    Try
+                        System.IO.File.Delete(staged)
+                    Catch cleanup As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Office package cleanup HRESULT {0}.", cleanup.HResult)
+                    End Try
+                End If
+            End Try
+        End Sub
+
+        ' The final move is local to the destination directory. A cancelled write or a
+        ' collision cannot expose a partial Office package or replace a previously registered result.
+        Public Shared Sub PublishVerifiedOfficePackage(packagePath As System.String, outputPath As System.String,
+                                                        ct As System.Threading.CancellationToken)
+            ct.ThrowIfCancellationRequested()
+            Dim staged As System.String = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(outputPath), System.IO.Path.GetRandomFileName() & ".tmp")
+            Dim ownsStage As System.Boolean = False
+            Try
+                Using target As New System.IO.FileStream(staged, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                    ownsStage = True
+                    Using source As System.IO.FileStream = System.IO.File.OpenRead(packagePath)
+                        source.CopyTo(target)
+                        If target.Length <> source.Length Then Throw New System.IO.IOException("Incomplete Office output.")
+                    End Using
+                End Using
+                ct.ThrowIfCancellationRequested()
+                System.IO.File.Move(staged, outputPath)
+                ownsStage = False
+            Finally
+                If ownsStage Then
+                    Try
+                        System.IO.File.Delete(staged)
+                    Catch cleanup As System.Exception
+                        System.Diagnostics.Trace.TraceWarning("Office package staging cleanup: " & cleanup.GetType().Name)
+                    End Try
+                End If
+            End Try
+        End Sub
+
+        Public Shared Sub CheckWordInput(path As System.String, allowLegacy As System.Boolean, ParamArray formats As System.String())
+            Dim extension As System.String = System.IO.Path.GetExtension(path).ToLowerInvariant()
+            If extension = ".doc" AndAlso Not allowLegacy Then Throw New System.NotSupportedException("AllowLegacyDocFiles blocks .doc. Convert the file to .docx first.")
+            If Not formats.Contains(extension) Then Throw New System.NotSupportedException("Select a supported Word input format.")
+            Using stream As New System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite)
+                Select Case extension
+                    Case ".docx", ".docm", ".dotx", ".dotm"
+                        Using package As New System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Read, True)
+                            If package.GetEntry("word/document.xml") Is Nothing OrElse package.GetEntry("[Content_Types].xml") Is Nothing Then
+                                Throw New System.IO.InvalidDataException("Word cannot verify the Office document format.")
+                            End If
+                            If (extension = ".docx" OrElse extension = ".dotx") AndAlso
+                                package.Entries.Any(Function(entry) entry.FullName.EndsWith("/vbaProject.bin", System.StringComparison.OrdinalIgnoreCase)) Then
+                                Throw New System.IO.InvalidDataException("The file contains VBA in a macro-free Office format.")
+                            End If
+                        End Using
+                    Case ".doc", ".rtf", ".pdf"
+                        Dim signature As System.Byte() = If(extension = ".doc", New System.Byte() {&HD0, &HCF, &H11, &HE0, &HA1, &HB1, &H1A, &HE1},
+                            System.Text.Encoding.ASCII.GetBytes(If(extension = ".rtf", "{\rtf", "%PDF-")))
+                        For Each expected As System.Byte In signature
+                            If stream.ReadByte() <> CInt(expected) Then Throw New System.IO.InvalidDataException("The file content does not match its format.")
+                        Next
+                    Case Else
+                        Throw New System.NotSupportedException("Word cannot open this type automatically.")
+                End Select
+            End Using
+        End Sub
+
+        Public Shared Sub PreparePrivateWordInput(app As Microsoft.Office.Interop.Word.Application, path As System.String,
+                                                  allowLegacy As System.Boolean, ParamArray formats As System.String())
+            CheckWordInput(path, allowLegacy, formats)
+            SecurePrivateWord(app)
+        End Sub
+
+        Public Shared Sub ClosePrivateWord(ByRef app As Microsoft.Office.Interop.Word.Application)
+            Dim owned = app
+            app = Nothing
+            If owned Is Nothing Then Return
+            Try
+                owned.Quit(SaveChanges:=Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Word worker cleanup failed with HRESULT {0}.", ex.HResult)
+            Finally
+                If System.Runtime.InteropServices.Marshal.IsComObject(owned) Then System.Runtime.InteropServices.Marshal.ReleaseComObject(owned)
+            End Try
+        End Sub
+
         Public Delegate Function WordRangeTextReader(source As Microsoft.Office.Interop.Word.Range) As System.String
 
         ''' <summary>
@@ -511,21 +795,10 @@ Namespace SharedLibrary
             readError = System.String.Empty
             Dim app As Microsoft.Office.Interop.Word.Application = Nothing
             Dim doc As Document = Nothing
-            Dim createdNewInstance As Boolean = False
-
             Try
-                Try
-                    ' Try to attach to an existing Word instance.
-                    app = CType(Marshal.GetActiveObject("Word.Application"), Microsoft.Office.Interop.Word.Application)
-                Catch ex As System.Exception
-                    ' If Word is not running, create a new Word application.
-                    app = New Microsoft.Office.Interop.Word.Application With {.Visible = False}
-                    createdNewInstance = True
-                End Try
-
-                ' Open the Word document in read-only mode                
-                Dim fileName As Object = docPath
-                doc = app.Documents.Open(fileName, [ReadOnly]:=True, Visible:=False)
+                app = New Microsoft.Office.Interop.Word.Application()
+                PreparePrivateWordInput(app, docPath, INI_AllowLegacyDocFiles_Cached, ".doc", ".docx", ".docm", ".rtf")
+                doc = app.Documents.Open(CObj(docPath), [ReadOnly]:=True, Visible:=False, AddToRecentFiles:=False, ConfirmConversions:=False)
 
                 ' Extract the content text
                 Dim text As System.String = If(ReadRangeText Is Nothing, doc.Content.Text, ReadRangeText.Invoke(doc.Content))
@@ -543,13 +816,10 @@ Namespace SharedLibrary
                 End If
 
                 ' Return the error message (or empty string if ReturnErrorInsteadOfEmpty=False)
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading Word document: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading Word document: {ImportError(ex)}", readError))
 
             Finally
-                ' Only quit the application if it was newly created by this method
-                If app IsNot Nothing AndAlso createdNewInstance Then
-                    app.Quit()
-                End If
+                ClosePrivateWord(app)
             End Try
         End Function
 
@@ -603,6 +873,37 @@ Namespace SharedLibrary
                                                      Optional ByVal selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
                                                      Optional ByVal agentPolicy As AgentPdfOcrPolicy = Nothing,
                                                      Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+
+            CancellationToken.ThrowIfCancellationRequested()
+            Dim temporary As System.String = Nothing
+            Try
+                If Not System.String.IsNullOrWhiteSpace(pdfPath) AndAlso System.IO.File.Exists(pdfPath) Then
+                    temporary = SharedPdfCopy(pdfPath, CancellationToken)
+                End If
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                Dim reason = ImportError(ex)
+                Return New PdfReadResult With {.ErrorCode = "pdf_read_failed", .ErrorMessage = reason,
+                    .Content = If(ReturnErrorInsteadOfEmpty, "Error reading PDF: " & reason, ""),
+                    .ExtractionComplete = False, .ExtractionCoverageBasis = "reader_failed"}
+            End Try
+            Try
+                Return Await ReadSavedPdfAsync(If(temporary, pdfPath), forceOcr, ReturnErrorInsteadOfEmpty, DoOCR, AskUser,
+                    context, ocrAdditionalInstruction, ShowOcrProgressWindow, ReturnMarkdown, OcrBatchPages, CancellationToken,
+                    OcrCleanupMode, MarkdownPreparation, AllowOcrEngineChoice, selectedRoute, agentPolicy, windowsOcrLanguageTag).ConfigureAwait(False)
+            Finally
+                DeleteSharedPdfCopy(temporary)
+            End Try
+        End Function
+
+        Private Shared Async Function ReadSavedPdfAsync(pdfPath As System.String, forceOcr As System.Boolean,
+                ReturnErrorInsteadOfEmpty As System.Boolean, DoOCR As System.Boolean, AskUser As System.Boolean,
+                context As ISharedContext, ocrAdditionalInstruction As System.String, ShowOcrProgressWindow As System.Boolean,
+                ReturnMarkdown As System.Boolean, OcrBatchPages As System.Int32, CancellationToken As System.Threading.CancellationToken,
+                OcrCleanupMode As OcrMarkdownCleanupMode, MarkdownPreparation As PdfMarkdownPreparationOptions,
+                AllowOcrEngineChoice As System.Boolean, selectedRoute As System.Nullable(Of OcrRoute),
+                agentPolicy As AgentPdfOcrPolicy, windowsOcrLanguageTag As System.String) As System.Threading.Tasks.Task(Of PdfReadResult)
 
             If agentPolicy IsNot Nothing Then windowsOcrLanguageTag = agentPolicy.LanguageTag
             If IsHeadlessExecution Then
@@ -880,7 +1181,8 @@ Namespace SharedLibrary
                     Dim ocrTimer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
                     Dim selectiveOcr As SelectivePdfOcrResult = Nothing
                     Try
-                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken, AllowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag)
+                        selectiveOcr = Await PerformSelectivePdfOcr(pdfPath, pageTexts, ocrCandidatePages, context, AskUser, ocrAdditionalInstruction, ShowOcrProgressWindow, OcrBatchPages, CancellationToken, AllowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag,
+                            allowWindowsRecovery:=Not returnMarkdown AndAlso If(agentPolicy Is Nothing, Not selectedRoute.HasValue OrElse selectedRoute.Value = OcrRoute.ModelThenWindows, agentPolicy.Mode <> "llm"))
                     Finally
                         ocrTimer.Stop()
                         result.OcrDurationMilliseconds = ocrTimer.ElapsedMilliseconds
@@ -1086,7 +1388,8 @@ Namespace SharedLibrary
             Dim timer As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
             Dim fallback As SelectivePdfOcrResult = Nothing
             Try
-                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken, allowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag).ConfigureAwait(False)
+                fallback = Await PerformSelectivePdfOcr(pdfPath, emptyNativePages, pages, context, False, additionalInstruction, showProgressWindow, ocrBatchPages, cancellationToken, allowOcrEngineChoice, selectedRoute, windowsOcrLanguageTag,
+                            allowWindowsRecovery:=Not returnMarkdown AndAlso If(agentPolicy Is Nothing, Not selectedRoute.HasValue OrElse selectedRoute.Value = OcrRoute.ModelThenWindows, agentPolicy.Mode <> "llm")).ConfigureAwait(False)
             Finally
                 timer.Stop()
                 result.OcrDurationMilliseconds = timer.ElapsedMilliseconds
@@ -1326,7 +1629,7 @@ Namespace SharedLibrary
             Dim interactive As System.Boolean = Not route.HasValue AndAlso Not IsHeadlessExecution
             Dim selected = Await PerformSelectivePdfOcr(path, nativePages, candidates, context, False,
                 showProgressWindow:=interactive, ocrBatchPages:=1, cancellationToken:=cancellationToken,
-                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag).ConfigureAwait(False)
+                allowOcrEngineChoice:=interactive, selectedRoute:=route, windowsOcrLanguageTag:=languageTag, allowWindowsRecovery:=(Not route.HasValue OrElse route.Value = OcrRoute.ModelThenWindows)).ConfigureAwait(False)
             output.PageTexts = selected.PageTexts
             output.OcrUsed = selected.RetainedOcrPageCount > 0
             output.UsedWindowsOcr = selected.UsedWindowsOcr
@@ -1353,7 +1656,7 @@ Namespace SharedLibrary
             Dim emptyText = System.Linq.Enumerable.Repeat(System.String.Empty, sourcePageCount).ToList()
             If batchPages = -1 Then batchPages = System.Math.Max(0, context.INI_ChunkOCR)
             Dim recognized = Await PerformSelectivePdfOcr(path, emptyText, pages, context, False, instruction, showProgress,
-                batchPages, token, False, route, language).ConfigureAwait(False)
+                batchPages, token, False, route, language, allowWindowsRecovery:=(route = OcrRoute.ModelThenWindows)).ConfigureAwait(False)
             token.ThrowIfCancellationRequested()
 
             Dim verified As New System.Collections.Generic.HashSet(Of System.Int32)()
@@ -1380,7 +1683,7 @@ Namespace SharedLibrary
             If verified.Count < sourcePageCount Then coverage &= " Unverified pages: " & FormatPageRanges(pages.Except(verified)) & "."
             If blanks.Count > 0 Then coverage &= " OCR reported blank pages: " & FormatPageRanges(blanks) & "."
             Dim result As New FileReadResult With {.PdfMayBeIncomplete = Not complete, .PdfPageCoverage = coverage,
-                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText}
+                .ExtractionWarnings = recognized.Warnings, .Content = recognized.MergedText, .UsedWindowsOcr = recognized.UsedWindowsOcr}
             If Not System.String.IsNullOrEmpty(recognized.LanguageError) Then result.ReadError = recognized.LanguageError
             If complete AndAlso Not System.String.IsNullOrWhiteSpace(result.Content) Then
                 Dim pdf As New PdfReadResult With {.Content = result.Content, .PageCount = sourcePageCount, .OcrUsed = True,
@@ -1394,6 +1697,39 @@ Namespace SharedLibrary
             Return result
         End Function
 
+        ' The transport uses 30 seconds when no timeout is configured. Keep the
+        ' extended budget local to document calls and within CancelAfter's range.
+        Friend Shared Function DocumentModelTimeout(configured As System.Int64) As System.Int64
+            Return 2L * System.Math.Min(If(configured > 0, configured, 30000L), System.Int32.MaxValue \ 2)
+        End Function
+
+        Private Shared Sub MergeWindowsRecovery(result As SelectivePdfOcrResult,
+                chunks As System.Collections.Generic.List(Of SelectivePdfOcrRangeResult),
+                pending As System.Collections.Generic.List(Of System.Int32), pageCount As System.Int32, local As SelectivePdfOcrResult)
+            result.LanguageError = local.LanguageError
+            result.Warnings = Global.SharedLibrary.Agents.TextExtractionDiagnostics.CopyWarnings(result.Warnings.Take(1).Concat(local.Warnings).Concat(result.Warnings.Skip(1)))
+            If local.PageTexts.Count <> pageCount Then
+                result.Warnings.Insert(0, "windows_ocr_recovery_failed: incomplete page map.")
+                Return
+            End If
+            Dim accepted As New System.Collections.Generic.List(Of System.Int32)()
+            For Each item In local.ProcessedRanges
+                Dim number = item.StartPage
+                If number < 1 OrElse number > pageCount OrElse item.EndPage <> number OrElse Not pending.Contains(number) OrElse
+                    chunks.Any(Function(chunk) chunk.StartPage = number AndAlso chunk.IsComplete) Then Continue For
+                Dim text = local.PageTexts(number - 1)
+                If System.String.IsNullOrWhiteSpace(text) Then Continue For
+                chunks.RemoveAll(Function(chunk) chunk.StartPage = number)
+                chunks.Add(New SelectivePdfOcrRangeResult With {.StartPage = number, .EndPage = number, .Text = text})
+                result.ProcessedRanges.Add(item)
+                accepted.Add(number)
+            Next
+            result.UsedWindowsOcr = accepted.Count > 0
+            If result.UsedWindowsOcr Then result.Warnings.Insert(0, "windows_ocr_recovered_pages: " & FormatPageRanges(accepted))
+            result.ProcessedRanges.Sort(Function(a, b) a.StartPage.CompareTo(b.StartPage))
+            result.Warnings.Insert(0, $"windows_ocr_recovery: accepted={accepted.Count}/{pending.Count}")
+        End Sub
+
         Private Shared Async Function PerformSelectivePdfOcr(ByVal pdfPath As System.String,
                                                               nativePageTexts As System.Collections.Generic.IReadOnlyList(Of System.String),
                                                               candidatePages As System.Collections.Generic.IEnumerable(Of System.Int32),
@@ -1405,7 +1741,8 @@ Namespace SharedLibrary
                                                               Optional cancellationToken As System.Threading.CancellationToken = Nothing,
                                                               Optional allowOcrEngineChoice As System.Boolean = False,
                                                               Optional selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
-                                                              Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
+                                                              Optional windowsOcrLanguageTag As System.String = Nothing,
+                                                              Optional allowWindowsRecovery As System.Boolean = False) As System.Threading.Tasks.Task(Of SelectivePdfOcrResult)
             Dim result As New SelectivePdfOcrResult()
             If nativePageTexts Is Nothing Then Throw New System.ArgumentNullException(NameOf(nativePageTexts))
             Dim candidates As System.Collections.Generic.List(Of System.Int32) = If(candidatePages, System.Linq.Enumerable.Empty(Of System.Int32)()).Distinct().OrderBy(Function(value As System.Int32) value).ToList()
@@ -1416,6 +1753,7 @@ Namespace SharedLibrary
             End If
             If candidates.Any(Function(page As System.Int32) page < 1 OrElse page > nativePageTexts.Count) Then Throw New System.ArgumentOutOfRangeException(NameOf(candidatePages))
             Dim route As OcrRoute = If(selectedRoute, ChoosePdfOcrRoute(pdfPath, context, allowOcrEngineChoice, candidates.Count))
+            If route = OcrRoute.ModelThenWindows Then route = OcrRoute.Model
             If route = OcrRoute.Model AndAlso context IsNot Nothing Then context = CreateIsolatedModelCallContext(context)
 #If PDF_LAYOUT_WINRT Then
             If route = OcrRoute.Windows Then
@@ -1508,13 +1846,21 @@ Namespace SharedLibrary
                             covered.Add(pageNumber)
                         Next
                     Next
-                    If candidates.Any(Function(pageNumber As System.Int32) Not covered.Contains(pageNumber)) Then
-                        PreserveSelectivePdfOcrProgress(result, nativePageTexts, chunks)
-                        Return result
+                    Dim pending = candidates.Where(Function(pageNumber) Not covered.Contains(pageNumber)).ToList()
+#If PDF_LAYOUT_WINRT Then
+                    If pending.Count > 0 AndAlso allowWindowsRecovery AndAlso WindowsOcrLanguage().Length > 0 Then
+                        processingStage = "windows_recovery"
+                        result.Warnings.Insert(0, "ocr_model_to_windows_pages: " & FormatPageRanges(pending))
+                        If statusDialog IsNot Nothing Then statusDialog.SetPhase("Windows OCR: recovering unverified pages...")
+                        Dim local = Await ReadWindowsPdfOcrAsync(pdfPath, nativePageTexts, pending, False, additionalInstruction,
+                            operationToken, windowsOcrLanguageTag, reviewForModel:=True).ConfigureAwait(False)
+                        ThrowIfOcrCancelled(statusDialog, operationToken)
+                        MergeWindowsRecovery(result, chunks, pending, nativePageTexts.Count, local)
                     End If
-
+#End If
                     PreserveSelectivePdfOcrProgress(result, nativePageTexts, chunks)
-                    result.Success = True
+                    Dim verifiedPages As New System.Collections.Generic.HashSet(Of System.Int32)(result.ProcessedRanges.Select(Function(item) item.StartPage))
+                    result.Success = candidates.All(Function(number) verifiedPages.Contains(number))
                     Return result
                 End Using
             Catch ex As System.OperationCanceledException
@@ -1555,7 +1901,7 @@ Namespace SharedLibrary
             Dim recovered As SelectivePdfOcrResult
             Try
                 recovered = Await PerformSelectivePdfOcr(pdfPath, baseline, retryPages, context, False, additionalInstruction,
-                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model).ConfigureAwait(False)
+                    showProgressWindow, ocrBatchPages, cancellationToken, False, OcrRoute.Model, allowWindowsRecovery:=False).ConfigureAwait(False)
             Catch ex As System.OperationCanceledException
                 Throw
             Catch ex As Global.SharedLibrary.SharedLibrary.SharedMethods.HeadlessInteractionRequiredException
@@ -1842,7 +2188,7 @@ Namespace SharedLibrary
                     CreatePdfChunkForOcr(pdfPath, temporaryPath, startPage, endPage, cancellationToken)
                     requestStage = "model_request"
                     If statusDialog IsNot Nothing Then statusDialog.BeginModelWait()
-                    response = Await LLM(context, BuildPdfOcrPagePrompt(systemPrompt, pageCount), "", "", "", timeOut * 2, useSecondAPI, True, "", temporaryPath,
+                    response = Await LLM(context, BuildPdfOcrPagePrompt(systemPrompt, pageCount), "", "", "", DocumentModelTimeout(timeOut), useSecondAPI, True, "", temporaryPath,
                         cancellationToken:=cancellationToken).ConfigureAwait(False)
                     ThrowIfOcrCancelled(statusDialog, cancellationToken)
                 Catch ex As System.OperationCanceledException
@@ -2042,6 +2388,9 @@ Namespace SharedLibrary
             Private ReadOnly _allowMinimize As System.Boolean
             Private _lastProgressSeconds As System.Double
             Private _phaseEstimate As New PhaseTimeEstimate()
+            Private _mixedConversion As System.Boolean
+            Private _convertedUnits As System.Int32
+            Private _conversionSeconds As System.Double
             Private _progressMaximum As System.Int32 = 0
             Private _progressValue As System.Int32 = 0
             Private _statusText As String = "Starting OCR..."
@@ -2166,6 +2515,13 @@ Namespace SharedLibrary
                 End Function
             End Class
 
+            Public Sub StartMixedConversionWork(maximum As System.Int32)
+                SyncLock _syncRoot
+                    SetProgress(0, maximum)
+                    _mixedConversion = True
+                End SyncLock
+            End Sub
+
             Public Sub SetProgress(value As System.Int32, maximum As System.Int32)
                 SetProgress(value, maximum, False)
             End Sub
@@ -2175,10 +2531,20 @@ Namespace SharedLibrary
                     Dim nowSeconds = _totalClock.Elapsed.TotalSeconds
                     Dim completed = System.Math.Max(0, System.Math.Min(value, maximum))
                     If maximum <> _progressMaximum OrElse completed < _progressValue OrElse completed = 0 Then
+                        _mixedConversion = False
+                        _convertedUnits = 0
+                        _conversionSeconds = 0
                         _phaseEstimate = New PhaseTimeEstimate()
                         _lastProgressSeconds = nowSeconds
                     ElseIf completed > _progressValue Then
-                        If Not reused Then _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                        If Not reused Then
+                            If _mixedConversion Then
+                                _convertedUnits += completed - _progressValue
+                                _conversionSeconds += nowSeconds - _lastProgressSeconds
+                            Else
+                                _phaseEstimate.RecordWork(completed - _progressValue, nowSeconds - _lastProgressSeconds)
+                            End If
+                        End If
                         _lastProgressSeconds = nowSeconds
                     End If
                     _progressMaximum = System.Math.Max(0, maximum)
@@ -2230,7 +2596,13 @@ Namespace SharedLibrary
                     Dim text As System.String = sourceHeading & _statusText & System.Environment.NewLine & System.Environment.NewLine & _phase &
                         System.Environment.NewLine & "Total elapsed: " & FormatElapsed(_totalClock.Elapsed)
                     If Not _cancelled AndAlso _progressMaximum > _progressValue Then
-                        Dim remaining = _phaseEstimate.RemainingSeconds(_progressMaximum - _progressValue)
+                        Dim unitsLeft = _progressMaximum - _progressValue
+                        Dim remaining As System.Double
+                        If _mixedConversion Then
+                            If _convertedUnits >= 3 AndAlso _conversionSeconds >= 60 Then remaining = unitsLeft * (_conversionSeconds / _convertedUnits)
+                        Else
+                            remaining = _phaseEstimate.RemainingSeconds(unitsLeft)
+                        End If
                         If remaining > 0 Then
                             text &= System.Environment.NewLine & "Estimated time left in this phase: " & FormatRemaining(System.Math.Min(remaining, 3153600000.0R))
                         Else

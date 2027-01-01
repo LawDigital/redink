@@ -13,13 +13,13 @@
 '  - LLM Invocation: Calls LLM() with SP_Redact system prompt and user instruction.
 '  - Text Matching: Exact + normalized whitespace matching for LLM-provided snippets.
 '  - Annotation Creation: /Square PDF annotations via PdfSharp (removable red/black boxes).
-'  - Finalization: Burns annotations into rasterized images via PdfiumViewer.
+'  - Finalization: Burns annotations into rasterized images via Windows.Data.Pdf.
 '  - Three modes: prepare-only, prepare+finalize, finalize-only.
 '
 ' Dependencies:
 '  - UglyToad.PdfPig for text extraction.
 '  - PdfSharp for annotation creation and PDF manipulation.
-'  - PdfiumViewer for rasterization during finalization.
+'  - Windows.Data.Pdf for rasterization during finalization.
 '  - SharedLibrary (LLM, SanitizeLlmResult, SP_Redact, InterpolateAtRuntime).
 ' =============================================================================
 
@@ -570,124 +570,6 @@ Partial Public Class ThisAddIn
     '  PDF REDACTOR — BURN-IN (FINALIZATION)
     ' ═══════════════════════════════════════════════════════════════════════════
 
-    <DllImport("kernel32.dll", EntryPoint:="LoadLibraryW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Shared Function APRedact_LoadLibrary(lpFileName As String) As IntPtr
-    End Function
-
-    <DllImport("kernel32.dll", EntryPoint:="SetDllDirectoryW", CharSet:=CharSet.Unicode, SetLastError:=True)>
-    Private Shared Function APRedact_SetDllDirectory(lpPathName As String) As Boolean
-    End Function
-
-    Private Shared _apRedactPdfiumLoaded As Boolean = False
-
-    ''' <summary>
-    ''' Ensures pdfium.dll is pre-loaded via LoadLibrary before any PdfiumViewer
-    ''' type is accessed by the JIT compiler.
-    ''' CRITICAL: This method must NEVER reference any PdfiumViewer type.
-    ''' </summary>
-    Private Shared Sub APRedactEnsurePdfiumLoaded()
-        If _apRedactPdfiumLoaded Then Return
-        _apRedactPdfiumLoaded = True  ' Set first to prevent re-entry
-
-        Try
-            ' Determine the platform-specific subdirectory
-            Dim subDir As String = If(IntPtr.Size = 8, "x64", "x86")
-
-            ' Strategy 1: Next to OUR assembly (most reliable for VSTO add-ins)
-            ' For VSTO, Assembly.Location is the actual deployed add-in directory,
-            ' NOT the Outlook.exe directory. This is where NuGet copies native DLLs.
-            Dim asmLocation As String = GetType(ThisAddIn).Assembly.Location
-            If Not String.IsNullOrEmpty(asmLocation) Then
-                Dim asmDir As String = Path.GetDirectoryName(asmLocation)
-                Debug.WriteLine($"APRedactEnsurePdfiumLoaded: Strategy 1 - Assembly.Location dir: {asmDir}")
-                If TryLoadPdfiumFrom(asmDir, subDir) Then
-                    Debug.WriteLine("APRedactEnsurePdfiumLoaded: SUCCESS via Assembly.Location")
-                    Return
-                End If
-            End If
-
-            ' Strategy 2: CodeBase URI (original location before shadow-copy, if applicable)
-            Try
-                Dim codeBase As String = GetType(ThisAddIn).Assembly.CodeBase
-                If Not String.IsNullOrEmpty(codeBase) Then
-                    Dim localPath As String = New Uri(codeBase).LocalPath
-                    Dim codeDir As String = Path.GetDirectoryName(localPath)
-                    Debug.WriteLine($"APRedactEnsurePdfiumLoaded: Strategy 2 - CodeBase dir: {codeDir}")
-                    If Not String.IsNullOrEmpty(codeDir) Then
-                        If TryLoadPdfiumFrom(codeDir, subDir) Then
-                            Debug.WriteLine("APRedactEnsurePdfiumLoaded: SUCCESS via CodeBase")
-                            Return
-                        End If
-                    End If
-                End If
-            Catch
-            End Try
-
-            ' Strategy 3: BaseDirectory (this is typically Outlook.exe's directory for VSTO,
-            ' but may work for debug scenarios)
-            Dim binDir As String = AppDomain.CurrentDomain.BaseDirectory
-            Debug.WriteLine($"APRedactEnsurePdfiumLoaded: Strategy 3 - BaseDirectory: {binDir}")
-            If TryLoadPdfiumFrom(binDir, subDir) Then
-                Debug.WriteLine("APRedactEnsurePdfiumLoaded: SUCCESS via BaseDirectory")
-                Return
-            End If
-
-            ' Strategy 4: RelativeSearchPath (probing path set by VSTO runtime)
-            Dim relPath As String = AppDomain.CurrentDomain.RelativeSearchPath
-            If Not String.IsNullOrEmpty(relPath) Then
-                Debug.WriteLine($"APRedactEnsurePdfiumLoaded: Strategy 4 - RelativeSearchPath: {relPath}")
-                For Each singlePath In relPath.Split(";"c)
-                    If Not String.IsNullOrEmpty(singlePath) Then
-                        If TryLoadPdfiumFrom(singlePath.Trim(), subDir) Then
-                            Debug.WriteLine("APRedactEnsurePdfiumLoaded: SUCCESS via RelativeSearchPath")
-                            Return
-                        End If
-                    End If
-                Next
-            End If
-
-            ' Strategy 5: SetDllDirectory + add-in directory as fallback
-            Dim fallbackDir As String = If(Not String.IsNullOrEmpty(asmLocation),
-                Path.Combine(Path.GetDirectoryName(asmLocation), subDir),
-                Path.Combine(binDir, subDir))
-            Debug.WriteLine($"APRedactEnsurePdfiumLoaded: Strategy 5 - SetDllDirectory: {fallbackDir}")
-            APRedact_SetDllDirectory(fallbackDir)
-
-            Debug.WriteLine("APRedactEnsurePdfiumLoaded: WARNING - all strategies failed, pdfium.dll not pre-loaded")
-
-        Catch ex As Exception
-            Debug.WriteLine($"APRedactEnsurePdfiumLoaded failed: {ex.Message}")
-        End Try
-    End Sub
-
-    ''' <summary>
-    ''' Attempts to load pdfium.dll from a base directory, checking both the
-    ''' platform subdirectory (x64/x86) and the directory root.
-    ''' </summary>
-    Private Shared Function TryLoadPdfiumFrom(baseDir As String, subDir As String) As Boolean
-        If String.IsNullOrEmpty(baseDir) Then Return False
-
-        ' Check platform subdirectory first (NuGet native package layout)
-        Dim platformPath As String = Path.Combine(baseDir, subDir, "pdfium.dll")
-        Debug.WriteLine($"  TryLoadPdfiumFrom: checking {platformPath} — exists: {File.Exists(platformPath)}")
-        If File.Exists(platformPath) Then
-            Dim h As IntPtr = APRedact_LoadLibrary(platformPath)
-            Debug.WriteLine($"  TryLoadPdfiumFrom: LoadLibrary returned {h}")
-            If h <> IntPtr.Zero Then Return True
-        End If
-
-        ' Check root directory
-        Dim rootPath As String = Path.Combine(baseDir, "pdfium.dll")
-        Debug.WriteLine($"  TryLoadPdfiumFrom: checking {rootPath} — exists: {File.Exists(rootPath)}")
-        If File.Exists(rootPath) Then
-            Dim h As IntPtr = APRedact_LoadLibrary(rootPath)
-            Debug.WriteLine($"  TryLoadPdfiumFrom: LoadLibrary returned {h}")
-            If h <> IntPtr.Zero Then Return True
-        End If
-
-        Return False
-    End Function
-
     Private Shared Sub APRedactBurnIn(inputPath As String, outputPath As String,
                                         includeReasonCodes As Boolean,
                                         Optional dpi As Integer = 300)
@@ -695,31 +577,15 @@ Partial Public Class ThisAddIn
         EnsureApPdfSharpFontResolver()
 
         ' Step 1: Draw annotation rectangles and save to temp PDF (unchanged)
-        Dim tempPath As String = Path.GetTempFileName() & ".pdf"
+        Dim tempPath As System.String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") & ".pdf")
         Try
             APRedactDrawAnnotations(inputPath, tempPath, includeReasonCodes)
 
-            ' Step 2: Rasterize — prefer Windows.Data.Pdf, fall back to PdfiumViewer
-            Dim usedWindowsPdf As Boolean = False
-
-#If HAS_WINRT Then
-            If Environment.OSVersion.Version.Major >= 10 Then
-                Try
-                    APRedactRasterizeViaWindowsPdf(tempPath, outputPath, dpi)
-                    usedWindowsPdf = True
-                    Debug.WriteLine("APRedactBurnIn: rasterized via Windows.Data.Pdf")
-                Catch ex As Exception
-                    Debug.WriteLine($"APRedactBurnIn: Windows.Data.Pdf failed: {ex.Message} — falling back to PdfiumViewer")
-                    usedWindowsPdf = False
-                End Try
-            End If
-#End If
-
-            If Not usedWindowsPdf Then
-                APRedactEnsurePdfiumLoaded()
-                APRedactRasterizeViaPdfium(tempPath, outputPath, dpi)
-            End If
-
+            Dim pages As System.Int32
+            Using rendered = RenderWindowsPdfDocument(tempPath, dpi, System.Threading.CancellationToken.None, pages)
+                APRedactCopyMetadataFromPath(tempPath, rendered)
+                SaveRenderedPdf(rendered, outputPath)
+            End Using
         Finally
             Try : If File.Exists(tempPath) Then File.Delete(tempPath)
             Catch : End Try
@@ -815,171 +681,6 @@ Partial Public Class ThisAddIn
             inputDoc.Save(outputPath)
         End Using
     End Sub
-
-    ''' <summary>
-    ''' Rasterizes a PDF via Windows.Data.Pdf (Win10+ built-in renderer).
-    ''' Runs on a dedicated STA thread with 5-minute timeout.
-    ''' </summary>
-    Private Shared Sub APRedactRasterizeViaWindowsPdf(inputPath As String, outputPath As String, dpi As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Dim renderException As Exception = Nothing
-
-        Dim staThread As New System.Threading.Thread(
-            Sub()
-                Try
-                    APRedactRasterizeViaWindowsPdfCore(inputPath, outputPath, dpi)
-                Catch ex As Exception
-                    renderException = ex
-                End Try
-            End Sub)
-
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA)
-        staThread.IsBackground = True
-        staThread.Start()
-
-        If Not staThread.Join(TimeSpan.FromMinutes(5)) Then
-            Try : staThread.Abort() : Catch : End Try
-            Throw New TimeoutException("Windows.Data.Pdf rendering timed out after 5 minutes.")
-        End If
-
-        If renderException IsNot Nothing Then
-            Throw renderException
-        End If
-#End If
-    End Sub
-
-    ''' <summary>
-    ''' Core STA implementation — rasterizes each page via Windows.Data.Pdf to JPEG,
-    ''' then assembles into a PdfSharp output document.
-    ''' </summary>
-    Private Shared Sub APRedactRasterizeViaWindowsPdfCore(inputPath As String, outputPath As String, dpi As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Dim storageFile As Windows.Storage.StorageFile =
-            Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath).GetAwaiter().GetResult()
-
-        Dim winPdf As Windows.Data.Pdf.PdfDocument =
-            Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile).GetAwaiter().GetResult()
-
-        Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-
-        ' Copy metadata from source
-        APRedactCopyMetadataFromPath(inputPath, outDoc)
-
-        Dim scaleFactor As Double = dpi / 96.0
-
-        For pageIndex As UInteger = 0 To CUInt(winPdf.PageCount - 1)
-            Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
-
-            Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
-            Dim pageHeightPt As Double = page.Size.Height * 72.0 / 96.0
-
-            Dim renderWidthPx As UInteger = CUInt(Math.Round(page.Size.Width * scaleFactor))
-            Dim renderHeightPx As UInteger = CUInt(Math.Round(page.Size.Height * scaleFactor))
-
-            Using renderStream As New Windows.Storage.Streams.InMemoryRandomAccessStream()
-                Dim renderOptions As New Windows.Data.Pdf.PdfPageRenderOptions()
-                renderOptions.DestinationWidth = renderWidthPx
-                renderOptions.DestinationHeight = renderHeightPx
-                renderOptions.BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
-
-                page.RenderToStreamAsync(renderStream, renderOptions).GetAwaiter().GetResult()
-                renderStream.Seek(0)
-
-                Dim netStream As System.IO.Stream =
-                    System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-
-                Using pngMs As New MemoryStream()
-                    netStream.CopyTo(pngMs)
-                    pngMs.Position = 0
-
-                    Using bmp As New System.Drawing.Bitmap(pngMs)
-                        Using jpegMs As New MemoryStream()
-                            Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                            For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                            Next
-                            If jpegEncoder IsNot Nothing Then
-                                Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                                ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                bmp.Save(jpegMs, jpegEncoder, ep)
-                            Else
-                                bmp.Save(jpegMs, System.Drawing.Imaging.ImageFormat.Png)
-                            End If
-
-                            jpegMs.Position = 0
-
-                            Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                            outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(pageWidthPt)
-                            outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(pageHeightPt)
-
-                            Using xgfx As PdfSharp.Drawing.XGraphics =
-                                PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                Using ximg As PdfSharp.Drawing.XImage =
-                                    PdfSharp.Drawing.XImage.FromStream(jpegMs)
-                                    xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                End Using
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            End Using
-
-            page.Dispose()
-        Next
-
-        outDoc.Save(outputPath)
-        outDoc.Close()
-#End If
-    End Sub
-
-    ''' <summary>
-    ''' Rasterizes a PDF via PdfiumViewer (fallback when Windows.Data.Pdf is unavailable).
-    ''' </summary>
-    <Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>
-    Private Shared Sub APRedactRasterizeViaPdfium(inputPath As String, outputPath As String, dpi As Integer)
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-            Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-
-            APRedactCopyMetadataFromPath(inputPath, outDoc)
-
-            For pageIndex As Integer = 0 To pdf.PageCount - 1
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                Dim widthPx As Integer = CInt(Math.Round(sizePt.Width / 72.0 * dpi))
-                Dim heightPx As Integer = CInt(Math.Round(sizePt.Height / 72.0 * dpi))
-
-                Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                    PdfiumViewer.PdfRenderFlags.Annotations Or
-                    PdfiumViewer.PdfRenderFlags.LcdText Or
-                    PdfiumViewer.PdfRenderFlags.ForPrinting
-
-                Using rendered As System.Drawing.Image =
-                    pdf.Render(pageIndex, widthPx, heightPx, dpi, dpi, renderFlags)
-                    Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                    outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                    outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-                    Using ms As New MemoryStream()
-                        rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics =
-                            PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            Next
-
-            outDoc.Save(outputPath)
-            outDoc.Close()
-        End Using
-    End Sub
-
 
     Private Shared Sub APRedactCopyMetadataFromPath(srcPath As String, dest As PdfSharp.Pdf.PdfDocument)
         If String.IsNullOrWhiteSpace(srcPath) OrElse dest Is Nothing Then Return

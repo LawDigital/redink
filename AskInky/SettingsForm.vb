@@ -19,6 +19,8 @@ Friend NotInheritable Class SettingsForm
     Private ReadOnly initialFeedback As String
     ' 2.0.4 (DARO UID 577): guided first-run sign-in (only the sign-in steps, then straight to the question window).
     Private ReadOnly welcomeMode As Boolean
+    ' 2.1.44 (BUG-19507): "Mit Windows starten"; the first-run sign-in does not show it, so it saves and changes nothing there.
+    Private ReadOnly startSwitch As AutostartSwitch
     Private Shared ReadOnly UsedInvites As New System.Collections.Generic.HashSet(Of String)(System.StringComparer.Ordinal)
     <System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)>
     Public Property IsRecordingHotkey As Boolean
@@ -29,7 +31,8 @@ Friend NotInheritable Class SettingsForm
         MyBase.New("settings.html", "Ask Inky – " & UiStrings.GetText("settings", config.UiLanguage), New System.Drawing.Size(480, 620))
         context = parent
         draft = ConfigStore.Clone(config)
-        registryManaged = RegistryRegistration.IsAppliedLinkPresent(draft.AppliedRegistryLinkFingerprint)
+        ' 2.1.13 (BUG-11900): an address-only value (HELPERURL) never locks the sign-in.
+        registryManaged = RegistryRegistration.IsManagedLinkPresent(draft.AppliedRegistryLinkFingerprint)
         previewLanguage = draft.UiLanguage
         showRegistrationHelp = needsRegistration
         initialFeedback = startupFeedback
@@ -37,6 +40,7 @@ Friend NotInheritable Class SettingsForm
         ' protected credentials that could not yet be saved to config.json.
         pendingCredentialSave = mustSaveCredentials
         welcomeMode = welcome
+        startSwitch = New AutostartSwitch(Autostart.Current, Not welcome)
         MinimizeBox = False
         AddHandler LesedienstHost.StateChanged, AddressOf LesedienstChanged
     End Sub
@@ -55,6 +59,21 @@ Friend NotInheritable Class SettingsForm
     Protected Overrides ReadOnly Property Language As String
         Get
             Return previewLanguage
+        End Get
+    End Property
+
+    ' 2.1.18 W925 (DARO UID 2258, BUG-14480): the welcome / sign-in window sizes itself to its content (like the
+    ' confirm question), so it never scrolls at 100-250 % display scaling. The full settings page keeps its scaled
+    ' size and may scroll (it is long by design).
+    Protected Overrides ReadOnly Property FitToContent As Boolean
+        Get
+            Return welcomeMode
+        End Get
+    End Property
+
+    Protected Overrides ReadOnly Property FitWidth As Integer
+        Get
+            Return 480
         End Get
     End Property
 
@@ -82,15 +101,22 @@ Friend NotInheritable Class SettingsForm
                            .language = previewLanguage, .darkMode = draft.DarkMode, .fontSize = draft.FontSize,
                            .values = New With {.helperUrl = draft.HelperUrl, .apiKey = key, .apiKeyReadable = keyReadable,
                                .licenseUser = draft.LicenseUser, .language = previewLanguage, .darkMode = draft.DarkMode,
-                               .fontSize = draft.FontSize, .temperature = draft.Temperature, .model = draft.Model, .systemPrompt = draft.SystemPrompt,
-                               .showLlmDebug = draft.ShowLlmDebug, .enableReplace = draft.EnableReplace, .startWithWindows = If(draft.StartWithWindows.HasValue, draft.StartWithWindows.Value, Autostart.IsEnabled()), .ignoreRegistryHelperLink = draft.IgnoreRegistryHelperLink,
+                               .fontSize = draft.FontSize, .temperature = draft.Temperature, .model = draft.Model, .systemPrompt = draft.SystemPrompt, .defaultSystemPrompt = RedInk.AskInky.ModelTexts.DefaultInstruction,
+                               .showLlmDebug = draft.ShowLlmDebug, .enableReplace = draft.EnableReplace, .startWithWindows = startSwitch.View(draft.StartWithWindows), .ignoreRegistryHelperLink = draft.IgnoreRegistryHelperLink,
                                .registryManaged = registryManaged, .hotkeyModifiers = draft.HotkeyModifiers, .hotkeyKey = draft.HotkeyKey,
                                .ocrHotkeyModifiers = draft.OcrHotkeyModifiers, .ocrHotkeyKey = draft.OcrHotkeyKey,
                                .registered = Not String.IsNullOrEmpty(draft.UserId) AndAlso Not String.IsNullOrEmpty(draft.DeviceTokenProtected), .userId = draft.UserId},
                            .debugSent = HelperClient.LastRequest, .debugReceived = HelperClient.LastResponse, .feedback = feedback, .failure = failure,
+                           .version = HelperModern.ClientVersion, .lastUpdateCheck = LastCheckMilliseconds(context.Settings().LastUpdateCheckUtc),
                            .needsRegistration = showRegistrationHelp AndAlso Not welcomeMode, .welcome = welcomeMode,
                            .lesedienst = LesedienstHost.View(context.Settings(), previewLanguage)})
     End Sub
+
+    ' 0 = never; the page shows it as local time in the language of the page.
+    Friend Shared Function LastCheckMilliseconds(utc As System.DateTime) As Long
+        If utc.Year < 2000 Then Return 0
+        Return New System.DateTimeOffset(System.DateTime.SpecifyKind(utc, System.DateTimeKind.Utc)).ToUnixTimeMilliseconds()
+    End Function
 
     Private Function ReadCandidate(message As System.Text.Json.JsonElement) As ClientConfig
         Dim values As System.Text.Json.JsonElement
@@ -142,7 +168,7 @@ Friend NotInheritable Class SettingsForm
         result.SystemPrompt = input.SystemPrompt
         result.ShowLlmDebug = input.ShowLlmDebug
         result.EnableReplace = input.EnableReplace
-        result.StartWithWindows = input.StartWithWindows
+        result.StartWithWindows = startSwitch.Read(input.StartWithWindows, draft.StartWithWindows)
         result.HotkeyModifiers = input.HotkeyModifiers
         result.HotkeyKey = input.HotkeyKey
         result.OcrHotkeyModifiers = input.OcrHotkeyModifiers
@@ -205,6 +231,11 @@ Friend NotInheritable Class SettingsForm
                         LesedienstHost.RefuseShare(id)
                 End Select
                 LesedienstHost.Apply(context.Settings())
+                ' BUG-10348: a share decision that could not be stored (also not by the retry in Apply) is reported;
+                ' the share stays shown as open until the decision is saved.
+                If (action = "lesedienstShareApprove" OrElse action = "lesedienstShareRefuse") AndAlso LesedienstHost.HasUnsavedDecision(id) Then
+                    SendView(New With {.[type] = "error", .message = UiStrings.GetText("lesedienst.error.decisionNotSaved", previewLanguage)})
+                End If
             Catch ex As RedInk.Lesedienst.JailException
                 Dim text As String = UiStrings.GetText("lesedienst.error." & ex.Code, previewLanguage)
                 If text.StartsWith("lesedienst.error.", System.StringComparison.Ordinal) Then text = UiStrings.GetText("lesedienst.error.generic", previewLanguage)
@@ -243,9 +274,10 @@ Friend NotInheritable Class SettingsForm
                     Return
                 End If
                 Dim offer As SignInOffer = Await HelperModern.GetSignInOfferAsync(url, Lifetime.Token)
-                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft})
+                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft, .reachable = offer.Reachable, .helperUrl = url})
             Catch ex As System.Exception
-                SendView(New With {.[type] = "signInOffer", .mailPairing = False, .microsoft = False})
+                ' 2.1.13 (BUG-11901): an address that cannot be used is reported, so the person can correct it.
+                SendView(New With {.[type] = "signInOffer", .mailPairing = False, .microsoft = False, .reachable = False, .helperUrl = HelperClient.TextValue(message, "helperUrl")})
             End Try
             Return
         End If
@@ -258,14 +290,17 @@ Friend NotInheritable Class SettingsForm
             Try
                 Dim email As String = HelperClient.TextValue(message, "email").Trim()
                 If email.Length < 3 OrElse email.Length > 320 OrElse Not email.Contains("@"c) Then Throw New HelperFailure("desktop.emailInvalid")
-                Dim found As String = Await HelperModern.DiscoverHelperAsync(email, Lifetime.Token)
-                If found.Length = 0 Then Throw New HelperFailure("desktop.helperNotFound")
+                Dim search As HelperDiscovery = Await HelperModern.DiscoverHelperDetailedAsync(email, Lifetime.Token)
+                If search.Url.Length = 0 Then Throw search.Failure()   ' W925: says what was checked and why
+                Dim found As String = search.Url
                 SendView(New With {.[type] = "helperDiscovered", .helperUrl = found})
                 Dim offer As SignInOffer = Await HelperModern.GetSignInOfferAsync(found, Lifetime.Token)
-                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft})
+                SendView(New With {.[type] = "signInOffer", .mailPairing = offer.MailPairing, .microsoft = offer.Microsoft, .reachable = offer.Reachable, .helperUrl = found})
             Catch ex As System.Exception
                 ClientLog.Write("settings.discover.failed", ex)
                 SendView(New With {.[type] = "error", .message = HelperClient.Describe(ex, previewLanguage)})
+                ' 2.1.13 (BUG-11901): internal servers are often not found by the e-mail domain -> type the address.
+                If TypeOf ex Is HelperFailure AndAlso DirectCast(ex, HelperFailure).ResourceKey = "desktop.helperNotFound" Then SendView(New With {.[type] = "askServer"})
             Finally
                 working = False
                 SendView(New With {.[type] = "busy", .busy = False})
@@ -293,7 +328,7 @@ Friend NotInheritable Class SettingsForm
             Select Case action
                 Case "save"
                     If Not context.TryCommit(candidate) Then Throw New HelperFailure("desktop.hotkeyConflict")
-                    If candidate.StartWithWindows.HasValue AndAlso Not Autostart.Apply(candidate.StartWithWindows.Value) Then ClientLog.Write("settings.autostart.apply.failed")
+                    If Not startSwitch.Apply(candidate.StartWithWindows) Then ClientLog.Write("settings.autostart.apply.failed")
                     pendingCredentialSave = False
                     draft = candidate
                     working = False
@@ -361,7 +396,7 @@ Friend NotInheritable Class SettingsForm
         Dim saved As Boolean = False
         Try
             saved = context.TryCommit(signedIn)
-            If saved AndAlso signedIn.StartWithWindows.HasValue Then Autostart.Apply(signedIn.StartWithWindows.Value)
+            If saved AndAlso Not startSwitch.Apply(signedIn.StartWithWindows) Then ClientLog.Write("settings.autostart.apply.failed")
         Catch ex As System.Exception
             ClientLog.Write("settings.signin.autosave.failed", ex)
         End Try
@@ -406,8 +441,9 @@ Friend NotInheritable Class SettingsForm
                 If email.Length < 3 OrElse email.Length > 320 OrElse Not email.Contains("@"c) Then Throw New HelperFailure("desktop.emailInvalid")
                 If HelperModern.IsUnconfigured(candidate.HelperUrl) Then
                     SendView(New With {.[type] = "status", .message = UiStrings.GetText("desktop.helperSearching", previewLanguage)})
-                    Dim found As String = Await HelperModern.DiscoverHelperAsync(email, pairing.Token)
-                    If found.Length = 0 Then Throw New HelperFailure("desktop.helperNotFound")
+                    Dim search As HelperDiscovery = Await HelperModern.DiscoverHelperDetailedAsync(email, pairing.Token)
+                    If search.Url.Length = 0 Then Throw search.Failure()   ' W925: says what was checked and why
+                    Dim found As String = search.Url
                     candidate.HelperUrl = found
                     candidate.CredentialOrigin = HelperClient.GetOrigin(found)
                     candidate.UserId = "" : candidate.DeviceTokenProtected = "" : candidate.ApiKeyProtected = ""
@@ -422,7 +458,9 @@ Friend NotInheritable Class SettingsForm
             End If
             receivedCredentials = True
             pendingCredentialSave = True
-            signedIn.AppliedRegistryLinkFingerprint = ""
+            ' 2.1.13 (BUG-11900): an address-only registry value stays marked as applied, so the next start does not
+            ' put the registry address back over the server this person just signed in to.
+            signedIn.AppliedRegistryLinkFingerprint = RegistryRegistration.AddressOnlyFingerprint()
             context.CommitCredentials(signedIn)
             draft = signedIn
             pendingCredentialSave = False
@@ -441,6 +479,7 @@ Friend NotInheritable Class SettingsForm
             End If
             SendView(New With {.[type] = "pairingDone"})
             SendView(New With {.[type] = "error", .message = feedback})
+            If TypeOf ex Is HelperFailure AndAlso DirectCast(ex, HelperFailure).ResourceKey = "desktop.helperNotFound" Then SendView(New With {.[type] = "askServer"})
         Finally
             pairing.Dispose()
             pairing = Nothing

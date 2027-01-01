@@ -84,6 +84,33 @@ Namespace SharedLibrary
 
     Partial Public Class SharedMethods
 
+        Public Shared Function ChatHistoryPeriod(days As System.Int32) As System.String
+            Return days.ToString(System.Globalization.CultureInfo.InvariantCulture) & If(days = 1, " day", " days")
+        End Function
+
+        ' The host supplies the actual retention scope and owns the dialog, then
+        ' rechecks the session before committing the choice or scheduling cleanup.
+        Public Shared Function ChooseChatRetentionDays(current As System.Int32, title As System.String,
+                description As System.String, affected As System.String) As System.Int32
+            Dim answer As System.String = ShowCustomInputBox(description & " Default 3.", title, True,
+                current.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            If System.String.IsNullOrWhiteSpace(answer) Then Return current
+            Dim days As System.Int32
+            If Not System.Int32.TryParse(answer.Trim(), System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, days) OrElse days < 1 Then
+                ShowCustomMessageBox("Enter a positive whole number of days.")
+                Return current
+            End If
+            If days < current AndAlso ShowCustomYesNoBox("Shorten the retention period and delete " & affected &
+                    " aged " & ChatHistoryPeriod(days) & " or more?", "Shorten and delete", "Cancel") <> 1 Then Return current
+            Return days
+        End Function
+
+        Public Shared Function ChatHistoryExpired(ticks As System.Int64, now As System.DateTime, days As System.Int32) As System.Boolean
+            ' Divide the elapsed time so even a large valid day count cannot overflow.
+            Return ticks > 0 AndAlso ticks <= now.Ticks AndAlso (now.Ticks - ticks) \ System.TimeSpan.TicksPerDay >= days
+        End Function
+
         ''' <summary>
         ''' Shows a modal settings dialog that allows temporarily editing a subset of configuration values.
         ''' Values are read from and written to <paramref name="context"/> via <see cref="GetSettingValue"/> and
@@ -95,6 +122,27 @@ Namespace SharedLibrary
         ''' <param name="SettingsTips">Map of setting key to tooltip text.</param>
         ''' <param name="context">Shared context containing the current in-memory configuration values.</param>
         Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String), ByRef context As ISharedContext)
+            ShowSettingsWithPreferences(Settings, SettingsTips, context, System.Array.Empty(Of System.String)(), Nothing, Nothing)
+        End Sub
+
+        Public Shared Sub ShowSettingsWindow(Settings As Dictionary(Of String, String), SettingsTips As Dictionary(Of String, String),
+                ByRef context As ISharedContext, localTitle As System.String, localInitial As System.Boolean, persistLocal As System.Action(Of System.Boolean))
+
+            If persistLocal Is Nothing Then
+                ShowSettingsWindow(Settings, SettingsTips, context)
+                Return
+            End If
+            ShowSettingsWithPreferences(Settings, SettingsTips, context, New System.String() {localTitle},
+                Function() New System.Boolean() {localInitial},
+                Sub(changes) persistLocal.Invoke(changes(0).Value))
+        End Sub
+
+        ' Read after configuration has loaded. A missing value in the callback
+        ' means unchanged, so a host can keep inheriting its configured default.
+        Public Shared Sub ShowSettingsWithPreferences(Settings As System.Collections.Generic.Dictionary(Of System.String, System.String),
+                SettingsTips As System.Collections.Generic.Dictionary(Of System.String, System.String), ByRef context As ISharedContext,
+                titles As System.String(), readValues As System.Func(Of System.Boolean()),
+                saveChanges As System.Action(Of System.Nullable(Of System.Boolean)()))
 
             InitializeConfig(context, False, False)
             If context.INIloaded = False Then Return
@@ -131,6 +179,21 @@ Namespace SharedLibrary
             Dim originalOcrPreference As System.Boolean = PreferWindowsOcr()
             Dim windowsOcrCheck As System.Windows.Forms.CheckBox = Nothing
 
+            ' Keep host preferences out of the INI controls and submit all changes together.
+            Dim initialValues As System.Boolean() = If(readValues Is Nothing, System.Array.Empty(Of System.Boolean)(), readValues.Invoke())
+            If initialValues.Length <> titles.Length OrElse (titles.Length > 0 AndAlso saveChanges Is Nothing) Then
+                Throw New System.ArgumentException("Incomplete local preference definition.")
+            End If
+            Dim localRows As New System.Collections.Generic.Dictionary(Of System.String, System.Int32)()
+            Dim toggles As New System.Collections.Generic.List(Of System.Windows.Forms.CheckBox)()
+            Dim menuIndex As System.Int32 = rows.FindIndex(Function(row) row.Key = "SimpleMenuOverride")
+            For index As System.Int32 = 0 To titles.Length - 1
+                Dim localKey As System.String = "HostLocalPreference" & index.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                localRows.Add(localKey, index)
+                rows.Insert(menuIndex + 1 + index,
+                    New System.Collections.Generic.KeyValuePair(Of System.String, System.String)(localKey, titles(index)))
+            Next
+
             Dim maxLabelWidth As Integer = 0
             For Each setting In rows
                 Dim textSize As System.Drawing.Size
@@ -158,9 +221,12 @@ Namespace SharedLibrary
             }
             settingsForm.Controls.Add(scrollPanel)
 
-            Dim yPos As Integer = 0
-
+            Dim rowPadding As System.Int32 = System.Math.Max(2, standardFont.Height \ 8)
+            Dim yPos As System.Int32 = 0
             For Each setting In rows
+                Dim localIndex As System.Int32
+                Dim isHostPreference As System.Boolean = localRows.TryGetValue(setting.Key, localIndex)
+                Dim editor As System.Windows.Forms.Control
                 Dim isLocalOcr As System.Boolean = (setting.Key = WindowsOcrPreference)
                 Dim label As New System.Windows.Forms.Label()
                 Dim ToolTip As New System.Windows.Forms.ToolTip()
@@ -171,43 +237,78 @@ Namespace SharedLibrary
                 End If
                 label.AutoSize = True
                 label.Font = standardFont
-                label.Location = New System.Drawing.Point(0, yPos)
                 scrollPanel.Controls.Add(label)
-                labelControls.Add(setting.Key, label)
-                Dim ToolTipText As String = If(isLocalOcr,
-                    "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
-                    SettingsTips(setting.Key))
+                Dim ToolTipText As System.String
+                If isHostPreference Then
+                    label.UseMnemonic = False
+                    ToolTipText = "Your personal choice takes precedence over the administrator's default."
+                Else
+                    labelControls.Add(setting.Key, label)
+                    ToolTipText = If(isLocalOcr,
+                        "Use Windows OCR whenever available, including in unattended runs. Saved for this Windows user.",
+                        SettingsTips(setting.Key))
+                End If
                 ToolTip.SetToolTip(label, ToolTipText)
 
-                If isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
-                    Dim checkBox As New System.Windows.Forms.CheckBox()
-                    If isLocalOcr Then
+                If isHostPreference OrElse isLocalOcr OrElse IsBooleanSetting(setting.Key) Then
+                    Dim checkBox As New System.Windows.Forms.CheckBox With {.AutoSize = True}
+                    If isHostPreference Then
+                        toggles.Add(checkBox)
+                        checkBox.Checked = initialValues(localIndex)
+                    ElseIf isLocalOcr Then
                         windowsOcrCheck = checkBox
                         checkBox.Checked = originalOcrPreference
                     Else
                         checkBox.Checked = Boolean.Parse(GetSettingValue(setting.Key, context))
                         settingControls.Add(setting.Key, checkBox)
                     End If
-                    checkBox.Location = New System.Drawing.Point(controlXOffset, yPos - 2)
-                    checkBox.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
-                    scrollPanel.Controls.Add(checkBox)
-                    ToolTip.SetToolTip(checkBox, ToolTipText)
+                    editor = checkBox
                 Else
                     Dim textBox As New System.Windows.Forms.TextBox()
                     textBox.Text = GetSettingValue(setting.Key, context)
-                    textBox.Size = New System.Drawing.Size(defaultControlWidth, 20)
-                    textBox.Location = New System.Drawing.Point(controlXOffset, yPos)
-                    textBox.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
-                    scrollPanel.Controls.Add(textBox)
+                    textBox.Width = defaultControlWidth
                     settingControls.Add(setting.Key, textBox)
-                    ToolTip.SetToolTip(textBox, ToolTipText)
+                    editor = textBox
                 End If
+                editor.Enabled = Not (setting.Key.Contains("_2") AndAlso Not context.INI_SecondAPI)
+                scrollPanel.Controls.Add(editor)
+                ToolTip.SetToolTip(editor, ToolTipText)
 
-                yPos += lineSpacing
+                ' Measure after parenting so the current font and DPI apply. Keep
+                ' the entire first glyph inside the scrollable client rectangle.
+                Dim labelHeight As System.Int32 = label.PreferredSize.Height
+                Dim editorHeight As System.Int32 = editor.PreferredSize.Height
+                Dim rowHeight As System.Int32 = System.Math.Max(lineSpacing, System.Math.Max(labelHeight, editorHeight) + 2 * rowPadding)
+                label.Location = New System.Drawing.Point(0, yPos + (rowHeight - labelHeight) \ 2)
+                editor.Location = New System.Drawing.Point(controlXOffset, yPos + (rowHeight - editorHeight) \ 2)
+                yPos += rowHeight
             Next
 
-            Dim saveOcrPreference As System.Func(Of System.Boolean) =
+            Dim saveLocalPreferences As System.Func(Of System.Boolean) =
                 Function()
+                    If toggles.Count > 0 Then
+                        Dim changes(toggles.Count - 1) As System.Nullable(Of System.Boolean)
+                        Dim changed As System.Boolean = False
+                        For index As System.Int32 = 0 To toggles.Count - 1
+                            If toggles(index).Checked = initialValues(index) Then Continue For
+                            changes(index) = toggles(index).Checked
+                            changed = True
+                        Next
+                        If changed Then
+                            Try
+                                saveChanges.Invoke(changes)
+                                For index As System.Int32 = 0 To toggles.Count - 1
+                                    If changes(index).HasValue Then initialValues(index) = changes(index).Value
+                                Next
+                            Catch ex As System.Exception
+                                System.Diagnostics.Trace.WriteLine("Local preference: " & ex.GetType().Name)
+                                Using SharedMethods.PushDialogOwner(settingsForm)
+                                    ShowCustomMessageBox("Cannot save local preferences. Check your user settings.")
+                                End Using
+                                Return False
+                            End Try
+                        End If
+                    End If
                     If windowsOcrCheck.Checked = originalOcrPreference Then Return True
                     Try
                         SaveWindowsOcrPreference(windowsOcrCheck.Checked)
@@ -617,7 +718,7 @@ Namespace SharedLibrary
                                                  End Sub
 
             AddHandler saveConfigButton.Click, Sub(sender, e)
-                                                   If Not saveOcrPreference() Then Return
+                                                   If Not saveLocalPreferences() Then Return
                                                    For Each settingKey In settingControls.Keys
                                                        Dim control = settingControls(settingKey)
                                                        If TypeOf control Is System.Windows.Forms.TextBox Then
@@ -718,17 +819,17 @@ Namespace SharedLibrary
                                           End Sub
 
             If ApplicationDeployment.IsNetworkDeployed OrElse Not String.IsNullOrWhiteSpace(CapturedContext.INI_UpdatePath) OrElse (context.INI_UpdateIniSilentMode = 0 AndAlso context.INI_UpdateIni) Then
-                AddHandler updateButton.Click, Sub(sender, e)
-
-
-
-                                                   Dim updater As New UpdateHandler()
-                                                   updater.CheckAndInstallUpdates(CapturedContext.RDV, CapturedContext.INI_UpdatePath, CapturedContext)
-                                               End Sub
+                AddHandler updateButton.Click,
+                    Sub(sender, e)
+                        Using dialogOwner As System.IDisposable = SharedMethods.PushDialogOwner(settingsForm)
+                            Dim updater As New UpdateHandler()
+                            updater.CheckAndInstallUpdates(CapturedContext.RDV, CapturedContext.INI_UpdatePath, CapturedContext, settingsForm)
+                        End Using
+                    End Sub
             End If
 
             AddHandler okButton.Click, Sub(sender, e)
-                                           If Not saveOcrPreference() Then Return
+                                           If Not saveLocalPreferences() Then Return
 
                                            Dim SaveToMySettings As New Dictionary(Of String, String) From {
                                                      {"DefaultPrefix", "DefaultPrefix"},
@@ -1370,7 +1471,7 @@ Namespace SharedLibrary
                 If ShowCustomYesNoBox($"Do you really want to download the helper file from {AppsUrl} and have it installed to '{FilePath}'? Next time you start the application, it will be automatically loaded.", "Yes", "No") = 1 Then
                     Dim DownloadUrl As String = If(IsExcel, ExcelHelperUrl, WordHelperUrl)
                     Try
-                        Using client As New HttpClient()
+                        Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                             client.Timeout = TimeSpan.FromMinutes(10)
                             client.DefaultRequestHeaders.AcceptEncoding.Clear()
                             Using response As HttpResponseMessage = Await client.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead)
@@ -1550,7 +1651,7 @@ Namespace SharedLibrary
             Try
                 If Not System.IO.Directory.Exists(targetDir) Then System.IO.Directory.CreateDirectory(targetDir)
 
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromMinutes(10)
                     client.DefaultRequestHeaders.AcceptEncoding.Clear()
                     Using response As HttpResponseMessage = Await client.GetAsync(PythonAgentUrl, HttpCompletionOption.ResponseHeadersRead)
@@ -1693,7 +1794,7 @@ Namespace SharedLibrary
             Dim tempFile As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"{AN2}-pythonagent-releasenotes-{System.Guid.NewGuid().ToString("N")}.txt")
             Dim downloadOk As Boolean = False
             Try
-                Using client As New HttpClient()
+                Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                     client.Timeout = TimeSpan.FromMinutes(5)
                     Dim content As String = Await client.GetStringAsync(PythonAgentReleaseNotesUrl)
                     System.IO.File.WriteAllText(tempFile, content, New System.Text.UTF8Encoding(True))
@@ -1762,6 +1863,7 @@ Namespace SharedLibrary
             ' Determine if a setting is a Boolean based on its key
             Dim booleanSettings As New List(Of String) From {
         "DoubleS", "NoEmDash", "Clean", "MarkdownBubbles", "KeepFormat1", "MarkdownConvert", "ReplaceText1", "SimpleMenuOverride",
+        "InkyAutoOutlookDefault", "InkyAutoWordDefault",
         "KeepFormat2", "KeepParaFormatInline", "ReplaceText2", "DoMarkupOutlook", "DoMarkupWord", "SimpleMenuDefault", "UseHostColorOutlook",
         "APIDebug", "Crashlog", "AutoPilotAutoStart", "AutoPilotSchedulerLocalChat", "ISearch_Approve", "ISearch", "Lib", "ContextMenu", "NoLocalConfig", "SecondAPI", "APIEncrypted", "APIEncrypted_2",
         "OAuth2", "OAuth2_2", "PromptLib", "Ignore", "ToolingLogWindow", "ToolingDryRun", "ToolResponseCompactOnlyAfterEmpty", "ForceDrawioLocal", "AllowLegacyDocFiles", "JsRunDisable", "BrowserToolsDisable", "PlayWrightUseLocalCache", "EnablePrivacyForSearch",
@@ -2206,6 +2308,10 @@ Namespace SharedLibrary
                     Return context.INI_UpdateIniSilentMode.ToString()
                 Case "UpdateIniSilentLog"
                     Return context.INI_UpdateIniSilentLog.ToString()
+                Case "InkyAutoOutlookDefault"
+                    Return context.INI_InkyAutoOutlookDefault.ToString()
+                Case "InkyAutoWordDefault"
+                    Return context.INI_InkyAutoWordDefault.ToString()
                 Case "InkyMemoryCap"
                     Return context.INI_InkyMemoryCap.ToString()
                 Case "SP_Add_InkyMemory"
@@ -2671,6 +2777,10 @@ Namespace SharedLibrary
                     context.INI_UpdateIniSilentMode = Integer.Parse(value)
                 Case "UpdateIniSilentLog"
                     context.INI_UpdateIniSilentLog = Boolean.Parse(value)
+                Case "InkyAutoOutlookDefault"
+                    context.INI_InkyAutoOutlookDefault = System.Boolean.Parse(value)
+                Case "InkyAutoWordDefault"
+                    context.INI_InkyAutoWordDefault = System.Boolean.Parse(value)
                 Case "InkyMemoryCap"
                     context.INI_InkyMemoryCap = CInt(value)
                 Case "SP_Add_InkyMemory"
@@ -3177,6 +3287,8 @@ Namespace SharedLibrary
                     {"SP_MergePrompt2", context.SP_MergePrompt2},
                     {"SP_Add_MergePrompt", context.SP_Add_MergePrompt},
                     {"SP_Add_InkyMemory", context.SP_Add_InkyMemory},
+                    {"InkyAutoOutlookDefault", context.INI_InkyAutoOutlookDefault.ToString()},
+                    {"InkyAutoWordDefault", context.INI_InkyAutoWordDefault.ToString()},
                     {"InkyMemoryCap", context.INI_InkyMemoryCap.ToString()},
                     {"NoHelperDownload", context.INI_NoHelperDownload.ToString()},
                     {"AutoPilot", context.INI_AutoPilot},
@@ -3508,6 +3620,8 @@ Namespace SharedLibrary
                 {"SP_MergePrompt", Default_SP_MergePrompt},
                 {"SP_MergePrompt2", Default_SP_MergePrompt2},
                 {"SP_Add_InkyMemory", Default_SP_Add_InkyMemory},
+                {"InkyAutoOutlookDefault", DEFAULT_INKY_AUTO_OUTLOOK},
+                {"InkyAutoWordDefault", DEFAULT_INKY_AUTO_WORD},
                 {"InkyMemoryCap", DEFAULT_INKY_MEMORY_CAP},
                 {"Temperature", DEFAULT_TEMPERATURE},
                 {"Timeout", DEFAULT_TIMEOUT_LONG},
@@ -4927,6 +5041,8 @@ Namespace SharedLibrary
             variableValues.Add("SP_Assemble_Plan", context.SP_Assemble_Plan)
             variableValues.Add("SP_Assemble_Execute", context.SP_Assemble_Execute)
             variableValues.Add("SP_Assemble_Summarize", context.SP_Assemble_Summarize)
+            variableValues.Add("InkyAutoOutlookDefault", context.INI_InkyAutoOutlookDefault)
+            variableValues.Add("InkyAutoWordDefault", context.INI_InkyAutoWordDefault)
             variableValues.Add("InkyMemoryCap", context.INI_InkyMemoryCap)
             variableValues.Add("NoHelperDownload", context.INI_NoHelperDownload)
             variableValues.Add("LicenseCounterPath", context.INI_LicenseCounterPath)
@@ -5194,6 +5310,8 @@ Namespace SharedLibrary
                 If updatedValues.ContainsKey("MarkupAuthor") Then context.INI_MarkupAuthor = CStr(updatedValues("MarkupAuthor"))
                 If updatedValues.ContainsKey("SimpleMenuOverride") Then context.INI_SimpleMenuOverride = CBool(updatedValues("SimpleMenuOverride"))
                 If updatedValues.ContainsKey("SimpleMenuHide") Then context.INI_SimpleMenuHide = CStr(updatedValues("SimpleMenuHide"))
+                If updatedValues.ContainsKey("InkyAutoOutlookDefault") Then context.INI_InkyAutoOutlookDefault = CBool(updatedValues("InkyAutoOutlookDefault"))
+                If updatedValues.ContainsKey("InkyAutoWordDefault") Then context.INI_InkyAutoWordDefault = CBool(updatedValues("InkyAutoWordDefault"))
                 If updatedValues.ContainsKey("SimpleMenuDefault") Then context.INI_SimpleMenuDefault = CBool(updatedValues("SimpleMenuDefault"))
                 If updatedValues.ContainsKey("MenuBlock") Then context.INI_MenuBlock = CStr(updatedValues("MenuBlock"))
                 If updatedValues.ContainsKey("LogRedactionTerms") Then context.INI_LogRedactionTerms = CStr(updatedValues("LogRedactionTerms"))

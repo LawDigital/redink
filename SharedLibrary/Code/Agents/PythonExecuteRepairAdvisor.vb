@@ -73,6 +73,8 @@ Namespace Agents
             End Get
         End Property
 
+        Friend Property OutputSource As PythonExecuteRepairAdvisor.RepairSource
+
         Friend Function CopyHistory() As PythonExecuteRepairSession
             Dim copy As PythonExecuteRepairSession = DirectCast(MemberwiseClone(), PythonExecuteRepairSession)
             copy._attempts = New System.Collections.Generic.List(Of PythonExecuteAttempt)(_attempts)
@@ -103,6 +105,97 @@ Namespace Agents
     End Class
 
     Public NotInheritable Class PythonExecuteRepairAdvisor
+        Public Shared Sub BeginExecution(session As PythonExecuteRepairSession)
+            If session IsNot Nothing Then session.OutputSource = Nothing
+        End Sub
+
+        ' Capture the authorized source before worker-specific sanitization. A missing
+        ' or ambiguous identity never opens a new recovery path.
+        Friend Shared Function CaptureInput(files As System.Collections.Generic.List(Of RedInkPythonAgentInputFile),
+            arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object)) As RepairSource
+            If files.Count <> 1 OrElse arguments.ContainsKey("stdin") OrElse
+               Not arguments.ContainsKey("logical_deliverable_id") OrElse Not arguments.ContainsKey("output_slot_id") Then Return Nothing
+            Try
+                Dim path = files(0).SourcePath
+                If New System.IO.FileInfo(path).Length > 64L * 1024L * 1024L Then Return Nothing
+                Return New RepairSource With {.Path = path, .Name = files(0).RelativePath, .Version = TextFileSnapshot.ComputeFileHash(path)}
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Cannot capture input revision. " & ex.GetType().FullName)
+                Return Nothing
+            End Try
+        End Function
+
+        Friend NotInheritable Class RepairSource
+            Friend Path As System.String
+            Friend Name As System.String
+            Friend Version As System.String
+            Friend LogicalId As System.String
+            Friend SlotId As System.String
+            Friend Code As System.String
+            Friend NextFailure As System.Int64
+            Friend ContractRevision As System.Int32
+        End Class
+
+        ' No script or model-supplied read-only claim crosses this boundary. The host
+        ' reads only bounded metadata and leaves the output failure and budgets intact.
+        Public Shared Function DescribeOutputFailure(session As PythonExecuteRepairSession,
+            state As ToolCallSequencing.ToolingRunState, result As PythonExecuteToolCoreResult,
+            metadata As OptionalToolArtifactMetadata, failureCode As System.String, payload As System.String,
+            terminal As System.Boolean, log As System.Action(Of System.String)) As System.String
+            If session Is Nothing Then Return payload
+            session.OutputSource = Nothing
+            If terminal OrElse state Is Nothing OrElse result Is Nothing OrElse
+               (failureCode <> "OUTPUT_VALIDATION_FAILED" AndAlso failureCode <> "EXPLICIT_ARTIFACT_OUTPUT_COUNT_MISMATCH" AndAlso
+                failureCode <> "ARTIFACT_REQUIRED_EFFECT_NOT_VERIFIED") Then Return payload
+            Dim source = result.RepairInput
+            If source Is Nothing OrElse metadata Is Nothing OrElse Not metadata.ProducesUserDeliverable Then Return payload
+            Try
+                If Not System.String.Equals(source.Version, TextFileSnapshot.ComputeFileHash(source.Path), System.StringComparison.Ordinal) Then Return payload
+                source.LogicalId = metadata.LogicalDeliverableId
+                source.SlotId = metadata.OutputSlotId
+                source.Code = failureCode
+                source.NextFailure = state.FailureSequence + 1
+                source.ContractRevision = state.OutputContractRevision
+                session.OutputSource = source
+                If failureCode <> "EXPLICIT_ARTIFACT_OUTPUT_COUNT_MISMATCH" Then Return payload
+                Dim body = Newtonsoft.Json.Linq.JObject.Parse(payload)
+                body("host_input_inspection") = FileTools.InspectInput(source.Path)
+                body("next_action") = "The host inspected the input without starting another worker. Keep the output contract. For separate read-only checks use inspect_inputs if available. Never drop publication or validation from a repair."
+                log?.Invoke("Recovery evidence; phase=input_inspection; success=True")
+                Return body.ToString(Newtonsoft.Json.Formatting.None)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Input inspection unavailable. " & ex.GetType().FullName)
+                log?.Invoke("Recovery evidence; phase=input_inspection; success=False")
+                Return payload
+            End Try
+        End Function
+
+        Public Shared Sub LinkRejectedRepair(session As PythonExecuteRepairSession, state As ToolCallSequencing.ToolingRunState,
+            tool As System.String, callId As System.String, arguments As System.Collections.Generic.IDictionary(Of System.String, System.Object),
+            log As System.Action(Of System.String))
+            If session Is Nothing Then Return
+            Dim source = session.OutputSource
+            If source Is Nothing OrElse state Is Nothing OrElse arguments Is Nothing OrElse
+               source.NextFailure <> state.FailureSequence OrElse source.ContractRevision <> state.OutputContractRevision Then Return
+            For Each key In arguments.Keys
+                If key <> "code" AndAlso key <> "input_files" AndAlso key <> "timeout_seconds" Then Return
+            Next
+            Try
+                Dim names = PythonExecuteToolCore.GetDeclaredInputFilesForHostVerification(arguments)
+                If names.Count <> 1 OrElse Not System.String.Equals(names(0).Replace("/"c, System.IO.Path.DirectorySeparatorChar),
+                    source.Name.Replace("/"c, System.IO.Path.DirectorySeparatorChar), System.StringComparison.OrdinalIgnoreCase) Then Return
+                Dim current = FileTools.ResolveSelectedFile(names(0))
+                If Not System.String.Equals(current, source.Path, System.StringComparison.OrdinalIgnoreCase) OrElse
+                   Not System.String.Equals(source.Version, TextFileSnapshot.ComputeFileHash(current), System.StringComparison.Ordinal) Then Return
+                Dim linked = state.LinkRejectedOutputAttempt(tool, callId, arguments, source.NextFailure, source.Code,
+                    source.LogicalId, source.SlotId, "SUSPICIOUS_REPAIR_REJECTED")
+                log?.Invoke("Recovery evidence; phase=output_retry; outputSetBound=" & linked.ToString())
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Cannot link rejected attempt. " & ex.GetType().FullName)
+                log?.Invoke("Recovery evidence; phase=output_retry; outputSetBound=False")
+            End Try
+        End Sub
+
 
         Private Const MaxHistoryEntries As System.Int32 = 6
         Private Const MaxMessageChars As System.Int32 = 300

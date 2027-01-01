@@ -103,10 +103,7 @@ Namespace SharedLibrary
                 sseResponse = Await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(False)
 
                 If Not sseResponse.IsSuccessStatusCode Then
-                    Dim preview = Await sseResponse.Content.ReadAsStringAsync().ConfigureAwait(False)
-                    Throw New MCPHttpRequestException(sseResponse.StatusCode,
-                        $"SSE handshake GET {CInt(sseResponse.StatusCode)} ({sseResponse.ReasonPhrase}): " &
-                        preview)
+                    Throw New MCPHttpRequestException(sseResponse.StatusCode, $"SSE handshake GET HTTP {CInt(sseResponse.StatusCode)}.")
                 End If
 
                 Dim stream = Await sseResponse.Content.ReadAsStreamAsync().ConfigureAwait(False)
@@ -116,7 +113,7 @@ Namespace SharedLibrary
                 postEndpoint = Await ReadSSEEndpointEvent(reader, timeoutMs).ConfigureAwait(False)
 
                 If String.IsNullOrWhiteSpace(postEndpoint) Then
-                    Throw New Exception($"SSE stream at {sseBaseUrl} did not return an endpoint event within {timeoutMs}ms.")
+                    Throw New System.Exception($"SSE stream did not return an endpoint event within {timeoutMs}ms.")
                 End If
 
                 ' ── Step 3: Resolve relative URL ─────────────────────────────
@@ -136,14 +133,6 @@ Namespace SharedLibrary
         End Function
 
 
-        Private Shared Sub WriteMCPDebugFile(fileName As String, content As String)
-            Try
-                Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                Dim debugFilePath As String = Path.Combine(desktopPath, fileName)
-                File.WriteAllText(debugFilePath, RedactSensitiveDebugText(If(content, "")))
-            Catch
-            End Try
-        End Sub
 
         ''' <summary>
         ''' Performs a complete MCP tool call over SSE transport:
@@ -163,18 +152,73 @@ Namespace SharedLibrary
         ''' <param name="timeoutMs">Timeout in milliseconds for the entire operation.</param>
         ''' <returns>The raw JSON response string from the MCP server.</returns>
         ''' <exception cref="Exception">Thrown when the handshake, request, or response reading fails.</exception>
-        Public Shared Async Function ExecuteMCPSSEToolCall(
+        Public Shared Function ExecuteMCPSSEToolCall(
                 context As ISharedContext,
-                sseBaseUrl As String,
-                requestBody As String,
-                headerA As String,
-                headerB As String,
-                Optional timeoutMs As Integer = 60000) As Task(Of String)
+                sseBaseUrl As System.String,
+                requestBody As System.String,
+                headerA As System.String,
+                headerB As System.String,
+                Optional timeoutMs As System.Int32 = 60000) As System.Threading.Tasks.Task(Of System.String)
+            Return ExecuteSseAttemptAsync(context, sseBaseUrl, requestBody, headerA, headerB, timeoutMs,
+                New McpSseProgress(), System.Threading.CancellationToken.None)
+        End Function
 
+        ' Per logical call, including any existing credential refresh. Retain only
+        ' bounded phase codes and flags. Never retain a URL, response body or token.
+        Public NotInheritable Class McpSseProgress
+            Friend Phase As System.String = "sse_connect"
+            Friend DispatchStarted As System.Boolean
+            Friend Reopened As System.Boolean
+            Friend NotificationFailed As System.Boolean
+            Friend Attempts As System.Int32
+
+            Public ReadOnly Property FailurePhase As System.String
+                Get
+                    Return Phase
+                End Get
+            End Property
+
+            Public Function Describe(failure As System.Exception) As System.String
+                Dim httpError = TryCast(failure, MCPHttpRequestException)
+                Dim status = If(httpError Is Nothing, 0, CInt(httpError.ResponseStatusCode))
+                Return "MCP transport; phase=" & Phase & "; attempt=" & Attempts.ToString() &
+                    "; httpStatus=" & status.ToString() & "; dispatchStarted=" & DispatchStarted.ToString() &
+                    "; init404Retry=" & Reopened.ToString() & "; notificationFailed=" & NotificationFailed.ToString()
+            End Function
+        End Class
+
+        Public Shared Async Function ExecuteTrackedMCPSSEToolCall(
+                context As ISharedContext, sseBaseUrl As System.String, requestBody As System.String,
+                headerA As System.String, headerB As System.String, timeoutMs As System.Int32,
+                progress As McpSseProgress, cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            Dim clock = System.Diagnostics.Stopwatch.StartNew()
+            Dim remaining = timeoutMs
+            Do
+                cancellationToken.ThrowIfCancellationRequested()
+                Try
+                    Return Await ExecuteSseAttemptAsync(context, sseBaseUrl, requestBody, headerA, headerB,
+                        remaining, progress, cancellationToken).ConfigureAwait(False)
+                Catch ex As MCPHttpRequestException
+                    If ex.ResponseStatusCode <> System.Net.HttpStatusCode.NotFound OrElse progress.Phase <> "sse_initialize" OrElse
+                       progress.Reopened OrElse progress.DispatchStarted OrElse clock.ElapsedMilliseconds >= timeoutMs Then Throw
+                    remaining = timeoutMs - CInt(clock.ElapsedMilliseconds)
+                    If remaining <= 0 Then Throw
+                    progress.Reopened = True
+                End Try
+            Loop
+        End Function
+
+        Private Shared Async Function ExecuteSseAttemptAsync(
+                context As ISharedContext, sseBaseUrl As System.String, requestBody As System.String,
+                headerA As System.String, headerB As System.String, timeoutMs As System.Int32,
+                progress As McpSseProgress, cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            progress.Attempts += 1
+            progress.Phase = "sse_connect"
             EnsureTls12()
             Await Agents.AgentGate.EnterAsync().ConfigureAwait(False)
             Try
 
+                cancellationToken.ThrowIfCancellationRequested()
                 EnsureTls12()
                 Dim expectedId As Newtonsoft.Json.Linq.JToken = Newtonsoft.Json.Linq.JObject.Parse(requestBody)("id")?.DeepClone()
 
@@ -200,34 +244,24 @@ Namespace SharedLibrary
                     sseResponse = Await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(False)
 
                     If Not sseResponse.IsSuccessStatusCode Then
-                        Dim preview = Await sseResponse.Content.ReadAsStringAsync().ConfigureAwait(False)
-                        Throw New MCPHttpRequestException(sseResponse.StatusCode,
-                            $"SSE GET {CInt(sseResponse.StatusCode)} ({sseResponse.ReasonPhrase}): " &
-                            preview)
+                        Throw New MCPHttpRequestException(sseResponse.StatusCode, $"SSE GET HTTP {CInt(sseResponse.StatusCode)}.")
                     End If
 
                     Dim stream = Await sseResponse.Content.ReadAsStreamAsync().ConfigureAwait(False)
                     reader = New StreamReader(stream, Encoding.UTF8)
 
-                    Dim postEndpoint As String = Await ReadSSEEndpointEvent(reader, timeoutMs).ConfigureAwait(False)
+                    progress.Phase = "sse_endpoint"
+                    Dim postEndpoint As System.String = Await ReadSSEEndpointEvent(reader, timeoutMs).ConfigureAwait(False)
 
                     If String.IsNullOrWhiteSpace(postEndpoint) Then
-                        Throw New Exception($"SSE stream at {sseBaseUrl} did not return an endpoint event.")
+                        Throw New System.Exception($"SSE stream did not return an endpoint event.")
                     End If
 
                     postEndpoint = ResolveSSEEndpoint(sseBaseUrl, postEndpoint)
                     If Not System.String.IsNullOrEmpty(headerA) Then ValidateMCPCredentialOrigin(sseBaseUrl, postEndpoint)
 
                     If context IsNot Nothing AndAlso context.INI_APIDebug Then
-                        Dim sentDebug As New StringBuilder()
-                        sentDebug.AppendLine($"SENT TO API (SSE GET): {sseBaseUrl}")
-                        sentDebug.AppendLine($"SSE POST ENDPOINT: {postEndpoint}")
-                        sentDebug.AppendLine($"HeaderA: {headerA}")
-                        sentDebug.AppendLine("SSE TOOL REQUEST:")
-                        sentDebug.AppendLine(requestBody)
-
-                        Debug.WriteLine(sentDebug.ToString())
-                        WriteMCPDebugFile("RI_Debug_Sent.json", sentDebug.ToString())
+                        WriteApiDiagnostic(ApiEvent.SseRequest)
                     End If
 
                     ' ── Step 2: POST initialize handshake ────────────────────────
@@ -250,12 +284,13 @@ Namespace SharedLibrary
                                 }}
                             }
                             Dim initContent As New StringContent(initPayload.ToString(Formatting.None), Encoding.UTF8, "application/json")
+                            progress.Phase = "sse_initialize"
                             Dim initResp = Await postClient.PostAsync(postEndpoint, initContent).ConfigureAwait(False)
                             If Not initResp.IsSuccessStatusCode Then
-                                Dim err = Await initResp.Content.ReadAsStringAsync().ConfigureAwait(False)
-                                Throw New MCPHttpRequestException(initResp.StatusCode, $"SSE initialize POST {CInt(initResp.StatusCode)}: {err}")
+                                Throw New MCPHttpRequestException(initResp.StatusCode, $"SSE initialize POST {CInt(initResp.StatusCode)}.")
                             End If
 
+                            progress.Phase = "sse_initialize_response"
                             ' Wait for initialize response on SSE stream (consume it)
                             Dim initResult As Newtonsoft.Json.Linq.JObject = Await WaitForSSEResponse(reader, New Newtonsoft.Json.Linq.JValue(1), timeoutMs).ConfigureAwait(False)
                             CheckJsonRpcError(initResult)
@@ -263,18 +298,25 @@ Namespace SharedLibrary
                             ' notifications/initialized
                             Dim notifPayload As New JObject From {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}
                             Dim notifContent As New StringContent(notifPayload.ToString(Formatting.None), Encoding.UTF8, "application/json")
+                            progress.Phase = "sse_notification"
                             Try
-                                Await postClient.PostAsync(postEndpoint, notifContent).ConfigureAwait(False)
-                            Catch
+                                Using notice = Await postClient.PostAsync(postEndpoint, notifContent).ConfigureAwait(False)
+                                    If Not notice.IsSuccessStatusCode Then progress.NotificationFailed = True
+                                End Using
+                            Catch ex As System.Exception
+                                progress.NotificationFailed = True
                             End Try
 
                             ' ── Step 3: POST the actual tool call ────────────────────
                             Dim toolContent As New StringContent(requestBody, Encoding.UTF8, "application/json")
+                            cancellationToken.ThrowIfCancellationRequested()
+                            progress.Phase = "sse_dispatch"
+                            progress.DispatchStarted = True
                             Dim toolResp = Await postClient.PostAsync(postEndpoint, toolContent).ConfigureAwait(False)
+                            progress.Phase = "sse_tool_response"
 
                             If Not toolResp.IsSuccessStatusCode Then
-                                Dim err = Await toolResp.Content.ReadAsStringAsync().ConfigureAwait(False)
-                                Throw New MCPHttpRequestException(toolResp.StatusCode, $"SSE tool POST {CInt(toolResp.StatusCode)}: {err}")
+                                Throw New MCPHttpRequestException(toolResp.StatusCode, $"SSE tool POST {CInt(toolResp.StatusCode)}.")
                             End If
 
                             ' Check if the POST response itself contains a JSON-RPC result
@@ -286,26 +328,25 @@ Namespace SharedLibrary
                                         Dim directResultText As String = directResult.ToString(Formatting.None)
 
                                         If context IsNot Nothing AndAlso context.INI_APIDebug Then
-                                            Debug.WriteLine($"RECEIVED FROM API (SSE):{Environment.NewLine}{directResultText}")
-                                            WriteMCPDebugFile("RI_Debug_Received.json", directResultText)
+                                            WriteApiDiagnostic(ApiEvent.SseResponse, CInt(toolResp.StatusCode))
                                         End If
 
                                         Return directResultText
                                     End If
                                 Catch ex As Newtonsoft.Json.JsonReaderException
-                                    System.Diagnostics.Trace.TraceWarning("Invalid JSON in direct SSE response: " & ex.Message)
+                                    System.Diagnostics.Trace.TraceWarning("Invalid JSON in direct SSE response.")
                                 End Try
                             End If
                         End Using
                     End Using
 
+                    progress.Phase = "sse_stream_response"
                     ' ── Step 4: Read the tool call response from the SSE stream ──
                     Dim responseJson = Await WaitForSSEResponse(reader, expectedId, timeoutMs).ConfigureAwait(False)
                     Dim responseJsonText As String = responseJson.ToString(Formatting.None)
 
                     If context IsNot Nothing AndAlso context.INI_APIDebug Then
-                        Debug.WriteLine($"RECEIVED FROM API (SSE):{Environment.NewLine}{responseJsonText}")
-                        WriteMCPDebugFile("RI_Debug_Received.json", responseJsonText)
+                        WriteApiDiagnostic(ApiEvent.SseResponse, CInt(sseResponse.StatusCode))
                     End If
 
                     Return responseJsonText
@@ -342,7 +383,7 @@ Namespace SharedLibrary
                     Try
                         message = Newtonsoft.Json.Linq.JObject.Parse(data)
                     Catch ex As Newtonsoft.Json.JsonReaderException
-                        System.Diagnostics.Trace.TraceWarning("Invalid JSON in SSE data: " & ex.Message)
+                        System.Diagnostics.Trace.TraceWarning("Invalid JSON in SSE data.")
                         Continue While
                     End Try
                     ' Correlate before accepting either success or error. Service errors are
@@ -364,7 +405,7 @@ Namespace SharedLibrary
             ' Surface that uncorrelated failure explicitly; never accept it as task success.
             If responseId.Type = Newtonsoft.Json.Linq.JTokenType.Null AndAlso
                TypeOf message("error") Is Newtonsoft.Json.Linq.JObject Then
-                Throw New System.InvalidOperationException("Uncorrelated JSON-RPC error: " & message.ToString(Newtonsoft.Json.Formatting.None))
+                Throw New System.InvalidOperationException("MCP returned an uncorrelated JSON-RPC error.")
             End If
             Return False
         End Function
@@ -383,7 +424,7 @@ Namespace SharedLibrary
 
         ''' <summary>Configures an HttpClientHandler with proxy and decompression settings.</summary>
         Private Shared Sub ConfigureMCPHandler(handler As HttpClientHandler, headerName As System.String)
-            handler.AllowAutoRedirect = System.String.IsNullOrEmpty(headerName)
+            handler.AllowAutoRedirect = False
             handler.AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
             handler.UseProxy = True
             handler.Proxy = System.Net.WebRequest.DefaultWebProxy
@@ -461,8 +502,7 @@ Namespace SharedLibrary
                     Dim initContent As New StringContent(initPayload.ToString(Formatting.None), Encoding.UTF8, "application/json")
                     Dim initResp = Await postClient.PostAsync(postEndpoint, initContent).ConfigureAwait(False)
                     If Not initResp.IsSuccessStatusCode Then
-                        Dim err = Await initResp.Content.ReadAsStringAsync().ConfigureAwait(False)
-                        Throw New MCPHttpRequestException(initResp.StatusCode, $"SSE initialize POST {CInt(initResp.StatusCode)}: {err}")
+                        Throw New MCPHttpRequestException(initResp.StatusCode, $"SSE initialize POST {CInt(initResp.StatusCode)}.")
                     End If
 
                     Dim notifPayload As New JObject From {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}
@@ -484,7 +524,7 @@ Namespace SharedLibrary
             Dim kind As System.String = System.String.Empty
             If TypeOf result("error") Is Newtonsoft.Json.Linq.JObject OrElse
                Agents.SubAgentRuntimeHardening.TryGetEnvelopeErrorInfo(result.ToString(Newtonsoft.Json.Formatting.None), code, kind) Then
-                Throw New System.InvalidOperationException("JSON-RPC error: " & result.ToString(Newtonsoft.Json.Formatting.None))
+                Throw New System.InvalidOperationException("MCP returned a JSON-RPC error. Check the tool and its arguments.")
             End If
         End Sub
 
@@ -676,9 +716,7 @@ Namespace SharedLibrary
 
                     If Not response.IsSuccessStatusCode Then
                         Throw New MCPHttpRequestException(response.StatusCode,
-                            $"MCP Streamable HTTP POST returned HTTP {CInt(response.StatusCode)}." &
-                            If(response.StatusCode = System.Net.HttpStatusCode.Unauthorized OrElse
-                               response.StatusCode = System.Net.HttpStatusCode.Forbidden, "", " " & responseText))
+                            $"MCP Streamable HTTP POST returned HTTP {CInt(response.StatusCode)}.")
                     End If
 
                     If Not expectResponse Then
@@ -695,7 +733,7 @@ Namespace SharedLibrary
 
                     Dim result As Newtonsoft.Json.Linq.JObject = Newtonsoft.Json.Linq.JObject.Parse(responseText)
                     If Not IsMatchingMCPResponse(result, payload("id")) Then
-                        Throw New System.InvalidOperationException("MCP response id does not match the request: " & responseText)
+                        Throw New System.InvalidOperationException("MCP response id does not match the request.")
                     End If
                     If Not preserveRpcError Then CheckJsonRpcError(result)
                     If session IsNot Nothing AndAlso System.String.Equals(payload.Value(Of System.String)("method"), "initialize", System.StringComparison.Ordinal) Then
@@ -747,7 +785,7 @@ Namespace SharedLibrary
                             Dim candidate As JObject = JObject.Parse(data)
                             If IsMatchingMCPResponse(candidate, expectedId) Then lastJson = data
                         Catch ex As Newtonsoft.Json.JsonReaderException
-                            System.Diagnostics.Trace.TraceWarning("Invalid JSON in MCP event data: " & ex.Message)
+                            System.Diagnostics.Trace.TraceWarning("Invalid JSON in MCP event data.")
                         End Try
                     End If
                 End If

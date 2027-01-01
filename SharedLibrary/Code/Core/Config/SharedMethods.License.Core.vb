@@ -23,9 +23,6 @@
 
 ' The compiled version of Red Ink also ...
 '
-' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
-' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
-' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 
 Option Strict On
 Option Explicit On
@@ -757,12 +754,42 @@ Namespace SharedLibrary
             End Try
         End Function
 
+        ' Product rights are shared across the three Office hosts. Classification
+        ' never validates a license or changes the ID used for the API, signed
+        ' licenses, stored credentials, or usage reporting.
+        Private Enum ProProductKind
+            Other
+            AddInOnly
+            Testing
+        End Enum
+
+        Private Shared Function ClassifyProProductId(productId As System.String) As ProProductKind
+            ' 1693 and its equivalent products have the same add-in rights as
+            ' the existing Pro Special 2 (2150) and Pro Special 3 (3376).
+            Select Case productId
+                Case "1693", "3744", "3745", "3735", "2150", "3376"
+                    Return ProProductKind.AddInOnly
+            End Select
+            If Not System.String.IsNullOrEmpty(productId) AndAlso
+               productId.StartsWith(TestingProProductIdPrefix, System.StringComparison.OrdinalIgnoreCase) Then
+                Return ProProductKind.Testing
+            End If
+            Return ProProductKind.Other
+        End Function
+
+        ''' <summary>
+        ''' Identifies products restricted to the standard add-ins. A negative
+        ''' result grants no rights. AutoPilot still requires its own explicit grant.
+        ''' </summary>
+        Public Shared Function IsAddInOnlyProProductId(productId As System.String) As System.Boolean
+            Return ClassifyProProductId(productId) = ProProductKind.AddInOnly
+        End Function
+
         ''' <summary>
         ''' Returns whether the specified product ID identifies a Testing Pro license.
         ''' </summary>
-        Private Shared Function IsTestingProLicenseByProductId(productId As String) As Boolean
-            Return Not String.IsNullOrEmpty(productId) AndAlso
-           productId.StartsWith(TestingProProductIdPrefix, StringComparison.OrdinalIgnoreCase)
+        Private Shared Function IsTestingProLicenseByProductId(productId As System.String) As System.Boolean
+            Return ClassifyProProductId(productId) = ProProductKind.Testing
         End Function
 
         Private Shared Function BuildConfigManagedLicenseSuccessMessage(licenseKey As String,

@@ -25,6 +25,12 @@ button { touch-action: manipulation; }
 .icon-button svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7;
     stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .icon-button:disabled { cursor: default; opacity: .38; }
+#send-button .stop-sign, #send-button.is-stop svg { display: none; }
+#send-button.is-stop .stop-sign { display: block; }
+/* 2.1.41 (BUG-19211): office-web.css switches the mouse off for all buttons while a question runs; this one has to stop it. */
+body.is-busy #send-button.is-stop:not(:disabled) { opacity: 1; pointer-events: auto; }
+/* The same for "Cancel" of a running sign-in (settings and welcome window). */
+body.is-busy #btn-signin-cancel:not(:disabled) { opacity: 1; pointer-events: auto; }
 .quick-access-btn.icon-button { font-size: inherit; background: var(--surface-subtle); border-color: var(--border-color); color: var(--text-secondary); }
 .quick-access-btn.icon-button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--border-strong); color: var(--accent-color); }
 .answer-scroll { padding: 13px 0 14px 13px; min-width: 0; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
@@ -73,9 +79,19 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .settings-control + .settings-control { margin-top: 13px; }
 .connection-top { justify-content: space-between; margin-bottom: 13px; }
 .connection-value { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-secondary); }
-.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border-strong); flex: none; }
-.connection-dot.connected { background: var(--success-color); }
-.connection-dot.failed { background: var(--error-color); }
+/* 2.1.19 W945 (DARO UID 2309): green = signed in and accepted, amber = reachable but sign-in needed, red = failed. */
+.connection-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--border-strong); flex: none; }
+.connection-dot.connected, .connection-dot.level-ok { background: var(--success-color); }
+.connection-dot.failed, .connection-dot.level-error { background: var(--error-color); }
+.connection-dot.level-warn { background: #c77700; }
+[data-theme="dark"] .connection-dot.level-warn { background: #f0a43a; }
+#connection-state { color: var(--text-primary); font-weight: 600; }
+.connection-note { margin: -4px 0 13px; padding: 9px 12px; border-radius: var(--radius-sm, 6px); border: 1px solid var(--border-color);
+    border-left-width: 4px; font-size: 1em; line-height: 1.45; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.connection-note.level-ok { border-color: var(--success-color); background: color-mix(in srgb, var(--success-color) 10%, var(--bg-primary)); }
+.connection-note.level-warn { border-color: #c77700; background: color-mix(in srgb, #c77700 12%, var(--bg-primary)); }
+.connection-note.level-error { border-color: var(--error-color); background: color-mix(in srgb, var(--error-color) 10%, var(--bg-primary)); }
+[data-theme="dark"] .connection-note.level-warn { border-color: #f0a43a; background: color-mix(in srgb, #f0a43a 16%, var(--bg-primary)); }
 .registration-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .registration-actions button { font-size: .92em; padding: 7px 9px; }
 .hotkey-display { display: flex; align-items: center; gap: 7px; }
@@ -87,7 +103,10 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .hotkey-options .dropdown { width: 68px; margin-left: auto; min-height: 29px; padding: 3px 6px; }
 .settings-actions { background: var(--bg-primary); border-top: 1px solid var(--border-color); padding: 10px 12px;
     display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
-.settings-actions .desktop-status { flex: 1; font-size: .87em; line-height: 1.35; max-height: 84px; overflow-y: auto; }
+.settings-actions .desktop-status { flex: 1; font-size: .95em; line-height: 1.4; max-height: 96px; overflow-y: auto; color: var(--text-primary); }
+/* 2.1.19 W945: a problem in the footer is a readable red box, not small grey text. */
+.settings-actions .desktop-status.error { padding: 6px 9px; border-radius: var(--radius-sm, 6px); border-left: 4px solid var(--error-color);
+    background: color-mix(in srgb, var(--error-color) 9%, var(--bg-primary)); font-weight: 600; }
 .settings-actions button { flex: none; }
 .settings-disclosure { padding: 0; }
 .settings-disclosure > summary { cursor: pointer; padding: 12px; font-weight: 600; color: var(--text-primary); }
@@ -97,6 +116,8 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .settings-debug-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow: auto; font-size: .9em; }
 .settings-footnote { padding: 0 3px 2px; color: var(--text-secondary); font-size: .8em; line-height: 1.45; }
 .settings-footnote p { margin: 0; }
+.settings-version { margin-top: 10px; }
+#app-version { color: var(--text-primary); }
 body.is-busy .settings-actions button, body.is-busy .settings-scroll button { pointer-events: none; }
 @media (max-width: 390px) {
     .desktop-shell { padding: 9px 9px 7px; gap: 8px; }
@@ -237,3 +258,29 @@ body.welcome #registration-state, body.welcome #btn-unregister-device { display:
 .lesedienst-folders li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-bottom:1px solid var(--border-color,#d0d0d0)}
 .lesedienst-folders .lesedienst-name{font-weight:600;flex:1 1 160px;min-width:0}
 .lesedienst-folders .lesedienst-path{flex:1 1 100%;font-size:.85em;opacity:.75;overflow-wrap:anywhere}
+/* 2.1.13 (BUG-11906): Red Ink confirmation window */
+.confirm-question { font-size: 1.12em; line-height: 1.55; margin: 10px 0 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.confirm-main .settings-scroll { display: flex; align-items: center; }
+.confirm-main .welcome-intro { width: 100%; }
+
+/* 2.1.16 (DARO UID 2237, BUG-13926): confirmation window sized to its content; the brand row is never cut
+   (safe centering instead of align-items: center), words break only when they must, server names only after a dot. */
+.confirm-main .settings-scroll { align-items: flex-start; scrollbar-gutter: auto; }
+.confirm-main .welcome-intro { margin: auto 0; }
+.confirm-question { overflow-wrap: break-word; hyphens: manual; }
+.confirm-host-part { white-space: nowrap; }
+.confirm-main .settings-actions button { min-width: 88px; }
+
+/* 2.1.34: why "Ersetzen" is missing, above the buttons. */
+.answer-card { grid-template-rows: minmax(0, 1fr) auto auto auto auto; }
+.answer-card .replace-missing { grid-column: 1; grid-row: 4; padding: 4px 11px 6px; font-size: .85em; line-height: 1.45;
+    color: var(--text-secondary); overflow-wrap: anywhere; }
+.answer-card .answer-navigation { grid-row: 5; }
+/* 2.1.34: a very low window (250 % scaling on a small screen): the answer gets the room, the repeated question makes way. */
+@media (max-height: 480px) {
+    .desktop-shell { gap: 6px; padding-top: 6px; padding-bottom: 4px; grid-template-rows: 38px minmax(68px, auto) minmax(0, 1fr) auto; }
+    .desktop-field { padding-top: 7px; }
+    .answer-card .turn-question { display: none; }
+    .conversation-option { padding-top: 2px; padding-bottom: 3px; }
+    .answer-card .answer-scroll { padding-top: 7px; padding-bottom: 7px; }
+}

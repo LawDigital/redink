@@ -700,10 +700,10 @@
             "fields": [
                 {
                     "key": "DoubleS",
-                    "label": "Convert Sharp S to ss",
+                    "label": "Swiss spelling and German salutations",
                     "type": "boolean",
                     "default": "True",
-                    "description": "Enable this if German sharp S (ß) should automatically be converted to ss in the model output. This is especially common for Swiss usage. Example: True. [DoubleS]"
+                    "description": "Convert German sharp S (ß) to ss in model output. In Word and Outlook, omit the final comma only after a German opening salutation. Other languages keep their own punctuation. Example: True. [DoubleS]"
                 },
                 {
                     "key": "Clean",
@@ -955,7 +955,7 @@
                     "label": "API Debug Mode",
                     "type": "boolean",
                     "default": "False",
-                    "description": "Enable this to write the full request and response payloads for troubleshooting to debug files on the desktop as well as more log files (e.g., for tooling). Avoid enabling it in production unless you really need diagnostics. Example: False. [APIDebug]"
+                    "description": "Log API event categories and HTTP status codes to the desktop. Other debug features, including tool logs, may contain sensitive data. Use only for troubleshooting and review older logs before sharing."
                 },
                 {
                     "key": "Crashlog",
@@ -999,7 +999,7 @@
                     "label": "Text Analyze Max Source Chars",
                     "type": "integer",
                     "default": "400000",
-                    "description": "Full file analysis source limit (UTF-16 characters). Oversized sources are refused intact; use complete range analyses and synthesis, never a prefix. This is not the total model request/token limit. [TextAnalyzeMaxSourceChars]",
+                    "description": "Source limit in UTF-16 characters. File analysis rejects oversized files intact. Word and Outlook Inky Auto group spelling and content checks up to this limit and split longer text into sections. A configured model context window can further reduce the request size. [TextAnalyzeMaxSourceChars]",
                     "validation": "1-2147483647"
                 },
                 {
@@ -1193,6 +1193,20 @@
                     "type": "boolean",
                     "default": "False",
                     "description": "When True, Red Ink copies the selected configured Playwright runtime (and an optional sibling browsers folder) to %LOCALAPPDATA%\\RedInk\\Playwright before use. This is recommended for central/UNC runtime locations. Example: True. [PlayWrightUseLocalCache]"
+                },
+                {
+                    "key": "InkyAutoOutlookDefault",
+                    "label": "Open Inky Auto by Default in Outlook",
+                    "type": "boolean",
+                    "default": "False",
+                    "description": "Automatic opening is off by default for new messages, replies and forwards. Set True to open and start Inky Auto for message types for which the user has not saved a choice. Users can override this setting separately for each type. [InkyAutoOutlookDefault]"
+                },
+                {
+                    "key": "InkyAutoWordDefault",
+                    "label": "Open Inky Auto by Default in Word",
+                    "type": "boolean",
+                    "default": "False",
+                    "description": "Open and start Inky Auto for new and opened Word documents by default. Word respects the user's saved choices for automatic opening and review. [InkyAutoWordDefault]"
                 },
                 {
                     "key": "InkyMemoryCap",
@@ -1737,7 +1751,7 @@
                     "label": "AutoPilot Auto Start",
                     "type": "boolean",
                     "default": "False",
-                    "description": "Enable this if AutoPilot should automatically start with the last saved configuration when Outlook launches. A 30-second countdown dialog allows the user to cancel or open the full setup instead. Example: True. [AutoPilotAutoStart]"
+                    "description": "Enable this if AutoPilot should automatically start with the last saved configuration when Outlook launches. A 30-second countdown lets you cancel or configure AutoPilot. New requests outside the whitelist still require dashboard approval when the timer expires. Example: True. [AutoPilotAutoStart]"
                 },
                 {
                     "key": "AutoPilotQueueMessage",
@@ -1927,8 +1941,8 @@
                     "key": "M365Scopes",
                     "label": "M365 Graph Scopes",
                     "type": "string",
-                    "default": "openid profile offline_access User.Read Mail.Read Files.Read Files.Read.All Sites.Read.All Calendars.Read Chat.Read ChannelMessage.Read.All Notes.Read.All People.Read Contacts.Read",
-                    "description": "Space-separated list of Microsoft Graph delegated permission scopes requested at sign-in. Must match the scopes consented to in the Azure AD app registration; users will see a consent prompt if any are new. Keep openid/profile/offline_access for sign-in and silent token refresh. The default covers full read-only access across mail, files (personal + shared + SharePoint), calendar, Teams chats and channel messages, OneNote, people and contacts — everything the M365 LLM tools can call. ADMIN CONSENT: Files.Read.All, Sites.Read.All, ChannelMessage.Read.All, Notes.Read.All, People.Read and Contacts.Read are admin-consent scopes; a tenant admin must grant consent once before regular users can sign in. Reduce the list to a stricter subset (e.g. ''openid profile offline_access User.Read Mail.Read Calendars.Read'') to limit the surface, at the cost of disabling the corresponding tools. Example: openid profile offline_access User.Read Mail.Read Files.Read.All Sites.Read.All Calendars.Read. [M365Scopes]",
+                    "default": "openid profile offline_access User.Read",
+                    "description": "Use the default or leave this field empty to request basic sign-in permissions. Red Ink requests delegated read permissions when you use each feature. A custom scope list replaces these defaults and determines all permissions Red Ink requests. Sign in interactively before using unattended features. [M365Scopes]",
                     "condition": "M365ClientId != \"\""
                 }
             ]

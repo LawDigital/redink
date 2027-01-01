@@ -244,7 +244,7 @@ Partial Public Class ThisAddIn
         bucket.Add(entry)
     End Sub
 
-    Private Shared Function SameCommandComment(left As Microsoft.Office.Interop.Word.Comment,
+    Friend Shared Function SameCommandComment(left As Microsoft.Office.Interop.Word.Comment,
                                                 right As Microsoft.Office.Interop.Word.Comment) As System.Boolean
         If left Is Nothing OrElse right Is Nothing Then Return False
         If left Is right Then Return True

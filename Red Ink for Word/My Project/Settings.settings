@@ -21,7 +21,7 @@
       <Value Profile="(Default)">False</Value>
     </Setting>
     <Setting Name="NotAlwaysOnTop" Type="System.Boolean" Scope="User">
-      <Value Profile="(Default)">True</Value>
+      <Value Profile="(Default)">False</Value>
     </Setting>
     <Setting Name="LastPrompt" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
@@ -354,7 +354,7 @@
       <Value Profile="(Default)" />
     </Setting>
     <Setting Name="ChatInkyMemory" Type="System.Boolean" Scope="User">
-      <Value Profile="(Default)">False</Value>
+      <Value Profile="(Default)">True</Value>
     </Setting>
     <Setting Name="DiscussInkyMemory" Type="System.Boolean" Scope="User">
       <Value Profile="(Default)">False</Value>

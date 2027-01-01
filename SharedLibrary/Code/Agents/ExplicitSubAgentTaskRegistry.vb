@@ -60,6 +60,7 @@ Namespace Agents
         Public Property Status As ExplicitSubAgentTaskStatus =
             ExplicitSubAgentTaskStatus.Active
         Public Property OpenStepsJson As System.String = ""
+        Public Property OriginalOutputsJson As System.String = ""
         Public Property TerminalReason As String = ""
         Public Property AttemptCount As System.Int32 = 0
         Public Property UpdatedUtc As DateTime = System.DateTime.UtcNow
@@ -83,6 +84,7 @@ Namespace Agents
                         .AgentName = source.AgentName,
                         .Status = source.Status,
                         .OpenStepsJson = source.OpenStepsJson,
+                        .OriginalOutputsJson = source.OriginalOutputsJson,
                         .TerminalReason = source.TerminalReason,
                         .AttemptCount = source.AttemptCount,
                         .UpdatedUtc = source.UpdatedUtc
@@ -107,6 +109,7 @@ Namespace Agents
                             .AgentName = If(source.AgentName, "").Trim(),
                             .Status = source.Status,
                             .OpenStepsJson = If(source.OpenStepsJson, ""),
+                            .OriginalOutputsJson = source.OriginalOutputsJson,
                             .TerminalReason = If(source.TerminalReason, ""),
                             .AttemptCount = System.Math.Max(0, source.AttemptCount),
                             .UpdatedUtc = source.UpdatedUtc
@@ -114,6 +117,16 @@ Namespace Agents
                 Next
             End SyncLock
         End Sub
+
+        Public Function TerminalOutputs(agentName As System.String, taskId As System.String) As System.String
+            SyncLock _syncRoot
+                Dim record As ExplicitSubAgentTaskRecord = Nothing
+                If Not _records.TryGetValue(BuildKey(agentName, taskId), record) OrElse record Is Nothing OrElse
+                   Not System.String.Equals(record.AgentName, agentName, System.StringComparison.OrdinalIgnoreCase) OrElse
+                   Not System.String.IsNullOrEmpty(record.OpenStepsJson) OrElse Not IsTerminal(agentName, taskId) Then Return ""
+                Return If(record.OriginalOutputsJson, "")
+            End SyncLock
+        End Function
 
         Public Function IsTerminal(agentName As String, taskId As String) As Boolean
             Dim key As String = BuildKey(agentName, taskId)
@@ -131,7 +144,8 @@ Namespace Agents
             End SyncLock
         End Function
 
-        Public Function TryBegin(agentName As String, taskId As String, Optional allowActiveContinuation As Boolean = False) As Boolean
+        Public Function TryBegin(agentName As String, taskId As String, Optional allowActiveContinuation As Boolean = False,
+                                 Optional expectedOutputs As System.String = "") As Boolean
             Dim key As String = BuildKey(agentName, taskId)
             If key = "" Then Return False
 
@@ -143,6 +157,7 @@ Namespace Agents
                             .TaskId = If(taskId, "").Trim(),
                             .AgentName = If(agentName, "").Trim(),
                             .Status = ExplicitSubAgentTaskStatus.Active,
+                            .OriginalOutputsJson = expectedOutputs,
                             .AttemptCount = 1,
                             .UpdatedUtc = System.DateTime.UtcNow
                         }
@@ -159,6 +174,10 @@ Namespace Agents
                 If record.Status = ExplicitSubAgentTaskStatus.RetryableFailure AndAlso
                    record.AttemptCount < MaxAttemptsPerTask Then
 
+                    If Not System.String.Equals(record.OriginalOutputsJson, expectedOutputs, System.StringComparison.Ordinal) Then
+                        ' A changed delegation cannot prove that a later rejection concerns the original slots.
+                        record.OriginalOutputsJson = ""
+                    End If
                     record.Status = ExplicitSubAgentTaskStatus.Active
                     record.AttemptCount += 1
                     record.TerminalReason = ""

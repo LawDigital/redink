@@ -127,7 +127,9 @@ Partial Public Class ThisAddIn
         End If
 
 
-        Dim result As String = Await ProcessSelectedText(InterpolateAtRuntime(SP_Correct), True, INI_KeepFormat2, INI_KeepParaFormatInline, Override(INI_ReplaceText2, INI_ReplaceText2Override), INI_DoMarkupWord, Override(INI_MarkupMethodWord, INI_MarkupMethodWordOverride), False, False, True, False, INI_KeepFormatCap, NoFormatAndFieldSaving:=Not Override(INI_ReplaceText2, INI_ReplaceText2Override))
+        Dim correctionPrompt As System.String = InterpolateAtRuntime(SP_Correct)
+        If INI_DoubleS Then correctionPrompt &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
+        Dim result As String = Await ProcessSelectedText(correctionPrompt, True, INI_KeepFormat2, INI_KeepParaFormatInline, Override(INI_ReplaceText2, INI_ReplaceText2Override), INI_DoMarkupWord, Override(INI_MarkupMethodWord, INI_MarkupMethodWordOverride), False, False, True, False, INI_KeepFormatCap, NoFormatAndFieldSaving:=Not Override(INI_ReplaceText2, INI_ReplaceText2Override))
     End Sub
 
     ''' <summary>
@@ -485,7 +487,7 @@ Partial Public Class ThisAddIn
 
         Dim result As System.String
         Try
-            result = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context)
+            result = Await Global.SharedLibrary.SharedLibrary.SharedMethods.TryReadOcrClipboardAsync(_context, InterpolateAtRuntime(SP_InsertClipboard))
         Catch ex As System.OperationCanceledException
             Return
         Catch ex As System.Exception
@@ -721,40 +723,96 @@ Partial Public Class ThisAddIn
         ShowHostModelessForm(TranscriptionForm)
     End Sub
 
-    Private chatForm As frmAIChat
+    ' Word owns one conversation per live Document. Multiple views share it, and a
+    ' ribbon click in a second view moves the pane without replacing the conversation.
+    Private ReadOnly _wordChats As New System.Collections.Generic.List(Of frmAIChat)()
 
-    ''' <summary>
-    ''' Shows or activates the AI chat window.
-    ''' Restores previous window position/size from My.Settings if available.
-    ''' </summary>
     Public Sub ShowChatForm()
-        If INILoadFail() Then Return
-        If chatForm Is Nothing OrElse chatForm.IsDisposed Then
-            chatForm = New frmAIChat(_context)
-
-            ' Set the location and size before showing the form
-            If My.Settings.FormLocation <> System.Drawing.Point.Empty AndAlso My.Settings.FormSize <> System.Drawing.Size.Empty Then
-                chatForm.StartPosition = FormStartPosition.Manual
-                chatForm.Location = My.Settings.FormLocation
-                chatForm.Size = My.Settings.FormSize
-            Else
-                ' Default to center screen if no settings are available
-                chatForm.StartPosition = FormStartPosition.Manual
-                Dim screenBounds As System.Drawing.Rectangle = Screen.PrimaryScreen.WorkingArea
-                chatForm.Location = New System.Drawing.Point((screenBounds.Width - chatForm.Width) \ 2, (screenBounds.Height - chatForm.Height) \ 2)
-                chatForm.Size = New System.Drawing.Size(650, 500) ' Set default size if needed
-            End If
+        If INILoadFail() OrElse IsHostModelessClosing OrElse _wordHostShuttingDown Then Return
+        Dim target As Microsoft.Office.Interop.Word.Window = GetActiveWordDocumentWindow(Me.Application)
+        If target Is Nothing Then
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Open a Word document to start a chat.")
+            Return
         End If
-
-        RegisterHostModelessForm(chatForm)
-        If chatForm.WindowState = System.Windows.Forms.FormWindowState.Minimized Then
-            chatForm.WindowState = System.Windows.Forms.FormWindowState.Normal
-        End If
-        Global.SharedLibrary.SharedLibrary.SharedMethods.EnsureVisibleOnScreen(chatForm)
-        If Not chatForm.Visible Then chatForm.Show()
-        chatForm.Activate()
+        OpenDocumentChat(target, Nothing)
     End Sub
 
+    Private Sub OpenDocumentChat(target As Microsoft.Office.Interop.Word.Window, draft As System.String, Optional summary As System.String = Nothing)
+        Dim document As Microsoft.Office.Interop.Word.Document = target.Document
+        frmAIChat.CollectChatHistory(_wordChats.ToArray(), Nothing)
+        For Each existing As frmAIChat In _wordChats.ToArray()
+            If Not existing.IsDisposed AndAlso existing.ChatDocument Is document Then
+                If draft IsNot Nothing AndAlso existing.RequestInProgress Then
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Wait for the document chat to finish its current request.")
+                    Return
+                End If
+                existing.ShowDocumentChat(target)
+                FitReviewPanes(target, existing)
+                If draft IsNot Nothing Then
+                    existing.QueueReview(draft, summary)
+                    existing.DispatchPendingReview()
+                End If
+                Return
+            End If
+        Next
+
+        Dim chat As frmAIChat = Nothing
+        Try
+            chat = New frmAIChat(_context)
+            RegisterHostModelessForm(chat)
+            AddHandler chat.Disposed, AddressOf ForgetWordChat
+            _wordChats.Add(chat)
+            If draft IsNot Nothing Then chat.QueueReview(draft, summary)
+            chat.StartDocumentChat(target)
+            FitReviewPanes(target, chat)
+        Catch ex As System.Exception
+            If chat IsNot Nothing AndAlso Not chat.IsDisposed Then chat.Dispose()
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("WORD_CHAT_OPEN_FAILED", ex.ToString())
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Word could not open this chat. Reactivate the document and try again.")
+        End Try
+    End Sub
+
+    Private Sub ForgetWordChat(sender As System.Object, e As System.EventArgs)
+        Dim chat As frmAIChat = DirectCast(sender, frmAIChat)
+        RemoveHandler chat.Disposed, AddressOf ForgetWordChat
+        _wordChats.Remove(chat)
+    End Sub
+
+    Friend Function HasFocusedWordChat() As System.Boolean
+        For Each chat As frmAIChat In _wordChats
+            If Not chat.IsDisposed AndAlso chat.ChatHasFocus Then Return True
+        Next
+        Return False
+    End Function
+
+    ' Check the live collection after Word changes documents. BeforeClose can be
+    ' cancelled and cannot safely determine that a session has ended.
+    Private Sub ReconcileWordChats() Handles Application.DocumentChange
+        If _wordChats.Count = 0 OrElse IsHostModelessClosing OrElse _wordHostShuttingDown Then Return
+        Try
+            Dim documents As Microsoft.Office.Interop.Word.Documents = Me.Application.Documents
+            Dim live As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Document)()
+            For Each current As Microsoft.Office.Interop.Word.Document In documents
+                live.Add(current)
+            Next
+            For Each chat As frmAIChat In _wordChats.ToArray()
+                If chat.IsDisposed OrElse chat.ChatDocument Is Nothing Then Continue For
+                If live.Contains(chat.ChatDocument) Then
+                    chat.RefreshDocumentIdentity()
+                Else
+                    chat.EndDocumentChat()
+                End If
+            Next
+        Catch ex As System.Exception
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Document change: " & ex.ToString())
+        End Try
+    End Sub
+
+    Private Sub CheckChatStorageBeforeClose(document As Microsoft.Office.Interop.Word.Document, ByRef cancel As System.Boolean) Handles Application.DocumentBeforeClose
+        For Each chat As frmAIChat In _wordChats.ToArray()
+            If Not chat.IsDisposed AndAlso chat.ChatDocument Is document Then chat.RefreshDocumentIdentity()
+        Next
+    End Sub
 
     ''' <summary>
     ''' Guides the user through sample selection, optional alternate model usage, and stores the SP_MyStyle_Word result in the MyStyle prompt file.
@@ -1051,7 +1109,9 @@ Partial Public Class ThisAddIn
             _win = New HelpMeInky(_context, RDV, Globals.ThisAddIn.GetWordDefaultInterfaceLanguage())
         End If
         ' Track this Red Ink window across the Word host lifetime.
-        _win.ShowRaised(RegisterHostModelessForm(_win))
+        WordInkySurface.LoadUserScale()
+        _win.ShowInHost(RegisterHostModelessForm(_win), Me.CustomTaskPanes,
+                        Function() CObj(Globals.ThisAddIn.Application.ActiveWindow), Function() IsHostModelessClosing, "Word")
     End Sub
 
     Private _win2 As DiscussInky = Nothing
@@ -1150,7 +1210,7 @@ Partial Public Class ThisAddIn
                 {"Temperature_2", "Temperature of {model2}"},
                 {"Timeout_2", "Timeout of {model2}"},
                 {"RestrictedModelAccessCode", "Restricted model access code(s)"},
-                {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'"},
+                {"DoubleS", "Swiss spelling and German salutations"},
                 {"Clean", "Clean the LLM response"},
                 {"NoEmDash", "Convert em to en dash"},
                 {"Ignore", "Activate 'Ignore' prompt (for 'prompt injection' protection)"},
@@ -1207,7 +1267,7 @@ Partial Public Class ThisAddIn
                 {"Temperature_2", "The higher, the more creative the LLM will be (0.0-2.0)"},
                 {"Timeout_2", "In milliseconds"},
                 {"RestrictedModelAccessCode", "Optional personal access code list for restricted alternate models. Use commas or semicolons to separate multiple codes. A restricted model is only shown when one stored code matches the model's 'RestrictedAccess' value."},
-                {"DoubleS", "For Switzerland"},
+                {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'. In Word and Outlook, omit the final comma only after a German opening salutation. Other languages keep their own punctuation."},
                 {"Clean", "To remove double-spaces and hidden markers that may have been inserted by the LLM"},
                 {"NoEmDash", "This will convert long dashes typically generated by LLMs but that are not commonly used (thus suggesting that the text has been AI generated)"},
                 {"Ignore", "Allow system prompts to use {Ignore} as a placeholder for text to ignore, such as malicious prompt injections; Freestyle and some other commands use {Ignore}; the chatbots have an independent protection"},
@@ -1262,7 +1322,8 @@ Partial Public Class ThisAddIn
         Dim toolingLogSettingBefore As Boolean = GetEffectiveToolingLogWindowSetting()
 
         ApplyEffectiveToolingLogWindowSettingToContext()
-        ShowSettingsWindow(Settings, SettingsTips)
+        Global.SharedLibrary.SharedLibrary.SharedMethods.ShowSettingsWindow(Settings, SettingsTips, _context,
+            "Open Inky Auto automatically with Word documents", WordAutoPane.AutoOpenEnabled(), AddressOf WordAutoPane.SetAlwaysOpen)
         InitializeKnowledgeStoreService()
 
         If hadToolingLogOverrideBefore OrElse _context.INI_ToolingLogWindow <> toolingLogSettingBefore Then

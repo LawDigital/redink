@@ -136,6 +136,13 @@ Namespace SharedLibrary
             Return False
         End Function
 
+        Public Function AgentSelectionHint(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext) As System.String
+            If context Is Nothing OrElse System.String.IsNullOrWhiteSpace(context.INI_M365ClientId) Then
+                Return "Microsoft 365 queries are unavailable. Configure M365ClientID for this add-in."
+            End If
+            Return "For Microsoft 365 queries, filter for M365 and select Search and the relevant read tools. Sign-in may be required."
+        End Function
+
         ''' <summary>
         ''' Returns the M365 tools as ready-to-register <see cref="ModelConfig"/> items.
         ''' Returns an empty list when <paramref name="context"/>.INI_M365ClientId is empty.

@@ -23,7 +23,7 @@
 '
 ' Architecture:
 '   - Surface: SharedMethods, MyStyleHelpers (VB implementation).
-'   - Entry points/helpers: SelectPromptFromMyStyle, NormalizeAppName, MakeUniqueDisplay.
+'   - Entry points/helpers: ReadMyStyles, SelectPromptFromMyStyle, NormalizeAppName, MakeUniqueDisplay.
 ' =============================================================================
 
 Option Strict On
@@ -36,6 +36,66 @@ Namespace SharedLibrary
         ''' Helpers for loading MyStyle prompt definitions and showing a selection UI.
         ''' </summary>
         Public NotInheritable Class MyStyleHelpers
+
+            ' Non-interactive callers use the same parser and ordering as the picker.
+            ' IO errors belong to the caller. This method can run off the Office UI thread.
+            Public Shared Function ReadMyStyles(iniPath As System.String, callingApplication As System.String) As System.Collections.Generic.List(Of MyStyleEntry)
+                Dim appNorm As System.String = NormalizeAppName(callingApplication)
+                If appNorm Is Nothing Then Throw New System.ArgumentException(NameOf(callingApplication))
+                Dim entries As System.Collections.Generic.List(Of MyStyleEntry) = New System.Collections.Generic.List(Of MyStyleEntry)()
+                For Each raw As System.String In System.IO.File.ReadLines(iniPath)
+                    If raw Is Nothing Then
+                        Continue For
+                    End If
+
+                    Dim line As System.String = raw.Trim()
+                    If line.Length = 0 Then
+                        Continue For
+                    End If
+                    If line.StartsWith(";", System.StringComparison.Ordinal) Then
+                        Continue For
+                    End If
+
+                    ' Parse into App|Title|Prompt (legacy Title|Prompt → All|Title|Prompt)
+                    Dim p1 As System.Int32 = line.IndexOf("|"c)
+                    If p1 < 0 Then
+                        Continue For
+                    End If
+                    Dim p2 As System.Int32 = line.IndexOf("|"c, p1 + 1)
+
+                    Dim app As System.String
+                    Dim title As System.String
+                    Dim prompt As System.String
+
+                    If p2 >= 0 Then
+                        app = line.Substring(0, p1).Trim()
+                        title = line.Substring(p1 + 1, p2 - (p1 + 1)).Trim()
+                        prompt = line.Substring(p2 + 1).Trim()
+                    Else
+                        app = "All"
+                        title = line.Substring(0, p1).Trim()
+                        prompt = line.Substring(p1 + 1).Trim()
+                    End If
+
+                    If title.Length = 0 OrElse prompt.Length = 0 Then
+                        Continue For
+                    End If
+
+                    Dim appForEntry As System.String = NormalizeAppName(app)
+                    If appForEntry Is Nothing Then
+                        Continue For
+                    End If
+
+                    If appForEntry.Equals("All", System.StringComparison.OrdinalIgnoreCase) _
+                       OrElse appForEntry.Equals(appNorm, System.StringComparison.OrdinalIgnoreCase) Then
+                        entries.Add(New MyStyleEntry With {.App = appForEntry, .Title = title, .Prompt = prompt})
+                    End If
+                Next
+
+                entries.Sort(Function(a As MyStyleEntry, b As MyStyleEntry) _
+                    System.String.Compare(a.Title, b.Title, System.StringComparison.OrdinalIgnoreCase))
+                Return entries
+            End Function
 
             ''' <summary>
             ''' Reads a MyStyle prompt definition file, filters prompts for the specified application,
@@ -81,55 +141,7 @@ Namespace SharedLibrary
                     End If
 
                     ' --- Parse file into entries ---
-                    Dim entries As System.Collections.Generic.List(Of MyStyleEntry) = New System.Collections.Generic.List(Of MyStyleEntry)()
-                    For Each raw As System.String In System.IO.File.ReadLines(iniPath)
-                        If raw Is Nothing Then
-                            Continue For
-                        End If
-
-                        Dim line As System.String = raw.Trim()
-                        If line.Length = 0 Then
-                            Continue For
-                        End If
-                        If line.StartsWith(";", System.StringComparison.Ordinal) Then
-                            Continue For
-                        End If
-
-                        ' Parse into App|Title|Prompt (legacy Title|Prompt → All|Title|Prompt)
-                        Dim p1 As System.Int32 = line.IndexOf("|"c)
-                        If p1 < 0 Then
-                            Continue For
-                        End If
-                        Dim p2 As System.Int32 = line.IndexOf("|"c, p1 + 1)
-
-                        Dim app As System.String
-                        Dim title As System.String
-                        Dim prompt As System.String
-
-                        If p2 >= 0 Then
-                            app = line.Substring(0, p1).Trim()
-                            title = line.Substring(p1 + 1, p2 - (p1 + 1)).Trim()
-                            prompt = line.Substring(p2 + 1).Trim()
-                        Else
-                            app = "All"
-                            title = line.Substring(0, p1).Trim()
-                            prompt = line.Substring(p1 + 1).Trim()
-                        End If
-
-                        If title.Length = 0 OrElse prompt.Length = 0 Then
-                            Continue For
-                        End If
-
-                        Dim appForEntry As System.String = NormalizeAppName(app)
-                        If appForEntry Is Nothing Then
-                            Continue For
-                        End If
-
-                        If appForEntry.Equals("All", System.StringComparison.OrdinalIgnoreCase) _
-                   OrElse appForEntry.Equals(appNorm, System.StringComparison.OrdinalIgnoreCase) Then
-                            entries.Add(New MyStyleEntry With {.App = appForEntry, .Title = title, .Prompt = prompt})
-                        End If
-                    Next
+                    Dim entries As System.Collections.Generic.List(Of MyStyleEntry) = ReadMyStyles(iniPath, appNorm)
 
                     ' --- Build List(Of SharedMethods.SelectionItem) ---
                     Dim items As System.Collections.Generic.List(Of SharedMethods.SelectionItem) =
@@ -151,9 +163,6 @@ Namespace SharedLibrary
                     End If
 
                     If entries.Count > 0 Then
-                        entries.Sort(Function(a As MyStyleEntry, b As MyStyleEntry) _
-                    System.String.Compare(a.Title, b.Title, System.StringComparison.OrdinalIgnoreCase))
-
                         Dim nextId As System.Int32 = 1
                         For Each e As MyStyleEntry In entries
                             Dim display As System.String = e.Title & " (" & e.App & ")"
@@ -248,7 +257,7 @@ Namespace SharedLibrary
             ''' <summary>
             ''' Container for one parsed MyStyle entry (application, title, prompt).
             ''' </summary>
-            Private NotInheritable Class MyStyleEntry
+            Public NotInheritable Class MyStyleEntry
                 ''' <summary>
                 ''' Normalized application name ("Word", "Outlook", or "All").
                 ''' </summary>

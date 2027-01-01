@@ -30,10 +30,12 @@
     const webOption = document.getElementById('web-option'), webMode = document.getElementById('web-mode');
     const thinkingOption = document.getElementById('thinking-option'), thinkingLevel = document.getElementById('thinking-level');
     const replace = document.getElementById('replace-button');
+    const replaceMissing = document.getElementById('replace-missing');
     const dropHint = document.getElementById('drop-hint');
     const fileOffer = document.getElementById('file-offer'), sendFile = document.getElementById('send-file-button');
     let modes = { modern: false, replaceEnabled: false };
     let ready = false, busy = false, locked = false, fontSize = 12, rawHtml = '';
+    let stoppable = false, stopping = false;      // 2.1.40: while a question is on its way, the send button stops it
     let payload = { html: '', text: '' };
     let selectedPayload = null;
 
@@ -57,9 +59,15 @@
         copySelection.disabled = !selectedPayload;
     }
     let turnIndex = -1, turnCount = 0;
+    function canStop() { return ready && busy && stoppable && !locked; }
     function state() {
         const disabled = !ready || busy || locked;
-        source.disabled = question.disabled = send.disabled = settings.disabled = disabled;
+        source.disabled = question.disabled = settings.disabled = disabled;
+        send.disabled = canStop() ? stopping : disabled;
+        send.classList.toggle('is-stop', canStop());
+        send.dataset.title = canStop() ? 'desktop.stopTip' : 'desktop.sendTip';
+        send.title = ui.t(send.dataset.title);
+        send.setAttribute('aria-label', send.title);
         copy.disabled = disabled || !rawHtml;
         updateSelectedAnswer();
         copySource.disabled = disabled || !source.value;
@@ -72,6 +80,9 @@
         clear.disabled = disabled || turnCount === 0;
         replace.hidden = !modes.replaceEnabled;
         replace.disabled = disabled || !rawHtml || !modes.replaceEnabled;
+        // 2.1.34: one sentence says why the button is not there (only with an answer, only when it is switched on in the settings).
+        replaceMissing.hidden = !rawHtml || !modes.replaceMissing;
+        replaceMissing.textContent = replaceMissing.hidden ? '' : ui.t(modes.replaceMissing);
         webMode.disabled = thinkingLevel.disabled = sendFile.disabled = disabled;
         webOption.hidden = !(modes.modern && modes.webAvailable);
         thinkingOption.hidden = !(modes.modern && Array.isArray(modes.thinkingLevels) && modes.thinkingLevels.length > 0);
@@ -79,19 +90,37 @@
         requestSize();
         document.querySelector('main').setAttribute('aria-busy', String(busy));
     }
-    let sizeQueued = false;
+    let sizeQueued = false, lower = false;        // lower: a question has ended or a new text came; not when looking through the answers
     function requestSize() {
         if (sizeQueued) return;
         sizeQueued = true;
         requestAnimationFrame(() => {
             sizeQueued = false;
-            if (!ready || !ui.connected) return;
-            // Report the total client height needed to read the answer without scrolling.
-            // The native window constrains it to the monitor work area.
-            const deficit = Math.max(0, answerScroll.scrollHeight - answerScroll.clientHeight);
-            const preferred = Math.ceil(window.innerHeight + deficit + 6);
-            ui.post('preferredHeight', { height: preferred });
+            // Not while a question runs: the window stays still under the stop button; state() asks again at the end.
+            if (!ready || busy || !ui.connected) return;
+            // The height at which the answer can be read without scrolling. The native window never goes below the height the
+            // person chose and never above the monitor work area.
+            // 2.1.18 W925 (BUG-14480): the host sizes in device pixels; CSS px x devicePixelRatio (display scaling).
+            ui.post('preferredHeight', { height: Math.ceil(neededHeight() * (window.devicePixelRatio || 1)), lower });
+            lower = false;
         });
+    }
+    // 2.1.41 (BUG-19216): measured on the content, not on the present height plus a bit, or the window grows with every question.
+    // The panes share the height, so the page is laid out at a few heights (nothing is painted in between).
+    function neededHeight() {
+        const shell = document.querySelector('main'), panes = [answerScroll, question, source], places = panes.map(x => x.scrollTop);
+        shell.style.height = '0px';
+        const content = answerScroll.scrollHeight + 6;
+        let height = window.innerHeight;
+        for (let n = 0; n < 12; n++) {
+            shell.style.height = `${height}px`;
+            const missing = content - answerScroll.clientHeight;
+            if (Math.abs(missing) <= 1) break;
+            height = Math.max(200, height + missing);
+        }
+        shell.style.height = '';
+        panes.forEach((x, n) => { x.scrollTop = places[n]; });
+        return height;
     }
     function render() {
         selectedPayload = null;
@@ -136,7 +165,7 @@
     function submit() {
         if (!ready || busy || locked) return;
         if (!question.value.trim()) { ui.status(ui.t('desktop.invalidQuestion'), true); question.focus(); return; }
-        busy = true;
+        busy = true; stoppable = false; stopping = false;
         ui.status(ui.t('desktop.sending'));
         state();
         ui.post('send', { question: question.value });
@@ -149,7 +178,7 @@
                 historyToggle.checked = message.includeHistory !== false;
                 source.value = message.selectedText || '';
                 question.value = message.question || '';
-                busy = !!message.busy; locked = !!message.locked; ready = true;
+                busy = !!message.busy; stoppable = busy && !!message.stoppable; stopping = false; locked = !!message.locked; ready = true;
                 ui.status(message.status);
                 preferences(message); state();
                 if (!busy && !locked) question.focus();
@@ -157,13 +186,13 @@
             case 'preferences': preferences(message); break;
             case 'ocrCapability': { const hint = document.getElementById('ocr-hint'); hint.hidden = !message.available; hint.textContent = message.available ? `OCR · ${message.shortcut || ''}` : ''; break; }
             case 'selection': source.value = message.selectedText || ''; ui.status(message.status); state(); break;
-            case 'newConversation': source.value = message.selectedText || ''; rawHtml = ''; question.value = ''; setTurn({ turnIndex: -1, turnCount: 0 }); historyToggle.checked = message.includeHistory !== false; render(); state(); break;
+            case 'newConversation': lower = true; source.value = message.selectedText || ''; rawHtml = ''; question.value = ''; setTurn({ turnIndex: -1, turnCount: 0 }); historyToggle.checked = message.includeHistory !== false; render(); state(); break;
             case 'answer': rawHtml = message.html || ''; setTurn(message); answerScroll.scrollTop = 0; question.value = message.question || ''; historyToggle.checked = message.includeHistory !== false; ui.status(message.status); render(); state(); break;
-            case 'busy': busy = !!message.busy; if (message.status !== undefined) ui.status(message.status); state(); break;
+            case 'busy': lower = lower || (busy && !message.busy); busy = !!message.busy; stoppable = busy && !!message.stoppable; stopping = false; if (message.status !== undefined) ui.status(message.status); state(); break;
             case 'locked': locked = !!message.locked; state(); break;
             // 2.0.4 (DARO UID 578): the selection is the path of a local file -> 'Datei senden'.
             case 'fileOffer': fileOffer.hidden = !message.name; document.getElementById('file-offer-text').textContent = message.name ? ui.t('desktop.fileOffer').replace('{name}', message.name) : ''; state(); break;
-            case 'error': busy = false; ui.status(message.message, true); state(); break;
+            case 'error': lower = lower || busy; busy = false; stoppable = false; ui.status(message.message, true); state(); break;
             case 'status': ui.status(message.status); break;
             case 'focus': if (ready && !busy && !locked) question.focus(); break;
             case 'modes': applyModes(message); break;
@@ -210,7 +239,14 @@
             event.preventDefault(); submit();
         }
     });
-    send.addEventListener('click', submit);
+    send.addEventListener('click', event => {
+        if (!canStop()) { submit(); return; }
+        if (stopping || event.detail > 1) return;      // the second click of a double click on "send" does not stop the question
+        stopping = true;
+        state();
+        ui.post('stop');
+    });
+    send.addEventListener('keydown', event => { if (event.repeat) event.preventDefault(); });      // nor does a key that is held down
     settings.addEventListener('click', () => { if (!settings.disabled) ui.post('settings'); });
     copy.addEventListener('click', () => { if (!copy.disabled) ui.post('copy'); });
     // Preserve an answer selection when clicking the copy icon (browser focus changes).

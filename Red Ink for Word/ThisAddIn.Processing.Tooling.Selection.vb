@@ -112,17 +112,20 @@ Partial Public Class ThisAddIn
     ''' <param name="availableTools">List of available tool configurations.</param>
     ''' <param name="preselectAll">Unused parameter in this method body (caller passes a value).</param>
     ''' <returns>Selected tools when the dialog result is OK; otherwise Nothing.</returns>
-    Public Function ShowToolSelectionDialog(availableTools As List(Of ModelConfig), Optional preselectAll As Boolean = True, Optional FriendlyName As String = "Tools") As List(Of ModelConfig)
+    Public Function ShowToolSelectionDialog(availableTools As List(Of ModelConfig), Optional preselectAll As Boolean = True, Optional FriendlyName As String = "Tools",
+        Optional advancedOverride As System.Boolean? = Nothing) As List(Of ModelConfig)
         Dim selectedMainToolNames = GetDiscussInkyEffectiveMainToolNames()
         Dim selectedAdvancedToolNames = GetDiscussInkyEffectiveAdvancedToolNames()
         Dim updatedAdvancedToolNames As List(Of String) = Nothing
 
-        Dim advancedEnabled As System.Boolean = GetDiscussInkyAdvancedToolsEnabled()
+        Dim advancedEnabled As System.Boolean = If(advancedOverride, GetDiscussInkyAdvancedToolsEnabled())
         Dim updatedMainToolNames = ShowDiscussInkyToolSelectionDialog(
             selectedMainToolNames,
             selectedAdvancedToolNames,
             updatedAdvancedToolNames,
-            Sub(enabled) advancedEnabled = enabled)
+            Sub(enabled)
+                advancedEnabled = enabled
+            End Sub, advancedEnabled)
 
         If updatedMainToolNames Is Nothing Then
             Return Nothing
@@ -133,7 +136,7 @@ Partial Public Class ThisAddIn
             If(updatedAdvancedToolNames, selectedAdvancedToolNames),
             advancedEnabled)
 
-        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True)
+        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True, advancedOverride:=advancedEnabled)
         SelectedToolNames = selected.Select(Function(t) t.ToolName).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
         Return selected
     End Function
@@ -187,12 +190,13 @@ Partial Public Class ThisAddIn
 
         tools.AddRange(SharedLibrary.SharedLibrary.M365ToolService.GetTools(_context, InternalToolSuffix))
 
-        ' Agent layer: session memory, skill loader, and discovered skills/agents (lazy registry-backed).
+        ' Register built-in capabilities independently of optional project resources.
         Try
-            SharedLibrary.Agents.AgentResources.EnsureFresh()
             tools.AddRange(SharedLibrary.Agents.MemoryTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.TextTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.WorkspaceTools.BuildAll())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildInspection())
+            tools.Add(SharedLibrary.Agents.FileTools.BuildArchive())
             tools.AddRange(SharedLibrary.Agents.WordTools.BuildAll())
             tools.AddRange(SharedLibrary.Agents.BrowserTools.BuildAll(_context))
             tools.AddRange(SharedLibrary.Agents.WordDocTools.BuildAll())
@@ -208,12 +212,18 @@ Partial Public Class ThisAddIn
             tools.Add(SharedLibrary.Agents.ContextCompactTool.Build())
             tools.Add(SharedLibrary.Agents.AskUserTool.Build())
 
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Built-in tool registration failed.", ex:=ex)
+        End Try
+
+        Try
+            SharedLibrary.Agents.AgentResources.EnsureFresh()
             Dim __agentReg As New SharedLibrary.Agents.ToolRegistry()
             SharedLibrary.Agents.ToolRegistryBuilder.AddSkills(__agentReg, SharedLibrary.Agents.AgentResources.Skills)
             SharedLibrary.Agents.ToolRegistryBuilder.AddAgents(__agentReg, SharedLibrary.Agents.AgentResources.Agents)
             tools.AddRange(__agentReg.MaterializeAll())
-        Catch ex As Exception
-            ToolingFileLogger.LogWarn("Agent layer registration failed.", ex:=ex)
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Optional skill and agent discovery failed. Keeping the built-in tools.", ex:=ex)
         End Try
 
         __perfAvailableTools.Stop()
@@ -251,15 +261,16 @@ Partial Public Class ThisAddIn
     ''' </summary>
     ''' <param name="forceDialog">If True, always shows the selection dialog.</param>
     ''' <returns>Selected tool configurations, or Nothing when the dialog is canceled or no tools are available.</returns>
-    Public Function SelectToolsForSession(Optional forceDialog As Boolean = False, Optional FriendlyName As String = ToolFriendlyName) As List(Of ModelConfig)
-        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True)
+    Public Function SelectToolsForSession(Optional forceDialog As Boolean = False, Optional FriendlyName As String = ToolFriendlyName,
+        Optional advancedOverride As System.Boolean? = Nothing) As List(Of ModelConfig)
+        Dim selected = GetDiscussInkyEffectiveTools(includeImplicitWorkspaceTools:=True, advancedOverride:=advancedOverride)
 
         If Not forceDialog AndAlso (selected.Count > 0 OrElse IsDiscussInkyWorkspaceConnected() OrElse
             GetDiscussInkyDeselectedMainToolNames().Count > 0 OrElse GetDiscussInkyDeselectedAdvancedToolNames().Count > 0) Then
             Return selected
         End If
 
-        Return ShowToolSelectionDialog(GetAvailableTools(), preselectAll:=selected.Count = 0, FriendlyName:=FriendlyName)
+        Return ShowToolSelectionDialog(GetAvailableTools(), preselectAll:=selected.Count = 0, FriendlyName:=FriendlyName, advancedOverride:=advancedOverride)
     End Function
 
 
@@ -325,6 +336,8 @@ Partial Public Class ThisAddIn
         If SharedLibrary.Agents.MemoryTools.IsMemoryTool(toolName) OrElse
            SharedLibrary.Agents.TextTools.IsTextTool(toolName) OrElse
            SharedLibrary.Agents.WorkspaceTools.IsWorkspaceTool(toolName) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolArchive, System.StringComparison.OrdinalIgnoreCase) OrElse
+           toolName.Equals(SharedLibrary.Agents.FileTools.ToolInspect, System.StringComparison.OrdinalIgnoreCase) OrElse
            SharedLibrary.Agents.WordTools.IsWordTool(toolName) OrElse
            SharedLibrary.Agents.WordDocTools.IsWordDocTool(toolName) OrElse
            SharedLibrary.Agents.BrowserTools.IsBrowserTool(toolName) OrElse
@@ -462,8 +475,9 @@ Partial Public Class ThisAddIn
             Distinct(StringComparer.OrdinalIgnoreCase).
             ToList()
     End Function
-    Public Function GetDiscussInkyEffectiveTools(Optional includeImplicitWorkspaceTools As Boolean = True) As List(Of ModelConfig)
-        Dim advancedEnabled = GetDiscussInkyAdvancedToolsEnabled()
+    Public Function GetDiscussInkyEffectiveTools(Optional includeImplicitWorkspaceTools As Boolean = True,
+        Optional advancedOverride As System.Boolean? = Nothing) As List(Of ModelConfig)
+        Dim advancedEnabled As System.Boolean = If(advancedOverride, GetDiscussInkyAdvancedToolsEnabled())
 
         ' Opt-out defaults: every available tool is on unless the user deselected it.
         Dim mainNames = GetDiscussInkyEffectiveMainToolNames()
@@ -503,6 +517,7 @@ Partial Public Class ThisAddIn
                 If tool Is Nothing OrElse String.IsNullOrWhiteSpace(tool.ToolName) Then Continue For
 
                 If Not requiredSet.Contains(tool.ToolName) Then Continue For
+                If advancedOverride.GetValueOrDefault() AndAlso optedOut.Contains(tool.ToolName) Then Continue For
                 If optedOut.Contains(tool.ToolName) AndAlso
                    (SharedLibrary.Agents.HostToolRegistration.IsSourceEvidenceTool(tool.ToolName, tool.CapabilityTags) OrElse
                     SharedLibrary.Agents.HostToolRegistration.IsSelectedOnlineSourceToolName(tool.ToolName) OrElse
@@ -593,37 +608,29 @@ Partial Public Class ThisAddIn
     Public Function ShowDiscussInkyToolSelectionDialog(selectedMainToolNames As IEnumerable(Of String),
                                                        selectedAdvancedToolNames As IEnumerable(Of String),
                                                        ByRef updatedAdvancedToolNames As List(Of String),
-                                                       Optional advancedModeChanged As System.Action(Of System.Boolean) = Nothing) As List(Of String)
+                                                       Optional advancedModeChanged As System.Action(Of System.Boolean) = Nothing,
+                                                       Optional advancedOverride As System.Boolean? = Nothing) As List(Of String)
 
         Dim availableTools = GetDiscussInkyMainSelectableTools()
-        Dim workingAdvanced As New List(Of String)(
-            If(selectedAdvancedToolNames, Enumerable.Empty(Of String)()).
-                Where(Function(n) Not String.IsNullOrWhiteSpace(n)).
-                Select(Function(n) n.Trim()).
-                Distinct(StringComparer.OrdinalIgnoreCase))
+        Dim other = GetDiscussInkyAvailableAdvancedToolsForState()
+        Dim mainNames = BuildToolNameSet(availableTools.Select(Function(t) t.ToolName))
+        Dim otherNames = BuildToolNameSet(other.Select(Function(t) t.ToolName))
+        Dim enabledNames = If(selectedMainToolNames, New List(Of String)()).Concat(
+            If(selectedAdvancedToolNames, New List(Of String)())).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+        availableTools.AddRange(other)
+        availableTools = DeduplicateToolsByName(availableTools)
 
         Using selector As New MultiModelSelectorForm(
             availableTools,
             "",
             $"{AN} - Select {ToolFriendlyName}",
             resetChecked:=False,
-            preselectMany:=If(selectedMainToolNames, New List(Of String)()),
-            instruction:="Select the agents, sources, skills, and connector-oriented tools you want to make available to the model. " &
-                         "Note: all available tools are on by default (including newly added ones); uncheck any you want to disable. " &
-                         "Advanced tools are managed separately through the 'Advanced tools…' button.")
+            preselectMany:=enabledNames,
+            instruction:="All available agents, sources, skills and tools are selected by default. Uncheck individual entries to exclude them from Agentic Mode." &
+                System.Environment.NewLine & Global.SharedLibrary.SharedLibrary.M365ToolService.AgentSelectionHint(_context))
 
             selector.ConfigureGrouping(Global.SharedLibrary.SharedLibrary.SelectorGroupingStore.ForResourceRoots(
                 _context.INI_AgentResourcesPath, _context.INI_AgentResourcesPathLocal))
-
-            Dim advancedMode As System.Boolean = GetDiscussInkyAdvancedToolsEnabled()
-            selector.AddExtraButton("Advanced tools…",
-                Sub(s, e)
-                    Dim advanced = ShowDiscussInkyAdvancedToolSelectionDialog(workingAdvanced, advancedMode, advancedModeChanged IsNot Nothing)
-                    If advanced IsNot Nothing Then
-                        workingAdvanced = advanced
-                        If advancedModeChanged IsNot Nothing Then advancedModeChanged(advancedMode)
-                    End If
-                End Sub)
 
             selector.AddExtraButton("Skills && Agents…",
                 Sub(s, e)
@@ -665,17 +672,12 @@ Partial Public Class ThisAddIn
                    selector.ShowDialog())
 
             If selectorResult = DialogResult.OK Then
-                updatedAdvancedToolNames = workingAdvanced.
-                    Distinct(StringComparer.OrdinalIgnoreCase).
-                    ToList()
-
-                Dim selectedMain = selector.SelectedModels.
-                    Where(Function(t) t IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(t.ToolName)).
-                    Select(Function(t) t.ToolName).
-                    Distinct(StringComparer.OrdinalIgnoreCase).
-                    ToList()
-
-                Return selectedMain
+                Dim chosenNames = selector.SelectedModels.
+                    Where(Function(t) t IsNot Nothing AndAlso Not System.String.IsNullOrWhiteSpace(t.ToolName)).
+                    Select(Function(t) t.ToolName).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+                updatedAdvancedToolNames = chosenNames.Where(Function(n) otherNames.Contains(n)).ToList()
+                If advancedModeChanged IsNot Nothing Then advancedModeChanged(True)
+                Return chosenNames.Where(Function(n) mainNames.Contains(n)).ToList()
             End If
         End Using
 

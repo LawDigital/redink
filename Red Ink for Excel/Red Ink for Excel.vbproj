@@ -1,6 +1,4 @@
 ﻿<Project ToolsVersion="17.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <Import Project="..\packages\PdfiumViewer.Native.x86.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86.v8-xfa.props" Condition="Exists('..\packages\PdfiumViewer.Native.x86.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86.v8-xfa.props')" />
-  <Import Project="..\packages\PdfiumViewer.Native.x86_64.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86_64.v8-xfa.props" Condition="Exists('..\packages\PdfiumViewer.Native.x86_64.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86_64.v8-xfa.props')" />
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <!--
     This section defines project-level properties.
@@ -55,14 +53,14 @@
     <FriendlyName>Red Ink for Excel %28Develop%29</FriendlyName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'Preview'">
-    <ApplicationVersion>1.9.0.200</ApplicationVersion>
+    <ApplicationVersion>2.0.0.201</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\preview\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/preview/excel/</InstallUrl>
     <ProductName>Red Ink for Excel %28Preview%29</ProductName>
     <FriendlyName>Red Ink for Excel %28Preview%29</FriendlyName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RedInkEnvironment)' == 'GA'">
-    <ApplicationVersion>1.9.0.0</ApplicationVersion>
+    <ApplicationVersion>2.0.0.0</ApplicationVersion>
     <PublishUrl>..\clickonce\apps\ga\excel\</PublishUrl>
     <InstallUrl>https://redink.ai/apps/ga/excel/</InstallUrl>
     <ProductName>Red Ink for Excel</ProductName>
@@ -89,17 +87,14 @@
       <ProductName>Microsoft Visual Studio 2010 Tools for Office Runtime %28x86 and x64%29</ProductName>
       <Install>true</Install>
     </BootstrapperPackage>
-    <Reference Include="Microsoft.Web.WebView2.Core, Version=1.0.4370.26, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
-      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4370.26\lib\net462\Microsoft.Web.WebView2.Core.dll</HintPath>
+    <Reference Include="Microsoft.Web.WebView2.Core, Version=1.0.4443.33, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
+      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4443.33\lib\net462\Microsoft.Web.WebView2.Core.dll</HintPath>
     </Reference>
-    <Reference Include="Microsoft.Web.WebView2.WinForms, Version=1.0.4370.26, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
-      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4370.26\lib\net462\Microsoft.Web.WebView2.WinForms.dll</HintPath>
+    <Reference Include="Microsoft.Web.WebView2.WinForms, Version=1.0.4443.33, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
+      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4443.33\lib\net462\Microsoft.Web.WebView2.WinForms.dll</HintPath>
     </Reference>
-    <Reference Include="Microsoft.Web.WebView2.Wpf, Version=1.0.4370.26, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
-      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4370.26\lib\net462\Microsoft.Web.WebView2.Wpf.dll</HintPath>
-    </Reference>
-    <Reference Include="PdfiumViewer, Version=2.13.0.0, Culture=neutral, PublicKeyToken=91e4789cfb0609e0, processorArchitecture=MSIL">
-      <HintPath>..\packages\PdfiumViewer.2.13.0.0\lib\net20\PdfiumViewer.dll</HintPath>
+    <Reference Include="Microsoft.Web.WebView2.Wpf, Version=1.0.4443.33, Culture=neutral, PublicKeyToken=2a8ab48044d2601e, processorArchitecture=MSIL">
+      <HintPath>..\packages\Microsoft.Web.WebView2.1.0.4443.33\lib\net462\Microsoft.Web.WebView2.Wpf.dll</HintPath>
     </Reference>
     <Reference Include="UglyToad.PdfPig, Version=0.1.16.0, Culture=neutral, PublicKeyToken=605d367334e74123, processorArchitecture=MSIL">
       <HintPath>..\packages\PdfPig.0.1.16\lib\net471\UglyToad.PdfPig.dll</HintPath>
@@ -124,34 +119,6 @@
     </Reference>
     <Reference Include="PdfSharp, Version=6.2.4.0, Culture=neutral, PublicKeyToken=f94615aa0424f9eb, processorArchitecture=MSIL">
       <HintPath>..\packages\PDFsharp.6.2.4\lib\netstandard2.0\PdfSharp.dll</HintPath>
-    </Reference>
-    <Reference Include="Windows" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <HintPath>$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd</HintPath>
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="System.Runtime.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <HintPath>$(MSBuildProgramFiles32)\Reference Assemblies\Microsoft\Framework\.NETCore\v4.5\System.Runtime.WindowsRuntime.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="System.Runtime.InteropServices.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="PdfiumViewer, Version=2.13.0.0, Culture=neutral, PublicKeyToken=91e4789cfb0609e0, processorArchitecture=MSIL">
-      <HintPath>..\packages\PdfiumViewer.2.13.0.0\lib\net20\PdfiumViewer.dll</HintPath>
-    </Reference>
-    <Reference Include="PdfSharp, Version=6.2.4.0, Culture=neutral, PublicKeyToken=f94615aa0424f9eb, processorArchitecture=MSIL">
-      <HintPath>..\packages\PDFsharp.6.2.4\lib\netstandard2.0\PdfSharp.dll</HintPath>
-    </Reference>
-    <Reference Include="Windows" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <HintPath>$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd</HintPath>
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="System.Runtime.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <HintPath>$(MSBuildProgramFiles32)\Reference Assemblies\Microsoft\Framework\.NETCore\v4.5\System.Runtime.WindowsRuntime.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="System.Runtime.InteropServices.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-      <Private>False</Private>
     </Reference>
   </ItemGroup>
   <PropertyGroup>
@@ -298,6 +265,7 @@
     <Reference Include="System.Web" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Data.DataSetExtensions" />
@@ -395,6 +363,30 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="Form1.Designer.vb" />
+    <Compile Include="Form1.Surface.vb" />
+    <Compile Include="Form1.SheetHistory.vb" />
+    <Compile Include="ThisAddIn.ChatLayout.vb" />
+    <Compile Include="ThisAddIn.ChatActions.vb" />
+    <Compile Include="ThisAddIn.ChatObjects.vb" />
+    <Compile Include="ThisAddIn.ChatComments.vb" />
+    <Compile Include="ThisAddIn.ChatCharts.vb" />
+    <Compile Include="ThisAddIn.ChatProgram.vb" />
+    <Compile Include="ThisAddIn.ChatVba.vb" />
+    <Compile Include="ThisAddIn.ChatAnalysis.vb" />
+    <Compile Include="ThisAddIn.ChatChartParts.vb" />
+    <Compile Include="ThisAddIn.ChatMove.vb" />
+    <Compile Include="ThisAddIn.ChatUndo.vb" />
+    <Compile Include="ThisAddIn.CellGlow.vb" />
+    <Compile Include="ThisAddIn.ChatContext.vb" />
+    <Compile Include="ThisAddIn.InkyAuto.vb" />
+    <Compile Include="ExcelAutoReview.vb" />
+    <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
+      <Link>InkyAuto\WordInkySurface.vb</Link>
+    </Compile>
+    <EmbeddedResource Include="..\Red Ink for Word\WordInky.html">
+      <Link>InkyAuto\WordInky.html</Link>
+      <LogicalName>RedInk.Word.Inky.html</LogicalName>
+    </EmbeddedResource>
     <Compile Include="Form1.vb">
       <SubType>Form</SubType>
     </Compile>
@@ -414,11 +406,17 @@
     <Compile Include="..\Red Ink for Word\ThisAddIn.WordHelpers.IndexedPdf.vb">
       <Link>ThisAddIn.WordHelpers.IndexedPdf.vb</Link>
     </Compile>
-    <Compile Include="..\Red Ink for Word\LargePdfQpdf.vb">
-      <Link>LargePdfQpdf.vb</Link>
+    <Compile Include="..\Red Ink for Word\LargePdfPages.vb">
+      <Link>LargePdfPages.vb</Link>
     </Compile>
     <Compile Include="ThisAddIn.CSVAnalyzer.vb" />
     <Compile Include="ThisAddIn.DirectoryAnalyzer.vb" />
+    <Compile Include="ThisAddIn.DirectoryLinks.vb" />
+    <Compile Include="DirectoryAnalysisProfile.vb" />
+    <Compile Include="ThisAddIn.DirectoryAssistant.vb" />
+    <Compile Include="DirectoryJournal.vb" />
+    <Compile Include="DirectoryBatchBudget.vb" />
+    <Compile Include="ThisAddIn.DirectoryReport.vb" />
     <Compile Include="ThisAddIn.ExcelHelpers.vb" />
     <Compile Include="ThisAddIn.FactExtractor.vb" />
     <Compile Include="ThisAddIn.CollectionAnalyzer.vb" />
@@ -432,7 +430,6 @@
     <Compile Include="ThisAddIn.Processing.InsertIntoWorksheet.vb" />
     <Compile Include="ThisAddIn.Processing.vb" />
     <Compile Include="ThisAddIn.Properties.vb" />
-    <Compile Include="ThisAddIn.FileConversion.vb" />
     <Compile Include="..\SharedLibrary\Code\HostAdapters\ThisAddIn.FileConversion.vb">
       <Link>ThisAddIn.SharedFileConversion.vb</Link>
     </Compile>
@@ -485,42 +482,6 @@
     </Compile>
   </ItemGroup>
   <ItemGroup>
-    <Content Include="..\Red Ink for Word\Resources\PdfTools\x64\qpdf.exe">
-      <Link>Resources\PdfTools\x64\qpdf.exe</Link>
-      <TargetPath>Resources\PdfTools\x64\qpdf.exe</TargetPath>
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </Content>
-    <PublishFile Include="Resources\PdfTools\x64\qpdf.exe">
-      <Visible>False</Visible>
-      <TargetPath>Resources\PdfTools\x64\qpdf.exe</TargetPath>
-      <PublishState>Include</PublishState>
-      <IncludeHash>True</IncludeHash>
-      <FileType>File</FileType>
-    </PublishFile>
-    <Content Include="..\Red Ink for Word\Resources\PdfTools\x86\qpdf.exe">
-      <Link>Resources\PdfTools\x86\qpdf.exe</Link>
-      <TargetPath>Resources\PdfTools\x86\qpdf.exe</TargetPath>
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </Content>
-    <PublishFile Include="Resources\PdfTools\x86\qpdf.exe">
-      <Visible>False</Visible>
-      <TargetPath>Resources\PdfTools\x86\qpdf.exe</TargetPath>
-      <PublishState>Include</PublishState>
-      <IncludeHash>True</IncludeHash>
-      <FileType>File</FileType>
-    </PublishFile>
-    <Content Include="..\Red Ink for Word\Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
-      <Link>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</Link>
-      <TargetPath>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</TargetPath>
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </Content>
-    <PublishFile Include="Resources\PdfTools\THIRD-PARTY-NOTICES.txt">
-      <Visible>False</Visible>
-      <TargetPath>Resources\PdfTools\THIRD-PARTY-NOTICES.txt</TargetPath>
-      <PublishState>Include</PublishState>
-      <IncludeHash>True</IncludeHash>
-      <FileType>File</FileType>
-    </PublishFile>
     <Content Include="License.txt">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
@@ -580,9 +541,6 @@
     <DebugType>pdbonly</DebugType>
     <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
-  <PropertyGroup Condition="Exists('$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd')">
-    <DefineConstants>$(DefineConstants),HAS_WINRT</DefineConstants>
-  </PropertyGroup>
   <!-- Include the build rules for a Visual Basic project. -->
   <Import Project="$(MSBuildToolsPath)\Microsoft.VisualBasic.targets" />
   <!-- Include additional build rules for an Office application add-in. -->
@@ -601,15 +559,11 @@
   <Target Name="EnsureExcelVectorDependency" BeforeTargets="ResolveAssemblyReferences" Condition="'$(DesignTimeBuild)' != 'true'">
     <Error Condition="!Exists('..\packages\System.Numerics.Vectors.4.6.1\lib\net462\System.Numerics.Vectors.dll')" Text="Restore NuGet package System.Numerics.Vectors 4.6.1 before building Excel. Excel PDF reading requires assembly version 4.1.6.0 in the add-in output." />
   </Target>
-  <Target Name="EnsureFileConversionPdfiumPackages" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('..\packages\PdfiumViewer.Native.x86.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86.v8-xfa.props')" Text="Restore NuGet packages before building Excel file conversion (PdfiumViewer native x86)." />
-    <Error Condition="!Exists('..\packages\PdfiumViewer.Native.x86_64.v8-xfa.2018.4.8.256\build\PdfiumViewer.Native.x86_64.v8-xfa.props')" Text="Restore NuGet packages before building Excel file conversion (PdfiumViewer native x64)." />
-  </Target>
-  <Import Project="..\packages\Microsoft.Web.WebView2.1.0.4370.26\build\Microsoft.Web.WebView2.targets" Condition="Exists('..\packages\Microsoft.Web.WebView2.1.0.4370.26\build\Microsoft.Web.WebView2.targets')" />
+  <Import Project="..\packages\Microsoft.Web.WebView2.1.0.4443.33\build\Microsoft.Web.WebView2.targets" Condition="Exists('..\packages\Microsoft.Web.WebView2.1.0.4443.33\build\Microsoft.Web.WebView2.targets')" />
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <ErrorText>This project references NuGet package(s) that are missing on this computer. Use NuGet Package Restore to download them.  For more information, see http://go.microsoft.com/fwlink/?LinkID=322105. The missing file is {0}.</ErrorText>
     </PropertyGroup>
-    <Error Condition="!Exists('..\packages\Microsoft.Web.WebView2.1.0.4370.26\build\Microsoft.Web.WebView2.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Web.WebView2.1.0.4370.26\build\Microsoft.Web.WebView2.targets'))" />
+    <Error Condition="!Exists('..\packages\Microsoft.Web.WebView2.1.0.4443.33\build\Microsoft.Web.WebView2.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Web.WebView2.1.0.4443.33\build\Microsoft.Web.WebView2.targets'))" />
   </Target>
 </Project>

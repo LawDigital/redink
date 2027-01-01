@@ -940,13 +940,434 @@ Partial Public Class ThisAddIn
     Friend Shared ReadOnly ChatNativeReferencePattern As New System.Text.RegularExpressions.Regex(
         "\[\[RI-(?:FN|EN):[1-9][0-9]*\]\]", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
 
+    ' Word can expose a different set of boundary revisions on a narrow range.
+    ' Retain a wider, live range and both unchanged neighbours for one read-only
+    ' check. Never accept a substring match or guess the end from string length.
+    Private NotInheritable Class ChatVerificationWindow
+        Friend Live As Microsoft.Office.Interop.Word.Range
+        Friend First As System.Int32
+        Friend Offset As System.Int32
+        Friend Expected As System.String
+        Friend ReadOnly Tokens As New System.Collections.Generic.List(Of System.String)()
+    End Class
+
+    Private Shared Function CaptureChatWindow(doc As Microsoft.Office.Interop.Word.Document,
+        first As System.Int32, finish As System.Int32, source As System.String, desired As System.String,
+        trace As System.Text.StringBuilder) As ChatVerificationWindow
+        Dim context As Microsoft.Office.Interop.Word.Range = Nothing
+        Try
+            Dim left As System.Int32 = System.Math.Max(doc.Content.Start, first - 32)
+            Dim right As System.Int32 = System.Math.Min(doc.Content.End, finish + 32)
+            If left = first AndAlso right = finish Then Return Nothing
+            context = doc.Range((left), (right))
+            If context.Start <> left OrElse context.End <> right Then Return Nothing
+            Dim before As ChatNoteProjection = ReadChatNoteProjection(context)
+            Dim offset As System.Int32 = before.Starts.FindIndex(Function(pos) pos >= first)
+            If offset < 0 OrElse offset + source.Length > before.Text.Length OrElse
+               System.String.CompareOrdinal(before.Text, offset, source, 0, source.Length) <> 0 OrElse
+               before.Finishes(offset + source.Length - 1) > finish OrElse
+               (offset + source.Length < before.Starts.Count AndAlso before.Starts(offset + source.Length) < finish) Then Return Nothing
+            Dim window As New ChatVerificationWindow With {.First = first, .Offset = offset, .Live = context,
+                .Expected = before.Text.Remove(offset, source.Length).Insert(offset, desired)}
+            For Each mark In before.References
+                window.Tokens.Add(mark.Token)
+            Next
+            context = Nothing
+            Return window
+        Catch ex As System.Exception
+            trace.AppendLine("BLOCK context unavailable " & ex.GetType().Name)
+            Return Nothing
+        Finally
+            If context IsNot Nothing Then ReleaseChatWindowRange(context)
+        End Try
+    End Function
+
+    Private Shared Sub ReleaseChatWindowRange(r As Microsoft.Office.Interop.Word.Range)
+        Try
+            If System.Runtime.InteropServices.Marshal.IsComObject(r) Then System.Runtime.InteropServices.Marshal.ReleaseComObject(r)
+        Catch ex As System.Exception
+            System.Diagnostics.Debug.WriteLine(ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Shared Function VerifyChatWindow(window As ChatVerificationWindow, desired As System.String,
+        ByRef finalEnd As System.Int32, trace As System.Text.StringBuilder) As System.Boolean
+        If window Is Nothing Then Return False
+        Dim live As ChatNoteProjection = ReadChatNoteProjection(window.Live)
+        trace.AppendLine($"BLOCK context length={live.Text.Length} expected={window.Expected.Length} notes={live.References.Count}")
+        If Not System.String.Equals(live.Text, window.Expected, System.StringComparison.Ordinal) OrElse
+           live.References.Count <> window.Tokens.Count OrElse live.Starts.Count <> live.Text.Length OrElse
+           live.Finishes.Count <> live.Text.Length Then Return False
+        Dim marks As System.Text.RegularExpressions.MatchCollection = ChatNativeReferencePattern.Matches(live.Text)
+        If marks.Count <> live.References.Count Then Return False
+        For i As System.Int32 = 0 To marks.Count - 1
+            If live.References(i).Token <> window.Tokens(i) OrElse marks(i).Value <> window.Tokens(i) OrElse
+               live.Starts(marks(i).Index) <> live.References(i).First Then Return False
+        Next
+        Dim boundary As System.Int32 = window.Offset + desired.Length
+        If window.Offset > 0 AndAlso live.Finishes(window.Offset - 1) > window.First Then Return False
+        If window.Offset < live.Starts.Count AndAlso live.Starts(window.Offset) < window.First Then Return False
+        finalEnd = If(desired.Length = 0, window.First, live.Finishes(boundary - 1))
+        If finalEnd < window.First OrElse finalEnd > window.Live.End Then Return False
+        trace.AppendLine($"BLOCK verified with unchanged context [{window.First},{finalEnd}]. No additional write.")
+        Return True
+    End Function
+
+    ' Word positions include the boundaries of structured document tags. Never
+    ' infer ownership from a string offset, or unlock / unwrap a tag to write.
+    Friend Const ChatControlUnknown As System.String = "Word could not verify the boundaries of a content control. Check this passage manually."
+    Friend Const ChatControlMixed As System.String = "One change crosses a content control boundary. Edit the text inside and outside the control separately."
+    Friend Const ChatControlEdge As System.String = "The insertion point is on a content control boundary. Word cannot tell which side should receive the text."
+    Friend Const ChatControlRenderer As System.String = "This replacement would rewrite a content control as a whole. Use a text-only change within one editable control or outside it."
+    Friend Const ChatControlUnverified As System.String = "Word could not verify the content control after editing. Review the control and tracked changes before retrying."
+
+    Private NotInheritable Class ChatControlSnapshot
+        Friend Native As Microsoft.Office.Interop.Word.ContentControl
+        Friend Identity As System.String
+        Friend Kind As Microsoft.Office.Interop.Word.WdContentControlType
+        Friend First As System.Int32
+        Friend Finish As System.Int32
+        Friend Expected As System.String
+        Friend Original As System.String
+        Friend Locked As System.Boolean
+        Friend ProtectedTag As System.Boolean
+        Friend Placeholder As System.Boolean
+
+        Friend Function BlockReason() As System.String
+            If Native.LockContents Then Return "The contents of this Word control are locked. Edit only the surrounding text."
+            If Native.Temporary Then Return "Word would remove this content control when its text changes."
+            If Native.ShowingPlaceholderText Then Return "The matched text is a content control placeholder. Enter the value in Word."
+            If Kind <> Microsoft.Office.Interop.Word.WdContentControlType.wdContentControlText AndAlso
+               Kind <> Microsoft.Office.Interop.Word.WdContentControlType.wdContentControlRichText Then Return "This content control requires its own Word editor. Only plain-text and rich-text controls support text replacement here."
+            If Native.XMLMapping.IsMapped Then Return "This content control is linked to XML data. Edit the linked value in Word."
+            Return System.String.Empty
+        End Function
+    End Class
+
+    ' A Word field may provide unchanged context. Its code, result and
+    ' boundary marks must never enter a physical write or a formatting run.
+    Private NotInheritable Class ChatFieldSnapshot
+        Friend Native As Microsoft.Office.Interop.Word.Field
+        Friend First As System.Int32
+        Friend Finish As System.Int32
+        Friend CodeText As System.String
+        Friend ResultText As System.String
+    End Class
+
+    Friend NotInheritable Class ChatEmphasis
+        Friend Offset As System.Int32
+        Friend Length As System.Int32
+        Friend Bold As System.Boolean
+        Friend Italic As System.Boolean
+    End Class
+
+    Private NotInheritable Class ChatControlPlan
+        Private ReadOnly fields As New System.Collections.Generic.List(Of ChatFieldSnapshot)()
+        Private ReadOnly spans As New System.Collections.Generic.Dictionary(Of System.String, ChatControlSnapshot)(System.StringComparer.Ordinal)
+        Private ReadOnly owners As New System.Collections.Generic.List(Of ChatControlSnapshot)()
+
+        Private Sub Capture(native As Microsoft.Office.Interop.Word.ContentControl, body As Microsoft.Office.Interop.Word.Range)
+            Dim key As System.String = native.ID
+            If System.String.IsNullOrEmpty(key) Then Throw New System.InvalidOperationException(ChatControlUnknown)
+            Dim original As System.String = GetChatVisibleText(body)
+            spans.Add(key, New ChatControlSnapshot With {
+                .Native = native, .Identity = key, .Kind = native.Type, .First = body.Start, .Finish = body.End,
+                .Locked = native.LockContents, .ProtectedTag = native.LockContentControl,
+                .Placeholder = native.ShowingPlaceholderText, .Original = original, .Expected = original})
+        End Sub
+
+        ' Range.ContentControls alone misses partial intersections. Unlike a
+        ' ContentControl, a Range with no parent returns Nothing on this query.
+        Friend Shared Function Touches(target As Microsoft.Office.Interop.Word.Range) As System.Boolean
+            If target.Document.ContentControls.Count = 0 Then Return False
+            If target.ContentControls.Count > 0 OrElse target.ParentContentControl IsNot Nothing Then Return True
+            Dim probe As Microsoft.Office.Interop.Word.Range = target.Duplicate
+            Try
+                Dim storyEnd As System.Int32 = target.Document.Content.End
+                For Each pos As System.Int32 In {target.Start - 1, target.Start, target.End - 1, target.End}
+                    If pos < 0 OrElse pos >= storyEnd Then Continue For
+                    probe.SetRange(pos, pos + 1)
+                    If probe.Start <> pos OrElse probe.End <> pos + 1 Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                    If probe.ParentContentControl IsNot Nothing Then Return True
+                Next
+            Finally
+                ReleaseChatWindowRange(probe)
+            End Try
+            Return False
+        End Function
+
+        Friend Shared Function Read(target As Microsoft.Office.Interop.Word.Range) As ChatControlPlan
+            If Not Touches(target) Then Return Nothing
+            Dim result As New ChatControlPlan()
+            Dim startPos As System.Int32 = target.Start
+            Dim endPos As System.Int32 = target.End
+            ' Include enclosing tags, even if an inner control owns both probes.
+            For Each native As Microsoft.Office.Interop.Word.ContentControl In target.Document.ContentControls
+                Dim body As Microsoft.Office.Interop.Word.Range = native.Range
+                Try
+                    If body.End < startPos OrElse body.Start > endPos OrElse Not body.InStory(target) Then Continue For
+                    result.Capture(native, body)
+                Finally
+                    ReleaseChatWindowRange(body)
+                End Try
+            Next
+            If result.spans.Count = 0 Then Throw New System.InvalidOperationException(ChatControlUnknown)
+            For Each field As Microsoft.Office.Interop.Word.Field In target.Fields
+                Dim code As Microsoft.Office.Interop.Word.Range = field.Code
+                Dim value As Microsoft.Office.Interop.Word.Range = field.Result
+                Try
+                    If Not code.InStory(target) OrElse Not value.InStory(target) OrElse code.Start >= value.Start Then
+                        Throw New System.InvalidOperationException(ChatControlUnknown)
+                    End If
+                    result.fields.Add(New ChatFieldSnapshot With {
+                        .Native = field, .First = code.Start - 1, .Finish = value.End + 1,
+                        .CodeText = code.Text, .ResultText = GetChatVisibleText(value)})
+                Finally
+                    ReleaseChatWindowRange(code)
+                    ReleaseChatWindowRange(value)
+                End Try
+            Next
+            Return result
+        End Function
+
+        ' A Word control may end in the middle of a token. Remove only exact
+        ' shared text elements when the whole token would straddle that boundary.
+        ' Overlapping matches (e.g. repeated letters) have no unique alignment.
+        Friend Function Isolate(change As (Offset As System.Int32, OldText As System.String, NewText As System.String),
+                                baseOffset As System.Int32, map As ChatNoteProjection) As (Offset As System.Int32, OldText As System.String, NewText As System.String)
+            If change.OldText.Length = 0 OrElse change.NewText.Length = 0 Then Return change
+            Dim begin As System.Int32 = baseOffset + change.Offset
+            Dim first As System.Int32 = map.Starts(begin)
+            Dim finish As System.Int32 = map.Finishes(begin + change.OldText.Length - 1)
+            Dim crosses As System.Boolean = False
+            For Each span As ChatControlSnapshot In spans.Values
+                If first < span.Finish AndAlso span.First < finish AndAlso (first < span.First OrElse finish > span.Finish) Then
+                    crosses = True
+                    Exit For
+                End If
+            Next
+            If Not crosses Then Return change
+            Dim oldUnits As System.Int32() = System.Globalization.StringInfo.ParseCombiningCharacters(change.OldText)
+            Dim newUnits As System.Int32() = System.Globalization.StringInfo.ParseCombiningCharacters(change.NewText)
+            Dim limit As System.Int32 = System.Math.Min(change.OldText.Length, change.NewText.Length)
+            Dim left As System.Int32 = 0
+            Dim right As System.Int32 = 0
+            While left < limit AndAlso change.OldText(left) = change.NewText(left)
+                left += 1
+            End While
+            While right < limit AndAlso change.OldText(change.OldText.Length - 1 - right) = change.NewText(change.NewText.Length - 1 - right)
+                right += 1
+            End While
+            If left + right > limit Then Return change
+            If left > 0 AndAlso ((left < change.OldText.Length AndAlso System.Array.BinarySearch(oldUnits, left) < 0) OrElse
+                (left < change.NewText.Length AndAlso System.Array.BinarySearch(newUnits, left) < 0) OrElse
+                (left < change.OldText.Length AndAlso map.Finishes(begin + left - 1) > map.Starts(begin + left))) Then Return change
+            Dim last As System.Int32 = change.OldText.Length - right
+            If right > 0 AndAlso (System.Array.BinarySearch(oldUnits, last) < 0 OrElse System.Array.BinarySearch(newUnits, change.NewText.Length - right) < 0 OrElse
+                (last > 0 AndAlso map.Finishes(begin + last - 1) > map.Starts(begin + last))) Then Return change
+            Return (change.Offset + left, change.OldText.Substring(left, last - left), change.NewText.Substring(left, change.NewText.Length - left - right))
+        End Function
+
+        ' Validate logical edits before the mapper separates physical fragments
+        ' around hidden Word positions. Never put all new text on the first side.
+        Friend Function Owner(first As System.Int32, finish As System.Int32, ByRef issue As System.String) As ChatControlSnapshot
+            Dim found As ChatControlSnapshot = Nothing
+            For Each field As ChatFieldSnapshot In fields
+                If first < field.Finish AndAlso finish > field.First Then
+                    issue = "The proposed change would alter a Word field or its result. Edit the field separately."
+                    Throw New System.InvalidOperationException(issue)
+                End If
+            Next
+            For Each span As ChatControlSnapshot In spans.Values
+                If first = finish AndAlso (first = span.First OrElse first = span.Finish) Then
+                    issue = ChatControlEdge
+                    Throw New System.InvalidOperationException(issue)
+                End If
+                If first >= span.Finish OrElse finish <= span.First Then Continue For
+                If first < span.First OrElse finish > span.Finish Then
+                    issue = ChatControlMixed
+                    Throw New System.InvalidOperationException(issue)
+                End If
+                If found IsNot Nothing Then
+                    issue = "This change lies inside nested content controls. Edit the innermost control manually in Word."
+                    Throw New System.InvalidOperationException(issue)
+                End If
+                found = span
+            Next
+            Return found
+        End Function
+
+        Private Shared Sub CheckOwner(part As Microsoft.Office.Interop.Word.Range, span As ChatControlSnapshot, ByRef issue As System.String)
+            Dim parent As Microsoft.Office.Interop.Word.ContentControl = part.ParentContentControl
+            If span Is Nothing Then
+                If parent IsNot Nothing OrElse part.ContentControls.Count <> 0 Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                Return
+            End If
+            Dim blocked As System.String = span.BlockReason()
+            If blocked.Length <> 0 Then
+                issue = blocked
+                Throw New System.InvalidOperationException(issue)
+            End If
+            Dim body As Microsoft.Office.Interop.Word.Range = span.Native.Range
+            Try
+                If span.Native.ID <> span.Identity OrElse span.Native.Type <> span.Kind OrElse
+                   body.Start <> span.First OrElse part.Start < body.Start OrElse part.End > body.End OrElse
+                   (parent IsNot Nothing AndAlso parent.ID <> span.Identity) OrElse
+                   (part.Start = part.End AndAlso (parent Is Nothing OrElse part.Start = body.Start OrElse part.End = body.End)) Then
+                    Throw New System.InvalidOperationException(ChatControlUnknown)
+                End If
+                For Each child As Microsoft.Office.Interop.Word.ContentControl In part.ContentControls
+                    If child.ID <> span.Identity Then Throw New System.InvalidOperationException(ChatControlMixed)
+                Next
+            Finally
+                ReleaseChatWindowRange(body)
+            End Try
+        End Sub
+
+        ' Called right-to-left while all original positions are still valid.
+        Friend Sub Prepare(part As Microsoft.Office.Interop.Word.Range, oldValue As System.String,
+                           newValue As System.String, ByRef issue As System.String)
+            Dim span As ChatControlSnapshot = Owner(part.Start, part.End, issue)
+            CheckOwner(part, span, issue)
+            owners.Add(span)
+            If span Is Nothing Then Return
+            If oldValue.IndexOfAny({Microsoft.VisualBasic.ControlChars.Cr, Microsoft.VisualBasic.ControlChars.Lf}) >= 0 OrElse
+               newValue.IndexOfAny({Microsoft.VisualBasic.ControlChars.Cr, Microsoft.VisualBasic.ControlChars.Lf}) >= 0 Then
+                issue = "This change would alter a paragraph boundary inside a content control. Edit the paragraphs separately."
+                Throw New System.InvalidOperationException(issue)
+            End If
+            Dim prefix As Microsoft.Office.Interop.Word.Range = part.Duplicate
+            Try
+                prefix.SetRange(span.First, part.Start)
+                Dim offset As System.Int32 = GetChatVisibleText(prefix).Length
+                If offset + oldValue.Length > span.Original.Length OrElse
+                   System.String.CompareOrdinal(span.Original, offset, oldValue, 0, oldValue.Length) <> 0 Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                span.Expected = span.Expected.Remove(offset, oldValue.Length).Insert(offset, newValue)
+                If span.Expected.Length = 0 Then
+                    issue = "Deleting all the text would leave the content control empty. Clear it manually in Word."
+                    Throw New System.InvalidOperationException(issue)
+                End If
+            Finally
+                ReleaseChatWindowRange(prefix)
+            End Try
+        End Sub
+
+        Friend Sub Recheck(index As System.Int32, part As Microsoft.Office.Interop.Word.Range, ByRef issue As System.String)
+            CheckOwner(part, owners(owners.Count - 1 - index), issue)
+        End Sub
+
+        Friend Sub CheckEmphasis(ByRef issue As System.String)
+            ' Formatting a plain-text control can affect the entire value.
+            ' Limit native emphasis to independently formattable rich text.
+            If fields.Count > 0 Then
+                issue = "Apply formatting separately from a replacement that contains a Word field."
+                Throw New System.InvalidOperationException(issue)
+            End If
+            For Each span As ChatControlSnapshot In spans.Values
+                Dim blocked As System.String = span.BlockReason()
+                If blocked.Length > 0 OrElse span.Kind <> Microsoft.Office.Interop.Word.WdContentControlType.wdContentControlRichText Then
+                    issue = If(blocked.Length > 0, blocked, "A plain-text control cannot preserve separate character formatting. Submit a text-only replacement.")
+                    Throw New System.InvalidOperationException(issue)
+                End If
+            Next
+        End Sub
+
+        Friend Sub Verify()
+            For Each field As ChatFieldSnapshot In fields
+                Dim code As Microsoft.Office.Interop.Word.Range = field.Native.Code
+                Dim value As Microsoft.Office.Interop.Word.Range = field.Native.Result
+                Try
+                    If Not System.String.Equals(code.Text, field.CodeText, System.StringComparison.Ordinal) OrElse
+                       Not System.String.Equals(GetChatVisibleText(value), field.ResultText, System.StringComparison.Ordinal) Then
+                        Throw New System.InvalidOperationException("A Word field could not be verified after the change.")
+                    End If
+                Finally
+                    ReleaseChatWindowRange(code)
+                    ReleaseChatWindowRange(value)
+                End Try
+            Next
+            For Each span As ChatControlSnapshot In spans.Values
+                Dim native As Microsoft.Office.Interop.Word.ContentControl = span.Native
+                If native.ID <> span.Identity OrElse native.Type <> span.Kind OrElse native.LockContents <> span.Locked OrElse
+                   native.LockContentControl <> span.ProtectedTag OrElse native.ShowingPlaceholderText <> span.Placeholder Then
+                    Throw New System.InvalidOperationException(ChatControlUnverified)
+                End If
+                If Not System.String.Equals(span.Expected, span.Original, System.StringComparison.Ordinal) AndAlso
+                   span.BlockReason().Length > 0 Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                Dim body As Microsoft.Office.Interop.Word.Range = native.Range
+                Try
+                    If Not System.String.Equals(GetChatVisibleText(body), span.Expected, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                Finally
+                    ReleaseChatWindowRange(body)
+                End Try
+            Next
+        End Sub
+    End Class
+
+    Friend Shared Function CanRewriteChatRange(target As Microsoft.Office.Interop.Word.Range, ByRef issue As System.String) As System.Boolean
+        Try
+            If Not ChatControlPlan.Touches(target) Then Return True
+            issue = ChatControlRenderer
+        Catch ex As System.Exception
+            issue = ChatControlUnknown
+            Global.SharedLibrary.SharedLibrary.RiCrashLogger.Breadcrumb("WordChat", "Content control check: " & ex.GetType().Name)
+        End Try
+        Return False
+    End Function
+
     ' One contract for a plain range and a block with native references. Plan ALL
     ' pieces before the first write. No Selection, Find, DoEvents, or replay of a
     ' possibly committed COM write. Gaps occupied by old deletions are never edited.
+    Private Shared Sub ApplyChatEmphasis(doc As Microsoft.Office.Interop.Word.Document, first As System.Int32,
+        finish As System.Int32, desired As System.String, styles As System.Collections.Generic.List(Of ChatEmphasis),
+        ByRef mayHaveWritten As System.Boolean)
+        Dim area As Microsoft.Office.Interop.Word.Range = doc.Range((first), (finish))
+        Try
+            Dim map As ChatNoteProjection = ReadChatNoteProjection(area)
+            If area.Start <> first OrElse area.End <> finish OrElse area.Fields.Count > 0 OrElse map.References.Count <> 0 OrElse
+               Not System.String.Equals(map.Text, desired, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException(ChatControlUnverified)
+            For Each style As ChatEmphasis In styles
+                Dim pos As System.Int32 = style.Offset
+                Dim limit As System.Int32 = pos + style.Length
+                While pos < limit
+                    Dim begin As System.Int32 = pos
+                    Dim a As System.Int32 = map.Starts(pos)
+                    Dim b As System.Int32 = map.Finishes(pos)
+                    pos += 1
+                    ' Never format deleted or hidden text in a physical gap.
+                    While pos < limit AndAlso map.Starts(pos) <= b
+                        b = map.Finishes(pos)
+                        pos += 1
+                    End While
+                    area.SetRange(a, b)
+                    If area.Start <> a OrElse area.End <> b OrElse Not doc.TrackRevisions OrElse
+                       Not System.String.Equals(GetChatVisibleText(area), desired.Substring(begin, pos - begin), System.StringComparison.Ordinal) Then
+                        Throw New System.InvalidOperationException(ChatControlUnverified)
+                    End If
+                    mayHaveWritten = True
+                    If style.Bold Then area.Font.Bold = -1
+                    If style.Italic Then area.Font.Italic = -1
+                    If (style.Bold AndAlso area.Font.Bold <> -1) OrElse (style.Italic AndAlso area.Font.Italic <> -1) Then
+                        Throw New System.InvalidOperationException("Word could not confirm the requested emphasis.")
+                    End If
+                End While
+            Next
+        Finally
+            ReleaseChatWindowRange(area)
+        End Try
+    End Sub
+
     Friend Shared Function TryApplyExactWordBlock(target As Microsoft.Office.Interop.Word.Range, source As System.String,
                                             desired As System.String, trace As System.Text.StringBuilder,
                                             ByRef mayHaveWritten As System.Boolean, ByRef verifiedEnd As System.Int32,
-                                            ByRef failure As System.String) As System.Boolean
+                                            ByRef failure As System.String, Optional ByRef cancelled As System.Boolean = False,
+                                            Optional checkControls As System.Boolean = False,
+                                            Optional ByRef controlIssue As System.String = Nothing,
+                                            Optional styles As System.Collections.Generic.List(Of ChatEmphasis) = Nothing,
+                                            Optional inlineFormats As InkyChatFormatting = Nothing) As System.Boolean
+        Dim window As ChatVerificationWindow = Nothing
+        Dim controls As ChatControlPlan = Nothing
+        controlIssue = System.String.Empty
         Dim doc As Microsoft.Office.Interop.Word.Document = target.Document
         Dim first As System.Int32 = target.Start
         Dim finish As System.Int32 = target.End
@@ -960,7 +1381,12 @@ Partial Public Class ThisAddIn
         verifiedEnd = first
         failure = System.String.Empty
         Try
-            If ContainsChatWordStructure(source) OrElse ContainsChatWordStructure(desired) OrElse target.Fields.Count > 0 OrElse HasChatInlineObject(target) Then Throw New System.InvalidOperationException("The target contains a protected Word object or control character.")
+            If Not checkControls AndAlso (ContainsChatWordStructure(source) OrElse ContainsChatWordStructure(desired) OrElse target.Fields.Count > 0) Then
+                Throw New System.InvalidOperationException("The target contains a protected Word object or control character.")
+            End If
+            If HasChatInlineObject(target) OrElse WordSearchHelper.ContainsChatObjectMark(source) OrElse WordSearchHelper.ContainsChatObjectMark(desired) Then
+                Throw New System.InvalidOperationException("The target contains a protected Word object.")
+            End If
             Dim map As ThisAddIn.ChatNoteProjection = ReadChatNoteProjection(target)
             notes = map.References.Count
             If Not System.String.Equals(map.Text, source, System.StringComparison.Ordinal) OrElse map.Starts.Count <> source.Length OrElse map.Finishes.Count <> source.Length Then Throw New System.InvalidOperationException("The current source no longer matches the selected block.")
@@ -972,15 +1398,53 @@ Partial Public Class ThisAddIn
                 If Not System.String.Equals(token, fromMarks(i).Value, System.StringComparison.Ordinal) OrElse Not System.String.Equals(token, toMarks(i).Value, System.StringComparison.Ordinal) OrElse map.Starts(fromMarks(i).Index) <> map.References(i).First Then Throw New System.InvalidOperationException("Native reference identity or order changed.")
                 expectedMarks.Add(token)
             Next
+            If checkControls Then
+                phase = "control-snapshot"
+                controlIssue = ChatControlUnknown
+                controls = ChatControlPlan.Read(target)
+                controlIssue = System.String.Empty
+            End If
+            If controls Is Nothing AndAlso (target.Fields.Count > 0 OrElse ContainsChatWordStructure(source) OrElse ContainsChatWordStructure(desired)) Then
+                Throw New System.InvalidOperationException("The target contains a protected Word field or control character.")
+            End If
+            If controls IsNot Nothing AndAlso (source.IndexOf(Microsoft.VisualBasic.ChrW(7)) >= 0 OrElse desired.IndexOf(Microsoft.VisualBasic.ChrW(7)) >= 0) Then
+                controlIssue = "The replacement crosses a Word table cell boundary. Edit each cell separately."
+                Throw New System.InvalidOperationException(controlIssue)
+            End If
+            If styles IsNot Nothing AndAlso styles.Count > 0 Then
+                If Not checkControls OrElse notes <> 0 OrElse TouchesReferenceField(target) Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                If controls IsNot Nothing Then controls.CheckEmphasis(controlIssue)
+            End If
+            Dim transfer As InkyChatFormatting.Transfer = Nothing
+            If inlineFormats IsNot Nothing Then
+                phase = "format-preflight"
+                If TouchesReferenceField(target) OrElse target.Fields.Count <> 0 Then Throw New System.InvalidOperationException(InkyChatFormatting.Stale)
+                Dim view As New InkyChatFormatting.TextRange(target, source, map.Starts, map.Finishes)
+                transfer = inlineFormats.Verified(New InkyChatFormatting.Transfer(view, desired))
+                If transfer IsNot Nothing AndAlso controls IsNot Nothing Then controls.CheckEmphasis(controlIssue)
+            End If
             phase = "plan"
             Dim edits As New System.Collections.Generic.List(Of (A As System.Int32, B As System.Int32, FromText As System.String, ToText As System.String))()
             Dim oldPieces As System.String() = ChatNativeReferencePattern.Split(source)
             Dim newPieces As System.String() = ChatNativeReferencePattern.Split(desired)
             Dim baseOffset As System.Int32 = 0
             For i As System.Int32 = 0 To oldPieces.Length - 1
-                For Each delta In ThisAddIn.PlanExactChatDeltas(oldPieces(i), newPieces(i))
+                For Each proposed In ThisAddIn.PlanExactChatDeltas(oldPieces(i), newPieces(i))
+                    Dim delta As (Offset As System.Int32, OldText As System.String, NewText As System.String) = proposed
+                    If controls IsNot Nothing Then
+                        delta = controls.Isolate(proposed, baseOffset, map)
+                        ' Structure may occur in unchanged context, never in an edit.
+                        If ContainsChatWordStructure(delta.OldText) OrElse ContainsChatWordStructure(delta.NewText) Then
+                            controlIssue = "The requested change would alter a Word structure marker. Keep structural boundaries unchanged."
+                            Throw New System.InvalidOperationException(controlIssue)
+                        End If
+                    End If
                     Dim pos As System.Int32 = baseOffset + delta.Offset
                     Dim anchor As System.Int32 = If(pos < map.Starts.Count, map.Starts(pos), finish)
+                    If controls IsNot Nothing Then
+                        Dim limit As System.Int32 = If(delta.OldText.Length = 0, anchor, map.Finishes(pos + delta.OldText.Length - 1))
+                        controls.Owner(anchor, limit, controlIssue)
+                    End If
                     If delta.OldText.Length = 0 Then
                         edits.Add((anchor, anchor, System.String.Empty, delta.NewText))
                     Else
@@ -1013,9 +1477,25 @@ Partial Public Class ThisAddIn
                     If edit.A < mark.Finish AndAlso edit.B > mark.First Then Throw New System.InvalidOperationException("Edit touches a native reference.")
                 Next
                 Dim part As Microsoft.Office.Interop.Word.Range = doc.Range(edit.A, edit.B)
-                If part.Fields.Count > 0 OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("A planned text span is not safely editable.")
+                If TouchesReferenceField(part) OrElse ChatBookmarkAtRisk(part) OrElse part.Fields.Count > 0 OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("A planned text span is not safely editable.")
             Next
+            If controls IsNot Nothing Then
+                phase = "control-preflight"
+                controlIssue = ChatControlUnknown
+                For i As System.Int32 = edits.Count - 1 To 0 Step -1
+                    Dim edit = edits(i)
+                    Dim piece As Microsoft.Office.Interop.Word.Range = doc.Range(edit.A, edit.B)
+                    Try
+                        If piece.Start <> edit.A OrElse piece.End <> edit.B Then Throw New System.InvalidOperationException(ChatControlUnknown)
+                        controls.Prepare(piece, edit.FromText, edit.ToText, controlIssue)
+                    Finally
+                        ReleaseChatWindowRange(piece)
+                    End Try
+                Next
+                controlIssue = System.String.Empty
+            End If
             trace.AppendLine($"BLOCK plan range=[{first},{finish}] notes={notes} writes={edits.Count}")
+            If source.Length > 0 AndAlso edits.Count > 0 Then window = CaptureChatWindow(doc, first, finish, source, desired, trace)
             phase = "write"
             Using undo As New ThisAddIn.WordUndoScope(doc.Application, "Red Ink: replace text")
                 Try
@@ -1024,38 +1504,84 @@ Partial Public Class ThisAddIn
                         Dim edit = edits(i)
                         Dim part As Microsoft.Office.Interop.Word.Range = doc.Range(edit.A, edit.B)
                         If Not doc.TrackRevisions OrElse part.Start <> edit.A OrElse part.End <> edit.B OrElse HasChatInlineObject(part) OrElse Not System.String.Equals(GetChatVisibleText(part), edit.FromText, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("The planned write range changed.")
+                        If controls IsNot Nothing Then
+                            controlIssue = ChatControlUnknown
+                            controls.Recheck(i, part, controlIssue)
+                            controlIssue = System.String.Empty
+                        End If
                         mayHaveWritten = True
                         part.Text = edit.ToText
                         completed += 1
                     Next
-                Catch ex As System.Runtime.InteropServices.COMException
+                    If transfer IsNot Nothing Then
+                        phase = "format-transfer"
+                        Dim revisedEnd = finish + (doc.Content.End - storyEnd)
+                        Dim revised = doc.Range((first), (revisedEnd))
+                        Try
+                            If Not doc.TrackRevisions OrElse revised.Start <> first OrElse revised.End <> revisedEnd OrElse
+                               HasChatInlineObject(revised) OrElse TouchesReferenceField(revised) Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                            Dim liveMap = ReadChatNoteProjection(revised)
+                            If liveMap.References.Count <> notes Then Throw New System.InvalidOperationException(ChatControlUnverified)
+                            For i As System.Int32 = 0 To notes - 1
+                                If Not System.String.Equals(liveMap.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then
+                                    Throw New System.InvalidOperationException(ChatControlUnverified)
+                                End If
+                            Next
+                            transfer.Apply(New InkyChatFormatting.TextRange(revised, liveMap.Text, liveMap.Starts, liveMap.Finishes))
+                        Finally
+                            ReleaseChatWindowRange(revised)
+                        End Try
+                    End If
+                    If styles IsNot Nothing AndAlso styles.Count > 0 Then
+                        phase = "control-format"
+                        controlIssue = "Word could not verify the requested formatting. Check this passage before retrying."
+                        ApplyChatEmphasis(doc, first, finish + (doc.Content.End - storyEnd), desired, styles, mayHaveWritten)
+                        controlIssue = System.String.Empty
+                    End If
+                Catch ex As System.Runtime.InteropServices.COMException When controlIssue.Length = 0
                     ' Word may commit before reporting a COM error. Verify the whole
                     ' postcondition exactly once; never repeat the edit or guess.
                     writeError = ex
                     trace.AppendLine($"BLOCK write-exception hresult={ex.HResult:X8} completed={completed}")
                 End Try
             End Using
+            If writeError IsNot Nothing AndAlso (transfer IsNot Nothing OrElse (styles IsNot Nothing AndAlso styles.Count > 0)) Then Throw writeError
+            If controls IsNot Nothing Then
+                phase = "control-verify"
+                controlIssue = ChatControlUnverified
+                controls.Verify()
+                controlIssue = System.String.Empty
+            End If
             phase = "verify"
             Dim finalEnd As System.Int32 = finish + (doc.Content.End - storyEnd)
-            Dim actual As ThisAddIn.ChatNoteProjection = ReadChatNoteProjection(doc.Range(first, finalEnd))
-            If Not System.String.Equals(actual.Text, desired, System.StringComparison.Ordinal) OrElse actual.References.Count <> notes Then
-                Dim mismatch As System.Int32 = 0
-                While mismatch < System.Math.Min(actual.Text.Length, desired.Length) AndAlso actual.Text(mismatch) = desired(mismatch)
-                    mismatch += 1
-                End While
-                trace.AppendLine($"BLOCK mismatch offset={mismatch} actualLength={actual.Text.Length} expectedLength={desired.Length} actualNotes={actual.References.Count}")
-                Throw New System.InvalidOperationException("Read-back differs from the requested text or native references.", writeError)
-            End If
-            For i As System.Int32 = 0 To notes - 1
-                If Not System.String.Equals(actual.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Read-back found a different native reference.")
-            Next
+            Try
+                Dim actual As ThisAddIn.ChatNoteProjection = ReadChatNoteProjection(doc.Range(first, finalEnd))
+                If Not System.String.Equals(actual.Text, desired, System.StringComparison.Ordinal) OrElse actual.References.Count <> notes Then
+                    Dim mismatch As System.Int32 = 0
+                    While mismatch < System.Math.Min(actual.Text.Length, desired.Length) AndAlso actual.Text(mismatch) = desired(mismatch)
+                        mismatch += 1
+                    End While
+                    trace.AppendLine($"BLOCK mismatch offset={mismatch} actualLength={actual.Text.Length} expectedLength={desired.Length} actualNotes={actual.References.Count}")
+                    Throw New System.InvalidOperationException("Read-back differs from the requested text or native references.", writeError)
+                End If
+                For i As System.Int32 = 0 To notes - 1
+                    If Not System.String.Equals(actual.References(i).Token, expectedMarks(i), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Read-back found a different native reference.")
+                Next
+            Catch verifyError As System.Exception When Not TypeOf verifyError Is System.OperationCanceledException
+                trace.AppendLine($"BLOCK narrow verification failed ({verifyError.GetType().Name}) range=[{first},{finalEnd}].")
+                If Not VerifyChatWindow(window, desired, finalEnd, trace) Then Throw
+            End Try
             verifiedEnd = finalEnd
             trace.AppendLine($"BLOCK verified notes={notes} writesReturned={completed} reconciled={writeError IsNot Nothing}")
             Return True
         Catch ex As System.Exception
+            If TypeOf ex Is System.OperationCanceledException Then cancelled = True
+            If controls IsNot Nothing AndAlso mayHaveWritten AndAlso Not cancelled AndAlso controlIssue.Length = 0 Then controlIssue = ChatControlUnverified
             trace.AppendLine($"BLOCK stopped phase={phase} completed={completed} attempted={mayHaveWritten} type={ex.GetType().Name} hresult={ex.HResult:X8}")
             failure = If(mayHaveWritten, "The replacement was not verified; review this block before retrying. ", "The replacement stopped before writing this block. ") & ex.Message
             Return False
+        Finally
+            If window IsNot Nothing Then ReleaseChatWindowRange(window.Live)
         End Try
     End Function
 
@@ -2538,7 +3064,12 @@ Partial Public Class ThisAddIn
         End If
 
         Try
-            For Each revision As Microsoft.Office.Interop.Word.Revision In targetRange.Revisions
+            Dim source = targetRange.Duplicate
+            source.ShowAll = True
+            Dim checkMarkup As System.Boolean = False
+            Dim hasNewSide As System.Boolean = False
+            Dim fullInsertion As System.Boolean = False
+            For Each revision As Microsoft.Office.Interop.Word.Revision In source.Revisions
                 Dim kind As Microsoft.Office.Interop.Word.WdRevisionType = revision.Type
                 If kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionDelete OrElse
                    kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionMovedFrom OrElse
@@ -2552,10 +3083,36 @@ Partial Public Class ThisAddIn
                         .StartPos = spanStart,
                         .EndPos = spanEnd
                     })
+                    Else
+                        checkMarkup = True
+                    End If
+                ElseIf kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionReplace OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionConflict Then
+                    checkMarkup = True
+                ElseIf kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionInsert OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionMovedTo OrElse
+                       kind = Microsoft.Office.Interop.Word.WdRevisionType.wdRevisionConflictInsert Then
+                    hasNewSide = True
+                    If Not fullInsertion Then
+                        Dim added = revision.Range
+                        If added.Start <= source.Start Then
+                            If added.End >= source.End Then
+                                fullInsertion = True
+                            ElseIf added.End = source.End - 1 Then
+                                Dim tail = source.Duplicate
+                                tail.SetRange(added.End, source.End)
+                                fullInsertion = tail.Text = Microsoft.VisualBasic.vbCr
+                            End If
+                        End If
                     End If
                 End If
             Next
+            If checkMarkup OrElse (hasNewSide AndAlso Not fullInsertion AndAlso spans.Count = 0) Then
+                Dim remaining As System.Int32 = 15
+                CheckRevisionMarkup(source, spans, remaining)
+            End If
         Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("Word.RevisionProjection: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
             Throw New System.IO.InvalidDataException("Cannot read existing tracked deletions; surgical source mapping was stopped.", ex)
         End Try
 
@@ -2580,6 +3137,106 @@ Partial Public Class ThisAddIn
         merged.Add(current)
         Return merged
     End Function
+
+    ' A replacement is not a deletion of its whole Range. Word can expose
+    ' only the new side in Revisions while ShowAll returns both sides. Read
+    ' that fragment's revision markup and use only verified physical spans.
+    Private Shared Sub CheckRevisionMarkup(area As Microsoft.Office.Interop.Word.Range,
+            spans As System.Collections.Generic.List(Of SurgicalPositionSpan), ByRef remaining As System.Int32)
+        If area.End <= area.Start Then Return
+        If remaining <= 0 Then Throw New System.IO.InvalidDataException("Ambiguous Word revision coordinates.")
+        remaining -= 1
+        Dim xml As System.String = area.WordOpenXML
+        ' A pure insertion needs no XML tree. Unexpected or empty package
+        ' formats must still go through the strict reader below.
+        If xml IsNot Nothing AndAlso xml.IndexOf("</w:body>", System.StringComparison.Ordinal) >= 0 AndAlso
+            xml.IndexOf(":del", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf(":moveFrom", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf("<del", System.StringComparison.Ordinal) < 0 AndAlso
+            xml.IndexOf("<moveFrom", System.StringComparison.Ordinal) < 0 Then Return
+        Dim settings As New System.Xml.XmlReaderSettings With {
+            .DtdProcessing = System.Xml.DtdProcessing.Prohibit, .XmlResolver = Nothing}
+        Dim body As System.Xml.XmlElement = Nothing
+        Const wordNs As System.String = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        Const pkg As System.String = "http://schemas.microsoft.com/office/2006/xmlPackage"
+        Using reader As System.Xml.XmlReader = System.Xml.XmlReader.Create(New System.IO.StringReader(xml), settings)
+            Dim main As System.Boolean = True
+            While reader.Read()
+                If reader.NodeType <> System.Xml.XmlNodeType.Element Then Continue While
+                If reader.LocalName = "part" AndAlso reader.NamespaceURI = pkg Then main = reader.GetAttribute("name", pkg) = "/word/document.xml"
+                If Not main OrElse reader.LocalName <> "body" OrElse reader.NamespaceURI <> wordNs Then Continue While
+                Dim fragment As New System.Xml.XmlDocument With {.XmlResolver = Nothing, .PreserveWhitespace = True}
+                body = DirectCast(fragment.ReadNode(reader), System.Xml.XmlElement)
+                Exit While
+            End While
+        End Using
+        If body Is Nothing Then Throw New System.IO.InvalidDataException("Missing revision body in the Word range.")
+        Dim ns As New System.Xml.XmlNamespaceManager(body.OwnerDocument.NameTable)
+        ns.AddNamespace("w", wordNs)
+        If body.SelectSingleNode(".//w:delText|.//w:delInstrText|.//w:del|.//w:moveFrom", ns) Is Nothing Then Return
+        Dim raw As New System.Text.StringBuilder()
+        Dim removed As New System.Collections.Generic.List(Of SurgicalPositionSpan)()
+        For Each node As System.Xml.XmlNode In body.SelectNodes(".//w:p[not(ancestor::w:txbxContent)]", ns)
+            For Each part As System.Xml.XmlNode In node.SelectNodes(".//w:r/*[not(ancestor::w:txbxContent)]", ns)
+                If part.NamespaceURI <> wordNs Then Continue For
+                Dim fromPos As System.Int32 = raw.Length
+                Select Case part.LocalName
+                    Case "t", "delText", "instrText", "delInstrText"
+                        raw.Append(part.InnerText)
+                    Case "tab"
+                        raw.Append(Microsoft.VisualBasic.ChrW(9))
+                    Case "br", "cr"
+                        raw.Append(Microsoft.VisualBasic.ChrW(If(DirectCast(part, System.Xml.XmlElement).GetAttribute("type", wordNs) = "page", 12, 11)))
+                    Case "footnoteReference", "endnoteReference", "footnoteRef", "endnoteRef"
+                        raw.Append(Microsoft.VisualBasic.ChrW(2))
+                    Case "commentReference"
+                        raw.Append(Microsoft.VisualBasic.ChrW(5))
+                    Case "drawing", "object", "pict"
+                        raw.Append(Microsoft.VisualBasic.ChrW(1))
+                    Case "fldChar"
+                        Dim role As System.String = DirectCast(part, System.Xml.XmlElement).GetAttribute("fldCharType", wordNs)
+                        raw.Append(Microsoft.VisualBasic.ChrW(If(role = "begin", 19, If(role = "separate", 20, 21))))
+                    Case Else
+                        Continue For
+                End Select
+                If part.LocalName = "delText" OrElse part.LocalName = "delInstrText" OrElse
+                   part.SelectSingleNode("ancestor::w:del|ancestor::w:moveFrom", ns) IsNot Nothing Then
+                    removed.Add(New SurgicalPositionSpan With {.StartPos = fromPos, .EndPos = raw.Length})
+                End If
+            Next
+            If node.SelectSingleNode("w:pPr/w:rPr/w:del|w:pPr/w:rPr/w:moveFrom", ns) IsNot Nothing Then
+                removed.Add(New SurgicalPositionSpan With {.StartPos = raw.Length, .EndPos = raw.Length + 1})
+            End If
+            raw.Append(Microsoft.VisualBasic.ChrW(13))
+        Next
+        If removed.Count = 0 Then Return
+        Dim first As System.Int32 = area.Start
+        Dim width As System.Int32 = area.End - first
+        Dim physical = area.Duplicate
+        physical.ShowAll = True
+        physical.TextRetrievalMode.IncludeHiddenText = True
+        physical.TextRetrievalMode.IncludeFieldCodes = True
+        Dim actual As System.String = If(physical.Text, "")
+        ' Word can add a synthetic final paragraph to the exported fragment.
+        ' Never locate duplicate text using a string search or infer CPs from
+        ' visible string lengths when fields, controls or surrogates intervene.
+        If actual.Length = width AndAlso (raw.Length = width OrElse raw.Length = width + 1) AndAlso
+           System.String.Equals(actual, raw.ToString(0, width), System.StringComparison.Ordinal) Then
+            For Each run As SurgicalPositionSpan In removed
+                If run.StartPos >= width OrElse run.StartPos >= run.EndPos Then Continue For
+                spans.Add(New SurgicalPositionSpan With {.StartPos = first + run.StartPos, .EndPos = first + System.Math.Min(width, run.EndPos)})
+            Next
+            Return
+        End If
+        ' A partial field or table can make the XML longer than the native
+        ' range. Narrow the verification to smaller physical fragments only.
+        If width <= 1 Then Throw New System.IO.InvalidDataException("Unverified single-position revision.")
+        Dim split As System.Int32 = first + width \ 2
+        physical.SetRange(first, split)
+        CheckRevisionMarkup(physical, spans, remaining)
+        physical.SetRange(split, first + width)
+        CheckRevisionMarkup(physical, spans, remaining)
+    End Sub
 
     Private Shared Function SurgicalPositionIsInsideSpan(
     ByVal position As Integer,

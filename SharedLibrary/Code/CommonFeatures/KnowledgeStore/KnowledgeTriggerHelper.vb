@@ -79,6 +79,8 @@ Namespace SharedLibrary
             Public Property IncludeFullDocumentContent As Boolean = False
             Public Property MaxResults As Integer = 0
             Public Property ForceSemanticSearch As Boolean = False
+            <Global.Newtonsoft.Json.JsonIgnore>
+            Public Property RequestCancellation As System.Threading.CancellationToken
         End Class
 
 
@@ -804,6 +806,7 @@ Namespace SharedLibrary
             Dim docsReadForExtracts As Integer = 0
 
             For Each m In matches
+                If options IsNot Nothing Then options.RequestCancellation.ThrowIfCancellationRequested()
                 Dim remaining = maxTotalChars - totalChars
                 If remaining <= 0 Then Exit For
 
@@ -826,7 +829,7 @@ Namespace SharedLibrary
                 documentContent:=documentContent,
                 taskPrompt:=options.TaskPrompt,
                 retrievalPrompt:=If(request?.SearchQuery, ""),
-                context:=context).ConfigureAwait(False)
+                context:=context, cancellationToken:=options.RequestCancellation).ConfigureAwait(False)
                 End If
 
                 If Not String.IsNullOrWhiteSpace(extracted) Then
@@ -954,7 +957,8 @@ Namespace SharedLibrary
         documentContent As String,
         taskPrompt As String,
         retrievalPrompt As String,
-        context As ISharedContext) As Task(Of String)
+        context As ISharedContext,
+        cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
 
             If String.IsNullOrWhiteSpace(taskPrompt) OrElse String.IsNullOrWhiteSpace(documentContent) Then
                 Return ""
@@ -1001,8 +1005,11 @@ Namespace SharedLibrary
             context:=context,
             promptSystem:=promptSystem,
             promptUser:=promptUser.ToString(),
-            Hidesplash:=True).ConfigureAwait(False)
+            Hidesplash:=True,
+            cancellationToken:=cancellationToken).ConfigureAwait(False)
+                cancellationToken.ThrowIfCancellationRequested()
             Catch
+                cancellationToken.ThrowIfCancellationRequested()
                 Return ""
             End Try
 

@@ -436,7 +436,7 @@ Namespace Agents
                 Try
                     Dim dir As String = GetPrivateWorkflowDirectory()
                     If Not Directory.Exists(dir) Then Return ""
-                    PruneStaleContinuationArtifactsUnlocked(dir)
+                    QueueArtifactMaintenance()
 
                     Dim bestWorkflowId As String = ""
                     Dim bestWrittenAt As DateTime = DateTime.MinValue
@@ -569,10 +569,11 @@ Namespace Agents
             Dim names = If(deliveredNames, System.Linq.Enumerable.Empty(Of System.String)()).
                 Where(Function(name) Not System.String.IsNullOrWhiteSpace(name)).
                 Select(Function(name) System.IO.Path.GetFileName(name)).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+            Const incompleteNotice As System.String = "I could not complete your request."
             Dim opening As System.String = additionalNotice
-            If System.String.IsNullOrWhiteSpace(opening) Then opening = "I could not complete your request."
+            If System.String.IsNullOrWhiteSpace(opening) Then opening = incompleteNotice
             If readOnlyRetrieval Then opening = "Here is what I could recover from your earlier request."
-            Dim blocking = ToolCallSequencing.OutcomeBlockingFailure(runState)
+            Dim blocking = ToolCallSequencing.ReportedOutcomeFailure(runState)
             If blocking IsNot Nothing AndAlso Not readOnlyRetrieval AndAlso System.String.IsNullOrWhiteSpace(additionalNotice) Then
                 Select Case blocking.Category
                     Case ToolCallSequencing.ToolFailureCategory.DocumentProcessing
@@ -584,6 +585,33 @@ Namespace Agents
                     Case ToolCallSequencing.ToolFailureCategory.Model
                         opening = "I could not finish one part of your request because I received no usable answer."
                 End Select
+            End If
+            If Not readOnlyRetrieval Then
+                If System.String.IsNullOrWhiteSpace(additionalNotice) Then
+                    If blocking IsNot Nothing Then
+                        Select Case If(blocking.IncidentCode, blocking.ErrorCode)
+                            Case "unresolved_tool_failure"
+                                opening = "A delegated step could not be completed."
+                        End Select
+                    Else
+                        Select Case runState?.FinalOutcomeCode
+                            Case "llm_transport_timeout", "llm_transport_retry_exhausted", "model_http_failure"
+                                opening = "The model service could not finish this request."
+                            Case "empty_model_response", SubAgentRuntimeHardening.ModelEmptyResponseCode, "non_user_facing_final_text"
+                                opening = "I could not obtain a usable final answer."
+                            Case "max_iterations_no_user_facing_final"
+                                opening = "I reached the processing limit before I could finish the request."
+                        End Select
+                    End If
+                End If
+                If names.Count > 0 Then
+                    Const partialNotice As System.String = "I prepared files for part of your request. Please check them before use."
+                    If opening = incompleteNotice Then
+                        opening = partialNotice
+                    Else
+                        opening = partialNotice & " " & opening
+                    End If
+                End If
             End If
             sb.AppendLine(opening).AppendLine()
             If runState IsNot Nothing AndAlso runState.ExpectedDeliverableSlots IsNot Nothing Then
@@ -891,6 +919,49 @@ Namespace Agents
             End SyncLock
         End Function
 
+        ' Record monotonic timestamps on the worker. Only the host logs the
+        ' intervals, after the lock and disk handles have been released.
+        Public NotInheritable Class FinalCheckpointTiming
+            Friend ReadOnly Clock As System.Diagnostics.Stopwatch = System.Diagnostics.Stopwatch.StartNew()
+            Friend Worker, Acquired, Writing, Serialized, Flushed, Finished As System.Int64
+            Friend Published As System.Int64 = -1
+            Friend Snapshot As WorkflowRuntimeState
+
+            Public ReadOnly Property RuntimeState As WorkflowRuntimeState
+                Get
+                    Return Snapshot
+                End Get
+            End Property
+
+            Public Function Details() As System.String
+                If Snapshot Is Nothing Then Return "worker_incomplete"
+                Dim detail As System.String = $"queueMs={Worker} lockMs={Acquired - Worker} prepareMs={Writing - Acquired}"
+                If Published < 0 Then
+                    detail &= $" writeAttemptMs={Finished - Writing}"
+                Else
+                    detail &= $" serializeMs={Serialized - Writing} flushMs={Flushed - Serialized} publishMs={Published - Flushed}"
+                End If
+                Return detail & $" workerTotalMs={Finished} resumeMs={Clock.ElapsedMilliseconds - Finished}"
+            End Function
+        End Class
+
+        Public Shared Function NoteFinalStatusAsync(workflowId As System.String, hostPipeline As System.String,
+            isBlocked As System.Boolean, sequencingState As ToolCallSequencing.ToolingRunState,
+            originalUserRequestRaw As System.String, lastUserFacingResponse As System.String,
+            continuationKey As System.String, continuationRetentionDays As System.Int32,
+            blockedReason As System.String, Optional timing As FinalCheckpointTiming = Nothing) As System.Threading.Tasks.Task(Of System.Boolean)
+            Return System.Threading.Tasks.Task.Run(
+                Function() As System.Boolean
+                    If timing IsNot Nothing Then timing.Worker = timing.Clock.ElapsedMilliseconds
+                    Dim saved As System.Boolean = NoteFinalStatus(workflowId, hostPipeline, isBlocked,
+                        sequencingState, originalUserRequestRaw, lastUserFacingResponse, continuationKey,
+                        continuationRetentionDays, blockedReason, timing)
+                    If saved Then QueueArtifactMaintenance()
+                    If timing IsNot Nothing Then timing.Finished = timing.Clock.ElapsedMilliseconds
+                    Return saved
+                End Function)
+        End Function
+
         Public Shared Function NoteFinalStatus(
             workflowId As String,
             hostPipeline As String,
@@ -900,16 +971,17 @@ Namespace Agents
             Optional lastUserFacingResponse As String = "",
             Optional continuationKey As String = "",
             Optional continuationRetentionDays As System.Int32 = DefaultContinuationRetentionDays,
-            Optional blockedReason As System.String = "") As Boolean
+            Optional blockedReason As System.String = "",
+            Optional timing As FinalCheckpointTiming = Nothing) As Boolean
 
             If String.IsNullOrWhiteSpace(workflowId) Then Return False
 
             SyncLock _sync
+                If timing IsNot Nothing Then timing.Acquired = timing.Clock.ElapsedMilliseconds
                 Dim state = GetOrLoadUnlocked(workflowId, hostPipeline)
                 state.CurrentPhase = If(isBlocked, "final_blocked", "final_complete")
                 state.ContinuationRetryAllowed = isBlocked AndAlso IsTransientContinuationReason(blockedReason, sequencingState)
                 state.UpdatedAt = DateTime.UtcNow
-                PruneStaleContinuationArtifactsUnlocked(GetPrivateWorkflowDirectory())
 
                 If isBlocked AndAlso sequencingState IsNot Nothing Then
                     Dim prior As ToolCallSequencing.ToolingRunContinuationSnapshot = Nothing
@@ -949,7 +1021,11 @@ Namespace Agents
                     _continuations.Remove(workflowId)
                 End If
 
-                Return WriteCheckpointUnlocked(state, state.CurrentPhase)
+                If timing IsNot Nothing Then
+                    timing.Snapshot = CloneState(state)
+                    timing.Writing = timing.Clock.ElapsedMilliseconds
+                End If
+                Return WriteCheckpointUnlocked(state, state.CurrentPhase, timing)
             End SyncLock
         End Function
 
@@ -1307,7 +1383,8 @@ Namespace Agents
             End Try
         End Function
 
-        Private Shared Function WriteCheckpointUnlocked(state As WorkflowRuntimeState, checkpointKind As String) As Boolean
+        Private Shared Function WriteCheckpointUnlocked(state As WorkflowRuntimeState, checkpointKind As String,
+            Optional timing As FinalCheckpointTiming = Nothing) As Boolean
             Try
                 Dim dir = GetPrivateWorkflowDirectory()
                 If Not Directory.Exists(dir) Then Directory.CreateDirectory(dir)
@@ -1328,15 +1405,18 @@ Namespace Agents
                 Dim pendingPath = System.IO.Path.Combine(dir, "cp_" & System.Guid.NewGuid().ToString("N") & ".pending")
                 Try
                     Dim bytes = System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(envelope, Formatting.None))
+                    If timing IsNot Nothing Then timing.Serialized = timing.Clock.ElapsedMilliseconds
                     Using stream As New System.IO.FileStream(pendingPath, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
                         stream.Write(bytes, 0, bytes.Length)
                         stream.Flush(True)
                     End Using
+                    If timing IsNot Nothing Then timing.Flushed = timing.Clock.ElapsedMilliseconds
                     If System.IO.File.Exists(checkpointPath) Then
                         System.IO.File.Replace(pendingPath, checkpointPath, Nothing)
                     Else
                         System.IO.File.Move(pendingPath, checkpointPath)
                     End If
+                    If timing IsNot Nothing Then timing.Published = timing.Clock.ElapsedMilliseconds
                 Finally
                     If System.IO.File.Exists(pendingPath) Then
                         Try
@@ -1580,39 +1660,76 @@ Namespace Agents
             Return language
         End Function
 
-        Private Shared Sub PruneStaleContinuationArtifactsUnlocked(workflowDirectory As String)
+        ' Maintenance must never delay delivery of a committed result. Coalesce
+        ' requests across documents and never hold the lock for a directory scan.
+        Private Shared _maintenancePending As System.Int32
+        Private Shared _nextMaintenance As System.Int64
+
+        Private Shared Sub QueueArtifactMaintenance()
+            If System.Diagnostics.Stopwatch.GetTimestamp() < System.Threading.Interlocked.Read(_nextMaintenance) OrElse
+               System.Threading.Interlocked.CompareExchange(_maintenancePending, 1, 0) <> 0 Then Return
+            Try
+                If System.Threading.ThreadPool.QueueUserWorkItem(
+                    Sub(unused As System.Object)
+                        Try
+                            PruneStaleContinuationArtifacts(GetPrivateWorkflowDirectory())
+                            System.Threading.Interlocked.Exchange(_nextMaintenance, System.Diagnostics.Stopwatch.GetTimestamp() +
+                                900L * System.Diagnostics.Stopwatch.Frequency)
+                        Catch ex As System.Exception
+                            System.Diagnostics.Trace.WriteLine("Workflow maintenance: " & ex.GetType().Name)
+                        Finally
+                            System.Threading.Interlocked.Exchange(_maintenancePending, 0)
+                        End Try
+                    End Sub) Then Return
+                System.Diagnostics.Trace.WriteLine("Workflow maintenance queue unavailable.")
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("Workflow maintenance scheduling: " & ex.GetType().Name)
+            End Try
+            System.Threading.Interlocked.Exchange(_maintenancePending, 0)
+        End Sub
+
+        Private Shared Sub PruneStaleContinuationArtifacts(workflowDirectory As String)
             Try
                 If String.IsNullOrWhiteSpace(workflowDirectory) OrElse Not Directory.Exists(workflowDirectory) Then Return
 
-                Dim knownArtifactDirectories As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
-                For Each checkpointPath As String In Directory.GetFiles(workflowDirectory, "*.json", SearchOption.TopDirectoryOnly)
+                ' Check only actual artifact directories. Both paths use the same
+                ' sanitized workflow ID. Reading every historical JSON checkpoint
+                ' here previously multiplied the cost of each new agent turn.
+                Const suffix As System.String = "_artifacts"
+                Dim cutoff = System.DateTime.UtcNow.AddDays(-DefaultContinuationRetentionDays)
+                For Each folder As System.String In System.IO.Directory.EnumerateDirectories(workflowDirectory, "*" & suffix, System.IO.SearchOption.TopDirectoryOnly)
+                    ' Leave a busy workflow for the next pass. Revalidate the
+                    ' folder and matching checkpoint together before deleting.
+                    If Not System.Threading.Monitor.TryEnter(_sync) Then Continue For
                     Try
-                        Dim envelope As WorkflowCheckpointEnvelope = LoadCheckpointEnvelopeFromPathUnlocked(checkpointPath)
-                        If envelope Is Nothing OrElse envelope.ContinuationState Is Nothing Then Continue For
-                        Dim workflowId As System.String = If(envelope.WorkflowId, System.String.Empty).Trim()
-                        If workflowId = System.String.Empty Then Continue For
-
-                        Dim artifactDirectory As System.String = GetContinuationArtifactDirectory(workflowId)
-                        knownArtifactDirectories.Add(artifactDirectory)
-                        If IsContinuationExpired(envelope.ContinuationState) AndAlso Directory.Exists(artifactDirectory) Then
-                            Directory.Delete(artifactDirectory, recursive:=True)
+                        Dim info As New System.IO.DirectoryInfo(folder)
+                        If (info.Attributes And System.IO.FileAttributes.ReparsePoint) <> 0 OrElse
+                           Not info.Name.EndsWith(suffix, System.StringComparison.OrdinalIgnoreCase) OrElse info.Name.Length <= suffix.Length Then Continue For
+                        Dim key = info.Name.Substring(0, info.Name.Length - suffix.Length)
+                        Dim checkpoint = System.IO.Path.Combine(workflowDirectory, key & ".json")
+                        Dim expire As System.Boolean = info.LastWriteTimeUtc < cutoff
+                        If System.IO.File.Exists(checkpoint) Then
+                            Dim envelope = LoadCheckpointEnvelopeFromPathUnlocked(checkpoint)
+                            ' A damaged or mismatched checkpoint cannot authorize deletion.
+                            If envelope Is Nothing OrElse System.String.IsNullOrWhiteSpace(envelope.WorkflowId) OrElse
+                               Not System.String.Equals(GetContinuationArtifactDirectory(envelope.WorkflowId), info.FullName, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                            If envelope.ContinuationState IsNot Nothing Then
+                                expire = IsContinuationExpired(envelope.ContinuationState)
+                            Else
+                                ' Host delivery can still use an old cached file after a
+                                ' fresh completion. Start its grace period at publication.
+                                expire = expire AndAlso envelope.WrittenAt < cutoff
+                            End If
                         End If
-                    Catch
+                        If expire Then System.IO.Directory.Delete(folder, recursive:=True)
+                    Catch ex As System.Exception
+                        System.Diagnostics.Trace.WriteLine("Workflow artifact cleanup: " & ex.GetType().Name)
+                    Finally
+                        System.Threading.Monitor.Exit(_sync)
                     End Try
                 Next
-
-                ' Orphaned cache directories have no checkpoint from which to derive an exact
-                ' expiry. Keep the historical seven-day safety net only for those orphans.
-                Dim orphanCutoffUtc As DateTime = DateTime.UtcNow.AddDays(-DefaultContinuationRetentionDays)
-                For Each artifactDirectory As String In Directory.GetDirectories(workflowDirectory, "*_artifacts", SearchOption.TopDirectoryOnly)
-                    Try
-                        If knownArtifactDirectories.Contains(artifactDirectory) Then Continue For
-                        Dim info As New DirectoryInfo(artifactDirectory)
-                        If info.LastWriteTimeUtc < orphanCutoffUtc Then Directory.Delete(artifactDirectory, recursive:=True)
-                    Catch
-                    End Try
-                Next
-            Catch
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("Workflow artifact enumeration: " & ex.GetType().Name)
             End Try
         End Sub
 

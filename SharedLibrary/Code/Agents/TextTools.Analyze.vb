@@ -77,7 +77,8 @@ Namespace Agents
         Friend Shared Async Function ExecuteAnalyzeAsync(toolName As String,
                                                          arguments As IDictionary(Of String, Object),
                                                          context As ISharedContext,
-                                                         cancellationToken As CancellationToken) As Task(Of String)
+                                                         cancellationToken As System.Threading.CancellationToken,
+                                                         Optional runState As ToolCallSequencing.ToolingRunState = Nothing) As System.Threading.Tasks.Task(Of System.String)
             If Not IsAnalyzeTextTool(toolName) Then
                 Return Nothing
             End If
@@ -86,6 +87,12 @@ Namespace Agents
                 Return BuildAnalyzeError("missing_context", "text_analyze_file requires a shared LLM context.")
             End If
 
+            Dim trackAnalysis = runState IsNot Nothing AndAlso runState.RequireWholeSources
+            Dim sourceDigest As System.String = Nothing
+            If trackAnalysis Then
+                runState.CompletedAnalysisContent = Nothing
+                runState.CompletedAnalysisSnapshot = Nothing
+            End If
             Dim rawPath As String = GetStr(arguments, "input_path")
             Dim resultRef As System.String = GetStr(arguments, "input_result_ref").Trim()
             Dim expectedHash As System.String = GetStr(arguments, "expected_snapshot_sha256").Trim()
@@ -143,7 +150,19 @@ Namespace Agents
                 End If
                 Try
                     If expectedHash <> "" Then
-                        sourceText = TextFileSnapshot.Read(inputPath, expectedSha256:=expectedHash).Content
+                        Dim snapshot = TextFileSnapshot.Read(inputPath, expectedSha256:=expectedHash)
+                        sourceText = snapshot.Content
+                        sourceDigest = snapshot.Sha256
+                    ElseIf trackAnalysis Then
+                        Using input As New System.IO.FileStream(inputPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
+                            Using hash = System.Security.Cryptography.SHA256.Create()
+                                sourceDigest = System.BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant()
+                            End Using
+                            input.Position = 0
+                            Using reader As New System.IO.StreamReader(input, System.Text.Encoding.UTF8, True)
+                                sourceText = reader.ReadToEnd()
+                            End Using
+                        End Using
                     Else
                         sourceText = File.ReadAllText(inputPath, Encoding.UTF8)
                     End If
@@ -256,6 +275,10 @@ Namespace Agents
                         New With {Key .path = inputPath})
                 End If
 
+                If trackAnalysis Then
+                    runState.CompletedAnalysisContent = ToolResultStore.ComputeContentHash(sourceText)
+                    runState.CompletedAnalysisSnapshot = sourceDigest
+                End If
                 Return llmResult
 
             Finally

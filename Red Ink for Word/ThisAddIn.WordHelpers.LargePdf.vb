@@ -60,8 +60,8 @@ Partial Public Class ThisAddIn
                 Dim log As System.Action(Of System.String) = Sub(message) writer.WriteLine(System.DateTime.UtcNow.ToString("O") & " " & message)
                 Try
                     source = PathBudget.GetFullPath(source)
-                    Dim engine As New LargePdfQpdf(log)
-                    ' Hold a Windows read lease through review and export so all processes see the same input.
+                    Dim engine As New LargePdfPages(log)
+                    ' Hold a Windows read lease through review and export so all readers see the same input.
                     Using lease As New System.IO.FileStream(source, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
                         log("start source_bytes=" & lease.Length.ToString())
                         Dim plan As New LargeSplitPlan()
@@ -70,16 +70,18 @@ Partial Public Class ThisAddIn
                         Using progress As New SLib.OcrChunkStatusDialog(LargeSplitTitle)
                             Await progress.ShowAsync("Reading PDF page count and bookmarks...", HostWindowLifetimeToken)
                             Using link = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(HostWindowLifetimeToken, progress.CancellationToken)
-                                log(Await engine.RunAsync({"--version"}, link.Token))
+                                log("PDF range engine: " & GetType(UglyToad.PdfPig.PdfDocument).Assembly.FullName)
                                 count = Await engine.CountAsync(source, link.Token)
                                 If count < 2 Then
                                     SLib.ShowCustomMessageBox("The PDF contains only one page.", LargeSplitTitle)
                                     Return
                                 End If
                                 Try
-                                    Dim metadata = Await engine.RunAsync({"--json", "--json-key=outlines", source}, link.Token)
-                                    bookmarks = LargePdfBookmarks(metadata, count)
-                                Catch ex As System.Exception When TypeOf ex Is System.IO.InvalidDataException OrElse TypeOf ex Is Newtonsoft.Json.JsonException
+                                    bookmarks = Await engine.BookmarksAsync(source, count, AddressOf CleanSplitTitle, link.Token)
+                                Catch ex As System.OperationCanceledException
+                                    Throw
+                                Catch ex As System.Exception When Not TypeOf ex Is System.OutOfMemoryException
+                                    link.Token.ThrowIfCancellationRequested()
                                     log("bookmarks_unavailable type=" & ex.GetType().Name)
                                 End Try
                             End Using
@@ -183,7 +185,7 @@ Partial Public Class ThisAddIn
         End If
     End Function
 
-    Private Async Function PrepareLargeSplitAsync(source As System.String, count As System.Int32, engine As LargePdfQpdf,
+    Private Async Function PrepareLargeSplitAsync(source As System.String, count As System.Int32, engine As LargePdfPages,
             work As System.String, fingerprint As System.String, bookmarks As System.Collections.Generic.SortedDictionary(Of System.Int32, System.String),
             plan As LargeSplitPlan, log As System.Action(Of System.String)) As System.Threading.Tasks.Task(Of System.Collections.Generic.List(Of SplitSegment))
         Const bookmarkMethod As System.String = "Use PDF bookmarks"
@@ -281,27 +283,6 @@ Partial Public Class ThisAddIn
         Return text.Substring(0, If(System.Char.IsHighSurrogate(text(99)), 99, 100)).TrimEnd()
     End Function
 
-    Private Shared Function LargePdfBookmarks(json As System.String, count As System.Int32) As System.Collections.Generic.SortedDictionary(Of System.Int32, System.String)
-        Dim nodes = TryCast(JObject.Parse(json)("outlines"), JArray)
-        While nodes IsNot Nothing AndAlso nodes.Count = 1
-            Dim root = TryCast(nodes(0), JObject)
-            If root Is Nothing Then Return Nothing
-            Dim target = root("destpageposfrom1")
-            If target IsNot Nothing AndAlso target.Type <> JTokenType.Null AndAlso target.ToString() <> "1" Then Exit While
-            nodes = TryCast(root("kids"), JArray)
-        End While
-        If nodes Is Nothing OrElse nodes.Count = 0 Then Return Nothing
-        Dim starts As New System.Collections.Generic.SortedDictionary(Of System.Int32, System.String) From {{1, ""}}
-        Dim previous As System.Int32 = 0
-        For Each node In nodes
-            Dim page As System.Int32
-            If node.Type <> JTokenType.Object OrElse Not System.Int32.TryParse(CStr(node("destpageposfrom1")), page) OrElse page <= previous OrElse page > count Then Return Nothing
-            starts(page) = CleanSplitTitle(CStr(node("title")))
-            previous = page
-        Next
-        Return If(starts.Count > 1, starts, Nothing)
-    End Function
-
     Private Shared Function LocalDivider(value As System.String) As System.String
         ' Match an isolated label with its identifier, never a citation in running text.
         Dim label = System.Text.RegularExpressions.Regex.Replace(value.Trim(), "\s+", " ")
@@ -337,7 +318,7 @@ Partial Public Class ThisAddIn
         Return text.Substring(0, PageExcerptLength - 204) & " … " & text.Substring(text.Length - 200)
     End Function
 
-    Private Async Function ScanLargePdfAsync(engine As LargePdfQpdf, source As System.String, count As System.Int32, work As System.String,
+    Private Async Function ScanLargePdfAsync(engine As LargePdfPages, source As System.String, count As System.Int32, work As System.String,
             plan As LargeSplitPlan, progress As SLib.OcrChunkStatusDialog, log As System.Action(Of System.String),
             token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
         Dim first As System.Int32 = 1
@@ -426,7 +407,7 @@ Partial Public Class ThisAddIn
         Catch ex As System.OperationCanceledException
             Throw
         Catch ex As System.Exception When Not (TypeOf ex Is System.OutOfMemoryException)
-            ' qpdf wrote the exact range. Independent OCR still requires matching page counts.
+            ' Only use OCR results for the expected physical page count.
             log($"native_slice_failed pages={first}-{first + size - 1} type={ex.GetType().Name}")
         End Try
         Dim candidates = System.Linq.Enumerable.Range(1, size).Where(Function(n) sparseOverlay(n - 1) OrElse Not EvidenceEnough(texts(n - 1), plan.NumberedDividerPrefix)).ToList()
@@ -708,7 +689,7 @@ Partial Public Class ThisAddIn
         Return parts
     End Function
 
-    Private Shared Async Function WriteLargePdfAsync(engine As LargePdfQpdf, source As System.String,
+    Private Shared Async Function WriteLargePdfAsync(engine As LargePdfPages, source As System.String,
             parts As System.Collections.Generic.List(Of SplitSegment), descriptions As System.Boolean, progress As SLib.OcrChunkStatusDialog,
             log As System.Action(Of System.String), token As System.Threading.CancellationToken, indexedNames As System.Boolean, stage As System.String, planKey As System.String) As System.Threading.Tasks.Task(Of System.String)
         Dim parent = System.IO.Path.GetDirectoryName(source)

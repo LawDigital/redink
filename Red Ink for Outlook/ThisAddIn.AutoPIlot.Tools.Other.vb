@@ -474,6 +474,153 @@ Partial Public Class ThisAddIn
         End Sub
     End Class
 
+    ' Read proofs live only as long as the failed host requirement. A model-supplied
+    ' name, a list operation or a tool result reference cannot supply this evidence.
+    Private NotInheritable Class AttachmentReadCoverage
+        Public OutputFormat As System.String
+        Public Requested As System.String()
+        Public Seen As System.Collections.Generic.Dictionary(Of System.String, System.String)
+    End Class
+
+    Private Shared ReadOnly AttachmentCoverage As New System.Runtime.CompilerServices.ConditionalWeakTable(
+        Of Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement, AttachmentReadCoverage)()
+
+    Private Shared Function AttachmentReadVersion(path As System.String) As System.String
+        Try
+            Return System.IO.Path.GetFullPath(path).ToUpperInvariant() & "|" & Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(path)
+        Catch ex As System.Exception
+            ' A complete new read is still possible if a partial read cannot be pinned.
+            Return Nothing
+        End Try
+    End Function
+
+    Private Sub VerifyRecoveredAttachments(toolCall As ToolCall, context As ToolExecutionContext, outputFormat As System.String,
+                                           current As System.Collections.Generic.Dictionary(Of System.String, System.String), response As ToolResponse)
+        If current.Count = 0 OrElse _apCurrentAttachments Is Nothing Then Return
+        Dim active = _apCurrentAttachments.Where(Function(a) a IsNot Nothing AndAlso Not a.IsToolOutput AndAlso
+            Not a.IsOverSizeLimit AndAlso Not System.String.IsNullOrWhiteSpace(a.OriginalFileName)).ToList()
+        Dim names = active.Select(Function(a) a.OriginalFileName).ToArray()
+        Dim scope = Global.SharedLibrary.Agents.ToolCallSequencing.ResolveExplicitRecoveryScopeKey(toolCall.Arguments)
+        For Each failure In context.SequencingState.UnresolvedToolFailures
+            Dim coverage As AttachmentReadCoverage = Nothing
+            If failure Is Nothing OrElse failure.Terminal OrElse failure.RejectedBeforeExecution OrElse failure.InputRead Is Nothing OrElse
+               Not System.String.Equals(failure.ToolName, toolCall.ToolName, System.StringComparison.OrdinalIgnoreCase) OrElse
+               Not System.String.Equals(If(failure.RecoveryScopeKey, ""), If(scope, ""), System.StringComparison.Ordinal) OrElse
+               Not AttachmentCoverage.TryGetValue(failure.InputRead, coverage) OrElse
+               Not System.String.Equals(outputFormat, coverage.OutputFormat, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+            If toolCall.Arguments.ContainsKey("repair_of_failure") AndAlso Not System.String.Equals(
+                GetArgString(toolCall.Arguments, "repair_of_failure"), failure.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                System.StringComparison.Ordinal) Then Continue For
+
+            Dim used As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Dim contributed As System.Boolean = False
+            Dim complete As System.Boolean = True
+            For Each requested As System.String In coverage.Requested
+                Dim sourceName = requested
+                If Not names.Contains(sourceName, System.StringComparer.OrdinalIgnoreCase) Then sourceName = UniqueAttachmentReadName(requested, names)
+                If sourceName Is Nothing OrElse Not used.Add(sourceName) Then
+                    complete = False
+                    Continue For
+                End If
+                Dim matches = active.Where(Function(a) System.String.Equals(a.OriginalFileName, sourceName, System.StringComparison.OrdinalIgnoreCase)).Take(2).ToList()
+                If matches.Count <> 1 Then
+                    complete = False
+                    Continue For
+                End If
+                Dim snapshot As System.String = Nothing
+                Dim fresh = current.TryGetValue(sourceName, snapshot)
+                If Not fresh Then coverage.Seen.TryGetValue(sourceName, snapshot)
+                If snapshot Is Nothing OrElse Not System.String.Equals(snapshot, AttachmentReadVersion(matches(0).TempFilePath), System.StringComparison.Ordinal) Then
+                    coverage.Seen.Remove(sourceName)
+                    complete = False
+                    Continue For
+                End If
+                If fresh Then
+                    coverage.Seen(sourceName) = snapshot
+                    contributed = True
+                End If
+            Next
+            If Not contributed Then Continue For
+            context.Log($"Attachment retry evidence: required={coverage.Requested.Length} verified={coverage.Seen.Count} complete={complete}. Checking retry policy.", "diag")
+            If Not complete Then Continue For
+            If response.VerifiedReads Is Nothing Then response.VerifiedReads = New System.Collections.Generic.List(Of Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement)()
+            If Not response.VerifiedReads.Contains(failure.InputRead) Then response.VerifiedReads.Add(failure.InputRead)
+        Next
+    End Sub
+
+    ' This lookup is restricted to reading original session attachments after
+    ' ordinary resolution failed. Never use a guessed path for an edit or export.
+    Private Shared Function UniqueAttachmentReadName(requested As System.String,
+            available As System.Collections.Generic.IEnumerable(Of System.String)) As System.String
+        If System.String.IsNullOrWhiteSpace(requested) OrElse available Is Nothing Then Return Nothing
+        Dim leaf = requested.Trim()
+        If leaf.Length >= 2 AndAlso ((leaf(0) = """"c AndAlso leaf(leaf.Length - 1) = """"c) OrElse
+            (leaf(0) = Microsoft.VisualBasic.ChrW(96) AndAlso leaf(leaf.Length - 1) = Microsoft.VisualBasic.ChrW(96))) Then leaf = leaf.Substring(1, leaf.Length - 2).Trim()
+        If leaf.Length = 0 OrElse leaf.IndexOfAny(New System.Char() {"/"c, "\"c, ":"c}) >= 0 OrElse leaf.StartsWith(".", System.StringComparison.Ordinal) Then Return Nothing
+        Dim normalize As System.Func(Of System.String, System.String) =
+            Function(value) System.Text.RegularExpressions.Regex.Replace(
+                System.Text.RegularExpressions.Regex.Replace(value.Normalize(System.Text.NormalizationForm.FormC), "[\u00A0\u2007\u202F]", " "),
+                "[\u2010-\u2015\u2212]", "-")
+        Dim key = normalize(leaf)
+        Dim match As System.String = Nothing
+        For Each name In available
+            If System.String.IsNullOrWhiteSpace(name) OrElse name.IndexOfAny(New System.Char() {"/"c, "\"c, ":"c}) >= 0 Then Continue For
+            Dim actual = normalize(name)
+            If Not System.String.Equals(actual, key, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                (System.IO.Path.HasExtension(key) OrElse Not System.String.Equals(System.IO.Path.GetFileNameWithoutExtension(actual), key, System.StringComparison.OrdinalIgnoreCase)) Then Continue For
+            If match IsNot Nothing Then Return Nothing
+            match = name
+        Next
+        Return match
+    End Function
+
+    ' A lookup miss does not authorize opening a guessed file. Bind a possible correction
+    ' only to an explicit, successful re-read from the original inventory in this run.
+    Private Shared Function AttachmentSelectionKey(format As System.String, names As System.Collections.Generic.IEnumerable(Of System.String)) As System.String
+        Return Newtonsoft.Json.JsonConvert.SerializeObject(
+            New With {.format = format.ToLowerInvariant(), .names = names.Select(Function(n) If(n, "").Trim().ToUpperInvariant()).
+                    OrderBy(Function(n) n, System.StringComparer.Ordinal).ToArray()})
+    End Function
+
+    Private Shared Function CorrectedAttachmentSelection(format As System.String, requested As System.Collections.Generic.List(Of System.String),
+            missing As System.String, originals As System.Collections.Generic.IEnumerable(Of System.String),
+            userRequest As System.String) As System.String
+        If originals Is Nothing OrElse requested Is Nothing OrElse System.String.IsNullOrWhiteSpace(missing) OrElse
+           System.String.IsNullOrWhiteSpace(userRequest) Then Return Nothing
+        Dim leaf = missing.Trim()
+        If leaf.Length > 255 OrElse leaf.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 OrElse
+           leaf.StartsWith(".", System.StringComparison.Ordinal) OrElse
+           userRequest.IndexOf(leaf, System.StringComparison.OrdinalIgnoreCase) >= 0 Then Return Nothing
+        Dim stem = System.IO.Path.GetFileNameWithoutExtension(leaf)
+        Dim ext = System.IO.Path.GetExtension(leaf)
+        If stem.Length = 0 OrElse ext.Length < 2 Then Return Nothing
+        ' Only separators and a single numeric copy suffix can vary. Never infer an
+        ' arbitrary replacement from file type, list order or a singleton inventory.
+        Dim key As System.Func(Of System.String, System.String) =
+            Function(value) System.Text.RegularExpressions.Regex.Replace(value.Normalize(System.Text.NormalizationForm.FormC), "[\s_\p{Pd}]+", " ").Trim()
+        Dim wanted = key(stem)
+        If wanted.Length = 0 Then Return Nothing
+        Dim choices As New System.Collections.Generic.List(Of System.String)()
+        Dim inventory = originals.Where(Function(n) Not System.String.IsNullOrWhiteSpace(n)).ToList()
+        For Each name In inventory
+            If name.Length > 255 OrElse name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 OrElse
+               Not System.String.Equals(System.IO.Path.GetExtension(name), ext, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+            Dim actual = key(System.IO.Path.GetFileNameWithoutExtension(name))
+            If System.String.Equals(actual, wanted, System.StringComparison.OrdinalIgnoreCase) OrElse
+               System.String.Equals(System.Text.RegularExpressions.Regex.Replace(actual, " (?:\([0-9]{1,3}\)|[0-9]{1,3})\z", ""),
+                                    wanted, System.StringComparison.OrdinalIgnoreCase) Then choices.Add(name)
+        Next
+        If choices.Count <> 1 Then Return Nothing
+        Dim corrected As New System.Collections.Generic.List(Of System.String)()
+        For Each item In requested
+            Dim name = If(System.String.Equals(item, missing, System.StringComparison.Ordinal), choices(0), If(item, "").Trim())
+            If corrected.Contains(name, System.StringComparer.OrdinalIgnoreCase) OrElse
+               System.Linq.Enumerable.Count(inventory, Function(n) System.String.Equals(n, name, System.StringComparison.OrdinalIgnoreCase)) <> 1 Then Return Nothing
+            corrected.Add(name)
+        Next
+        Return AttachmentSelectionKey(format, corrected)
+    End Function
+
     Private Async Function ExecuteReadAttachmentTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
 
@@ -514,9 +661,18 @@ Partial Public Class ThisAddIn
             End If
 
             Dim parts As New System.Collections.Generic.List(Of System.String)()
+            Dim missingNames As New System.Collections.Generic.List(Of System.String)()
+            Dim readNames As New System.Collections.Generic.List(Of System.String)()
+            Dim originalReadsOnly As System.Boolean = True
+            Dim canList = context.AllowedToolRegistry
+            Dim inventoryAllowed = canList IsNot Nothing AndAlso canList.Contains(AP_Tool_ListAttachments)
+            Dim versions As New System.Collections.Generic.Dictionary(Of System.String, System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Dim pendingReader As System.Boolean = context.SequencingState IsNot Nothing AndAlso context.SequencingState.UnresolvedToolFailures IsNot Nothing AndAlso
+                context.SequencingState.UnresolvedToolFailures.Any(Function(item) item IsNot Nothing AndAlso item.InputRead IsNot Nothing AndAlso
+                    System.String.Equals(item.ToolName, toolCall.ToolName, System.StringComparison.OrdinalIgnoreCase) AndAlso AttachmentCoverage.TryGetValue(item.InputRead, Nothing))
+            Dim captureVersions = inventoryAllowed AndAlso (fileNames.Count > 1 OrElse pendingReader)
             Dim failures As New System.Collections.Generic.List(Of System.String)()
-            Dim requestKey As System.String = Newtonsoft.Json.JsonConvert.SerializeObject(
-                New With {.format = outputFormatRaw.ToLowerInvariant(), .names = fileNames.Select(Function(n) If(n, "").Trim().ToUpperInvariant()).ToArray()})
+            Dim requestKey As System.String = AttachmentSelectionKey(outputFormatRaw, fileNames)
             ' A full native retry may repair this exact request. A different reader needs an independently verified file version.
             Dim requirement As New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
                 Nothing, Nothing, 0, requestKey, Function(actual) False, "Retry the complete attachment request.")
@@ -527,7 +683,20 @@ Partial Public Class ThisAddIn
                 Dim body As System.String = Nothing
                 Try
                     Dim att = FindAttachment(fileName)
+                    Dim usedAlias As System.Boolean = False
+                    If att Is Nothing AndAlso inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing Then
+                        Dim resolved = UniqueAttachmentReadName(fileName, _apCurrentAttachments.Where(
+                            Function(item) item IsNot Nothing AndAlso Not item.IsToolOutput).Select(Function(item) item.OriginalFileName))
+                        If resolved IsNot Nothing Then
+                            att = FindAttachment(resolved)
+                            If att IsNot Nothing AndAlso (att.IsToolOutput OrElse Not System.String.Equals(
+                                att.OriginalFileName, resolved, System.StringComparison.Ordinal)) Then att = Nothing
+                            usedAlias = att IsNot Nothing
+                            If usedAlias Then context.Log("Attachment read resolved a unique session name after exact lookup failed.", "diag")
+                        End If
+                    End If
                     If att Is Nothing Then
+                        missingNames.Add(fileName)
                         status.SetFailure("attachment_not_found")
                     ElseIf att.IsOverSizeLimit Then
                         status.SetFailure("attachment_over_size_limit")
@@ -556,7 +725,21 @@ Partial Public Class ThisAddIn
                         End If
 
                         context.Log($"Reading attachment: {fileName}")
+                        Dim readVersion = If(captureVersions AndAlso Not att.IsToolOutput, AttachmentReadVersion(source), Nothing)
                         body = Await ReadSingleAttachmentText(att, context, readAsMarkdown, status)
+                        If fileNames.Count = 1 AndAlso Not readAsMarkdown AndAlso Not HasDirectAttachmentText(ext) AndAlso
+                           System.String.IsNullOrWhiteSpace(body) AndAlso status.Code = "attachment_empty_text" Then
+                            ' Bind only the failed text selection. A successful export must prove complete coverage.
+                            Try
+                                Dim failedHash = Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(source)
+                                requirement = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                                    source, failedHash, New System.IO.FileInfo(source).Length, requestKey, Function(actual) False,
+                                    "Export the same working file with complete text extraction (including OCR if needed), then read or analyze the export. Source=" &
+                                    Newtonsoft.Json.JsonConvert.SerializeObject(source), allowVerifiedExport:=True)
+                            Catch ex As System.Exception
+                                context.Log("No version for alternate extraction. " & Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex), "diag")
+                            End Try
+                        End If
                         If Not System.String.IsNullOrWhiteSpace(body) Then
                             ' Determine exact-retry identity only for a pending versioned failure.
                             If version IsNot Nothing AndAlso context.SequencingState IsNot Nothing AndAlso
@@ -568,6 +751,15 @@ Partial Public Class ThisAddIn
                             End If
                             Dim hint = GetDocxMetadataHint(att)
                             If Not System.String.IsNullOrWhiteSpace(hint) Then body &= System.Environment.NewLine & hint
+                        End If
+                        If Not System.String.IsNullOrWhiteSpace(body) Then
+                            readNames.Add(att.OriginalFileName)
+                            If readVersion IsNot Nothing Then versions(att.OriginalFileName) = readVersion
+                    If att.IsToolOutput OrElse usedAlias OrElse _apCurrentAttachments Is Nothing OrElse
+                       Not _apCurrentAttachments.Any(Function(sourceItem) sourceItem Is att) Then originalReadsOnly = False
+                            If usedAlias Then
+                                body = "[" & att.OriginalFileName & "]" & System.Environment.NewLine & body
+                            End If
                         End If
                     End If
                 Catch ex As System.OperationCanceledException
@@ -597,10 +789,58 @@ Partial Public Class ThisAddIn
 
             response.Response = System.String.Join(System.Environment.NewLine & System.Environment.NewLine, parts)
             response.Success = failures.Count = 0
+            If response.Success AndAlso originalReadsOnly AndAlso inventoryAllowed AndAlso context.SequencingState IsNot Nothing AndAlso
+               context.SequencingState.UnresolvedToolFailures IsNot Nothing AndAlso readNames.Count = fileNames.Count AndAlso
+               System.String.Equals(AttachmentSelectionKey(outputFormatRaw, readNames), requestKey, System.StringComparison.Ordinal) Then
+                Dim corrected = context.SequencingState.UnresolvedToolFailures.Where(
+                    Function(item) item IsNot Nothing AndAlso item.InputRead IsNot Nothing AndAlso
+                        System.String.Equals(item.ToolName, toolCall.ToolName, System.StringComparison.OrdinalIgnoreCase) AndAlso
+                        System.String.Equals(item.InputRead.CorrectedSelectionIdentity, requestKey, System.StringComparison.Ordinal)).ToList()
+                If corrected.Count = 1 Then
+                    response.VerifiedReads = New System.Collections.Generic.List(Of Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement) From {corrected(0).InputRead}
+                    context.Log("Attachment retry matched a unique corrected selection. Checking scope and retry policy.", "diag")
+                End If
+                If pendingReader Then VerifyRecoveredAttachments(toolCall, context, outputFormatRaw, versions, response)
+            End If
             If Not response.Success Then
+                response.ErrorCode = response.DiagnosticCode
                 response.InputRead = requirement
                 response.CompletedReadIdentity = Nothing
                 response.ErrorMessage = System.String.Join(System.Environment.NewLine, failures)
+                If missingNames.Count > 0 Then
+                    Dim available As New System.Collections.Generic.List(Of System.String)()
+                    If inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing Then
+                        available.AddRange(_apCurrentAttachments.Where(Function(item) item IsNot Nothing).
+                            Select(Function(item) item.OriginalFileName).Take(40))
+                    End If
+                    Dim hint = If(inventoryAllowed, "Use the host inventory or list_attachments before retrying. ", "Use only attachment names already supplied in this run. ") &
+                        "Use exact names, never guess. Keep already returned content. Read any required unresolved sources and check whether existing outputs need updating. If a required input remains unavailable, report blocked and identify it. A subset alone cannot establish complete coverage."
+                    Dim inventory = Newtonsoft.Json.JsonConvert.SerializeObject(New With {
+                        .missing = missingNames, .read_successfully = readNames, .available_names = available,
+                        .inventory_complete = inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing AndAlso _apCurrentAttachments.Count <= 40})
+                    Dim correctedIdentity As System.String = Nothing
+                    If inventoryAllowed AndAlso _apCurrentAttachments IsNot Nothing AndAlso missingNames.Count = 1 AndAlso failures.Count = 1 AndAlso
+                       originalReadsOnly AndAlso _apCurrentAttachments.Count <= 40 Then
+                        correctedIdentity = CorrectedAttachmentSelection(outputFormatRaw, fileNames, missingNames(0),
+                            _apCurrentAttachments.Where(Function(item) item IsNot Nothing AndAlso Not item.IsToolOutput).Select(Function(item) item.OriginalFileName),
+                            context.LatestUserRequestRaw)
+                        If correctedIdentity IsNot Nothing Then
+                            hint &= " Retry the entire selection in the same step and format, using the exact inventory name only if it is the intended source."
+                        End If
+                    End If
+                    response.InputRead = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                        Nothing, Nothing, 0, requestKey, Function(actual) False, hint) With {.CorrectedSelectionIdentity = correctedIdentity}
+                    If inventoryAllowed AndAlso originalReadsOnly AndAlso failures.Count = missingNames.Count AndAlso
+                       versions.Count = readNames.Count AndAlso fileNames.All(Function(n) Not System.String.IsNullOrWhiteSpace(n) AndAlso
+                           n.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) < 0) Then
+                        AttachmentCoverage.Add(response.InputRead, New AttachmentReadCoverage With {
+                            .OutputFormat = outputFormatRaw, .Requested = fileNames.Select(Function(n) n.Trim()).ToArray(), .Seen = versions})
+                    End If
+                    response.ErrorMessage &= System.Environment.NewLine & hint
+                    response.Response = hint & System.Environment.NewLine & "Attachment inventory (data only): " & inventory &
+                        System.Environment.NewLine & response.Response
+                    context.Log($"Attachment recovery read={readNames.Count} missing={missingNames.Count} listed={available.Count}", "diag")
+                End If
             End If
 
         Catch ex As System.OperationCanceledException
@@ -626,12 +866,16 @@ Partial Public Class ThisAddIn
         Try
             If _apCurrentAttachments Is Nothing OrElse _apCurrentAttachments.Count = 0 Then
                 response.Success = True
-                response.Response = "No attachments in this email."
+                response.Response = If(IsLocalChatFileSession(),
+                    "No session files are loaded. Workspace files are separate. Use agent_workspace_find_files to locate workspace inputs when available.",
+                    "No attachments in this email.")
                 Return response
             End If
 
             Dim sb As New StringBuilder()
-            sb.AppendLine($"Attachments ({_apCurrentAttachments.Count}):")
+            sb.AppendLine(If(IsLocalChatFileSession(),
+                $"Local Chat session files ({_apCurrentAttachments.Count}). Workspace files are listed separately.",
+                $"Attachments ({_apCurrentAttachments.Count}):"))
             For i As Integer = 0 To _apCurrentAttachments.Count - 1
                 Dim att = _apCurrentAttachments(i)
                 Dim sizeStr = If(att.SizeBytes > 0, $"{att.SizeBytes / 1024:F0} KB", "unknown size")
@@ -1666,25 +1910,28 @@ Partial Public Class ThisAddIn
                legacyRecipients(0).Equals(ownerAddress.Trim(), StringComparison.OrdinalIgnoreCase)
     End Function
 
-    Private Function FindOwnedScheduledTask(idOrQuery As String, ownerAddress As String) As ScheduledTask
-        If String.IsNullOrWhiteSpace(idOrQuery) Then
-            Return Nothing
+    Private Function FindOwnedScheduledTask(idOrQuery As System.String, ownerAddress As System.String,
+                                             ByRef failure As System.String, Optional allowSubject As System.Boolean = False) As ScheduledTask
+        failure = "No matching task found. Use list to check the task ID."
+        Dim query = If(idOrQuery, "").Trim()
+        If query.Length = 0 Then Return Nothing
+        Dim owned = SchedulerListTasks(strictRead:=True).Where(Function(t) IsSchedulerTaskOwnedByCaller(t, ownerAddress)).ToList()
+        Dim comparison = System.StringComparison.OrdinalIgnoreCase
+        Dim parsed As System.Guid
+        If System.Guid.TryParse(query, parsed) Then query = parsed.ToString("N")
+        Dim matches = owned.Where(Function(t) System.String.Equals(t.Id, query, comparison)).ToList()
+        If matches.Count = 0 Then
+            ' Earlier lists printed an eight-character prefix followed by an ellipsis.
+            Dim prefix = System.Text.RegularExpressions.Regex.Replace(query, "\A([0-9a-fA-F]+)(?:\.\.\.|…)$", "$1")
+            matches = owned.Where(Function(t) If(t.Id, "").StartsWith(prefix, comparison)).ToList()
+            If matches.Count = 0 AndAlso Not System.Text.RegularExpressions.Regex.IsMatch(prefix, "\A[0-9a-fA-F]{8,32}$") Then
+                matches = owned.Where(Function(t) If(t.Instruction, "").IndexOf(query, comparison) >= 0 OrElse
+                    (allowSubject AndAlso If(t.Subject, "").IndexOf(query, comparison) >= 0)).ToList()
+            End If
         End If
-
-        Dim ownedTasks = SchedulerListTasks().
-            Where(Function(t) IsSchedulerTaskOwnedByCaller(t, ownerAddress)).
-            ToList()
-
-        Dim byId = ownedTasks.FirstOrDefault(
-            Function(t) t.Id.Equals(idOrQuery, StringComparison.OrdinalIgnoreCase) OrElse
-                         t.Id.StartsWith(idOrQuery, StringComparison.OrdinalIgnoreCase))
-        If byId IsNot Nothing Then
-            Return byId
-        End If
-
-        Return ownedTasks.FirstOrDefault(
-            Function(t) Not String.IsNullOrWhiteSpace(t.Instruction) AndAlso
-                         t.Instruction.IndexOf(idOrQuery, StringComparison.OrdinalIgnoreCase) >= 0)
+        If matches.Count = 1 Then Return matches(0)
+        If matches.Count > 1 Then failure = "Multiple owned tasks match. Use list and the full task ID. No action was taken."
+        Return Nothing
     End Function
 
     ' ═══════════════════════════════════════════════════════════════════════════
@@ -1909,12 +2156,14 @@ Partial Public Class ThisAddIn
                     Dim statusFilter As String = Nothing
                     If args.ContainsKey("status_filter") Then statusFilter = args("status_filter")?.ToString()
 
-                    Dim tasks = SchedulerListTasks(statusFilter).
+                    Dim tasks = SchedulerListTasks(statusFilter, strictRead:=True).
                         Where(Function(t) IsSchedulerTaskOwnedByCaller(t, schedulerOwnerAddress)).
                         ToList()
 
                     response.Success = True
-                    response.Response = FormatTaskListForDisplay(tasks)
+                    Dim includeInstructions As System.Boolean = False
+                    If args.ContainsKey("include_instructions") Then System.Boolean.TryParse(args("include_instructions")?.ToString(), includeInstructions)
+                    response.Response = FormatTaskListForDisplay(tasks, includeInstructions)
 
                 Case "get"
                     Dim taskId As String = ""
@@ -1924,13 +2173,14 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'get' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                     Else
                         response.Success = True
-                        response.Response = FormatTaskListForDisplay(New List(Of ScheduledTask) From {task})
+                        response.Response = FormatTaskListForDisplay(New System.Collections.Generic.List(Of ScheduledTask) From {task}, includeInstructions:=True)
                     End If
 
                 Case "update"
@@ -1941,10 +2191,11 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'update' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                         Return response
                     End If
 
@@ -2084,7 +2335,7 @@ Partial Public Class ThisAddIn
                         response.Success = True
                         response.Response = $"Task {taskId} updated successfully." &
                             If(storedCount > 0, vbCrLf & $"Stored {storedCount} new attachment(s).", "") & vbCrLf &
-                            FormatTaskListForDisplay(New List(Of ScheduledTask) From {task})
+                            FormatTaskListForDisplay(New System.Collections.Generic.List(Of ScheduledTask) From {task}, includeInstructions:=True)
                     Else
                         response.Success = False
                         response.Response = $"Failed to update task {taskId}."
@@ -2098,10 +2349,11 @@ Partial Public Class ThisAddIn
                         response.Response = "Error: task_id is required for the 'delete' action."
                         Return response
                     End If
-                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress)
+                    Dim lookupFailure As System.String = Nothing
+                    Dim task = FindOwnedScheduledTask(taskId, schedulerOwnerAddress, lookupFailure, allowSubject:=(action = "get"))
                     If task Is Nothing Then
                         response.Success = False
-                        response.Response = $"No task found matching '{taskId}'."
+                        response.Response = lookupFailure
                         Return response
                     End If
 

@@ -227,6 +227,12 @@ Partial Public Class ThisAddIn
                 AskWorksheetSelection:=askWorksheetSelection)
             Await EnsureUIThread()
 
+            If fileResult.UserCancelled Then Return ""
+            If Not System.String.IsNullOrWhiteSpace(fileResult.ReadError) Then
+                ctx.FailedFiles.Add(System.IO.Path.GetFileName(filePath) & " — " & fileResult.ReadError)
+                Return ""
+            End If
+
             ' Track PDFs that may have incomplete content
             If fileResult.PdfMayBeIncomplete Then
                 ctx.PdfsWithPossibleImages.Add(filePath)
@@ -1072,6 +1078,11 @@ Partial Public Class ThisAddIn
     ''' Shows or creates the chat form (frmAIChat) and restores size/location from My.Settings; brings form to front.
     ''' </summary>
     Public Sub ShowChatForm()
+        ShowChatInWindow(Nothing)
+    End Sub
+
+    Private Sub ShowChatInWindow(window As Microsoft.Office.Interop.Excel.Window,
+                                 Optional finding As System.Func(Of ThisAddIn.ChatTurn, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
         If chatForm Is Nothing OrElse chatForm.IsDisposed Then
             chatForm = New frmAIChat(_context)
             ' Set the location and size before showing the form
@@ -1084,12 +1095,11 @@ Partial Public Class ThisAddIn
                 chatForm.StartPosition = FormStartPosition.Manual
                 Dim screenBounds As System.Drawing.Rectangle = Screen.PrimaryScreen.WorkingArea
                 chatForm.Location = New System.Drawing.Point((screenBounds.Width - chatForm.Width) \ 2, (screenBounds.Height - chatForm.Height) \ 2)
-                chatForm.Size = New Size(650, 500) ' Set default size if needed
+                chatForm.Size = New System.Drawing.Size(System.Math.Min(1040, screenBounds.Width * 9 \ 10), System.Math.Min(740, screenBounds.Height * 9 \ 10)) ' Set default size if needed
             End If
         End If
         ' Show and bring the form to the front
-        ShowHostModelessForm(chatForm)
-        chatForm.BringToFront()
+        chatForm.ShowExcelChat(RegisterHostModelessForm(chatForm), window, finding)
     End Sub
 
     ''' <summary>
@@ -1136,6 +1146,10 @@ Partial Public Class ThisAddIn
         Await EnsureUIThread()
         Dim selectedRange As Excel.Range = TryCast(Globals.ThisAddIn.Application.Selection, Excel.Range)
         Dim NoSelectedCells As Boolean = False
+        Dim selectedChart As Microsoft.Office.Interop.Excel.Chart = Nothing
+        If selectedRange Is Nothing AndAlso TypeOf Application.ActiveSheet Is Microsoft.Office.Interop.Excel.Worksheet Then
+            selectedChart = Application.ActiveChart
+        End If
         Dim DoClipboard As Boolean = False
         Dim DoFormulas As Boolean = True
         Dim DoBubbles As Boolean = False
@@ -1224,7 +1238,8 @@ SkipPromptWin:
             .Heading = "What would you like Red Ink to do?",
             .ModeCaption = "Processing",
             .ModelText = If(UseSecondAPI, INI_Model_2, INI_Model),
-            .ContextStatusText = If(NoSelectedCells, "No cells selected", "The current Excel selection will be used as context"),
+            .ContextStatusText = If(selectedChart IsNot Nothing, "Embedded chart selected. Select the data range instead to create a new chart.",
+                If(NoSelectedCells, "No cells selected", "The current Excel selection will be used as context")),
             .LastPrompt = My.Settings.LastPrompt,
             .PromptLibraryEnabled = INI_PromptLib,
             .Context = _context,
@@ -1685,6 +1700,10 @@ SkipPromptWin:
                 End If
             End If
         End If
+        If selectedChart IsNot Nothing AndAlso Not SameExcelObject(selectedChart, Application.ActiveChart) Then
+            ShowCustomMessageBox("The selected chart changed. Select it again before running Freestyle.")
+            Return False
+        End If
         If OtherPrompt.StartsWith(PurePrefix, StringComparison.OrdinalIgnoreCase) Then
             OtherPrompt = OtherPrompt.Substring(PurePrefix.Length).Trim()
             Dim result As Boolean = Await ProcessSelectedRange(OtherPrompt, True, DoRange, DoFormulas, DoBubbles, False, UseSecondAPI, 0, True, DoColor, DoPane, FileObject, InsertWS)
@@ -1723,7 +1742,8 @@ SkipPromptWin:
                     Globals.ThisAddIn.Application.LanguageSettings.LanguageID(Microsoft.Office.Core.MsoAppLanguageID.msoLanguageIDUI)).DisplayName)
         End If
         ' Keep HelpMeInky tied to the Excel process and close it on add-in exit.
-        _win.ShowRaised(RegisterHostModelessForm(_win))
+        _win.ShowInHost(RegisterHostModelessForm(_win), Me.CustomTaskPanes,
+                        Function() CObj(Globals.ThisAddIn.Application.ActiveWindow), Function() IsHostModelessClosing, "Excel")
     End Sub
 
     ''' <summary>
@@ -1737,7 +1757,7 @@ SkipPromptWin:
             {"Temperature_2", "Temperature of {model2}"},
             {"Timeout_2", "Timeout of {model2}"},
             {"RestrictedModelAccessCode", "Restricted model access code(s)"},
-            {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'"},
+            {"DoubleS", "Swiss spelling and German salutations"},
             {"NoEmDash", "Convert em to en dash"},
             {"Ignore", "Activate 'Ignore' prompt (for 'prompt injection' protection)"},
             {"PreCorrection", "Additional instruction for prompts"},
@@ -1766,7 +1786,7 @@ SkipPromptWin:
             {"Temperature_2", "The higher, the more creative the LLM will be (0.0-2.0)"},
             {"Timeout_2", "In milliseconds"},
             {"RestrictedModelAccessCode", "Optional personal access code list for restricted alternate models. Use commas or semicolons to separate multiple codes. A restricted model is only shown when one stored code matches the model's 'RestrictedAccess' value."},
-            {"DoubleS", "For Switzerland"},
+            {"DoubleS", "Convert '" & ChrW(223) & "' to 'ss'. In Word and Outlook, omit the final comma only after a German opening salutation. Other languages keep their own punctuation."},
             {"NoEmDash", "This will convert long dashes typically generated by LLMs but that are not commonly used (thus suggesting that the text has been AI generated)"},
             {"Ignore", "Allow system prompts to use {Ignore} as a placeholder for text to ignore, such as malicious prompt injections; Freestyle and some other commands use {Ignore}; the chatbots have an independent protection"},
             {"PreCorrection", "Add prompting text that will be added to all basic requests (e.g., for special language tasks)"},

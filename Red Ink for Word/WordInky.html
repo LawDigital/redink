@@ -1,0 +1,1724 @@
+<!doctype html>
+<!-- Part of Red Ink for Word. Copyright (c) LawDigital Ltd., Switzerland. License https://redink.ai.
+     File: WordInky.html
+     Purpose: Render the shared Inky surface.
+     Architecture: The host supplies capabilities and state. Controls post actions to the host. -->
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'nonce-RI_NONCE'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Red Ink</title>
+<style>
+:root{--ink:#242427;--muted:#64656b;--red:#ae1824;--light:#fff2f2;--edge:#dfdfe1;--pale:#f8f8f9;--shadow:0 1px 2px #24191d09,0 3px 9px #24191d05;--bar:362px;--font:'Segoe UI',Inter,Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.46 var(--font);color:var(--ink);height:100vh;height:100dvh;background:var(--pale);overflow:hidden;display:flex;flex-direction:column}
+button,textarea,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{border:0;background:transparent;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:7px;padding:0 8px;min-height:30px;white-space:nowrap}
+button:hover{background:#13111f0a}
+button:active{background:#0001}
+button:disabled{opacity:.46;cursor:default}
+:focus-visible{outline:2px solid var(--red);outline-offset:1px}
+svg.icon{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.iconbtn{height:31px;width:31px;padding:0;color:#49494e;flex-shrink:0}
+#pane{background:var(--pale);width:100%;min-width:0;display:flex;flex-direction:column;position:relative;overflow:hidden;--gap:14px;font-family:var(--font);container-type:inline-size}
+.top{position:sticky;top:0;background:#fff;flex-shrink:0;box-shadow:0 1px 0 #dedee0;z-index:2}
+.brand{display:flex;align-items:center;padding:9px 10px 4px var(--gap);gap:2px}
+.brand strong{font-size:calc(15px * var(--text-scale,.95));letter-spacing:-.35px;font-weight:650;margin:0 auto 0 5px}
+.logo{width:26px;height:26px;object-fit:contain;display:block}
+.tabs{display:flex;align-items:stretch;gap:4px;margin:0 12px;font-size:calc(12.5px * var(--text-scale,.95));flex-wrap:wrap;min-height:40px}
+.tabs button{padding:0 10px;font-weight:500;color:#55565c;position:relative;flex:0 0 auto;gap:6px}
+.tabs button:last-child{margin-left:auto}
+.tabs button.active{color:var(--red);font-weight:600}
+.tabs button.active:after{content:"";height:2.5px;border-radius:3px 3px 0 0;position:absolute;bottom:-1px;left:2px;right:2px;background:var(--red)}
+.tabs svg.icon{width:16px;height:16px}
+.docbar{margin:11px var(--gap) 0;padding:8px 10px 8px 11px;display:flex;align-items:center;background:#fff;gap:8px;border:1px solid var(--edge);border-radius:8px;box-shadow:0 1px 3px #1f172008;position:relative;flex-shrink:0;min-height:36px}
+.docbar:before{position:absolute;content:"";left:-1px;top:3px;bottom:3px;width:3px;background:var(--red);border-radius:5px}
+.docbar .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:550;font-size:calc(12px * var(--text-scale,.95))}
+.docbar .state{margin-left:auto;white-space:nowrap;color:var(--muted);font-size:calc(11px * var(--text-scale,.95));display:flex;align-items:center;gap:4px}
+.docbar .state.on{color:var(--red);font-weight:600}.state .icon{width:13px;height:13px}
+.file{position:relative;color:#345fa7;width:17px;flex-shrink:0;height:18px}
+.file:before{content:"";position:absolute;right:0;top:0;width:12px;height:16px;border-radius:2px;background:linear-gradient(#83b5ed 33%,#447bcd 33% 65%,#2856a0 65%)}
+.file:after{content:"W";position:absolute;top:3px;background:#2252a0;color:white;left:0;font:bold 9px/13px Arial;width:13px;text-align:center;border-radius:2px}
+#conversation{flex:1;overflow:auto;overscroll-behavior:contain;min-height:0;padding:18px var(--gap) 10px;scrollbar-width:thin;scrollbar-color:#c9c9cd transparent}
+#pane.wordChat{overflow:auto}
+.wordChat #conversation{min-height:min(95px,22vh)}
+.thread{display:flex;flex-direction:column;gap:14px;max-width:700px;margin:auto}
+.question{align-self:flex-end;min-width:0;max-width:87%;background:#fceced;border:1px solid #f4d9dc;color:#35252a;padding:10px 13px;border-radius:14px 14px 3px 14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.46}
+.answer,.card{background:#fff;border-radius:12px;border:1px solid var(--edge);box-shadow:var(--shadow);overflow-wrap:anywhere}
+.answer{padding:11px 14px 14px;line-height:1.56}
+.by{display:flex;align-items:center;gap:6px;margin:-1px -5px 6px -2px;font-size:calc(12.5px * var(--text-scale,.95));font-weight:650}
+.by .logo{width:19px;height:19px}.by button{margin-left:auto;color:#626368;width:26px;height:25px;min-height:25px}.by button:hover{color:var(--red)}.by .icon{width:15px;height:15px}
+.answer p{margin:0 0 8px}.answer p:last-child{margin:0}.answer b,.answer strong{font-weight:630}
+.answer blockquote{border-left:2px solid #c43d47;padding:1px 0 1px 11px;margin:6px 0 0}
+.answer blockquote b{color:#941721}
+.answer .tag{color:#6c6c72;font-size:calc(11.5px * var(--text-scale,.95));font-weight:500;margin-left:1px}
+#composer{flex-shrink:0;padding:10px var(--gap) 14px;background:#fff;border-top:1px solid var(--edge);box-shadow:0 -4px 15px #19192003;z-index:2}
+#scope{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 auto 10px;max-width:700px}
+#scope button{border:1px solid var(--edge);color:#45454a;font-size:calc(12px * var(--text-scale,.95));font-weight:500;padding:0 9px;gap:5px}
+#scope .icon{width:15px;height:15px}
+#scope button[aria-pressed=true]{background:#fff3f4;border-color:#d98e95;color:#a01220}
+.switch{display:flex;align-items:center;cursor:pointer;gap:7px;white-space:nowrap}
+#scope .switch{margin-left:auto;flex-direction:row-reverse;font-size:calc(12px * var(--text-scale,.95));font-weight:500}
+.switch input{appearance:none;margin:0;display:block;background:#bdbec3;border:1px solid transparent;width:30px;height:17px;border-radius:25px;cursor:pointer;position:relative;flex-shrink:0}
+.switch input:checked{background:var(--red)}
+#scope.mailScope .switch:has(input:disabled){opacity:.46;cursor:default}
+#scope.mailScope .switch input:disabled{cursor:default}
+.switch input:before{content:"";display:block;background:white;border-radius:50%;height:13px;width:13px;margin:1px;box-shadow:0 1px 2px #13101d2b;transition:transform .1s}
+.switch input:checked:before{transform:translateX(13px)}
+#box{max-width:700px;margin:auto;border:1px solid #cdccd0;border-radius:13px;background:white;box-shadow:0 2px 4px #10091906}
+#box:focus-within{border-color:#bd515a;box-shadow:0 0 0 2px #fce3e5}
+textarea{border:0;display:block;resize:none;border-radius:13px 13px 0 0;width:100%;padding:12px 13px 4px;line-height:1.45;height:60px;max-height:max(38px,19vh);outline:none!important;background:transparent}
+textarea::placeholder{color:#818087}
+.composebar{display:flex;align-items:center;gap:2px;padding:3px 8px 8px}
+#model{font-size:calc(12px * var(--text-scale,.95));gap:4px;color:#59595f;padding:0 6px;min-width:0}
+#agentModelBtn[aria-pressed="true"]{background:#d4e6f1;color:#1a5276;box-shadow:inset 0 0 0 1px #2980b9}
+#model span{overflow:hidden;text-overflow:ellipsis}
+#model svg{width:14px;height:14px}
+#mic{margin-left:auto}
+#send,.primary{background:var(--red);color:#fff;font-weight:600}
+#send{height:33px;min-height:33px;width:34px;border-radius:10px;margin-left:4px}
+#cancelRequest{flex-shrink:0;min-height:33px;margin-left:4px;border-radius:10px;padding:0 9px}
+#cancelRequest::before{content:"";background:currentColor;width:9px;height:9px;border-radius:2px}
+#mic[hidden]~#cancelRequest{margin-left:auto}
+#send .icon{width:19px;height:19px;stroke-width:2.1}
+#send:hover,.primary:hover{background:#921620}
+#send:disabled{opacity:1;background:#b2232e}
+#options{min-height:0;overflow:auto;font-size:calc(13px * var(--text-scale,.95));padding:0 var(--gap) 15px}
+#options h3{font-size:calc(12px * var(--text-scale,.95));margin:17px 0 7px;font-weight:650}
+#options .card{padding:1px 13px}
+#options .switch,#options .item{min-height:42px;display:flex;justify-content:space-between;gap:9px;align-items:center;padding:7px 0;white-space:normal}
+#options .card>:not(:first-child){border-top:1px solid #efeff0}
+#options .card button{color:var(--red);font-size:calc(12px * var(--text-scale,.95));padding:0 2px}
+#options .finish{width:100%;margin-top:15px;height:36px}
+.popup{display:flex;flex-direction:column;gap:2px;position:absolute;z-index:6;box-shadow:0 6px 28px #200e1b1c,0 1px 4px #18141c13;border-radius:12px;padding:5px;max-height:65%;overflow:auto;background:white;border:1px solid var(--edge);font-size:calc(13px * var(--text-scale,.95));max-width:94%}
+#moreMenu{right:13px;top:42px}#modelMenu{bottom:63px;left:52px}#contextMenu{bottom:62px;left:19px}
+.popup button{justify-content:flex-start;min-height:34px;padding:0 12px;gap:10px}
+.popup hr{border:0;border-top:1px solid var(--edge);margin:3px 6px}
+.popup .danger{color:var(--red)}
+#toast{position:absolute;bottom:185px;z-index:9;background:#2a292d;color:white;box-shadow:0 3px 14px #2222;border-radius:9px;padding:10px 14px;left:50%;width:max-content;transform:translateX(-50%);max-width:90%;text-align:center;font-size:calc(12px * var(--text-scale,.95))}
+[hidden]{display:none!important}
+@container (max-width:346px){
+ .tabs{gap:1px;margin:0 7px}.tabs button{padding:0 7px;font-size:calc(12px * var(--text-scale,.95))}
+ #scope{gap:4px}#scope button{padding:0 6px}#scope .switch{gap:4px}
+ .brand,.docbar,#scope,#conversation,#composer,#options{--gap:10px}
+}
+@container (max-width:308px){#scope button svg,.tabs button svg{display:none}#scope{flex-wrap:wrap}}
+@container (max-width:272px){.state span{display:none}}
+@container (min-width:540px){.question{max-width:74%}.thread{gap:22px}.answer{padding:14px 18px 18px}.docbar{margin-top:16px}#conversation{padding-top:26px}#composer{padding:14px 22px 20px}}
+@media(max-height:600px){.docbar{margin-top:6px;min-height:30px;padding-block:5px}.brand{padding-block:3px}.tabs{flex-wrap:wrap;min-height:32px}textarea{height:41px}#composer{padding-block:7px}#scope{margin-bottom:6px}.composebar{padding-bottom:5px}#toast{bottom:130px}}
+#pane{height:100%;min-height:0;font-size:calc(13.5px * var(--text-scale,.95))}
+/* The same body size for both hosts and modes, including wide windows. */
+.question,.answer,#input,#cards article{font-size:inherit}
+#detach{width:auto;gap:4px;padding:0 6px;font-size:calc(12px * var(--text-scale,.95))}
+#mailHistory,#historyPeriod{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;max-width:100%;overflow-wrap:anywhere;margin:2px 4px;padding:3px 5px;color:var(--muted);font-size:calc(12px * var(--text-scale,.95));background:transparent;border:0;border-radius:6px}
+#historyPeriod{margin-left:0;text-decoration:underline;text-underline-offset:2px}
+#mailHistory:hover:not(:disabled),#historyPeriod:hover:not(:disabled){color:var(--red);background:var(--light)}
+#mailHistory .icon{width:15px;height:15px}
+#historyPeriod .icon{width:13px;height:13px}
+#clearNow{width:auto;gap:4px;padding:0 6px;color:var(--red);font-size:calc(12px * var(--text-scale,.95));margin-right:5px}
+#clearNow:hover:not(:disabled){background:var(--light)}
+@container (max-width:410px){#clearNow span{display:none}}
+@container (max-width:310px){#clearNow{margin-right:0}#detach span{display:none}.brand strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+#textSize{background:white;border:1px solid var(--edge);padding:5px 7px;border-radius:7px}
+@container (max-width:270px){#detach span{display:none}}
+@container (max-width:230px){.tabs{flex-wrap:wrap;height:auto}.tabs button{padding:0 4px}.brand strong{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.docbar{gap:4px}.reviewRow .switch{white-space:normal}}
+@container (max-width:270px){.popup button{white-space:normal;text-align:left}}
+#conversation,#options,#reviewList{scrollbar-width:thin;overscroll-behavior:contain}
+#options{flex:1}
+#options>section,.reviewRow,#reviewList>div{max-width:700px;margin:0 auto}
+#options h3{display:flex;align-items:center;gap:8px}
+#options .fields{padding:10px 13px}
+.fields>label{font-size:calc(12px * var(--text-scale,.95));display:block;font-weight:600;margin:4px 0}
+.fields textarea{border:1px solid var(--edge);border-radius:8px;padding:7px 10px;height:88px;max-height:45vh;font-size:calc(13px * var(--text-scale,.95));line-height:1.45;resize:vertical;margin:5px 0 10px}
+.fields textarea:focus{border-color:var(--red)}
+.item input[type=number]{border:1px solid var(--edge);padding:5px;border-radius:6px;width:79px;flex:none}
+#help,#models,#thinking,#status,.note{white-space:pre-wrap;overflow-wrap:anywhere;font-size:calc(12px * var(--text-scale,.95));color:var(--muted)}
+#help,#models,.note{margin:12px 0}
+#programStatus,#vbaStatus{margin:0 0 8px}
+#programStatus.failed,#vbaStatus.failed{color:var(--red)}
+#thinking{margin:6px var(--gap);max-height:18vh;overflow:auto;flex-shrink:0}
+#reviewProgress{margin:4px var(--gap) 0;flex:none;font-size:calc(12px * var(--text-scale,.95));color:var(--muted)}
+#reviewActionIssue{display:flex;align-items:flex-start;gap:6px;flex:none;margin:5px var(--gap);padding:6px 8px;border-left:3px solid var(--red);background:var(--light);color:var(--ink);font-size:calc(13px * var(--text-scale,.95))}
+#reviewActionMessage{flex:1;min-width:0;max-height:18vh;overflow:auto;overflow-wrap:anywhere}
+#dismissReviewIssue{flex:none;min-height:0;padding:1px 6px}
+#progressRow{display:flex;align-items:center;height:max(24px,1.8em);gap:4px}
+#status{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);align-items:center;font-variant-numeric:tabular-nums;white-space:nowrap}
+#status.pair{grid-template-columns:repeat(2,minmax(0,1fr));max-width:27em;gap:6px}
+#status .reading{min-width:0;overflow:hidden;text-overflow:ellipsis}
+#status .meter{display:flex;min-width:0;align-items:baseline;gap:.35em}
+#status .caption{overflow:hidden;text-overflow:ellipsis}
+#status .amount{flex:none}
+#progressInfo{border-radius:50%;min-height:0;width:24px;height:24px;padding:0;flex:none;margin-left:auto}
+#progressInfo svg{width:1.28em;height:1.28em}
+#progressInfo.alert{color:var(--red)}
+#progressInfo.alert circle{fill:var(--light)}
+#progressInfo.alert path{transform:rotate(180deg);transform-origin:center}
+#progressInfo[aria-expanded=true]{background:#13111f0a}
+#progressDetails{height:min(6.5em,20vh);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:4px 0;scrollbar-gutter:stable}
+@media(forced-colors:active){#progressInfo.alert circle{fill:Canvas}}
+#thinking{color:var(--red)}
+#thinking:empty{display:none}
+#mic[hidden]+#send{margin-left:auto}
+#model{max-width:60%}#model:disabled{opacity:1}
+#attach.loaded{background:var(--light);color:var(--red)}
+#input{resize:vertical;min-height:40px;max-height:45vh}
+#conversation .text{display:block}
+.text>*:first-child{margin-top:0}.text>*:last-child{margin-bottom:0}
+.text h1,.text h2,.text h3,.text h4{line-height:1.3;margin:14px 0 6px}
+.text h1{font-size:1.22em}.text h2{font-size:1.14em}.text h3{font-size:1.06em}
+.text ul,.text ol{padding-left:21px;margin:6px 0}.text li+li{margin-top:4px}
+.text a{color:#9d1e28;cursor:pointer;text-decoration:underline}
+.text code{font:.94em Consolas,monospace;background:#f4f4f6;border-radius:4px;padding:1px 3px}
+.text pre{background:#f4f4f6;padding:10px;overflow:auto;border-radius:7px}
+.text pre code{padding:0}.text table{display:block;overflow-x:auto;border-collapse:collapse;font-size:.94em}
+.text td,.text th{border:1px solid #ddd;padding:5px 7px;min-width:56px;text-align:left}
+.text th{background:#f8f8f9}.text hr{border:none;border-top:1px solid var(--edge)}
+.text img{max-width:100%;height:auto}
+.answer.error{border-left:3px solid #cc7d18;background:#fff8ec}
+.ri-sought,.ri-requested,.ri-delete{margin:7px 0;padding:7px 10px;border:1px solid #e5c8c9;border-left:3px solid #bd333e;border-radius:7px;background:#fffafb;color:#88202b;white-space:normal}
+.ri-requested{background:#f6faff;color:#165689;border-color:#c6dbee;border-left-color:#2872ac}
+.ri-sought>strong,.ri-requested>strong,.ri-delete>strong{font-weight:700}
+.ri-value{clear:both;margin-top:4px;color:#20242a;white-space:pre-wrap;overflow-wrap:anywhere;word-wrap:break-word;tab-size:4}
+.ri-value del{color:#941828;background:#ffe1e3;text-decoration:line-through}
+.ri-value ins{color:#074980;background:#d9edff;text-decoration:underline}
+.answer .ri-sought>strong,.answer .ri-requested>strong,.answer .ri-delete>strong{font-weight:700}
+.ri-part-copy{float:right;min-height:24px;width:26px;height:24px;padding:0;margin:-2px -4px 0 5px;color:inherit}
+.ri-part-copy:hover{background:#fff;border-color:currentColor}
+.ri-part-copy .icon{width:15px;height:15px}
+.answer.system{color:#5d5d63}
+.answer.notice{display:flex;align-items:flex-start;gap:.65em;padding:.65em .85em;background:#f2f4f7;border:1px solid #dde2e8;border-radius:10px;box-shadow:none;color:#424f61;font-size:.96em;line-height:1.45}
+.answer.notice .text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.answer.notice::before{content:"i";flex:none;border:1.5px solid currentColor;border-radius:50%;text-align:center;font:bold .9em/1.15em "Segoe UI",sans-serif;width:1.15em;height:1.15em;margin-top:.1em}
+.answer.notice.error{background:#fff1f0;color:#90212c;border-color:#efc8c9}
+.answer.notice.error::before{content:"!"}
+.reviewRow,.buttons{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.reviewRow button,.buttons button{background:white;border:1px solid var(--edge);font-size:calc(12px * var(--text-scale,.95));padding:0 10px}
+.reviewRow button:hover,.buttons button:hover{color:var(--red);border-color:#d3949a}
+.reviewRow .switch{font-weight:500;font-size:calc(12px * var(--text-scale,.95))}
+#status .openCount{justify-content:flex-start;min-height:0;height:auto;padding:0;background:transparent;color:var(--red);font:inherit;text-decoration:underline;text-underline-offset:2px;border:0;white-space:nowrap}
+#passageDetails{margin:0 var(--gap) 7px;padding:7px 9px;border-left:3px solid var(--red);background:var(--light);font-size:calc(12px * var(--text-scale,.95));max-height:35vh;overflow:auto;flex-shrink:0}
+#status .openCount.advisory{color:#305477}
+#passageDetails.advisory{border-color:#879aad;background:#f0f4f8}
+#passageDetails.advisory #retryPassage{color:#305477}
+#passageNote{white-space:pre-line;overflow-wrap:anywhere;line-height:1.4;margin-bottom:5px}
+#passageDetails .reviewRow{gap:4px}
+#passageDetails button{padding-inline:7px;min-height:26px}
+#passageDetails #retryPassage:not(:disabled){font-weight:600;color:var(--red)}
+#previousPassage,#nextPassage,#closePassage{font-size:16px}
+#reviewHead{margin:10px var(--gap) 0}
+#reviewFoot{padding:12px var(--gap);background:white;border-top:1px solid var(--edge)}
+#reviewFoot .reviewRow{gap:10px 14px}
+#pause,#reviewAll{margin-left:auto}
+#reviewAll:not(:disabled){color:var(--red);font-weight:600}
+#count{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:calc(12px * var(--text-scale,.95));color:var(--muted);margin-left:4px}
+#reviewList{flex:1;min-height:0;overflow:auto;overflow-anchor:none;padding:10px var(--gap)}
+#cards article[aria-current=true]{border-color:#d3949a}
+#cards{display:flex;flex-direction:column;gap:10px}
+#cards article{padding:12px 13px;line-height:1.56;white-space:pre-wrap}
+#cards p{margin:0 0 8px}#cards p+p{color:var(--muted)}
+#cards p b:first-child{font-size:calc(12.5px * var(--text-scale,.95));letter-spacing:.4px;color:var(--red)}
+#cards del{color:#ac1721;background:#fff1f1}#cards ins{color:#194f95;background:#eff5ff}
+#cards p{overflow-wrap:anywhere}
+#cards .comparison b:not(:first-child){font-size:.9em;color:#625b60}
+#cards .comparison :is(del,ins){text-decoration:none;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+#cards .comparison ins{background:#e6f1ff;color:#134a82}
+#cards .comparison del{background:#ffebed;color:#941c2b}
+@media(forced-colors:active){#cards .comparison del{text-decoration:line-through}#cards .comparison ins{text-decoration:underline}}
+.buttons{padding-top:4px;gap:5px}
+.buttons button:first-child,#apply{background:var(--light);border-color:#ebc1c4;color:var(--red);font-weight:600}
+#empty{margin:14% auto 0;text-align:center;max-width:280px;padding:14px}
+#empty p{color:var(--muted);font-size:calc(13px * var(--text-scale,.95))}
+#empty .icon{width:28px;height:28px;color:var(--red);margin:0 auto 10px;display:block}
+@media(max-height:420px){#pane{overflow:auto}.docbar{margin-top:5px}#conversation,#options,#reviewList{min-height:85px;flex-shrink:0}#input{max-height:82px}.tabs{flex-wrap:wrap;min-height:30px}}
+@media(forced-colors:active){.active,button[aria-pressed=true]{outline:2px solid Highlight}.switch input{appearance:auto}.switch input:before{display:none}.card,.answer,.question{border:1px solid CanvasText}}
+.mail .file:after{content:"O";background:#125bac}
+#coverage{padding:12px 13px;margin:0 auto 10px;max-width:700px;white-space:pre-wrap}
+#coverage button{display:block;text-align:left;white-space:normal;overflow-wrap:anywhere;width:100%;color:#194f95;margin-top:5px;padding:5px 0}
+#coverage button:hover{text-decoration:underline}
+#coverage .point-row{display:flex;align-items:baseline;gap:8px}
+#coverage .point-row>:first-child{flex:1;min-width:0}
+#coverage .point-row>:last-child{width:auto;padding:4px 8px;border:1px solid var(--edge);border-radius:7px}
+#mailOptions button{white-space:normal;text-align:left;padding:6px 0}
+#mailOptions .note{margin-bottom:3px}
+#retry{align-self:flex-start;margin:0 var(--gap) 5px}
+.mail #reviewScope .switch{white-space:normal}
+.mail #reviewFoot{flex:none;padding-block:7px 11px}
+.mail #reviewScope{gap:4px 12px}
+#replyGrip{display:flex;align-items:center;justify-content:center;gap:8px;max-width:700px;margin:0 auto;height:15px;cursor:ns-resize;touch-action:none;user-select:none;color:var(--muted);font-size:.9em}
+#replyGrip:before{content:"";width:44px;height:4px;border-radius:5px;background:#c7c4c6}
+#replyGrip:is(:hover,:focus-visible,[data-drag]):before{background:var(--red)}
+#replyGrip:focus-visible{outline:2px solid var(--red);border-radius:5px}
+#replyGrip[data-folded]{height:26px}
+#replyGrip[data-folded]:after{content:"▲  Generate";font-weight:600}
+#replyGrip[data-folded]~#replyNote{display:none}
+#replyGrip[aria-disabled=true]{cursor:default}
+#replyBox{max-width:700px;margin:0 auto;border-radius:13px;border:1px solid #d6d2d4;background:white;box-shadow:0 1px 3px #22111908}
+#replyBox:focus-within{border-color:var(--red);box-shadow:0 0 0 2px #ae182411}
+#replyInput{height:52px;min-height:38px;max-height:min(125px,21vh);padding:9px 11px 4px;line-height:1.4}
+#replyActions{display:flex;align-items:center;gap:4px;padding:3px 7px 7px;min-width:0}
+#replyStyle{background:var(--pale);color:#444149;min-width:0;max-width:65%;border:0;border-radius:7px;padding:5px;font-size:.93em;text-overflow:ellipsis}
+#replyMic{margin-left:auto;flex:none}
+#replyMic[hidden]+#replyGenerate{margin-left:auto}
+#replyGenerate{border-radius:9px;min-height:32px;flex:none;padding:0 10px;gap:5px}
+#replyGenerate .icon{width:15px;height:15px}
+#replyNote{margin:5px auto 0;max-width:700px;font-size:.88em;color:var(--muted);overflow-wrap:anywhere}
+#replyBox[data-busy=true]+#replyNote{color:var(--red)}
+#replyNote:empty{display:none}
+@container (max-width:285px){#replyGenerate{padding:0 8px}#replyGenerate .icon{display:none}#replyActions{padding-inline:4px}#replyStyle{font-size:.87em}}
+@media(max-height:540px){.mail #replyInput{height:38px}.mail #reviewFoot{padding-block:4px}.mail #replyBox{margin-top:3px}.mail #reviewList{min-height:70px}.mail#pane{overflow:auto}}
+#discussTabs{display:flex;flex-wrap:wrap;align-items:center;gap:3px;padding:3px 0}
+#discussTabs button{max-width:28vw;display:block;overflow:hidden;text-overflow:ellipsis}
+#discussionActions{margin:0 auto 9px;gap:6px}
+#discussionActions label{margin-right:auto;white-space:normal}
+#discussionActions button{min-height:29px}
+.discuss #composer{overflow:auto;max-height:55vh}
+.discuss #input{height:84px;max-height:31vh}
+.discuss #input:disabled{background:#f6f6f7}
+.discuss .thread,.discuss #box,.discuss #discussionActions{max-width:880px}
+.discuss .answer.autoresponder{border-left:3px solid #4f789f}
+.discuss .answer.autoresponder .by{color:#22528a}
+.discuss .answer.system{white-space:pre-wrap;font-size:.96em}
+.discuss .text pre{white-space:pre;overflow-wrap:normal}
+.discuss .by{user-select:none}
+.discuss #contextFlags button{white-space:normal;text-align:right}
+@media(max-height:550px){.discuss #input{height:47px}.discuss #composer{padding-block:6px}}
+.excel .file:after{content:"X";background:#126d42}
+.excel .file:before{background:linear-gradient(#76c69b 33%,#34a572 33% 65%,#15704b 65%)}
+.excel .answer.system{white-space:pre-wrap}
+.excel #scope{flex-wrap:wrap}
+#glowReceipt{flex:none;max-height:32vh;overflow:auto;margin:6px var(--gap);padding:7px 9px;border:1px solid var(--edge);border-radius:10px;background:#fff;display:flex;align-items:center;gap:5px 7px;flex-wrap:wrap;font-size:calc(12px * var(--text-scale,.95))}
+#glowReceipt #glowSummary{flex:1 1 150px;overflow-wrap:anywhere;font-weight:550}
+#glowReceipt #glowSummary:before{content:"";display:inline-block;width:8px;height:8px;border:1px solid #d48a13;border-radius:3px;background:#ffedb3;box-shadow:0 0 4px #ffcf6080;margin-right:6px}
+#glowReceipt button{border:1px solid var(--edge);min-height:27px;white-space:normal;overflow-wrap:anywhere}
+#glowComparison{flex:1 0 100%;min-width:0;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px 7px;border-top:1px solid var(--edge);padding-top:5px}
+#glowComparison .glowNav{grid-column:1/-1;display:flex;align-items:center;gap:6px}
+#glowComparison button{padding:0 7px;min-width:28px;font-size:17px;line-height:1;color:var(--red)}
+#glowComparison strong{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#glowComparison .value{padding:3px 6px;border-radius:5px;min-width:0;max-height:min(5.8em,10vh);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;line-height:1.38}
+#glowBefore{background:#fdf1f1;color:#76252e}
+#glowAfter{background:#eaf7f2;color:#125843}
+#glowReceipt #replayGlow{background:var(--light);border-color:#edc8ca;color:var(--red)}
+.excel #scope #moreSheets{min-width:30px;padding:0 7px;font-size:14px;font-variant-numeric:tabular-nums}
+.excel #scope #moreSheets.active{background:#fff3f4;border-color:#d98e95;color:#a01220}
+#helpScope{display:flex;max-width:700px;margin:0 auto 9px;align-items:center}
+#helpScope .switch{font-size:calc(12px * var(--text-scale,.95));white-space:normal}
+#helpScope input:checked+span{color:var(--red);font-weight:600}
+#manualNote{color:var(--muted);font-size:calc(12px * var(--text-scale,.95));padding:8px 0}
+.helpMode #send{margin-left:auto}
+.helpMode #mic:not([hidden])+#send{margin-left:4px}
+#resultPage{flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;padding:12px var(--gap)}
+#resultIntro,#resultRemark{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:17%;flex-shrink:0;scrollbar-width:thin}
+#resultRemark{font-size:.93em;color:var(--muted)}
+#resultCard{flex:1;display:flex;flex-direction:column;min-height:88px;border:1px solid var(--edge);border-radius:12px;background:#fff;box-shadow:var(--shadow)}
+#formatting{display:flex;gap:2px;align-items:center;border-bottom:1px solid var(--edge);padding:5px 8px;flex-wrap:wrap}
+#formatting button{min-width:28px;font-size:1.06em}
+#formatting button:hover{color:var(--red);background:var(--light)}
+#formatting .separator{width:1px;height:16px;background:var(--edge);margin:0 4px}
+#resultEditor{flex:1;margin:11px 9px 12px 13px;min-height:32px}
+#resultButtons{display:flex;flex-wrap:wrap;gap:6px;align-items:stretch}
+#resultButtons button{border:1px solid var(--edge);background:#fff;min-height:34px;padding:5px 10px;white-space:normal;font-weight:500;flex:1 1 auto}
+#resultButtons button:hover{border-color:#bb9396;color:var(--red)}
+#resultButtons #resultMerge{background:var(--light);color:var(--red);border-color:#e5c4c7}
+#resultButtons #resultMark{color:#fff;background:var(--red);border-color:var(--red)}
+#pane.results{overflow:auto}
+@media(max-height:370px){#resultPage{gap:5px;padding-block:5px;min-height:245px}#resultButtons button{min-height:26px;padding:3px 6px}}
+@container (max-width:230px){#resultPage{padding-inline:6px}#formatting{padding:3px}#resultButtons{gap:4px}}
+</style>
+<body>
+<main id="pane">
+<header class="top">
+<div class="brand"><img class="logo" src="LOGODATA" alt=""><strong>Red Ink</strong>
+<button class="iconbtn" id="undoExcel" title="Undo Excel chat edit" aria-label="Undo Excel chat edit" hidden disabled><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/></svg></button>
+<button class="iconbtn" id="clearNow" title="Clear chat without confirmation" aria-label="Clear chat without confirmation" hidden disabled><i data-icon="trash"></i><span>Clear chat</span></button>
+<button class="iconbtn" id="detach" title="Undock"><i data-icon="pop"></i></button>
+<button class="iconbtn" id="more" title="More" aria-expanded="false"><i data-icon="more"></i></button>
+<button class="iconbtn" id="hide" title="Hide"><i data-icon="close"></i></button></div>
+<nav class="tabs"><button id="talk" class="active"><i data-icon="chat"></i>Chat</button><button id="auto" title="Inky Auto"><i data-icon="spark"></i>Inky Auto</button><div id="discussTabs" hidden><button id="persona"></button><button id="mission"></button><button id="archive"></button></div><button id="settings"><i data-icon="sliders"></i>Settings</button></nav>
+</header>
+<div class="docbar" id="docbar" hidden><span class="file"></span><span class="name"></span><span class="state" id="state"><i data-icon="lock"></i></span></div>
+<section id="resultPage" hidden>
+<div id="resultIntro"></div>
+<div id="resultCard">
+<div id="formatting" role="toolbar" aria-label="Format selection">
+<button id="formatBold" title="Bold"><strong>B</strong></button>
+<button id="formatItalic" title="Italic"><em>I</em></button>
+<button id="formatUnderline" title="Underline"><u>U</u></button>
+<span class="separator"></span>
+<button id="formatList" title="Bulleted list"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></svg></button>
+</div>
+<div id="resultEditor" aria-hidden="true"></div>
+</div>
+<div id="resultRemark"></div>
+<div id="resultButtons"><button id="resultCopy"><i data-icon="copy"></i><span id="resultCopyLabel"></span></button><button id="resultMerge"></button><button id="resultMark"></button></div>
+</section>
+<div id="mailActions" hidden style="display:flex;flex-wrap:wrap;align-items:center">
+<button id="mailHistory" hidden><i data-icon="lines"></i><span>Recent chats</span></button>
+<button id="historyPeriod" hidden><i data-icon="pen"></i><span></span></button>
+</div>
+<section id="conversation" tabindex="0">
+<div class="thread" id="thread" aria-live="polite"></div>
+</section>
+<div id="glowReceipt" hidden>
+ <span id="glowSummary" role="status" title="Changed cells in the last edit and visible cells at the last highlight"></span>
+ <button id="replayGlow" type="button" title="Return to the first change and highlight the edited cells">Show again</button>
+ <button id="nextGlow" type="button" hidden title="Scroll to the next change without changing your selection"></button>
+ <div id="glowComparison" hidden>
+  <div class="glowNav">
+   <button id="previousGlowValue" type="button" aria-label="Previous changed value" title="Previous changed value" hidden>‹</button>
+   <strong id="glowAddress" aria-live="polite"></strong>
+   <button id="nextGlowValue" type="button" aria-label="Next changed value" title="Next changed value" hidden>›</button>
+  </div>
+  <span id="glowBeforeLabel">Before</span><div class="value" id="glowBefore" role="region" tabindex="0" aria-labelledby="glowBeforeLabel" dir="auto"></div>
+  <span id="glowAfterLabel">After</span><div class="value" id="glowAfter" role="region" tabindex="0" aria-labelledby="glowAfterLabel" dir="auto"></div>
+ </div>
+</div>
+<div id="thinking" role="status" hidden></div>
+<div id="composer">
+<div id="discussionActions" class="reviewRow" hidden>
+ <label class="switch"><input type="checkbox" role="switch" id="activeDoc"><span id="activeLabel"></span></label>
+ <button id="autoRespond"></button><button id="sortOut"></button>
+ <button id="sendDoc"></button><button id="insertDoc"></button>
+</div>
+<div id="helpScope" hidden><label class="switch"><input type="checkbox" id="config" role="switch"><span id="configTitle"></span></label></div>
+<div id="scope"><button id="selection" aria-pressed="true" title="Include the current selection"><i data-icon="select"></i>Selection</button><button id="document" aria-pressed="false" title="Include the active document"><i data-icon="file"></i>Document</button><button id="moreSheets" hidden aria-haspopup="dialog" title="Choose additional worksheets">+</button><label class="switch"><input type="checkbox" id="write" role="switch">Allow edits</label><label id="trackMailRow" class="switch" hidden title="Review proposed changes in a separate window before applying them"><input type="checkbox" id="trackMail" role="switch">Track Changes</label></div>
+<div id="box"><div id="contextList" hidden></div><textarea id="input" rows="2" spellcheck="true" aria-label="Message" placeholder="Ask Inky…" title="Enter to send · Shift + Enter for a new line"></textarea>
+<div class="composebar"><button id="attach" title="Load context" class="iconbtn"><i data-icon="clip"></i></button><button id="model" title="Switch model"><span></span><i data-icon="down"></i></button>
+<button id="agentModelBtn" class="iconbtn" type="button" aria-label="Agentic Mode" aria-pressed="false" hidden disabled><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="7" y1="20" x2="17" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="10" r="1"/></svg></button>
+<button id="mic" class="iconbtn" title="Dictate"><i data-icon="mic"></i></button>
+<button id="send" class="iconbtn" title="Send" disabled><i data-icon="arrow"></i></button>
+<button id="cancelRequest" class="primary" type="button" hidden>Cancel</button></div></div>
+</div>
+<div id="reviewHead" hidden>
+ <div class="reviewRow"><label class="switch"><input id="on" type="checkbox" role="switch"><span id="onLabel">On</span></label><span id="count"></span><button type="button" id="moreHints" hidden>Show more</button><button id="reviewAll" type="button" disabled title="Run a fresh spelling and content review of the entire selected scope">Review all</button><button id="apply" type="button" hidden title="Accept all verified spelling corrections in the current review scope, including those below the visible cards. Grammar, punctuation, style and content stay unchanged."></button></div>
+</div>
+<div id="reviewProgress" hidden>
+ <div id="progressRow">
+  <div id="status" role="status"></div>
+  <button type="button" id="progressInfo" aria-label="Review details" aria-expanded="false" aria-controls="progressDetails">
+   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" d="M12 11v5M12 7.5v.3"/></svg>
+  </button>
+ </div>
+ <div id="progressDetails" hidden tabindex="0" role="region" aria-label="Review details"></div>
+</div>
+<div id="reviewActionIssue" hidden><span id="reviewActionMessage" role="alert"></span><button type="button" id="dismissReviewIssue" aria-label="Dismiss action message">×</button></div>
+<section id="passageDetails" hidden aria-label="Open checks">
+ <div id="passageNote" role="status"></div>
+ <div class="reviewRow">
+  <button type="button" id="previousPassage" aria-label="Previous open check" title="Previous open check">‹</button>
+  <button type="button" id="nextPassage" aria-label="Next open check" title="Next open check">›</button>
+  <button type="button" id="showPassage">Show</button>
+  <button type="button" id="retryPassage" title="Retry this check for the selected passage">Retry</button>
+  <button type="button" id="retryOpen" title="Retry only the open checks">Retry all open</button>
+  <button type="button" id="closePassage" aria-label="Close details" title="Close details">×</button>
+ </div>
+</section>
+<button id="retry" class="primary" hidden>Retry</button>
+<section id="reviewList" hidden tabindex="0">
+ <article id="coverage" class="card" hidden></article>
+ <div id="cards"></div>
+ <div id="empty"><i data-icon="spark"></i><strong>Inky Auto</strong><p id="intro"></p></div>
+</section>
+<section id="options" hidden>
+ <section><h3>Appearance</h3>
+  <div class="card"><label class="item" for="textSize">Font size
+   <select id="textSize"><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95" selected>95%</option><option value="100">100%</option><option value="105">105%</option><option value="110">110%</option><option value="115">115%</option><option value="120">120%</option><option value="125">125%</option><option value="130">130%</option></select>
+  </label></div>
+ </section>
+ <section id="chatSettings" hidden>
+  <h3 id="contextHeading">Context</h3>
+  <div class="card" id="contextFlags">
+   <div id="manualNote" hidden></div>
+   <div class="item" id="contextFiles"><span id="contextTitle">Context files</span><button id="load"></button></div>
+   <div class="item" id="knowledgeActions" hidden><button id="manageDocs"></button><button id="manageIndexes"></button></div>
+  </div>
+  <h3 id="agentTitle">Agents</h3>
+  <div class="card" id="agentFlags"><div class="item" id="available">Available agents<button id="tools">Agents…</button></div></div>
+  <h3>Preferences</h3>
+  <div class="card" id="preferences"><div class="item" id="personaSettings" hidden>Personas<button id="editPersona"></button></div></div>
+  <p id="help"></p>
+ </section>
+ <section id="reviewSettings" hidden>
+  <h3>Review</h3>
+  <div class="card" id="reviewFlags"><label class="item">Typing pause (s)<input id="idle" type="number" required min="0" max="300"></label></div>
+  <div id="mailOptions" hidden>
+   <h3>Message area and original email</h3>
+   <div class="card"><p class="note" id="scopeNote"></p><button id="chooseText"></button><div id="textOptions"></div></div>
+  </div>
+  <h3 id="intervalTitle">Minimum seconds between checks</h3>
+  <div class="card">
+   <label class="item">Scan for changed passages<input id="proof" type="number" required min="0" max="86400"></label>
+   <label class="item">Overall content review<input id="deep" type="number" required min="0" max="86400"></label>
+  </div>
+  <p class="note" id="intervalNote">Set a timer to 0 for no delay.</p>
+  <h3>Content review</h3>
+  <div class="card fields" id="criteria">
+   <label for="goal">Writing goal for this session (optional)</label>
+   <textarea id="goal" maxlength="800"></textarea>
+   <label for="guidance">Questions, perspective or exclusions</label>
+   <textarea id="guidance" maxlength="1440"></textarea>
+  </div>
+  <p id="models"></p>
+  <button id="reset"></button>
+ </section>
+ <section><button class="primary finish" id="finish"></button></section>
+</section>
+<div id="reviewFoot" hidden>
+ <div class="reviewRow" id="reviewScope"><button id="addReviewArea" type="button" hidden></button><button id="pause"></button></div>
+ <div class="note" id="areaNotice" role="status" hidden></div>
+ <div id="replyGrip" hidden tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Generate area height" aria-controls="replyBox" aria-valuemin="0" aria-valuemax="300" title="Drag down for more review space or up to enlarge the input area. Click to fold or reopen."></div>
+ <div id="replyBox" hidden>
+  <textarea id="replyInput" rows="2" maxlength="8000" spellcheck="true" aria-label="Mail instructions or notes" placeholder="Add notes or leave blank for a reply…" title="Enter for a new line · Ctrl+Enter to generate"></textarea>
+  <div id="replyActions">
+   <select id="replyStyle" aria-label="Writing style" title="Writing style" hidden></select>
+   <button id="replyMic" class="iconbtn" title="Dictate instructions" hidden><i data-icon="mic"></i></button>
+   <button id="replyGenerate" class="primary" title="Use the subject, draft and full quoted thread · Insert at the cursor or at the top · Ctrl+Enter"><i data-icon="spark"></i><span>Generate</span></button>
+  </div>
+ </div>
+ <div id="replyNote" role="status"></div>
+</div>
+<div id="moreMenu" class="popup" hidden>
+ <button id="copylast"><i data-icon="copy"></i>Copy last answer</button>
+ <button id="copyall"><i data-icon="pages"></i>Copy all</button>
+ <button id="importChat" title="Append a copy to the current Word chat or change how long chats are saved"><i data-icon="lines"></i>Import chat…</button>
+ <button id="clear" class="danger"><i data-icon="trash"></i>Clear chat</button>
+ <button id="classic">Classic view</button>
+</div>
+<div id="toast" role="status" hidden></div>
+</main>
+<script nonce="RI_NONCE">
+'use strict'
+const $=id=>document.getElementById(id),all=q=>[...document.querySelectorAll(q)];
+const paths={
+pop:'M13 4h7v7m0-7-9 9M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
+dock:'M4 4h16v16H4zM14 4v16',
+more:'M4 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0M18 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0',
+close:'M5 5l14 14M5 19 19 5',
+chat:'M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4v-4a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2zM7 9h10m-10 4h6',
+spark:'M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9zM19 2v6m-3-3h6m-3 12v4m-2-2h4',
+sliders:'M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M13 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0',
+file:'M5 2.5h9l5 5v14H5zM14 3v5h5m-10 5h6m-6 4h5',
+lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
+pen:'M3 21l1-5L17 3a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20zM15 5l4 4',
+copy:'M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1',
+pages:'M8 3h9l4 4v11H8zM16 3v5h5M4 7v14h12m-5-10h6m-6 3h4',
+select:'M3 7V3h4m4 0h2m4 0h4v4m0 4v1M3 11v2m0 4v4h4m4 0h1m-1-10 10 4-4 2-2 4z',
+down:'M6 9l6 6 6-6',arrow:'M12 20V4m-7 7 7-7 7 7',
+clip:'M9 12l7-7a3.5 3.5 0 0 1 5 5L11 20A5.3 5.3 0 0 1 3.5 12.5L14 2m3 6-9 9a1.6 1.6 0 0 1-2-2l8-8',
+mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8',
+reset:'M4 4v6h6M5 9a8 8 0 1 1 0 7',trash:'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7',
+search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6',lines:'M4 6h16M4 12h16M4 18h11'
+};
+function icon(name){return '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[name]+'"/></svg>'}
+all('[data-icon]').forEach(i=>i.outerHTML=icon(i.dataset.icon))
+all('button[title]').forEach(b=>b.setAttribute('aria-label',b.title))
+// Only this embedded shell owns commands. No document or model markup is executable.
+const post=(key,data={})=>window.chrome.webview.postMessage({key,...data})
+window.addEventListener('error',e=>{if(e.message)post('fault',{line:e.lineno})})
+const elem=(tag,text,cls)=>{const el=document.createElement(tag);if(text!=null)el.textContent=text;if(cls)el.className=cls;return el}
+const setTitle=(b,t)=>{b.title=t;b.setAttribute('aria-label',t)}
+const visible=(id,show)=>$(id).hidden=!show
+let state,flags,review,discuss,mail,excel,helpMode,resultMode=false,focusAfterEnable=false,options=false,painted=false,timer,revision=0,target=0
+const input=$('input')
+function toast(s){clearTimeout(timer);$('toast').textContent=s;visible('toast',true);timer=setTimeout(()=>visible('toast',false),2300)}
+function menu(open){visible('moreMenu',open);$('more').setAttribute('aria-expanded',open);if(resultMode)placeEditor()}
+$('more').onclick=()=>menu($('moreMenu').hidden)
+document.addEventListener('click',e=>{if(!e.target.closest('#more'))menu(false)})
+for(const key of ['retry','chooseText','addReviewArea','persona','mission','archive','editPersona','manageDocs','manageIndexes','autoRespond','sortOut','sendDoc','hide','detach','importChat','copyall','copylast','clear','model','tools','reset','pause','reviewAll'])$(key).onclick=()=>post(key)
+$('mailHistory').onclick=()=>post(state?.mailChat?'importChat':'recentChats')
+$('historyPeriod').onclick=()=>post('historyPeriod')
+$('clearNow').onclick=()=>{
+ if(options||!state?.canClear||$('clearNow').disabled)return
+ post(review?'clearHints':'clearNow')
+}
+$('attach').onclick=$('load').onclick=()=>post('context')
+$('apply').onclick=()=>post('apply',{revision,spellingRevision:state.spellingRevision})
+$('talk').onclick=()=>{
+ if(!review)return settings(false)
+ if(state.sheetReview&&options){
+  if(!saveFields(true))return
+  post('settings',{value:false})
+ }
+ post('talk')
+}
+$('auto').onclick=()=>{
+ if(review)return settings(false)
+ if(excel&&options){options=false;layout()}
+ post('auto')
+}
+$('settings').onclick=()=>settings(!options)
+$('classic').onclick=()=>{
+ if(review&&options&&!saveFields(true))return
+ menu(false)
+ post('classic')
+}
+$('textSize').onchange=()=>post('textSize',{value:Number($('textSize').value)})
+$('finish').onclick=()=>settings(false)
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){
+  e.preventDefault()
+  if(!$('moreMenu').hidden)menu(false)
+  else if(options)settings(false)
+  else post('hide')
+ }
+})
+const fields=['idle','proof','deep','goal','guidance']
+function saveFields(final){
+ let values={}
+ for(const id of fields){
+  const el=$(id)
+  if(!el.checkValidity()){if(final)el.reportValidity();return false}
+  values[id]=el.type==='number'?el.valueAsNumber:el.value
+ }
+ post('fields',values)
+ return true
+}
+for(const id of fields)$(id).oninput=()=>saveFields(false)
+function settings(open){
+ if(review){
+  if(options&&!open&&!saveFields(true))return
+  if(open!==options)post('settings',{value:open})
+ }else{
+  options=open
+  layout()
+  if(!open&&!resultMode){fit();input.focus()}
+ }
+}
+// Only a validated rectangle crosses the bridge. The native editor owns
+// all body text, links, selection, formatting, undo and clipboard data.
+function placeEditor(){
+ if(!resultMode||document.hidden)return
+ const w=window.innerWidth,h=window.innerHeight
+ if(!w||!h)return
+ const rect=$('resultEditor').getBoundingClientRect()
+ const top=Math.max(rect.top,document.querySelector('.top').getBoundingClientRect().bottom)
+ const bottom=Math.min(rect.bottom,h)
+ const x=Math.max(0,rect.left),right=Math.min(w,rect.right)
+ const menuCovers=!$('moreMenu').hidden&&$('moreMenu').getBoundingClientRect().bottom>top
+ if(options||menuCovers||bottom<=top||right<=x){post('editorBox',{show:false});return}
+ post('editorBox',{show:true,x:x/w,y:top/h,width:(right-x)/w,height:(bottom-top)/h})
+}
+function renderDock(s){
+ $('detach').innerHTML=icon(s.floating?'dock':'pop')
+ $('detach').append(elem('span',s.floating?'Dock':'Undock'))
+ setTitle($('detach'),s.floating?'Dock in '+(s.host||'Word'):'Undock')
+}
+function renderResult(s,first){
+ if(first){
+  $('pane').classList.toggle('results',true)
+  $('talk').textContent='Result'
+  for(const [id,key] of Object.entries({formatBold:'tsbB',formatItalic:'tsbI',formatUnderline:'tsbU',formatList:'tsb•',resultCopy:'resultCopy',resultMerge:'resultMerge',resultMark:'resultMark'})){
+   $(id).onclick=()=>post(key)
+  }
+  $('resultIntro').textContent=s.intro||''
+  $('resultRemark').textContent=s.remark||''
+  visible('resultIntro',!!s.intro);visible('resultRemark',!!s.remark)
+  $('resultMerge').textContent=s.mergeLabel
+  $('resultCopyLabel').textContent=s.copyLabel
+  $('resultMark').textContent=s.markLabel
+  visible('resultMark',s.showMark)
+  setTitle($('resultMark'),s.markTip||s.markLabel)
+  setTitle($('hide'),s.closeLabel)
+  const observer=new ResizeObserver(placeEditor)
+  for(const id of ['pane','resultEditor','resultPage','resultButtons','resultIntro'])observer.observe($(id))
+  window.addEventListener('resize',placeEditor)
+  $('pane').addEventListener('scroll',placeEditor)
+  document.addEventListener('visibilitychange',placeEditor)
+ }
+ renderDock(s)
+ placeEditor()
+}
+function layout(){
+ if(resultMode){
+  for(const id of ['conversation','composer','thinking','auto','clearNow','clear','copyall','copylast','importChat','chatSettings','reviewSettings'])visible(id,false)
+  visible('options',options);visible('resultPage',!options)
+  $('finish').textContent='Back to result'
+  for(const id of ['talk','settings']){
+   const active=id===(options?'settings':'talk')
+   $(id).classList.toggle('active',active);$(id).setAttribute('aria-pressed',active)
+  }
+  placeEditor()
+  return
+ }
+ for(const id of ['conversation','composer','thinking'])visible(id,!review&&!options)
+ for(const id of ['reviewHead','reviewList','reviewFoot'])visible(id,review&&!options)
+ if(!review||options)visible('passageDetails',false)
+ const showHistory=!!(state.mailChat||state.wordHistoryDays>0||state.excelHistoryDays>0)&&!options&&!review
+ renderGlow(state,options)
+ visible('mailActions',showHistory)
+ visible('mailHistory',showHistory)
+ visible('historyPeriod',showHistory&&(state.wordHistoryDays>0||state.mailHistoryDays>0||state.excelHistoryDays>0))
+ visible('clearNow',!options)
+ visible('options',options);visible('chatSettings',!review);visible('reviewSettings',review)
+ visible('talk',!mail||!!mail.chatAvailable);visible('auto',!discuss&&(!excel||!!state.excelReviewAvailable)&&!helpMode);visible('detach',true)
+ visible('discussTabs',discuss&&!options);visible('discussionActions',discuss)
+ visible('knowledgeActions',discuss);visible('personaSettings',discuss)
+ visible('scope',!discuss&&!helpMode);visible('mailOptions',!!mail)
+ visible('helpScope',helpMode);visible('manualNote',helpMode)
+ visible('contextFiles',!helpMode);visible('attach',!helpMode)
+ visible('agentTitle',!helpMode&&!excel);visible('agentFlags',!helpMode&&!excel)
+ visible('clear',!review)
+ visible('importChat',!review&&!discuss&&!excel&&!helpMode&&!state.mailChat)
+ for(const id of ['copyall','copylast'])visible(id,!review&&!discuss&&!helpMode)
+ for(const id of ['talk','auto','settings']){
+  let active=id===(options?'settings':review?'auto':'talk')
+  $(id).classList.toggle('active',active);$(id).setAttribute('aria-pressed',active)
+ }
+ $('finish').textContent=review?'Done':discuss?'Back to discussion':'Back to chat'
+}
+function initFlags(){
+ if(review&&mail){
+  // A button in the Outlook review pane can have native focus on another
+  // thread. Report only focus ownership, independently of the chat editor.
+  const report=()=>post('reviewPaneFocus',{value:!document.hidden&&document.hasFocus()})
+  window.addEventListener('focus',report)
+  window.addEventListener('blur',()=>post('reviewPaneFocus',{value:false}))
+  document.addEventListener('visibilitychange',report)
+  report()
+ }
+ if(review){
+  document.getElementById('intervalTitle').textContent='Minimum seconds between repeat scans'
+  document.getElementById('intervalNote').textContent=mail
+   ? 'Initial checks run while typing. Typing pause applies to repeat scans and paragraph mode. Only relevant changes trigger an overall recheck. Set 0 for no delay.'
+   : 'Automatic checks wait for the typing pause, including the first check. Set 0 to check while typing. Review all starts immediately. Only relevant changes trigger an overall recheck. Saved hints use the retention period in Word Chat.'
+ }
+ const paneLayout=flags.sideBySide?['sideBySide']:[]
+ if(state.sheetReview){
+  $('intervalTitle').hidden=true
+  $('intervalTitle').nextElementSibling.hidden=true
+  $('intervalNote').textContent='Automatic checks wait for the typing pause. Review all starts immediately. Turn off Entire worksheet to check a selected range. Show never changes that scope. The workbook comparison reads only visible worksheets from this file.'
+  $('goal').hidden=true
+  document.querySelector('label[for="goal"]').hidden=true
+  document.querySelector('label[for="guidance"]').textContent='Review priorities or questions'
+  $('criteria').previousElementSibling.textContent='Checks'
+ }
+ const groups=state.sheetReview?{reviewFlags:['compare'],criteria:['typeLanguage','content'],reviewScope:['rest']}:review?{reviewFlags:mail?['autoNew','always','autoForward','answers',...paneLayout].filter(k=>flags[k]):['always',...paneLayout],criteria:['content',...Object.keys(flags).filter(k=>k.startsWith('type'))],reviewScope:mail?['rest']:['track','rest']}:
+ state.mailChat?{contextFlags:['persist'],agentFlags:['log'],preferences:['memory',...paneLayout]}:
+ helpMode?{preferences:['top']}:
+ excel?{contextFlags:['persist'],preferences:['memory','top',...['cellGlow','programs','vba'].filter(k=>flags[k])]}:
+ discuss?{contextFlags:['persist'],agentFlags:['agents','advanced','log'],preferences:['memory']}:
+ {contextFlags:['others','persist'],agentFlags:['log'],preferences:['format','memory','top',...paneLayout]}
+ for(const [group,keys] of Object.entries(groups)){
+  const root=$(group),end=root.firstElementChild
+  for(const key of keys){
+   const row=elem('label',null,'switch'),box=elem('input'),caption=elem('span',key==='format'?'Format inserted text':flags[key].caption)
+   box.type='checkbox';box.setAttribute('role','switch');box.id=key
+   if(group==='reviewScope')row.append(box,caption)
+   else row.append(caption,box)
+   root.insertBefore(row,end)
+   if(key==='cellGlow')row.title=box.title=state.glowTip||''
+   if(key==='programs'||key==='vba'){
+    const status=elem('div',null,'note')
+    status.id=key==='vba'?'vbaStatus':'programStatus'
+    status.setAttribute('role','status')
+    status.hidden=true
+    let describedBy=status.id
+    if(key==='programs'&&state.programTip){
+     row.title=box.title=state.programTip
+     const tip=elem('span',state.programTip)
+     tip.id='programTip'
+     tip.hidden=true
+     root.insertBefore(tip,end)
+     describedBy=tip.id+' '+status.id
+    }
+    box.setAttribute('aria-describedby',describedBy)
+    root.insertBefore(status,end)
+   }
+   if(key==='memory'){
+    let edit=elem('button','Edit')
+    edit.id='editmem';edit.onclick=e=>{e.preventDefault();post('editmem')}
+    caption.append(edit)
+   }
+  }
+ }
+ for(const key of Object.keys(flags)){
+  const box=$(key)
+  if(box.tagName==='BUTTON')box.onclick=()=>post(key,{value:box.getAttribute('aria-pressed')!=='true'})
+  else box.onchange=()=>post(key,{value:box.checked})
+ }
+}
+// The Outlook host owns insertion, styles and the only copy of each style prompt.
+// Keep an unsent draft intact while unrelated review cards are being refreshed.
+const replyInput=$('replyInput'),replyStyle=$('replyStyle'),replyGenerate=$('replyGenerate')
+let replyVersion=-1,replyStyleList='',replyStarting=false
+const replyGrip=$('replyGrip')
+let replyHeight=-1,replyDrag=null
+function fitReply(){
+ if(!mail?.reply||options)return
+ const folded=replyHeight===0
+ replyGrip.toggleAttribute('data-folded',folded)
+ visible('replyBox',!folded)
+ if(!folded){
+  const limit=Math.max(32,Math.min(300,innerHeight*.48,$('reviewList').clientHeight+replyInput.offsetHeight-78))
+  replyInput.style.maxHeight=replyHeight<0?'':limit+'px'
+  replyInput.style.minHeight=replyHeight<0?'':'32px'
+  replyInput.style.height=replyHeight<0?'':Math.min(replyHeight,limit)+'px'
+  if(replyHeight<0&&replyInput.value)replyInput.style.height=Math.max(replyInput.offsetHeight,replyInput.scrollHeight+1)+'px'
+ }
+ const h=folded?0:replyInput.offsetHeight
+ replyGrip.setAttribute('aria-valuenow',String(h))
+ replyGrip.setAttribute('aria-valuetext',folded?'Generate, folded':h+' pixels')
+}
+function setReplyHeight(h,save){
+ replyHeight=h<0?-1:h<24?0:Math.max(32,Math.min(300,Math.round(h)))
+ fitReply()
+ if(save)post('replyHeight',{value:replyHeight})
+}
+replyGrip.onpointerdown=e=>{
+ if(e.button!==0||replyDrag||mail?.reply?.busy||replyStarting)return
+ replyDrag={id:e.pointerId,y:e.clientY,height:replyInput.offsetHeight,old:replyHeight}
+ replyGrip.setPointerCapture(e.pointerId)
+ replyGrip.setAttribute('data-drag','')
+}
+replyGrip.onpointermove=e=>{
+ if(replyDrag?.id!==e.pointerId)return
+ const dy=replyDrag.y-e.clientY
+ if(!replyDrag.moved&&Math.abs(dy)<4)return
+ replyDrag.moved=true
+ setReplyHeight(Math.max(0,replyDrag.height+dy),false)
+}
+function endReplyResize(e){
+ if(replyDrag?.id!==e.pointerId)return
+ const drag=replyDrag
+ replyDrag=null
+ replyGrip.removeAttribute('data-drag')
+ if(e.type==='pointerup')setReplyHeight(drag.moved?replyHeight:drag.old===0?-1:0,true)
+ else setReplyHeight(drag.old,false)
+}
+replyGrip.onpointerup=replyGrip.onpointercancel=replyGrip.onlostpointercapture=endReplyResize
+replyGrip.onkeydown=e=>{
+ if(mail?.reply?.busy||replyStarting||replyDrag)return
+ const sizes={ArrowUp:replyInput.offsetHeight+32,ArrowDown:Math.max(0,replyInput.offsetHeight-32),Home:0,End:300,Enter:replyHeight===0?-1:0,' ':replyHeight===0?-1:0}
+ if(!Object.hasOwn(sizes,e.key))return
+ e.preventDefault()
+ setReplyHeight(sizes[e.key],true)
+}
+window.addEventListener('resize',()=>{if(mail?.reply)fitReply()})
+function replyPayload(){
+ const crlf=t=>t.replace(/\n/g,'\r\n')
+ const caret=crlf(replyInput.value.slice(0,replyInput.selectionStart)).length
+ return {text:crlf(replyInput.value),version:replyVersion,style:Math.max(0,replyStyle.selectedIndex),styleName:replyStyle.selectedOptions[0]?.textContent||'',caret,
+  length:crlf(replyInput.value.slice(replyInput.selectionStart,replyInput.selectionEnd)).length}
+}
+function replyEdit(){
+ if(!mail?.reply||mail.reply.busy)return
+ replyVersion++
+ $('replyNote').textContent=''
+ fitReply()
+ post('draft',replyPayload())
+}
+function renderReply(r){
+ visible('replyGrip',!!r)
+ if(!r){visible('replyBox',false);return}
+ replyGrip.setAttribute('aria-disabled',String(!!r.busy))
+ if(!replyDrag)replyHeight=r.height??-1
+ const names=JSON.stringify(r.styles)
+ if(names!==replyStyleList){
+  replyStyleList=names
+  replyStyle.replaceChildren(...r.styles.map(title=>elem('option',title)))
+  visible('replyStyle',r.styles.length>1)
+ }
+ if(r.version>=replyVersion){
+  replyStarting=false
+  replyVersion=r.version
+  const text=r.text.replace(/\r\n?/g,'\n')
+  if(replyInput.value!==text)replyInput.value=text
+  replyStyle.selectedIndex=r.style
+  $('replyNote').textContent=r.note
+ }
+ fitReply()
+ visible('replyMic',r.mic)
+ replyStyle.disabled=$('replyMic').disabled=replyInput.readOnly=replyStarting||!r.enabled||r.busy
+ replyGenerate.disabled=replyStarting||(!r.enabled&&!r.busy)
+ replyGenerate.querySelector('span').textContent=r.busy?'Cancel':'Generate'
+ replyGenerate.querySelector('svg').toggleAttribute('hidden',r.busy)
+ $('replyBox').dataset.busy=String(r.busy)
+ setTitle(replyGenerate,r.busy?'Cancel generation':'Use the subject, draft and full quoted thread · Insert at the cursor or at the top · Ctrl+Enter')
+}
+replyInput.oninput=replyStyle.onchange=replyEdit
+replyInput.onkeydown=e=>{
+ if(e.key==='Enter'&&e.ctrlKey&&!e.isComposing&&e.keyCode!==229){
+  e.preventDefault()
+  e.stopPropagation()
+  if(!e.repeat&&!mail?.reply?.busy)replyGenerate.click()
+ }
+}
+replyGenerate.onclick=()=>{
+ if(!mail?.reply||options||replyStarting||replyGenerate.disabled)return
+ if(mail.reply.busy){post('replyCancel');return}
+ replyStarting=true
+ replyVersion++
+ replyStyle.disabled=$('replyMic').disabled=replyInput.readOnly=replyGenerate.disabled=true
+ $('replyNote').textContent='Preparing reply…'
+ const submitted=replyVersion
+ post('replyGenerate',replyPayload())
+ // Query the host if a simultaneous pane transition discarded the action.
+ // Never retry a write, even if the model is still running.
+ setTimeout(()=>{if(replyStarting&&submitted===replyVersion)post('replyStatus',{version:submitted})},2500)
+}
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&replyStarting&&mail?.reply)post('replyStatus',{version:replyVersion})
+})
+$('replyMic').onclick=()=>{
+ if(mail?.reply?.mic&&!options&&!replyStarting&&!$('replyMic').disabled)post('replyDictate',replyPayload())
+}
+// A mail-selection command reads the native editor. Keep the browser's
+// default mouse focus change out of the click. Keyboard activation is unchanged.
+function keepMailSelection(e){if(e.button===0)e.preventDefault()}
+$('addReviewArea').onmousedown=keepMailSelection
+let lastCoverage,lastOptions
+function renderMail(){
+ renderReply(mail.reply)
+ $('replyInput').placeholder=mail.isReply===false?'Add notes or draft from context…':'Add notes or leave blank for a reply…'
+ $('rest').parentElement.title=mail.scopeTip
+ const add=$('addReviewArea')
+ visible('addReviewArea',!!mail.addArea)
+ add.textContent=mail.addArea||'';add.title=mail.areaTip||'';add.disabled=!mail.canAddArea
+ const message=mail.areaMessage||mail.areaWarning||''
+ if($('areaNotice').textContent!==message)$('areaNotice').textContent=message
+ visible('areaNotice',!!message)
+ $('answers').parentElement.title=mail.answersTip
+ $('answers').parentElement.hidden=mail.isReply===false
+ visible('retry',mail.retry);$('retry').disabled=!mail.canRetry
+ $('scopeNote').textContent=mail.scopeNote;visible('scopeNote',!!mail.scopeNote)
+ $('chooseText').textContent=mail.choose;$('chooseText').disabled=!mail.canChoose
+ $('chooseText').setAttribute('aria-expanded',mail.options.length>0)
+ const stamp=JSON.stringify(mail.options)
+ if(stamp!==lastOptions){
+  lastOptions=stamp
+  const root=$('textOptions')
+  root.replaceChildren()
+  for(const option of mail.options){
+   const item=elem(option.button?'button':'p',option.caption,option.button?'':'note')
+   if(option.button){
+    item.disabled=!option.enabled
+    if(option.readsSelection)item.onmousedown=keepMailSelection
+    item.onclick=()=>post('textOption',{id:option.id})
+   }
+   root.append(item)
+  }
+ }
+ const coverage=JSON.stringify([mail.coverage,mail.points])
+ if(coverage!==lastCoverage){
+  lastCoverage=coverage
+  const root=$('coverage')
+  root.replaceChildren()
+  visible('coverage',!!mail.coverage)
+  if(mail.coverage){
+   root.append(elem('strong',mail.coverage))
+   for(const point of mail.points){
+    const item=elem('button',(point.partialAnswer?'• Partly · ':'• ')+point.quote)
+    item.title='Show this passage in the previous email'
+    item.onclick=()=>post('point',{quote:point.quote})
+    const row=elem('div'),discuss=elem('button','Chat')
+    row.className='point-row'
+    discuss.title='Discuss this point in Inky Chat'
+    discuss.onclick=()=>post('pointChat',{quote:point.quote})
+    row.append(item,discuss)
+    root.append(row)
+   }
+  }
+  visible('empty',!mail.coverage&&!$('cards').children.length)
+ }
+}
+function renderDiscussion(s){
+ renderDock(s)
+ const a=s.actions
+ for(const key of ['persona','mission','archive','editPersona','manageDocs','manageIndexes','sendDoc','insertDoc','autoRespond','sortOut','tools']){
+  const item=a[key],button=$(key)
+  const detail=key==='persona'?s.persona:key==='mission'?s.mission:''
+  button.textContent=item.caption+(detail?' · '+detail:'')
+  button.disabled=!item.enabled
+  visible(key,item.visible)
+  setTitle(button,[button.textContent,item.tip].filter(Boolean).join(' — '))
+ }
+ $('activeLabel').textContent=flags.activeDoc.caption
+ input.disabled=!s.inputEnabled
+ if(focusAfterEnable&&s.inputEnabled){
+  focusAfterEnable=false
+  if(!options)input.focus()
+ }
+ $('input').style.fontSize=s.inputScale+'em'
+ $('input').placeholder='Message '+(s.persona||'Inky')+'…'
+ $('send').disabled=!s.canSend||!input.value.trim()
+ setTitle($('send'),a.send.caption+' · Enter')
+ $('clearNow').disabled=$('clear').disabled=!s.canClear
+ setTitle($('hide'),a.hide.caption)
+ $('hide').disabled=!a.hide.enabled
+ $('model').firstElementChild.textContent=a.model.caption
+ visible('model',a.model.visible);$('model').disabled=!a.model.enabled
+ setTitle($('model'),a.model.tip)
+ visible('mic',!!a.mic?.visible);$('mic').disabled=!a.mic?.enabled||!s.inputEnabled
+ $('contextTitle').textContent='Knowledge'
+ $('load').textContent=a.context.caption
+ $('load').disabled=$('attach').disabled=!a.context.enabled
+ setTitle($('attach'),a.context.caption)
+ $('attach').classList.toggle('loaded',s.loaded)
+ $('persist').parentElement.title=s.contextTip||''
+ $('agentTitle').textContent=a.tools.caption
+ visible('editmem',s.canEditMemory&&flags.memory.value)
+ $('help').textContent='Enter to send · Shift+Enter for a new line · Ctrl+P for the last prompt · Ctrl+wheel to resize input text'
+}
+$('agentModelBtn').onclick=()=>post('agentModel')
+function renderRequest(s){
+ const agent=$('agentModelBtn')
+ visible('agentModelBtn',!!s.agentAvailable)
+ agent.disabled=!s.agentAvailable||!(s.canSwitchAgent??s.canSend)||!!s.requestId
+ agent.setAttribute('aria-pressed',String(!!s.agentActive))
+ setTitle(agent,s.agentActive?'Turn off Agentic Mode and restore the previous model':'Agentic Mode · All available agents except those deselected in Settings')
+ if(s.agentActive){
+  $('model').firstElementChild.textContent=s.agentName
+  $('model').disabled=true
+  setTitle($('model'),s.agentName)
+  if(discuss)for(const key of ['agents','advanced']){$(key).checked=true;$(key).disabled=true}
+ }
+ const active=!!s.requestId,stop=$('cancelRequest')
+ visible('send',!active)
+ visible('cancelRequest',active)
+ $('send').setAttribute('aria-hidden',String(active))
+ stop.setAttribute('aria-label',s.cancelling?'Cancelling…':'Cancel')
+ stop.disabled=!active||!!s.cancelling
+ stop.textContent=s.cancelling?'Cancelling…':'Cancel'
+}
+$('cancelRequest').onclick=()=>{
+ if(!state?.requestId||state.cancelling||$('cancelRequest').disabled)return
+ $('cancelRequest').disabled=true
+ post('cancelRequest',{requestId:state.requestId})
+}
+function renderGlow(s,settings){
+ const info=(s.mode==='excel'||s.sheetReview)&&!settings&&s.glow
+ visible('glowReceipt',!!info)
+ const details=!!(info&&info.valueLabel),arrows=!!(details&&info.moreValues)
+ visible('glowComparison',details)
+ for(const [id,field] of [['glowAddress','valueLabel'],['glowBefore','oldValue'],['glowAfter','newValue']]){
+  const node=$(id),text=details?info[field]||'':''
+  if(node.textContent!==text){node.textContent=text;node.scrollTop=0}
+ }
+ for(const k of ['previousGlowValue','nextGlowValue']){
+  $(k).hidden=!arrows
+  $(k).disabled=!arrows||s.mode==='excel'&&!s.canSend
+ }
+ if(!info)return
+ const summary=$('glowSummary'),next=$('nextGlow')
+ if(summary.textContent!==info.summary)summary.textContent=info.summary
+ next.textContent=info.nextLabel||''
+ next.hidden=!info.nextLabel
+ $('replayGlow').disabled=next.disabled=s.mode==='excel'&&!s.canSend
+}
+for(const key of ['replayGlow','nextGlow','previousGlowValue','nextGlowValue'])$(key).onclick=()=>{
+ if(!$('glowReceipt').hidden&&!$(key).hidden&&!$(key).disabled)post(key)
+}
+function renderSheetButton(s){
+ visible('moreSheets',s.mode==='excel')
+ if(s.mode!=='excel')return
+ const b=$('moreSheets'),n=s.sheetCount||0
+ b.textContent=s.sheetWarning?'+ !':n?'+ '+n:'+'
+ b.disabled=!s.canSend||!s.sheetEnabled
+ b.classList.toggle('active',!!s.sheetWarning||!!s.sheetActive&&n>0)
+ setTitle(b,s.sheetTip||'Choose additional worksheets')
+}
+function render(s,f){
+ const first=!state,opening=s.settings&&!options
+ excel=s.mode==='excel';helpMode=s.mode==='help';resultMode=s.mode==='result'
+ if(excel||helpMode)s={...s,...s.details}
+ renderSheetButton(s)
+ if(excel){
+  visible('undoExcel',true)
+  // Switching Excel tabs neither sends nor cancels the current request.
+  $('auto').disabled=!s.excelReviewAvailable
+  $('undoExcel').disabled=!s.canSend||!(s.undoCount>0)
+  setTitle($('undoExcel'),'Undo Excel chat edit · '+(s.undoCount||0)+' available · Ctrl+Z in an empty chat box')
+ }
+ state=s;flags=f;review=s.mode==='review';discuss=s.mode==='discuss';mail=s.mail
+ if(first){
+  // The host keeps its draft version across Classic/Modern view changes.
+  version=s.draftVersion||0
+  if(s.mode==='chat')initWordScrolling()
+  $('pane').classList.toggle('mail',!!mail)
+  $('pane').classList.toggle('discuss',discuss)
+  if(discuss)$('talk').textContent='Discuss This'
+  if(excel){
+   $('pane').classList.toggle('excel',true)
+   $('clear').innerHTML=icon('trash')
+   $('clear').append(document.createTextNode('Delete saved chat…'))
+   setTitle($('clear'),'Delete the current worksheet chat')
+   $('clear').onclick=()=>post('deleteSavedExcel')
+   initWordScrolling()
+   $('document').innerHTML=icon('file')
+   $('document').append(elem('span','Worksheet'))
+   setTitle($('document'),'Include the active worksheet')
+   setTitle($('selection'),'Include the selected cells')
+   input.placeholder='Ask about your worksheet…'
+  }
+  if(helpMode){
+   $('pane').classList.toggle('helpMode',true)
+   $('talk').textContent=s.title||'Help me, Inky!'
+   $('contextHeading').textContent='Configuration'
+   $('manualNote').textContent='When enabled, Red Ink includes configuration files with your question. API keys are redacted.'
+   input.placeholder='Ask how to use Red Ink…'
+  }
+  if(!resultMode)initFlags()
+  if(discuss)$('persist').parentElement.onmouseenter=()=>post('knowledgeTip')
+ }
+ if(review)options=s.settings
+ layout()
+ for(const [key,flag] of Object.entries(flags)){
+  const control=$(key)
+  control.disabled=!flag.enabled
+  if(control.tagName==='BUTTON')control.setAttribute('aria-pressed',flag.value)
+  else control.checked=flag.value
+ }
+ if(resultMode)renderResult(s,first)
+ else if(discuss)renderDiscussion(s)
+ else renderOffice(s,opening)
+ if(discuss||s.mode==='chat')renderRequest(s)
+ const days=s.wordHistoryDays||s.mailHistoryDays||s.excelHistoryDays
+ if(days>0||s.mailChat){
+  const blocked=!s.canSend||!s.canLoad
+  const history=$('mailHistory'),edit=$('historyPeriod')
+  setTitle(history,s.mailChat?'Continue or delete Outlook chats. Your current chat is saved before switching.':
+   excel?'Manage worksheet chats or continue a copy on this worksheet.':
+   'Continue or delete Word chats. Your current chat is saved before switching.')
+  history.disabled=blocked
+  if(days>0){
+   const period=days+(days===1?' day':' days')
+   edit.querySelector('span').textContent='Keep for '+period
+   setTitle(edit,'Change how long to keep recent chats. Current setting: '+period+'.')
+   edit.disabled=blocked
+  }
+ }
+ if(s.mailChat){
+  if(first){
+   $('document').innerHTML=icon('file')
+   $('document').append(elem('span'))
+   $('scope').classList.add('mailScope')
+   input.placeholder='Ask Inky…'
+  }
+  visible('importChat',false)
+  const caption=flags.document.caption||'Mail'
+  const mailLabel=$('document').querySelector('span')
+  if(mailLabel.textContent!==caption)mailLabel.textContent=caption
+  setTitle($('document'),s.compose?'Include the draft and complete mail history':
+   s.mailCount>1?'Include all '+s.mailCount+' selected messages (read only)':s.mailCount===1?'Include the selected message (read only)':s.name)
+  setTitle($('selection'),s.compose?'Use only the selection in the draft':'Select text in an editable draft to use Selection')
+  $('write').parentElement.title=s.compose?'Allow changes to this draft':'Open an editable draft to allow changes'
+  visible('trackMailRow',!!flags.trackMail&&s.compose)
+  $('auto').disabled=!s.compose
+  $('auto').title=s.compose?'Inky Auto':'Open a draft to use Inky Auto'
+  setTitle($('agentModelBtn'),'Agentic Mode · Analyse mail and prepare edits using the Outlook orchestrator')
+ }
+ if(!painted){
+  painted=true
+  // Keep the cover until the browser has had a frame to paint the actual content.
+  if((review||discuss||excel||helpMode||resultMode)&&!document.hidden)requestAnimationFrame(()=>requestAnimationFrame(()=>post('painted')))
+  else post('painted')
+ }
+}
+function renderOffice(s,opening){
+ visible('docbar',!!s.floating&&!helpMode&&(!excel||!!s.name))
+ const name=document.querySelector('.docbar .name')
+ name.textContent=name.title=s.name||''
+ renderDock(s)
+ if(excel||helpMode){
+  setTitle($('hide'),'Close')
+  setTitle($('send'),s.sendTitle+' · Enter')
+ }
+ if(helpMode){
+  $('configTitle').textContent=flags.config.caption
+  $('config').parentElement.title=$('manualNote').textContent
+  $('help').textContent='Enter to send · Shift+Enter for a new line · Ctrl+P for the last question'+(s.library?' · / for prompts':'')
+  $('top').parentElement.title='Applies to the floating help window'
+  visible('model',false);visible('mic',s.dictate)
+  $('clearNow').disabled=$('clear').disabled=!s.canClear
+  $('send').disabled=!s.canSend||!input.value.trim()
+  return
+ }
+ const active=review?flags.on.value:flags.write.value
+ const status=review?(active?'On':'Off'):(active?'Edits allowed':'Read only')
+ $('state').classList.toggle('on',active)
+ $('state').innerHTML=icon(review?'spark':active?'pen':'lock')
+ $('state').append(elem('span',status));$('state').title=status
+ if(review){
+  $('settings').disabled=$('finish').disabled=!s.canConfigure
+  const remove=$('clearNow')
+  remove.disabled=!s.canClear
+  remove.querySelector('span').textContent='Clear hints'
+  remove.title='Clear all Inky Auto hints for this '+(mail?'mail':'document')+' without changing the text'
+  remove.setAttribute('aria-label',remove.title)
+  $('reviewAll').disabled=!s.canReviewAll
+  $('reviewAll').textContent=s.reviewingAll?'Reviewing…':'Review all'
+  $('reviewAll').title=s.canReviewAll?'Check all text in the current scope again using the enabled checks':'Enable full review and resume to review all text'
+  // The incremental card message owns its own count. A delayed status
+  // publication (including a resume before the cards arrive) cannot replace it.
+  if(s.cardRevision==null||s.cardRevision===revision)renderCardCount(s)
+  $('moreHints').onclick=()=>post('moreHints')
+  $('onLabel').textContent=s.onLabel||'On'
+  if(mail)renderMail()
+  renderProgress(s)
+  $('models').textContent=s.models
+  $('intro').textContent=active?'Suggestions will appear here as you write.':'Turn on review to check your text as you write.'
+  $('pause').textContent=s.pause;$('pause').disabled=!s.canPause
+  if(s.applyTip)$('apply').title=s.applyTip
+  $('apply').textContent=s.apply;visible('apply',s.canApply)
+  $('reset').textContent=s.reset;$('reset').disabled=!s.canReset
+  if(s.sheetReview){
+   remove.title='Clear hints without changing cells'
+   remove.setAttribute('aria-label',remove.title)
+   $('intro').textContent=active?'Suggestions for cell text, data and formulas appear here.':'Turn on Inky Auto to check cells.'
+   $('rest').parentElement.querySelector('span').textContent=flags.rest.value&&flags.compare.value?'Visible worksheets':'Entire worksheet'
+   $('rest').parentElement.title='Off uses a single selected range. Choose Review all after selecting another range.'
+   $('reviewAll').title='Review the entire worksheet or capture the current selection'
+  }
+  if(opening)for(const key of fields)$(key).value=s[key]
+ }else{
+  $('help').textContent=s.help+'  Shift+Enter: new line. Ctrl+P: last prompt.'
+  if(!excel)$('thinking').textContent=s.status||wordPendingStatus()
+  $('model').firstElementChild.textContent=s.model||s.modelAction
+  $('model').disabled=!s.switchable
+  setTitle($('model'),[s.model,s.modelAction].filter(Boolean).join(' · '))
+  $('load').textContent=s.context
+  $('load').disabled=$('attach').disabled=!s.canLoad
+  setTitle($('attach'),s.context)
+  $('attach').classList.toggle('loaded',s.loaded)
+  $('persist').parentElement.title=s.contextTip||''
+  if(!s.mailChat)$('top').parentElement.title='Applies to the floating chat window'
+  if(!excel)$('agentTitle').textContent=s.tools
+  $('tools').disabled=!s.canChoose
+  if(flags.memory)visible('editmem',flags.memory.value)
+  if(excel)for(const key of ['program','vba']){
+   const status=$(key+'Status')
+   if(!status)continue
+   const text=s[key+'Status']||''
+   if(status.textContent!==text)status.textContent=text
+   status.classList.toggle('failed',!!s[key+'Failed'])
+   status.hidden=!text
+  }
+  visible('mic',s.dictate)
+  $('importChat').disabled=!s.canSend||!s.canLoad
+  $('clearNow').disabled=$('clear').disabled=!s.canClear
+  if(excel)$('clear').disabled=!s.canClear||!s.canLoad
+  $('send').disabled=!!wordSend||!s.canSend||!input.value.trim()
+ }
+}
+let version=0,manualHeight=0
+function fit(){
+ input.style.height=''
+ input.style.height=Math.max(manualHeight,input.offsetHeight,input.scrollHeight+2)+'px'
+ $('send').disabled=!!wordSend||!state?.canSend||!input.value.trim()
+}
+input.onpointerdown=e=>{if(e.offsetY>input.clientHeight-16)input.onpointerup=()=>{manualHeight=input.offsetHeight;input.onpointerup=null}}
+function draftData(){
+ const crlf=t=>t.replace(/\n/g,'\r\n')
+ const caret=crlf(input.value.slice(0,input.selectionStart)).length
+ const length=crlf(input.value.slice(input.selectionStart,input.selectionEnd)).length
+ return {version,text:crlf(input.value),caret,length,...(excel?{draftSession:excelDraftSession}:{})}
+}
+function draft(key){
+ // A host edit (dictation, slash or recall) can start the next draft before Word replies.
+ if(wordSend&&version===wordSend.version)version++
+ post(key,draftData())
+}
+let excelDraftEdited=false,excelDraftSession=''
+$('moreSheets').onclick=()=>{if(excel&&!$('moreSheets').disabled)post('moreSheets')}
+$('undoExcel').onclick=()=>{if(excel&&!$('undoExcel').disabled)post('undoExcel')}
+input.oninput=()=>{if(excel)excelDraftEdited=true;version++;fit();draft('draft')}
+// Word may deliver Return as an accelerator, a DOM key or a text edit.
+let composing=false,softBreak=false,sentVersion=-1
+// A change in status, composer height or pane width can move the last line
+// outside the viewport after an append. Keep following only while at the end.
+let followWordEnd=true,wordScrollTop=0,wordSend=null
+function scrollWordEnd(){
+ const view=$('conversation')
+ if(!followWordEnd||options||!view.clientHeight)return
+ view.scrollTop=view.scrollHeight
+ wordScrollTop=view.scrollTop
+}
+function initWordScrolling(){
+ $('pane').classList.add('wordChat')
+ const view=$('conversation')
+ view.addEventListener('scroll',()=>{
+  if(options||!view.clientHeight)return
+  // A queued scroll event can arrive after status growth but before resize.
+  // Losing viewport height alone does not mean the reader moved up.
+  if(view.scrollHeight-view.scrollTop-view.clientHeight<=3)followWordEnd=true
+  else if(view.scrollTop<wordScrollTop)followWordEnd=false
+  wordScrollTop=view.scrollTop
+ })
+ const resize=new ResizeObserver(scrollWordEnd)
+ resize.observe(view)
+ resize.observe($('thread'))
+}
+function wordPendingStatus(){
+ return wordSend?(state.thinkingCaption||'Thinking…'):''
+}
+// This paint belongs exclusively to the editor. Word still validates the
+// document and creates the sole serializable user fragment, including tool rules.
+function previewWordDraft(){
+ const entry=elem('div',null,'question')
+ entry.append(elem('div',input.value.trim(),'text'))
+ wordSend={version,entry,value:input.value,start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection}
+ input.value=''
+ fit()
+ $('thinking').textContent=wordPendingStatus()
+ $('thread').append(entry)
+ followWordEnd=true
+ scrollWordEnd()
+}
+function finishWordDraft(id){
+ if(!wordSend||id!==wordSend.version)return
+ const pending=wordSend
+ wordSend=null
+ sentVersion=-1
+ if(pending.entry){
+  pending.entry.remove()
+  // Preflight was declined. Keep any more recent draft, even a deliberate deletion.
+  if(version===id){
+   input.value=pending.value
+   input.setSelectionRange(pending.start,pending.end,pending.direction)
+  }
+ }
+ $('thinking').textContent=state.status||''
+ fit()
+}
+function submitDraft(){
+ if(review||options||composing||wordSend||!state?.canSend||!input.value.trim()||sentVersion===version)return
+ const word=state.mode==='chat'
+ if(word)version++ // A retry of the same text must have its own acknowledgement.
+ sentVersion=version
+ const data=draftData()
+ if(word)previewWordDraft()
+ try{post('send',data)}
+ catch(error){if(word)finishWordDraft(data.version);throw error}
+ input.focus()
+}
+input.onfocus=()=>post('editor',{value:true})
+input.onblur=()=>{softBreak=false;composing=false;post('editor',{value:false})}
+input.addEventListener('compositionstart',()=>{composing=true;post('editor',{value:false})})
+input.addEventListener('compositionend',()=>{composing=false;post('editor',{value:document.activeElement===input})})
+input.onkeyup=()=>{softBreak=false}
+input.onbeforeinput=e=>{
+ if(composing||e.isComposing||softBreak||!e.cancelable)return
+ if(e.inputType==='insertParagraph'||e.inputType==='insertLineBreak'){e.preventDefault();submitDraft()}
+}
+input.onkeydown=e=>{
+ if(composing||e.isComposing||e.keyCode===229)return
+ if(excel&&e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&e.key.toLowerCase()==='z'&&!input.value&&!excelDraftEdited){
+  e.preventDefault()
+  if(!e.repeat&&!$('undoExcel').disabled)post('undoExcel')
+  return
+ }
+ if(e.key==='Enter'||e.code==='NumpadEnter'||e.keyCode===13){
+  softBreak=!!e.shiftKey
+  if(softBreak)return
+  e.preventDefault()
+  if(!e.repeat)submitDraft()
+ }
+ else if(e.ctrlKey&&e.key.toLowerCase()==='p'){e.preventDefault();draft('previous')}
+ else if(e.key==='/'&&state.library&&(!input.selectionStart||/\s/.test(input.value[input.selectionStart-1]))){
+  e.preventDefault();draft('slash')
+ }
+}
+$('mic').onclick=()=>draft('mic')
+$('send').onclick=submitDraft
+function zoomExcelText(e,field){
+ if(!e.ctrlKey||!e.deltaY)return
+ e.preventDefault()
+ const size=Math.max(.2,(parseFloat(field.style.fontSize)||1)-Math.sign(e.deltaY)*.1)
+ field.style.fontSize=size.toFixed(1)+'em'
+ if(field===input)fit()
+}
+$('conversation').onwheel=e=>{if(excel)zoomExcelText(e,$('thread'))}
+input.onwheel=e=>{
+ if(excel){zoomExcelText(e,input);return}
+ if(!discuss||!e.ctrlKey||!e.deltaY)return
+ e.preventDefault();post('inputZoom',{delta:-Math.sign(e.deltaY)})
+}
+// Keep both plain selection and full preformatted blocks for Word diagram insertion.
+let lastSelectedParts=''
+function rangePoint(container, offset) {
+  var point = document.createRange();
+  point.setStart(container, offset);
+  point.collapse(true);
+  return point;
+}
+function captureSelection() {
+  var selection = window.getSelection();
+  if (!selection || !selection.rangeCount || selection.isCollapsed) return;
+  if (!$('thread').contains(selection.anchorNode) || !$('thread').contains(selection.focusNode)) return;
+  lastSelectedParts = JSON.stringify({ text: selection.toString(), parts: [] });
+  var range = selection.getRangeAt(0);
+  var cursor = rangePoint(range.startContainer, range.startOffset);
+  var finish = rangePoint(range.endContainer, range.endOffset);
+  var parts = [];
+  function between(start, end, preserveParagraphs) {
+    var result = document.createRange();
+    result.setStart(start.startContainer, start.startOffset);
+    result.setEnd(end.startContainer, end.startOffset);
+    if (!preserveParagraphs) return result.toString();
+    // Read detached text nodes only. Never add cloned message HTML to the browser.
+    var text = '';
+    function lineBreak() {
+      if (text && text.charAt(text.length - 1) !== '\n') text += '\n';
+    }
+    function visit(node) {
+      if (node.nodeType === 3) {
+        text += node.nodeValue.replace(/[\t\r\n ]+/g, ' ');
+        return;
+      }
+      var tag = node.nodeName;
+      if (tag === 'BR') { text += '\n'; return; }
+      var block = /^(DIV|P|LI|UL|OL|H[1-6]|BLOCKQUOTE|TR)$/.test(tag);
+      if (block) lineBreak();
+      for (var child = node.firstChild; child; child = child.nextSibling) visit(child);
+      if (block) lineBreak();
+    }
+    visit(result.cloneContents());
+    return text;
+  }
+  var blocks = $('thread').getElementsByTagName('pre');
+  for (var i = 0; i < blocks.length; ++i) {
+    var pre = blocks[i];
+    var bounds = document.createRange();
+    bounds.selectNodeContents(pre);
+    var left = rangePoint(bounds.startContainer, bounds.startOffset);
+    var right = rangePoint(bounds.endContainer, bounds.endOffset);
+    if (right.compareBoundaryPoints(0, cursor) <= 0) continue;
+    if (left.compareBoundaryPoints(0, finish) >= 0) break;
+    if (cursor.compareBoundaryPoints(0, left) < 0) {
+      parts.push({ text: between(cursor, left, true) });
+      cursor = left;
+    }
+    var end = right.compareBoundaryPoints(0, finish) < 0 ? right : finish;
+    var code = pre.getElementsByTagName('code')[0];
+    parts.push({
+      text: between(cursor, end),
+      block: (code || pre).textContent,
+      language: code ? code.className : ''
+    });
+    cursor = end;
+  }
+  if (!parts.length) {
+    parts.push({ text: selection.toString() });
+  } else if (cursor.compareBoundaryPoints(0, finish) < 0) {
+    parts.push({ text: between(cursor, finish, true) });
+  }
+  lastSelectedParts = JSON.stringify({ text: selection.toString(), parts: parts });
+}
+$('thread').onmouseup=$('thread').onkeyup=()=>{if(discuss)captureSelection()}
+$('insertDoc').onmousedown=e=>{captureSelection();e.preventDefault()}
+$('insertDoc').onclick=()=>{captureSelection();post('insertDoc',{selection:lastSelectedParts})}
+const validTags=new Set('a abbr b blockquote br caption code col colgroup dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strike strong sub summary sup table tbody td tfoot th thead tr u ul var wbr'.split(' '))
+function clean(node,editReport=false){
+ if(node.nodeType===3)return document.createTextNode(node.data)
+ const tag=node.localName
+ if(!tag||['script','style','iframe','object','embed','svg','math','template'].includes(tag))return document.createDocumentFragment()
+ const out=validTags.has(tag)?elem(tag):document.createDocumentFragment()
+ if(tag==='a'){
+  const url=node.getAttribute('href')||''
+  out.href='#';out.title=url
+  out.onclick=e=>{e.preventDefault();if(e.isTrusted&&url)post('link',{url})}
+ }
+ if(tag==='img'){
+  const src=node.getAttribute('src')||''
+  if(/^data:image\/(png|gif|jpeg|webp);base64,/i.test(src))out.src=src
+  else{
+   const label=node.getAttribute('alt')||'Image'
+   if(!/^https?:/i.test(src))return document.createTextNode(label)
+   const link=elem('a',label);link.href='#';link.title=src
+   link.onclick=e=>{e.preventDefault();if(e.isTrusted)post('link',{url:src})}
+   return link
+  }
+ }
+ if(tag==='code'&&/^language-[\w.+#-]+$/i.test(node.className))out.className=node.className
+ if(tag==='td'||tag==='th'){out.colSpan=node.colSpan;out.rowSpan=node.rowSpan}
+ if(tag==='ol'&&node.hasAttribute('start'))out.start=node.start
+ if(tag==='input'&&node.type==='checkbox')return document.createTextNode(node.checked?'☑ ':'☐ ')
+ if(out.style&&node.style?.whiteSpace==='pre-wrap')out.style.whiteSpace='pre-wrap'
+ // Copy only known structural classes. Never transfer actions or other attributes.
+ if(editReport&&tag==='div'&&['ri-sought','ri-requested','ri-delete','ri-value'].includes(node.className))out.className=node.className
+ if(editReport&&tag==='strong'&&node.title)out.title=node.title
+ for(const child of node.childNodes)out.append(clean(child,editReport))
+ return out
+}
+function appendTranscript(html,userDraftVersion,replaceHistory=false){
+ const inert=elem('template')
+ inert.innerHTML=html
+ const batch=document.createDocumentFragment()
+ for(const msg of inert.content.childNodes){
+  if(msg.nodeType===3&&!msg.textContent.trim())continue
+  const user=msg.classList?.contains('user'),error=msg.classList?.contains('error')
+  const who=msg.querySelector?.(':scope > .who')
+  const entry=elem('div',null,user?'question':'answer'+(error?' error':!who?' system':''))
+  const text=elem('div',null,'text')
+  if(!user&&!who&&msg.classList?.contains('msg')&&msg.classList.contains('system')&&!helpMode&&!resultMode&&!review){
+   entry.classList.add('notice','system')
+   entry.setAttribute('role','note')
+   // Only the legacy Word host emitted this exact span with a role prefix.
+   if(!discuss&&!excel&&msg.childNodes.length===1){
+    const legacy=msg.querySelector(':scope > span.content')
+    if(legacy?.childNodes.length===1&&legacy.firstChild.nodeType===3&&legacy.firstChild.data.startsWith('[System] '))legacy.firstChild.deleteData(0,9)
+   }
+  }
+  if(discuss&&msg.classList?.contains('autoresponder'))entry.classList.add('autoresponder')
+  if((discuss||helpMode)&&/^(thinking|working)-[a-f0-9]{32}$/i.test(msg.id))entry.dataset.indicator=msg.id
+  if(msg.classList?.contains('msg')){
+   // Restore the complete model paragraph from older Word receipts before
+   // passing every retained child through the ordinary transcript sanitizer.
+   if(!state?.mailChat&&!discuss&&!excel&&!review&&!helpMode&&!resultMode&&!user&&!error){
+    const draft=msg.querySelector(':scope > div.content > details.ri-draft')
+    if(draft&&msg.classList.contains('assistant')){
+     const count=draft.parentElement.firstElementChild,caption=draft.firstElementChild
+     if(count?.localName==='strong'&&/^✓ Word · [0-9]+\/[0-9]+$/.test(count.textContent)&&['summary','button'].includes(caption?.localName)){
+      count.remove()
+      caption.remove()
+      draft.replaceWith(...draft.childNodes)
+     }
+    }
+   }
+   const editReport=error&&msg.classList.contains('ri-edit-report')&&!excel&&!discuss&&!review&&!helpMode&&!resultMode
+   for(const child of msg.childNodes)if(child!==who)text.append(clean(child,editReport))
+   if(editReport)for(const block of text.querySelectorAll('.ri-sought,.ri-requested')){
+    const value=block.querySelector(':scope > .ri-value'),heading=block.querySelector(':scope > strong')
+    if(!value?.textContent||!heading)continue
+    const copy=elem('button',null,'iconbtn ri-part-copy')
+    copy.innerHTML=icon('copy')
+    setTitle(copy,(heading.title||'Copy text')+' · '+heading.textContent)
+    copy.onclick=()=>post('copy',{text:value.textContent})
+    block.prepend(copy)
+   }
+  }else text.append(clean(msg))
+  if(!user&&who){
+   const by=elem('div',null,'by'),copy=elem('button',null,'iconbtn copy')
+   copy.innerHTML=icon('copy');setTitle(copy,'Copy answer')
+   copy.onclick=()=>post('copy',{text:text.innerText})
+   by.append(document.querySelector('.brand img').cloneNode(),who.textContent.trim().replace(/:$/,''),copy)
+   entry.append(by)
+  }
+  entry.append(text)
+  batch.append(entry)
+ }
+ // Replace only the matching preview, in the same paint as the real message.
+ if(wordSend&&wordSend.version===userDraftVersion&&batch.querySelector('.question')){
+  wordSend.entry?.remove()
+  wordSend.entry=null
+ }
+ if(replaceHistory){
+  followWordEnd=true
+  lastSelectedParts=''
+  $('thread').replaceChildren(batch)
+ }else{
+  if(excel&&batch.querySelector('.question'))followWordEnd=true
+  $('thread').append(batch)
+ }
+ if(excel||state?.mode==='chat')scrollWordEnd()
+ else requestAnimationFrame(()=>$('conversation').scrollTop=$('conversation').scrollHeight)
+}
+function showProgressDetails(open){
+ $('progressInfo').setAttribute('aria-expanded',String(open))
+ visible('progressDetails',open)
+}
+$('progressInfo').onclick=()=>showProgressDetails($('progressDetails').hidden)
+$('reviewProgress').addEventListener('keydown',event=>{
+ if(event.key==='Escape'&&!$('progressDetails').hidden)showProgressDetails(false)
+})
+function reportReviewIssue(message){
+ $('reviewActionMessage').textContent=message||''
+ visible('reviewActionIssue',!!message&&!options)
+}
+$('dismissReviewIssue').onclick=()=>reportReviewIssue('')
+function renderProgress(s){
+ if(!flags.on.value)reportReviewIssue('')
+ else visible('reviewActionIssue',!options&&!!$('reviewActionMessage').textContent)
+ const root=$('status'),issue=s.openChecks,p=s.progress,info=$('progressInfo')
+ const text=s.status==='Settings'?'':s.status||''
+ const detail=p?.detail||text
+ visible('reviewProgress',!!text||(!options&&flags.on.value))
+ if(!detail||options)showProgressDetails(false)
+ info.hidden=!detail
+ const label=p?.attention?'Review needs attention':'Review details'
+ info.classList.toggle('alert',!!p?.attention)
+ if(info.getAttribute('aria-label')!==label)info.setAttribute('aria-label',label)
+ if(info.title!==detail){
+  info.title=detail
+  root.title=detail
+  $('progressDetails').textContent=detail
+ }
+ // Keep the summary and focused passage links in place when only the
+ // background phase, countdown or the other lane's count changes.
+ const captions=state.sheetReview&&p?.first?.includes(' · ')?p.first.split(' · '):p?.second?[p.first,p.second]:[p?.first||text]
+ root.classList.toggle('pair',captions.length===2)
+ while(root.childElementCount>captions.length)root.lastElementChild.remove()
+ captions.forEach((caption,index)=>{
+  const key=caption&&caption===issue?.proof?'showSpelling':caption&&caption===issue?.content?'showContent':''
+  let cell=root.children[index]
+  if(!cell||cell._action!==key){
+   const next=elem(key?'button':'span')
+   next._action=key
+   if(cell)cell.replaceWith(next)
+   else root.append(next)
+   cell=next
+  }
+  if(cell._caption!==caption){
+   cell._caption=caption
+   // Reserve the numeric part even in a narrow dock or at large text sizes.
+   const split=p?caption.lastIndexOf(' '):-1
+   if(split>0&&caption.slice(split+1).includes('/')){
+    cell.className='meter'+(key?' openCount':'')
+    cell.replaceChildren(elem('span',caption.slice(0,split),'caption'),elem('span',caption.slice(split+1),'amount'))
+   }else{
+    cell.className='reading'
+    cell.textContent=caption
+   }
+  }
+  if(key){
+   cell.type='button'
+   cell.classList.toggle('advisory',!(key==='showContent'?issue.contentError:issue.proofError))
+   cell.title='Review individual passages'
+   cell.setAttribute('aria-label',caption+' · '+cell.title)
+   cell.setAttribute('aria-controls','passageDetails')
+   cell.setAttribute('aria-expanded',String(!!issue.detail))
+   cell.onclick=()=>sendPassage(key,issue.version)
+  }
+ })
+ const expanded=!!(issue?.detail&&text&&root.querySelector('.openCount'))
+ $('passageDetails').classList.toggle('advisory',!issue?.technical)
+ visible('passageDetails',expanded&&!options)
+ if(!expanded){$('passageNote').textContent='';return}
+ if($('passageNote').textContent!==issue.detail)$('passageNote').textContent=issue.detail
+ for(const id of ['previousPassage','nextPassage'])visible(id,issue.count>1)
+ visible('retryPassage',!!issue.canRetry)
+ visible('retryOpen',issue.count>1&&!!issue.canRetryAll)
+ $('retryPassage').disabled=!issue.canRetry
+ $('retryOpen').disabled=!issue.canRetryAll
+ for(const button of $('passageDetails').querySelectorAll('button'))button.onclick=()=>sendPassage(button.id,issue.version)
+}
+function sendPassage(key,nonce){
+ if(!review||options||!state?.openChecks||state.openChecks.version!==nonce)return
+ post(key,{version:nonce})
+}
+function renderCardCount(data){
+ if(typeof data.count!=='string')return
+ const count=$('count')
+ if(count.textContent!==data.count)count.textContent=data.count
+ visible('moreHints',!!data.moreHints)
+}
+function renderCards(data){
+ if(data.revision!=null&&data.revision<revision)return
+ const root=$('cards'),list=$('reviewList')
+ const old=new Map([...root.children].map(c=>[Number(c.dataset.id),c]))
+ const before=list.scrollTop
+ const top=list.getBoundingClientRect().top
+ let anchor,previous
+ if(data.cards){
+  const live=new Set(data.cards.map(card=>card.id))
+  // Keep the actual reading position, even when the target changes or
+  // earlier cards arrive. Only an editor scroll explicitly follows a hint.
+  if(!data.follow&&before>0){
+   anchor=[...old.values()].find(c=>live.has(Number(c.dataset.id))&&c.getBoundingClientRect().bottom>top)
+   if(anchor)previous=anchor.getBoundingClientRect().top-top
+  }
+  if(data.revision!=null)revision=data.revision
+  renderCardCount(data)
+  for(const [id,el] of old)if(!live.has(id))el.remove()
+  data.cards.forEach((card,index)=>{
+   let tile=old.get(card.id)
+   if(!tile){
+    tile=elem('article',null,'card');tile.dataset.id=card.id
+    for(const runs of card.lines){
+     const line=elem('p',null,runs[0]?.comparison?'comparison':'')
+     for(const run of runs)line.append(elem(({1:'b',4:'ins',8:'del'})[run.style]||'span',run.text))
+     tile.append(line)
+    }
+    const actions=elem('div',null,'buttons')
+    for(const cmd of card.buttons){
+     const b=elem('button',cmd.caption)
+     b.onclick=()=>post('card',{id:cmd.id});actions.append(b)
+    }
+    tile.append(actions)
+   }
+   if(root.children[index]!==tile)root.insertBefore(tile,root.children[index]||null)
+  })
+  visible('empty',!data.cards.length&&!mail?.coverage)
+ }
+ const next=root.querySelector('article[data-id="'+data.target+'"]')
+ if(old.has(target)&&target!==data.target)old.get(target).removeAttribute('aria-current')
+ if(next)next.setAttribute('aria-current','true')
+ if(data.follow&&next){
+  // Let the viewport clamp at the end of the actual cards.
+  list.scrollTop=list.scrollTop+next.getBoundingClientRect().top-list.getBoundingClientRect().top-10
+ }else if(data.cards){
+  if(anchor)list.scrollTop=list.scrollTop+anchor.getBoundingClientRect().top-list.getBoundingClientRect().top-previous
+  else list.scrollTop=before
+ }
+ target=data.target
+}
+window.chrome.webview.addEventListener('message',({data})=>{
+ if(data.state){
+  const size=data.textPercent||95
+  if($('pane').style.getPropertyValue('--text-scale')!==String(size/100)){
+   $('pane').style.setProperty('--text-scale',String(size/100))
+   manualHeight=0
+  }
+  $('textSize').value=String(size)
+  render(data.state,data.flags)
+ }else if(data.refit){
+  if(resultMode)placeEditor()
+  else if(!review&&!options)fit()
+ }else if(data.resumed){options=false;menu(false)}
+ else if(data.enterKey&&document.activeElement===input&&!composing)submitDraft()
+ else if(data.replyState&&replyStarting&&mail?.reply&&data.requested===replyVersion){
+  replyStarting=false
+  renderReply(data.replyState)
+  if(data.replyState.version<replyVersion)$('replyNote').textContent='Check the active draft. The request was not started.'
+ }
+ else if(data.replyDictation!=null&&mail?.reply&&data.version>=replyVersion){
+  replyVersion=data.version
+  const pos=n=>data.replyDictation.slice(0,n).replace(/\r\n/g,'\n').length
+  replyInput.value=data.replyDictation
+  replyInput.setSelectionRange(pos(data.caret),pos(data.caret+data.length))
+  fitReply()
+  if(!options)replyInput.focus()
+ }
+ else if(data.wordSendFinished!=null)finishWordDraft(data.wordSendFinished)
+ else if(data.sendHandled){
+  // The dispatcher returns before an asynchronous Word request has completed.
+  if(wordSend)finishWordDraft(data.rejectedVersion)
+  else sentVersion=-1
+ }
+ else if(data.clear){lastSelectedParts='';$('thread').replaceChildren()}
+ else if(excel&&data.progress!=null){
+  $('thinking').textContent=data.progress
+  scrollWordEnd()
+ }
+ else if((discuss||helpMode)&&data.indicator){
+  const entry=[...$('thread').children].find(item=>item.dataset.indicator===data.indicator)
+  if(entry){
+   if(data.remove)entry.remove()
+   else entry.querySelector('.text').textContent=data.caption
+  }
+ }
+ else if(typeof data.wordTranscript==='string')appendTranscript(data.wordTranscript,null,true)
+ else if(typeof data.mailTranscript==='string')appendTranscript(data.mailTranscript,null,true)
+ else if(data.fragment)appendTranscript(data.fragment,data.userDraftVersion)
+ else if(data.draft!=null&&(data.version===version||(excel&&data.draftSession&&data.draftSession!==excelDraftSession))){
+  if(excel&&data.draftSession&&data.draftSession!==excelDraftSession){
+   excelDraftSession=data.draftSession;version=data.version;excelDraftEdited=false;sentVersion=-1
+  }
+  if(wordSend?.entry&&wordSend.version===version)return
+  if(excel&&input.value&&!data.draft)excelDraftEdited=false
+  input.value=data.draft
+  const pos=n=>data.draft.slice(0,n).replace(/\r\n/g,'\n').length
+  input.setSelectionRange(pos(data.caret),pos(data.caret+data.length));fit()
+ }else if(data.focus&&resultMode&&!options){
+  post('focusEditor')
+ }else if(data.focus&&!review&&!options){
+  // EndExclusive can request focus just before its enabled state reaches the browser.
+  focusAfterEnable=discuss&&input.disabled
+  if(!focusAfterEnable)input.focus()
+ }
+ else if(data.target!=null)renderCards(data)
+ else if(review&&typeof data.reviewActionIssue==='string')reportReviewIssue(data.reviewActionIssue)
+ else if(data.toast)toast(data.toast)
+})
+post('ready')
+
+</script>
+</body></html>

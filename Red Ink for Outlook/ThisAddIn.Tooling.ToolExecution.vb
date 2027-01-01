@@ -255,6 +255,7 @@ Partial Public Class ThisAddIn
                 ToolingFileLogger.LogStep($"SSE round-trip for {toolCall.ToolName} at {sseBase}")
                 ToolingFileLogger.LogStep($"SSE request body: {apiCall}")
 
+                Dim sseProgress As New Global.SharedLibrary.SharedLibrary.SharedMethods.McpSseProgress()
                 Dim sseAttemptedRefresh As Boolean = False
                 Dim sseEx As Exception = Nothing
                 Dim sseDone As Boolean = False
@@ -268,11 +269,12 @@ Partial Public Class ThisAddIn
 
                         resolvedHeaderB = If(toolConfig.HeaderB, "").Replace("{apikey}", If(toolConfig.DecodedAPI, ""))
 
-                        Dim rawResult = Await SharedMethods.ExecuteMCPSSEToolCall(
+                        Dim rawResult = Await SharedMethods.ExecuteTrackedMCPSSEToolCall(
                             _context,
                             sseBase, apiCall,
                             If(toolConfig.HeaderA, ""), resolvedHeaderB,
-                            CInt(Math.Min(If(toolConfig.Timeout > 0, toolConfig.Timeout, 60000L), Integer.MaxValue)))
+                            CInt(System.Math.Min(If(toolConfig.Timeout > 0, toolConfig.Timeout, 60000L), System.Int32.MaxValue)),
+                            sseProgress, cancellationToken)
 
                         ToolingFileLogger.LogRawResponseStub($"SSE tool result ({toolCall.ToolName})", rawResult)
 
@@ -303,8 +305,14 @@ Partial Public Class ThisAddIn
                         response.Success = False
                         response.ErrorMessage = "Operation was cancelled"
                         ToolingFileLogger.LogWarn($"Tool {toolCall.ToolName} cancelled during SSE execution.")
-                    Catch ex As Exception
+                    Catch ex As System.Exception
                         sseEx = ex
+                    Finally
+                        Try
+                            context.Log(sseProgress.Describe(sseEx), "diag")
+                        Catch loggingFailure As System.Exception
+                            System.Diagnostics.Trace.WriteLine("MCP transport diagnostic unavailable " & loggingFailure.GetType().Name)
+                        End Try
                     End Try
 
                     If sseDone OrElse sseCancelled Then Exit Do
@@ -322,6 +330,8 @@ Partial Public Class ThisAddIn
 
                 If Not sseDone AndAlso Not sseCancelled AndAlso sseEx IsNot Nothing Then
                     response.Success = False
+                    response.DiagnosticCode = sseProgress.FailurePhase
+                    response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(sseEx)
                     response.ErrorMessage = $"SSE tool call failed: {sseEx.Message}"
                     ToolingFileLogger.LogError("SSE tool call failed.",
                         details:=$"ToolName='{toolCall.ToolName}'; SseBase='{sseBase}'", ex:=sseEx)
@@ -522,7 +532,6 @@ Partial Public Class ThisAddIn
         detectionPattern As String,
         extractionMap As String) As Boolean
 
-        If Not ContainsToolCalls(response, detectionPattern) Then Return False
         If String.IsNullOrWhiteSpace(response) OrElse String.IsNullOrWhiteSpace(extractionMap) Then Return False
 
         ' IMPORTANT: this is deliberately a side-effect-free confirmation probe. Do not call
@@ -548,9 +557,13 @@ Partial Public Class ThisAddIn
                 Dim toolNameToken As Newtonsoft.Json.Linq.JToken = candidate.SelectToken(namePath)
                 If toolNameToken IsNot Nothing AndAlso
                    Not String.IsNullOrWhiteSpace(toolNameToken.ToString()) Then
-                    Return True
+                    ' A provider regex cannot turn ordinary mixed prose and
+                    ' host JSON into a tool call. Match only extractable candidates.
+                    Return ContainsToolCalls(response, detectionPattern)
                 End If
             Next
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            Throw
         Catch ex As System.Exception
             ' Not a response that can be extracted as a native provider tool call. This is
             ' an expected outcome for user-facing prose, TASK_STATUS, and Word command JSON.
@@ -578,8 +591,11 @@ Partial Public Class ThisAddIn
         If String.IsNullOrWhiteSpace(pattern) Then Return False
 
         Try
-            Return Regex.IsMatch(response, pattern, RegexOptions.Singleline Or RegexOptions.CultureInvariant)
-        Catch ex As Exception
+            Return Global.SharedLibrary.SharedLibrary.SharedMethods.MatchesToolResponse(response, pattern)
+        Catch ex As System.Text.RegularExpressions.RegexMatchTimeoutException
+            ToolingFileLogger.LogError("Tool response detection timed out. Stopping before dispatch.")
+            Throw
+        Catch ex As System.Exception
             ToolingFileLogger.LogError("Regex match error.", details:=$"pattern='{pattern}'", ex:=ex)
             Return False
         End Try

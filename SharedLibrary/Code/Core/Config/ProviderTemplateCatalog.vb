@@ -209,6 +209,7 @@ Namespace SharedLibrary
             System.Net.ServicePointManager.SecurityProtocol =
                 System.Net.ServicePointManager.SecurityProtocol Or System.Net.SecurityProtocolType.Tls12
             Using handler As New System.Net.Http.HttpClientHandler() With {
+                    .AllowAutoRedirect = False,
                 .AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
             }
                 Using client As New System.Net.Http.HttpClient(handler)

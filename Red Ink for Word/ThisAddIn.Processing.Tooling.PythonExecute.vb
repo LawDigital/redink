@@ -333,11 +333,14 @@ Partial Public Class ThisAddIn
             response.ErrorCode = "SUSPICIOUS_REPAIR_REJECTED"
             response.ErrorMessage = "The proposed change is not a minimal repair and was not executed."
             response.Response = pythonSuspiciousRejection
+            Agents.PythonExecuteRepairAdvisor.LinkRejectedRepair(repairHistory, context.SequencingState, toolCall.ToolName,
+                toolCall.CallId, toolCall.Arguments, Sub(message) context.Log(message, "diag"))
             context.Log("Rejected a non-minimal (destructive) Python repair before worker startup.", "warn")
             ToolingFileLogger.LogRawResponseStub("Internal tool (python_execute)", response.Response)
             Return response
         End If
 
+        Agents.PythonExecuteRepairAdvisor.BeginExecution(repairHistory)
         context.Log("Running secure Python script...")
 
         Dim allowedOperations As New List(Of String)()
@@ -477,6 +480,11 @@ Partial Public Class ThisAddIn
             Dim pythonTerminalReason As String = Nothing
             Dim pythonRedundantReason As String = Nothing
             response.Response = Agents.PythonExecuteRepairAdvisor.Annotate(repairHistory, toolCall.Arguments, response.Response, response.Success, pythonTerminalReason, pythonRedundantReason)
+            If Not response.Success Then
+                response.Response = Agents.PythonExecuteRepairAdvisor.DescribeOutputFailure(repairHistory, context.SequencingState,
+                    result, artifactMetadata, response.ErrorCode, response.Response, Not System.String.IsNullOrEmpty(pythonTerminalReason),
+                    Sub(message) context.Log(message, "diag"))
+            End If
             If Not String.IsNullOrEmpty(pythonTerminalReason) Then
                 response.RepairLoopTerminal = True
                 response.RepairLoopTerminalReason = pythonTerminalReason

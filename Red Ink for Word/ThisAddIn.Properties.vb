@@ -2736,9 +2736,9 @@ Partial Public Class ThisAddIn
 
     Public Sub RefreshOpenToolingLogPreferenceWindows()
         Try
-            If chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then
-                chatForm.SyncToolingLogPreferenceFromSettings()
-            End If
+            For Each chat As frmAIChat In _wordChats.ToArray()
+                If Not chat.IsDisposed Then chat.SyncToolingLogPreferenceFromSettings()
+            Next
         Catch
         End Try
 
@@ -3046,6 +3046,24 @@ Partial Public Class ThisAddIn
         End Get
         Set(value As String)
             _context.INI_LogoPathLarge = value
+        End Set
+    End Property
+
+    Public Shared Property INI_InkyAutoOutlookDefault As System.Boolean
+        Get
+            Return _context.INI_InkyAutoOutlookDefault
+        End Get
+        Set(value As System.Boolean)
+            _context.INI_InkyAutoOutlookDefault = value
+        End Set
+    End Property
+
+    Public Shared Property INI_InkyAutoWordDefault As System.Boolean
+        Get
+            Return _context.INI_InkyAutoWordDefault
+        End Get
+        Set(value As System.Boolean)
+            _context.INI_InkyAutoWordDefault = value
         End Set
     End Property
 

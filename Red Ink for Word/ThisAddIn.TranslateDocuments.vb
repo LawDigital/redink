@@ -245,70 +245,13 @@ Partial Public Class ThisAddIn
             Return File.Exists(destinationPath)
         End If
 
-        ' Remote source (e.g., SharePoint): materialize a local copy through Word using SaveAs2.
-        ' Prefer REUSING the already-running primary Word instance so we do NOT start a second
-        ' Word process (which would load any document-management add-in a second time — a known
-        ' crash / re-entrancy vector). Only if reuse is not possible do we fall back to an
-        ' isolated secondary instance.
-        If TryCreateRemoteCopyViaPrimaryInstance(sourcePath, destinationPath, fileFormat) Then
-            Return True
+        ' Use a private worker for remote copies. The active document stays in the foreground session.
+        If fileFormat = Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatDocument97 AndAlso Not INI_AllowLegacyDocFiles Then
+            Throw New System.NotSupportedException("AllowLegacyDocFiles blocks .doc files.")
         End If
-
         Return CreateRemoteCopyViaSecondaryInstance(sourcePath, destinationPath, fileFormat)
     End Function
 
-    ''' <summary>
-    ''' Attempts to create a local copy of a remote (e.g., SharePoint) document by reusing the
-    ''' primary Word instance. Only proceeds if Word actually opens a NEW document; if the source
-    ''' was already open (e.g., it is the active document), the returned reference points at the
-    ''' live document and must not be overwritten via SaveAs2, so this returns False to let the
-    ''' caller fall back to an isolated secondary instance.
-    ''' </summary>
-    Private Shared Function TryCreateRemoteCopyViaPrimaryInstance(sourcePath As String, destinationPath As String, fileFormat As WdSaveFormat) As Boolean
-        Dim wordApp As Word.Application = Nothing
-        Dim openedDoc As Word.Document = Nothing
-
-        Try
-            wordApp = Globals.ThisAddIn.Application
-            If wordApp Is Nothing OrElse wordApp.Documents Is Nothing Then Return False
-
-            Dim countBefore As Integer = wordApp.Documents.Count
-
-            openedDoc = wordApp.Documents.Open(
-                FileName:=sourcePath,
-                ReadOnly:=True,
-                Visible:=False,
-                AddToRecentFiles:=False)
-
-            ' If the document count did not grow, Word returned an already-open document
-            ' (the live active document). Do NOT SaveAs2 over it and do NOT close it.
-            If wordApp.Documents.Count <= countBefore Then
-                openedDoc = Nothing
-                Return False
-            End If
-
-            openedDoc.SaveAs2(
-                FileName:=destinationPath,
-                FileFormat:=fileFormat,
-                AddToRecentFiles:=False)
-
-            Return File.Exists(destinationPath)
-
-        Catch
-            Return False
-        Finally
-            If openedDoc IsNot Nothing Then
-                Try : openedDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(openedDoc) : Catch : End Try
-            End If
-        End Try
-    End Function
-
-    ''' <summary>
-    ''' Fallback that creates a local copy of a remote document in an isolated secondary Word
-    ''' instance. Used only when the primary instance cannot be reused safely (e.g., the remote
-    ''' source is already open as the active document).
-    ''' </summary>
     Private Shared Function CreateRemoteCopyViaSecondaryInstance(sourcePath As String, destinationPath As String, fileFormat As WdSaveFormat) As Boolean
         Dim secondaryWordApp As Word.Application = Nothing
         Dim secondaryDoc As Word.Document = Nothing
@@ -319,6 +262,13 @@ Partial Public Class ThisAddIn
             .DisplayAlerts = WdAlertLevel.wdAlertsNone
         }
 
+            Dim remote As System.Uri = Nothing
+            If Not System.Uri.TryCreate(sourcePath, System.UriKind.Absolute, remote) OrElse remote.Scheme <> System.Uri.UriSchemeHttps Then
+                Throw New System.InvalidOperationException("Use a direct HTTPS document URL.")
+            End If
+            Dim extension = System.IO.Path.GetExtension(remote.AbsolutePath).ToLowerInvariant()
+            If extension <> ".docx" AndAlso (extension <> ".doc" OrElse Not INI_AllowLegacyDocFiles) Then Throw New System.NotSupportedException("Check the Word format and legacy setting.")
+            Global.SharedLibrary.SharedLibrary.SharedMethods.SecurePrivateWord(secondaryWordApp)
             secondaryDoc = secondaryWordApp.Documents.Open(
             FileName:=sourcePath,
             ReadOnly:=True,
@@ -496,7 +446,12 @@ Partial Public Class ThisAddIn
     Private _correctPromptOverride As String = Nothing
     Private _correctSuffixOverride As String = Nothing
     Private _useSecondAPI As Boolean = False
-    Private _isFreestyle As Boolean = False
+    Private _fileTypingQuotes As Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes
+    Private ReadOnly Property _isFreestyle As System.Boolean
+        Get
+            Return _fileTypingQuotes IsNot Nothing
+        End Get
+    End Property
 
     ''' <summary>
     ''' Whether to use formatting-aware marker mode for the current processing run.
@@ -543,7 +498,6 @@ Partial Public Class ThisAddIn
 
         _correctPromptOverride = If(String.IsNullOrWhiteSpace(promptOverride), Nothing, promptOverride)
         _useSecondAPI = UseSecondAPI
-        _isFreestyle = IsFreestyle
 
         If String.IsNullOrWhiteSpace(correctedSuffixOverride) Then
             _correctSuffixOverride = Nothing
@@ -553,18 +507,29 @@ Partial Public Class ThisAddIn
             _correctSuffixOverride = s
         End If
 
-        Await ProcessWordDocuments(DocumentProcessMode.Correct)
-
-        ' reset so subsequent runs go back to defaults
-        _correctPromptOverride = Nothing
-        _correctSuffixOverride = Nothing
-        _useSecondAPI = False
-        _isFreestyle = False
-
-        If UseSecondAPI And originalConfigLoaded Then
-            RestoreDefaults(_context, originalConfig)
-            originalConfigLoaded = False
-        End If
+        Try
+            ' File operations process XML, without a live Word range for each paragraph.
+            ' Snapshot the initiating Word editor on the UI thread once for the whole run.
+            If IsFreestyle Then
+                _fileTypingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.Straight
+                Try
+                    _fileTypingQuotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(
+                        Globals.ThisAddIn.Application.Selection.Range, mail:=False)
+                Catch ex As System.Exception
+                    LogWordCommandDiagnostic("Freestyle", "No editor for quotation settings, using straight quotes. " & ex.GetType().Name)
+                End Try
+            End If
+            Await ProcessWordDocuments(DocumentProcessMode.Correct)
+        Finally
+            _correctPromptOverride = Nothing
+            _correctSuffixOverride = Nothing
+            _useSecondAPI = False
+            _fileTypingQuotes = Nothing
+            If UseSecondAPI AndAlso originalConfigLoaded Then
+                RestoreDefaults(_context, originalConfig)
+                originalConfigLoaded = False
+            End If
+        End Try
 
 
     End Function
@@ -889,7 +854,13 @@ Partial Public Class ThisAddIn
         ProgressBarModule.CancelOperation = False
         ProgressBarModule.ShowProgressBarInSeparateThread(AN & " " & modeNoun, "Starting...")
 
+        Dim pdfIssues As New System.Collections.Generic.List(Of System.String)()
+        Dim pdfLogs As New System.Collections.Generic.List(Of System.String)()
+        Dim skippedPdfs As System.Int32 = 0
         Dim successCount As Integer = 0
+        Dim compareCount As System.Int32 = 0
+        Dim processedCount As System.Int32 = 0
+        Dim compareDiagnostics As New System.Collections.Generic.List(Of System.String)()
         Dim failedFiles As New List(Of String)()
 
         Try
@@ -930,15 +901,17 @@ Partial Public Class ThisAddIn
                         Dim canReplace = approvedPdfReplacements.Contains(outputPath)
                         If System.IO.File.Exists(outputPath) AndAlso Not canReplace Then
                             Dim choice = ShowCustomYesNoBox($"Replace the existing {System.IO.Path.GetFileName(outputPath)} after the translation verifies?", "Replace", "Skip")
-                            If choice <> 1 Then Continue For
+                            If choice <> 1 Then
+                                skippedPdfs += 1
+                                processedCount += 1
+                                Continue For
+                            End If
                             canReplace = True
                         End If
                         pdfNotice = Await TranslatePdfFile(filePath, outputPath, targetLanguage, canReplace)
                         success = True
                     ElseIf isPptx Then
-                        ' PowerPoint: copy then process via PPTX OpenXML pipeline
-                        File.Copy(filePath, outputPath, overwrite:=True)
-                        success = Await ProcessPptxOpenXml(outputPath, targetLanguage, mode)
+                        success = Await ProcessPptxOpenXml(filePath, outputPath, targetLanguage, mode)
                     Else
                         ' Word: existing pipeline (handles .doc → .docx conversion)
                         success = Await ProcessDocumentViaOpenXml(filePath, outputPath, targetLanguage, mode)
@@ -956,11 +929,21 @@ Partial Public Class ThisAddIn
                         Dim compareCreated As Boolean = False
 
                         ' For correction mode on Word docs, create compare document.
-                        If mode = DocumentProcessMode.Correct AndAlso Not isPptx Then
-                            compareCreated = CreateWordCompareDocument(filePath, outputPath)
-                            If Not compareCreated Then
-                                failedFiles.Add($"{fileName}: Corrected but compare document creation failed")
-                            End If
+                        If mode = DocumentProcessMode.Correct AndAlso Not isPptx AndAlso Not isPdf Then
+                            Dim phase As System.String = "return to Office thread"
+                            Try
+                                Await EnsureUIThread()
+                                CreateWordCompareDocument(filePath, outputPath, compareOutputPath, phase)
+                                compareCreated = True
+                            Catch ex As System.Exception When IsWordCommandCancellation(ex)
+                                Throw
+                            Catch ex As System.Exception
+                                Dim code As System.String = "0x" & ex.HResult.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+                                Dim detail As System.String = $"{fileName} [{phase}, {code}] {ex.GetType().FullName}: {ex.Message}"
+                                LogWordCommandDiagnostic("CreateWordCompareDocument", detail & System.Environment.NewLine & ex.ToString())
+                                compareDiagnostics.Add(detail)
+                                failedFiles.Add($"{fileName}: File {modeVerbPast}, comparison failed ({phase}, {code}). {ex.Message}")
+                            End Try
                         End If
 
                         Dim desktopMoveSucceeded As Boolean = True
@@ -994,6 +977,7 @@ Partial Public Class ThisAddIn
                             End If
                             If Not String.IsNullOrWhiteSpace(finalComparePath) AndAlso File.Exists(finalComparePath) Then
                                 resultFilePaths.Add(finalComparePath)
+                                compareCount += 1
                             End If
                             successCount += 1
                         End If
@@ -1008,8 +992,15 @@ Partial Public Class ThisAddIn
                     Exit For
                 Catch ex As System.Exception
                     LogWordCommandDiagnostic("ProcessDocumentBatch", ex.ToString())
-                    failedFiles.Add(If(isPdf, $"{fileName}: {ex.Message}", $"{fileName}: Inky could not finish processing this file."))
+                    If isPdf Then
+                        Dim issue = Global.SharedLibrary.Agents.PdfFileTranslation.DescribeIssue(ex)
+                        If System.IO.File.Exists(issue.DiagnosticPath) Then pdfLogs.Add(issue.DiagnosticPath)
+                        pdfIssues.Add(PdfErrorSummary(fileName, issue.Explanation))
+                    Else
+                        failedFiles.Add($"{fileName}: Inky could not finish processing this file.")
+                    End If
                 End Try
+                processedCount += 1
             Next
         Finally
             ProgressBarModule.CancelOperation = True
@@ -1028,20 +1019,17 @@ Partial Public Class ThisAddIn
 
         ' Summary
         Dim summary As New StringBuilder()
-        If (successCount + failedFiles.Count) < filesToProcess.Count Then
+        If processedCount < filesToProcess.Count Then
             summary.AppendLine("Operation was cancelled.")
             summary.AppendLine()
         End If
 
-        summary.AppendLine($"Successfully {modeVerbPast}: {successCount} file(s)")
+        If successCount > 0 Then summary.AppendLine($"Successfully {modeVerbPast}: {successCount} file(s)")
+        If skippedPdfs > 0 Then summary.AppendLine($"Skipped by request — {skippedPdfs} PDF(s)")
         If mode = DocumentProcessMode.Translate Then
             summary.AppendLine($"Target language: {targetLanguage}")
-        Else
-            ' Only mention compare documents if any Word files were processed
-            Dim hasWordFiles As Boolean = filesToProcess.Any(Function(f) Not Path.GetExtension(f).Equals(".pptx", StringComparison.OrdinalIgnoreCase))
-            If hasWordFiles Then
-                summary.AppendLine($"Compare documents created with tracked changes")
-            End If
+        ElseIf compareCount > 0 Then
+            summary.AppendLine($"Compare documents created with tracked changes: {compareCount}")
         End If
 
         Dim distinctResultPaths As List(Of String) = resultFilePaths.
@@ -1072,34 +1060,57 @@ Partial Public Class ThisAddIn
             summary.AppendLine(detail)
         Next
 
+        For Each problem In pdfIssues
+            summary.AppendLine()
+            summary.AppendLine(problem)
+        Next
+
         If failedFiles.Count > 0 Then
             summary.AppendLine()
-            summary.AppendLine($"Failed: {failedFiles.Count} file(s)")
+            summary.AppendLine($"Files needing attention — {failedFiles.Count}")
             For Each f In failedFiles.Take(10)
                 summary.AppendLine($"  • {f}")
             Next
             If failedFiles.Count > 10 Then
                 summary.AppendLine($"  ... and {failedFiles.Count - 10} more")
             End If
-            SharedMethods.PutInClipboard(String.Join(vbCrLf, failedFiles))
-            summary.AppendLine("(Log copied to clipboard)")
+            Try
+                SharedMethods.PutInClipboard(System.String.Join(System.Environment.NewLine, failedFiles.Concat(compareDiagnostics)))
+                summary.AppendLine("(Log copied to clipboard)")
+            Catch ex As System.Exception
+                LogWordCommandDiagnostic("CopyProcessingLog", ex.ToString())
+                summary.AppendLine("(Could not copy the log to the clipboard.)")
+            End Try
         End If
 
         Dim summaryText = summary.ToString().TrimEnd()
         Dim summaryTitle = AN & " " & modeNoun
+        Dim pdfToOpen As System.String = Nothing
+        Dim openCaption As System.String = "Open PDF"
         If distinctResultPaths.Count = 1 AndAlso System.String.Equals(System.IO.Path.GetExtension(distinctResultPaths(0)), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
-            If ShowCustomYesNoBox(summaryText, "Open PDF", "Close", summaryTitle) = 1 Then
+            pdfToOpen = distinctResultPaths(0)
+        End If
+        Dim copyLogs As System.Action = Nothing
+        If pdfLogs.Count > 0 AndAlso (SharedMethods.IsOnHostUiThread OrElse SharedMethods.IsOnHostNeutralSta) Then
+            copyLogs = Sub() SharedMethods.PutInClipboard(System.String.Join(System.Environment.NewLine, pdfLogs))
+        End If
+        If pdfToOpen IsNot Nothing Then
+            If ShowCustomYesNoBox(summaryText, openCaption, "Close", summaryTitle, extraButtonText:="Copy log path", extraButtonAction:=copyLogs) = 1 Then
                 Try
-                    Dim openResult As New System.Diagnostics.ProcessStartInfo(distinctResultPaths(0)) With {.UseShellExecute = True}
+                    Dim openResult As New System.Diagnostics.ProcessStartInfo(pdfToOpen) With {.UseShellExecute = True}
                     System.Diagnostics.Process.Start(openResult)
                 Catch ex As System.Exception
                     LogWordCommandDiagnostic("OpenTranslatedPdf", ex.ToString())
-                    ShowCustomMessageBox("The PDF was saved. You can open it from this location:" & System.Environment.NewLine & distinctResultPaths(0), summaryTitle)
+                    ShowCustomMessageBox("Open the saved PDF from this location" & System.Environment.NewLine & pdfToOpen, summaryTitle)
                 End Try
             End If
         Else
-            ShowCustomMessageBox(summaryText, summaryTitle)
+            ShowCustomMessageBox(summaryText, summaryTitle, extraButtonText:="Copy log path", extraButtonAction:=copyLogs)
         End If
+    End Function
+
+    Private Shared Function PdfErrorSummary(name As System.String, explanation As System.String) As System.String
+        Return name & " — No new PDF was saved." & System.Environment.NewLine & explanation
     End Function
 
     ''' <summary>
@@ -1123,32 +1134,42 @@ Partial Public Class ThisAddIn
         Return Path.Combine(dir, nameWithoutExt & ext)
     End Function
 
+    ' Single-file commands keep the primary result even when Word cannot create the comparison.
+    Private Async Function TryCreateWordComparisonAsync(originalPath As System.String, revisedPath As System.String,
+                                                        comparePath As System.String, title As System.String) As System.Threading.Tasks.Task(Of System.Boolean)
+        Dim phase As System.String = "return to Office thread"
+        Try
+            Await EnsureUIThread()
+            CreateWordCompareDocument(originalPath, revisedPath, comparePath, phase)
+            Return True
+        Catch ex As System.Exception When IsWordCommandCancellation(ex)
+            Throw
+        Catch ex As System.Exception
+            Dim code As System.String = "0x" & ex.HResult.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+            LogWordCommandDiagnostic("CreateWordCompareDocument", phase & " " & code & System.Environment.NewLine & ex.ToString())
+            ShowCustomMessageBox($"The document was saved, but comparison failed ({phase}, {code})." &
+                                 System.Environment.NewLine & ex.Message, title)
+            Return False
+        End Try
+    End Function
+
     ''' <summary>
     ''' Creates a Word compare document showing differences between original and corrected documents.
     ''' </summary>
     ''' <param name="originalPath">Path to the original document.</param>
     ''' <param name="correctedPath">Path to the corrected document.</param>
-    ''' <returns>True if successful, False otherwise.</returns>
-    Private Function CreateWordCompareDocument(originalPath As String, correctedPath As String) As Boolean
-        Dim wordApp As Word.Application = Nothing
-        Dim originalDoc As Word.Document = Nothing
-        Dim correctedDoc As Word.Document = Nothing
-        Dim compareDoc As Word.Document = Nothing
-        Dim tempCompareDir As String = Nothing
+    ''' <param name="comparePath">Final destination selected by the batch.</param>
+    ''' <param name="phase">Current step for diagnostics if the comparison fails.</param>
+    Private Sub CreateWordCompareDocument(originalPath As System.String, correctedPath As System.String,
+                                          comparePath As System.String, ByRef phase As System.String)
+        Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
+        Dim originalDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim correctedDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim compareDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim tempCompareDir As System.String = Nothing
 
         Try
-            ' The comparison owns its Word instance. Do not reuse Globals.ThisAddIn.Application:
-            ' the hidden comparison process must be closed deterministically and must not leave
-            ' comparison documents or state in the user's interactive Word instance.
-            wordApp = New Word.Application()
-            wordApp.Visible = False
-            wordApp.DisplayAlerts = WdAlertLevel.wdAlertsNone
-            wordApp.ScreenUpdating = False
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch : End Try
-
-            ' Determine final compare output path.
-            Dim comparePath As String = GetCompareFilePath(correctedPath)
-
+            phase = "stage local copies"
             ' Work entirely on local copies inside a private %TEMP% folder so the compare
             ' interop never opens documents that live in a document-management or cloud-synced
             ' location.
@@ -1162,18 +1183,30 @@ Partial Public Class ThisAddIn
             File.Copy(originalPath, tempOriginalPath, overwrite:=True)
             File.Copy(correctedPath, tempCorrectedPath, overwrite:=True)
 
+            ' The comparison owns its Word instance. Do not reuse Globals.ThisAddIn.Application:
+            ' the hidden comparison process must be closed deterministically and must not leave
+            ' comparison documents or state in the user's interactive Word instance.
+            phase = "start private Word"
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            phase = "prepare original in private Word"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, tempOriginalPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            phase = "open original"
             originalDoc = wordApp.Documents.Open(
                 FileName:=tempOriginalPath,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            phase = "prepare revised document in private Word"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, tempCorrectedPath, False, ".docx")
+            phase = "open revised document"
             correctedDoc = wordApp.Documents.Open(
                 FileName:=tempCorrectedPath,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            phase = "compare in Word"
             compareDoc = wordApp.CompareDocuments(
                 OriginalDocument:=originalDoc,
                 RevisedDocument:=correctedDoc,
@@ -1192,50 +1225,44 @@ Partial Public Class ThisAddIn
                 IgnoreAllComparisonWarnings:=True
             )
 
-            compareDoc.SaveAs2(tempComparePath, WdSaveFormat.wdFormatXMLDocument)
-
-            compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            Try : Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
+            If compareDoc Is Nothing Then Throw New System.InvalidOperationException("Word returned no comparison document.")
+            phase = "save comparison"
+            compareDoc.SaveAs2(FileName:=tempComparePath, FileFormat:=Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument,
+                               AddToRecentFiles:=False)
+            phase = "close comparison"
+            compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
+            Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
             compareDoc = Nothing
 
-            correctedDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            Try : Marshal.FinalReleaseComObject(correctedDoc) : Catch : End Try
-            correctedDoc = Nothing
-
-            originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            Try : Marshal.FinalReleaseComObject(originalDoc) : Catch : End Try
-            originalDoc = Nothing
-
-            ' Move the finished compare file to its final destination with plain file I/O.
-            File.Copy(tempComparePath, comparePath, overwrite:=True)
-
-            Return File.Exists(comparePath)
-
-        Catch ex As Exception
-            Debug.WriteLine($"CreateWordCompareDocument error: {ex.Message}")
-            Return False
+            phase = "verify comparison"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(tempComparePath, False, ".docx")
+            phase = "copy comparison to destination"
+            System.IO.File.Copy(tempComparePath, comparePath, overwrite:=True)
+            If New System.IO.FileInfo(comparePath).Length <> New System.IO.FileInfo(tempComparePath).Length Then
+                Throw New System.IO.IOException("The saved comparison is incomplete.")
+            End If
         Finally
             If compareDoc IsNot Nothing Then
-                Try : compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
+                Try : compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
             End If
             If correctedDoc IsNot Nothing Then
-                Try : correctedDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(correctedDoc) : Catch : End Try
+                Try : correctedDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(correctedDoc) : Catch : End Try
             End If
             If originalDoc IsNot Nothing Then
-                Try : originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(originalDoc) : Catch : End Try
+                Try : originalDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(originalDoc) : Catch : End Try
             End If
             If wordApp IsNot Nothing Then
-                Try : wordApp.Quit(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-                Try : Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
+                Try : wordApp.Quit(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
             End If
             If Not String.IsNullOrWhiteSpace(tempCompareDir) AndAlso Directory.Exists(tempCompareDir) Then
                 Try : Directory.Delete(tempCompareDir, recursive:=True) : Catch : End Try
             End If
         End Try
-    End Function
+    End Sub
 
 
     ''' <summary>
@@ -1351,13 +1378,13 @@ Partial Public Class ThisAddIn
             ' If .doc, convert to .docx first
             If Path.GetExtension(inputPath).ToLowerInvariant() = ".doc" Then
                 tempDocxPath = Path.Combine(Path.GetTempPath(), $"{AN2}_conv_{Guid.NewGuid():N}.docx")
-                wordApp = Globals.ThisAddIn.Application
-                wordApp.ScreenUpdating = False
+                wordApp = New Microsoft.Office.Interop.Word.Application()
+                Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
                 doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                 doc.SaveAs2(tempDocxPath, WdSaveFormat.wdFormatXMLDocument)
                 doc.Close(WdSaveOptions.wdDoNotSaveChanges)
                 doc = Nothing
-                wordApp.ScreenUpdating = True
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             Else
                 tempDocxPath = inputPath
             End If
@@ -1378,6 +1405,7 @@ Partial Public Class ThisAddIn
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
             ' Clean up temp file if we created one
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             If tempDocxPath IsNot Nothing AndAlso tempDocxPath <> inputPath AndAlso File.Exists(tempDocxPath) Then
                 Try : File.Delete(tempDocxPath) : Catch : End Try
             End If
@@ -1456,9 +1484,8 @@ Partial Public Class ThisAddIn
             ' === Process footnotes and endnotes ===
             Await ProcessFootnotesEndnotes(tempDir, targetLanguage, mode, Path.GetFileName(docxPath))
 
-            ' Repack DOCX
-            File.Delete(docxPath)
-            ZipFile.CreateFromDirectory(tempDir, docxPath, CompressionLevel.Optimal, False)
+            ' Package part names must be independent of the Office AppDomain's ZIP compatibility switches.
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, docxPath, overwrite:=True)
 
             Return True
 
@@ -2022,7 +2049,6 @@ Partial Public Class ThisAddIn
                     _context, systemPrompt, promptBuilder.ToString(),
                     "", "", 0, _useSecondAPI, True)
                 End If
-                _isFreestyle = False
 
                 If String.IsNullOrWhiteSpace(Response) Then
                     Dim modeNoun As String = If(mode = DocumentProcessMode.Translate, "Translation", "Correction")
@@ -2038,6 +2064,13 @@ Partial Public Class ThisAddIn
                     If processableParagraphs(j).TranslatedText IsNot Nothing AndAlso nbspRecords.ContainsKey(j) Then
                         processableParagraphs(j).TranslatedText = RestoreNonBreakingSpaces(
                             processableParagraphs(j).TranslatedText, nbspRecords(j))
+                    End If
+                    Dim changedParagraph As TranslateParagraphInfo = processableParagraphs(j)
+                    If mode = DocumentProcessMode.Correct AndAlso _fileTypingQuotes IsNot Nothing AndAlso
+                       changedParagraph.TranslatedText IsNot Nothing AndAlso
+                       Not IsParagraphTextVisiblyUnchanged(changedParagraph, changedParagraph.TranslatedText) Then
+                        Dim markers As System.String = If(changedParagraph.MarkerText IsNot Nothing, RunBoundaryMarker, "") & NoteRefMarker
+                        changedParagraph.TranslatedText = _fileTypingQuotes.FormatProse(changedParagraph.TranslatedText, markers:=markers)
                     End If
                 Next
 

@@ -45,6 +45,14 @@ Namespace Agents
         Public Const ToolCommentAdd As String = "worddoc_comment_add"
         Public Const ToolFormat As String = "worddoc_format"
 
+        Public Shared Function IsLiveMutation(name As System.String) As System.Boolean
+            Select Case If(name, System.String.Empty).Trim().ToLowerInvariant()
+                Case ToolInsert, ToolReplace, ToolDelete, ToolCommentAdd, ToolFormat
+                    Return True
+            End Select
+            Return False
+        End Function
+
         Public Shared Function IsWordDocTool(name As String) As Boolean
             If String.IsNullOrWhiteSpace(name) Then Return False
             Select Case name
@@ -112,8 +120,11 @@ Namespace Agents
                                 Return host.InsertTextJson(target, GetStr(arguments, "text"), If(GetStr(arguments, "location"), "end"),
                                                             GetBool(arguments, "track_changes", True))
                             Case ToolReplace
+                                If Not GetBool(arguments, "only_first", True) Then
+                                    Return Err_("unsupported_scope", "Only one match per call is supported. No change was made.")
+                                End If
                                 Return host.ReplaceJson(target, GetStr(arguments, "find"), GetStr(arguments, "text"),
-                                                         GetBool(arguments, "only_first", True),
+                                                         True,
                                                          GetBool(arguments, "track_changes", True),
                                                          GetStr(arguments, "match_scope"))
                             Case ToolDelete
@@ -196,7 +207,7 @@ Namespace Agents
             Return New ModelConfig() With {
                 .ToolName = ToolInsert, .Tool = True, .ToolPriority = 875, .ToolErrorHandling = "skip",
                 .ModelDescription = "Word doc (insert text)",
-                .ToolDefinition = "{""name"":""" & ToolInsert & """,""description"":""Insert text into the active or named open document. location: 'start' | 'end' | 'cursor' (default 'end'). track_changes defaults to true (insertion recorded as a tracked revision)."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""text"":{""type"":""string""},""location"":{""type"":""string"",""enum"":[""start"",""end"",""cursor""]},""track_changes"":{""type"":""boolean""}},""required"":[""text""]}}",
+                .ToolDefinition = "{""name"":""" & ToolInsert & """,""description"":""Insert text into the active or named open document. location: 'start' | 'end' | 'cursor' (default 'end'). Cursor requires a pinned main-text position in the target document. track_changes defaults to true (insertion recorded as a tracked revision)."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""text"":{""type"":""string""},""location"":{""type"":""string"",""enum"":[""start"",""end"",""cursor""]},""track_changes"":{""type"":""boolean""}},""required"":[""text""]}}",
                 .ToolInstructionsPrompt = ToolInsert & ": Insert text into the open Word document."
             }
         End Function
@@ -205,8 +216,8 @@ Namespace Agents
             Return New ModelConfig() With {
                 .ToolName = ToolReplace, .Tool = True, .ToolPriority = 876, .ToolErrorHandling = "skip",
                 .ModelDescription = "Word doc (replace)",
-                .ToolDefinition = "{""name"":""" & ToolReplace & """,""description"":""Replace the resilient-located 'find' span in the open document. Matching tolerates stray whitespace, paragraph marks, fields, footnote/endnote anchors and control characters, and works with anchors longer than 255 characters. track_changes defaults to true (tracked, footnote/field/format-safe surgical replacement). match_scope: '' (exact span, default) | 'sentence' | 'paragraph' expands the located span to the enclosing sentence/paragraph."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""find"":{""type"":""string""},""text"":{""type"":""string""},""only_first"":{""type"":""boolean""},""track_changes"":{""type"":""boolean""},""match_scope"":{""type"":""string"",""enum"":["""",""sentence"",""paragraph""]}},""required"":[""find"",""text""]}}",
-                .ToolInstructionsPrompt = ToolReplace & ": Replace a resilient-located span in the open Word document (tracked by default)."
+                .ToolDefinition = "{""name"":""" & ToolReplace & """,""description"":""Replace one 'find' match in the open document. Only a single match is supported. Omit only_first or set it to true. Matching tolerates stray whitespace, paragraph marks, fields, footnote/endnote anchors and control characters, and works with anchors longer than 255 characters. track_changes defaults to true (tracked, footnote/field/format-safe surgical replacement). match_scope: '' (exact span, default) | 'sentence' | 'paragraph' expands the located span to the enclosing sentence/paragraph."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""find"":{""type"":""string""},""text"":{""type"":""string""},""only_first"":{""type"":""boolean"",""enum"":[true]},""track_changes"":{""type"":""boolean""},""match_scope"":{""type"":""string"",""enum"":["""",""sentence"",""paragraph""]}},""required"":[""find"",""text""]}}",
+                .ToolInstructionsPrompt = ToolReplace & ": Replace one matching span in the open Word document (tracked by default)."
             }
         End Function
 
@@ -231,7 +242,7 @@ Namespace Agents
             Return New ModelConfig() With {
                 .ToolName = ToolFormat, .Tool = True, .ToolPriority = 878, .ToolErrorHandling = "skip",
                 .ModelDescription = "Word doc (format)",
-                .ToolDefinition = "{""name"":""" & ToolFormat & """,""description"":""Apply paragraph/run formatting on a 'find' match in the open document. Same fields as word_format."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""find"":{""type"":""string""},""style"":{""type"":""string""},""bold"":{""type"":""boolean""},""italic"":{""type"":""boolean""},""underline"":{""type"":""boolean""},""size"":{""type"":""integer""},""color"":{""type"":""string""},""align"":{""type"":""string""}},""required"":[""find""]}}",
+                .ToolDefinition = "{""name"":""" & ToolFormat & """,""description"":""Apply paragraph/run formatting on a 'find' match in the open document. Use a valid Word style, a positive size in points, a six-digit RGB color and/or left, center, right or justify alignment."",""parameters"":{""type"":""object"",""properties"":{""target"":{""type"":""string""},""find"":{""type"":""string""},""style"":{""type"":""string""},""bold"":{""type"":""boolean""},""italic"":{""type"":""boolean""},""underline"":{""type"":""boolean""},""size"":{""type"":""integer""},""color"":{""type"":""string""},""align"":{""type"":""string""}},""required"":[""find""]}}",
                 .ToolInstructionsPrompt = ToolFormat & ": Format a matched span in the open Word document."
             }
         End Function

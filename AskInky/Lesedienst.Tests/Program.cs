@@ -22,6 +22,18 @@ if (args.Length >= 4 && args[0] == "--e2e")
     return 0;
 }
 
+// --ops <folder>: the real file service for the helper's tests (P18 W856, BUG-13351). Line 1 = what the device announces;
+// then one JSON operation per input line, one JSON result per output line. Root id "r", scratch folder only.
+if (args.Length == 2 && args[0] == "--ops")
+{
+    Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+    var roots = new[] { new GrantedRoot("r", "Test", args[1], true) };
+    var service = new FileService(() => roots);
+    Console.WriteLine(new JsonArray(FileService.Operations.Concat(FileService.Features).Select(x => (JsonNode)x).ToArray()).ToJsonString());
+    while (Console.ReadLine() is { } line) Console.WriteLine(service.Execute(JsonNode.Parse(line)!.AsObject()).ToJsonString());
+    return 0;
+}
+
 int pass = 0, fail = 0, skip = 0;
 void Check(string name, bool ok, string detail = "")
 {
@@ -235,6 +247,265 @@ Check("share check allowed stays allowed", LesedienstClient.CheckShared(new Json
     Check("commit cannot leave the jail", !Ok(c7) && !File.Exists(Path.Combine(secretDir, "x.txt")), c7.ToJsonString());
     var roDiscard = Run(new JsonObject { ["op"] = "discard", ["root"] = ro.Id, ["path"] = tmp3 });
     Check("discard refused on read-only folder", !Ok(roDiscard), roDiscard.ToJsonString());
+    // a temporary file another program still writes to is not committed (nothing under the final name)
+    var tmp4 = ".~redink-bbbbbbbbbbbbbbbb.part";
+    Run(Op("write", tmp4, ("data", Convert.ToBase64String(part2)), ("mode", "create")));
+    using (var other = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+    {
+        var c8 = Run(Op("commit", tmp4, ("to", "fremd.txt"), ("mode", "create"), ("size", part2.Length), ("sha256", Hex(part2))));
+        Check("commit refuses a temp file open for writing elsewhere", !Ok(c8) && !File.Exists(Path.Combine(rootDir, "fremd.txt")), c8.ToJsonString());
+    }
+    // while the commit holds the temporary file, nobody can change or delete it (Windows sharing rules)
+    if (OperatingSystem.IsWindows())
+    {
+        var h = new PathJail(rw).OpenForCommit(tmp4);
+        bool blocked;
+        try { using var w = new FileStream(Path.Combine(rootDir, tmp4), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); blocked = false; }
+        catch (IOException) { blocked = true; }
+        h.Dispose();
+        Check("held temp file cannot be opened for writing", blocked);
+    }
+    Run(Op("discard", tmp4));
+    // P18 W856 (BUG-13351): "expectSha256" - the target is replaced only while it still is the version the helper saw
+    {
+        var dir = Path.Combine(rootDir, "ersetzen"); Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "Resultat.xlsx");
+        byte[] seen = Encoding.UTF8.GetBytes("Fassung 1 (fiktiv)"), person = Encoding.UTF8.GetBytes("von Hand ergänzt (fiktiv)"), neu = Encoding.UTF8.GetBytes("neues Resultat (fiktiv)");
+        const string tmpX = "ersetzen/.~redink-cccccccccccccccc.part";
+        JsonObject Replace(byte[]? expected = null)
+        {
+            Run(Op("write", tmpX, ("data", Convert.ToBase64String(neu)), ("mode", "create")));
+            return Run(Op("commit", tmpX, ("to", "ersetzen/Resultat.xlsx"), ("mode", "overwrite"), ("size", neu.Length), ("sha256", Hex(neu)), ("expectSha256", Hex(expected ?? seen))));
+        }
+        JsonObject Direct() => Run(Op("write", "ersetzen/Resultat.xlsx", ("data", Convert.ToBase64String(neu)), ("mode", "overwrite"), ("expectSha256", Hex(seen))));
+        bool Is(byte[] want) => File.Exists(file) && File.ReadAllBytes(file).SequenceEqual(want);
+        bool Alone(int n = 1) => Directory.GetFiles(dir).Length == n; // no temporary and no moved-aside file is left
+        void Reset(byte[] content) { foreach (var f in Directory.GetFiles(dir)) { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } File.WriteAllBytes(file, content); }
+
+        Check("expect: ability announced, no operation of its own", FileService.Features.Contains("expectSha256") && !FileService.Operations.Contains("expectSha256")
+              && Code(Run(Op("expectSha256", "a.txt"))) == "OP_UNKNOWN");
+        foreach (var (kind, run) in new (string, Func<JsonObject>)[] { ("commit", () => Replace()), ("write", Direct) })
+        {
+            Reset(seen); var r = run();
+            Check($"expect {kind}: unchanged target is replaced", Ok(r) && Is(neu) && Alone(), r.ToJsonString());
+            Reset(person); r = run();
+            Check($"expect {kind}: changed target is kept", Code(r) == "TARGET_CHANGED" && Is(person) && Alone(), r.ToJsonString());
+            Reset(seen); File.Delete(file); r = run();
+            Check($"expect {kind}: deleted target is not created again", Code(r) == "TARGET_CHANGED" && Alone(0), r.ToJsonString());
+            Reset(seen); File.SetAttributes(file, FileAttributes.ReadOnly); r = run();
+            Check($"expect {kind}: read-only target is kept", Code(r) == "ACCESS_DENIED" && Is(seen) && Alone(), r.ToJsonString());
+            Reset(seen);
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)) r = run();
+            Check($"expect {kind}: target open for writing is kept", Code(r) == "FILE_IN_USE" && Is(seen) && Alone(), r.ToJsonString());
+            Reset(seen);
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) r = run();
+            Check($"expect {kind}: locked target is kept", Code(r) == "FILE_IN_USE" && Is(seen) && Alone(), r.ToJsonString());
+        }
+        // the new file keeps who may open the old one, and the hidden mark
+        Reset(seen);
+        if (OperatingSystem.IsWindows())
+        {
+            string Rights() => new FileInfo(file).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access)
+                .GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.Access);
+            var plainRights = Rights();
+            var acl = new FileInfo(file).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+            acl.SetAccessRuleProtection(true, false);
+            acl.AddAccessRule(new(System.Security.Principal.WindowsIdentity.GetCurrent().User!, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            new FileInfo(file).SetAccessControl(acl);
+            File.SetAttributes(file, FileAttributes.Hidden);
+            var before = Rights(); var kept = Replace();
+            Check("expect: own permissions and hidden mark are kept", Ok(kept) && Is(neu) && Rights() == before && before != plainRights
+                  && File.GetAttributes(file).HasFlag(FileAttributes.Hidden) && Alone(), before + " / " + Rights() + " " + kept.ToJsonString());
+            Reset(seen); plainRights = Rights(); kept = Replace();
+            Check("expect: inherited permissions stay inherited", Ok(kept) && Rights() == plainRights, plainRights + " / " + Rights());
+            Reset(seen);
+            try { FileService.ReplaceStep = (step, path) => { if (step == "access") throw new IOException("test"); }; kept = Replace(); }
+            finally { FileService.ReplaceStep = null; }
+            Check("expect: unreadable permissions refuse the replacement", !Ok(kept) && Is(seen) && Alone(), kept.ToJsonString());
+        }
+        else
+        {
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); var kept = Replace();
+            Check("expect: file mode is kept", Ok(kept) && Is(neu) && File.GetUnixFileMode(file) == (UnixFileMode.UserRead | UnixFileMode.UserWrite), kept.ToJsonString());
+        }
+        // a change exactly during the replacement
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Reset(seen); bool wrote = true, removed = true;
+                FileService.ReplaceStep = (step, path) =>
+                {
+                    if (step != "held") return;
+                    try { File.WriteAllBytes(path, person); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { wrote = false; }
+                    try { File.Move(path, path + ".weg"); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { removed = false; }
+                };
+                var held = Replace();
+                Check("expect: nobody can change or move the checked file", !wrote && !removed && Ok(held) && Is(neu) && Alone(), held.ToJsonString());
+            }
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") File.WriteAllBytes(path, person); };
+            var late = Replace();
+            Check("expect: a file saved at the last moment stays", Code(late) == "TARGET_CHANGED" && Is(person) && Alone(), late.ToJsonString());
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") throw new IOException("test"); };
+            var broken = Replace();
+            Check("expect: a failure gives the old version its name back", !Ok(broken) && Is(seen) && Alone(), broken.ToJsonString());
+            Reset(seen);
+            FileService.ReplaceStep = (step, path) => { if (step == "aside") throw new IOException("test"); if (step == "back") File.WriteAllBytes(path, person); };
+            var both = Replace();
+            Check("expect: both versions stay when the name is taken after a failure", !Ok(both) && Is(person) && Alone(2)
+                  && File.ReadAllBytes(Path.Combine(dir, "Resultat (1).xlsx")).SequenceEqual(seen), both.ToJsonString());
+        }
+        finally { FileService.ReplaceStep = null; }
+        // older helper: no field -> replaced as before; invalid value -> refused, nothing changed
+        Reset(person);
+        Run(Op("write", tmpX, ("data", Convert.ToBase64String(neu)), ("mode", "create")));
+        var plain = Run(Op("commit", tmpX, ("to", "ersetzen/Resultat.xlsx"), ("mode", "overwrite"), ("size", neu.Length), ("sha256", Hex(neu))));
+        Check("expect: without the field as before (older helper)", Ok(plain) && Is(neu) && Alone(), plain.ToJsonString());
+        Reset(seen);
+        var bad = Run(Op("write", "ersetzen/Resultat.xlsx", ("data", ""), ("mode", "overwrite"), ("expectSha256", "xyz")));
+        Check("expect: invalid value refused", Code(bad) == "EXPECT_INVALID" && Is(seen), bad.ToJsonString());
+        Directory.Delete(dir, true);
+    }
+    // every read part carries the file version (helper refuses a change between parts)
+    var gen1 = Run(Op("read", "a.txt", ("offset", 0), ("length", 4)));
+    var gen2 = Run(Op("read", "a.txt", ("offset", 4), ("length", 4)));
+    Check("read parts carry the same generation", Ok(gen1) && gen1["generation"] != null && gen1["generation"]!.GetValue<string>().Length > 0
+          && gen1["generation"]!.GetValue<string>() == gen2["generation"]!.GetValue<string>(), gen1.ToJsonString());
+}
+
+// P35-069 (BUG-9727): a failed save must not change the active folder rights of the running service.
+{
+    // P36-053 (BUG-10095): the temp file now has a unique name, so the save is made to fail by a read-only target file.
+    var blockTarget = Path.Combine(baseDir, "store", "lesedienst-folders.json");
+    // P18 W744 (Mac 2.2.7): FileAttributes.ReadOnly does not block a rename-replace on macOS/Linux; there the
+    // store folder is made read-only instead (always restored in finally).
+    var countBefore = grants.Roots.Count;
+    var storeDir = Path.GetDirectoryName(blockTarget)!;
+    var attrs = File.GetAttributes(blockTarget);
+    UnixFileMode dirMode = default;
+    if (OperatingSystem.IsWindows()) File.SetAttributes(blockTarget, attrs | FileAttributes.ReadOnly);
+    else
+    {
+        dirMode = File.GetUnixFileMode(storeDir);
+        File.SetUnixFileMode(storeDir, dirMode & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+    }
+    try
+    {
+        var w703Threw = false;
+        try { grants.SetWritable(ro.Id, true); } catch (Exception) { w703Threw = true; }
+        var stillRo = grants.Roots.FirstOrDefault(r => r.Id == ro.Id)?.Writable == false;
+        var w703RoWrite = svc.Execute(new JsonObject { ["op"] = "write", ["root"] = ro.Id, ["path"] = "neu.txt", ["data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("x")), ["mode"] = "create" });
+        Check("failed save keeps read-only right", w703Threw && stillRo && !Ok(w703RoWrite) && !File.Exists(Path.Combine(roDir, "neu.txt")), w703RoWrite.ToJsonString());
+        var removeThrew = false;
+        try { grants.Remove(rw.Id); } catch (Exception) { removeThrew = true; }
+        Check("failed save keeps removed folder listed", removeThrew && grants.Roots.Count == countBefore);
+    }
+    finally
+    {
+        if (OperatingSystem.IsWindows()) File.SetAttributes(blockTarget, attrs);
+        else File.SetUnixFileMode(storeDir, dirMode);
+    }
+    grants.SetWritable(ro.Id, false);
+    Check("save works again after the cause is gone", grants.Roots.Count == countBefore);
+}
+
+// P36-053 / P35-069 (BUG-10095): two writers (two GrantStore objects = two processes) on the same profile.
+{
+    var shared = Path.Combine(baseDir, "store-shared");
+    Directory.CreateDirectory(shared);
+    var folders = new List<string>();
+    for (var i = 0; i < 16; i++) { var d = Path.Combine(baseDir, "race-" + i); Directory.CreateDirectory(d); folders.Add(d); }
+    var a = new GrantStore(shared);
+    var b = new GrantStore(shared);
+    var errors = 0;
+    Parallel.For(0, 16, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i =>
+    {
+        try { (i % 2 == 0 ? a : b).Add(folders[i], writable: false); } catch (Exception) { Interlocked.Increment(ref errors); }
+    });
+    var fresh = new GrantStore(shared);
+    Check("bug10095: parallel adds from two stores all kept", errors == 0 && fresh.Roots.Count == 16, $"errors={errors} count={fresh.Roots.Count}");
+    Check("bug10095: no temp files left", Directory.GetFiles(shared, "*.tmp").Length == 0);
+
+    // a stale second store must not save a revoke against an older state
+    var x = a.Roots.First();
+    var y = a.Roots.Last();
+    b.Remove(x.Id);                                     // b removes x
+    a.SetWritable(y.Id, true);                          // a (still holding x in memory) changes y
+    var after = new GrantStore(shared).Roots;
+    Check("bug10095: change on stale store keeps the other revoke", !after.Any(r => r.Id == x.Id) && after.First(r => r.Id == y.Id).Writable);
+
+    // the other process holds the lock: the change waits and then succeeds
+    var held = LocalFileLock.Acquire(Path.Combine(shared, "lesedienst-folders.json"));
+    var t = Task.Run(() => b.Remove(y.Id));
+    Thread.Sleep(300);
+    var waited = !t.IsCompleted;
+    held.Dispose();
+    var removed = t.Wait(5000) && t.Result;
+    Check("bug10095: change waits for the other writer's lock", waited && removed && !new GrantStore(shared).Roots.Any(r => r.Id == y.Id));
+
+    // lock held too long: clear STORE_BUSY refusal, file unchanged
+    var before = File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json"));
+    using (LocalFileLock.Acquire(Path.Combine(shared, "lesedienst-folders.json")))
+    {
+        var code = "";
+        var t2 = Task.Run(() => { try { a.Remove(a.Roots.First().Id); } catch (JailException e) { code = e.Code; } });
+        t2.Wait(15000);
+        Check("bug10095: busy lock gives STORE_BUSY", code == "STORE_BUSY" && File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json")) == before, code);
+    }
+
+    // unreadable file: the change is refused and the file is not replaced by an empty list
+    File.WriteAllText(Path.Combine(shared, "lesedienst-folders.json"), "{ broken");
+    var code2 = "";
+    try { a.Remove("whatever"); } catch (JailException e) { code2 = e.Code; }
+    Check("bug10095: unreadable list refused, not overwritten", code2 == "STORE_UNREADABLE" && File.ReadAllText(Path.Combine(shared, "lesedienst-folders.json")) == "{ broken", code2);
+}
+
+// P18 W757: source checks of Ask Inky Windows (the VB project has no own test harness). Skipped when the Windows
+// sources are not next to this project (e.g. a Mac-only build kit).
+{
+    string? askRoot = null;
+    for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
+        if (File.Exists(Path.Combine(d.FullName, "AskInky.vbproj"))) { askRoot = d.FullName; break; }
+    if (askRoot == null) Skip("w757: Ask Inky Windows source checks", "Windows sources not found");
+    else
+    {
+        string Src(string rel) => File.ReadAllText(Path.Combine(askRoot, rel));
+        // BUG-10348: a share decision that could not be stored is reported and stays open.
+        var host = Src("LesedienstHost.vb");
+        var form = Src("SettingsForm.vb");
+        Check("bug10348: SaveDecisions reports success", host.Contains("Private Shared Function SaveDecisions() As Boolean") && host.Contains("Return False"));
+        Check("bug10348: approve and refuse return whether the decision was saved",
+            host.Contains("Friend Shared Function ApproveShare(id As String) As Boolean") && host.Contains("Friend Shared Function RefuseShare(id As String) As Boolean"));
+        Check("bug10348: unsaved decision stays open in the view and is retried",
+            host.Contains(".unsaved = unsavedNow.Contains") && host.Contains("If unsavedIds.Count > 0 AndAlso decisionsBinding.Length > 0 Then"));
+        Check("bug10348: refusal applies before the save", host.IndexOf("refusedIds.Add(id)", StringComparison.Ordinal) < host.LastIndexOf("saved = SaveDecisions()", StringComparison.Ordinal));
+        Check("bug10348: settings page shows the save failure", form.Contains("LesedienstHost.HasUnsavedDecision(id)") && form.Contains("lesedienst.error.decisionNotSaved"));
+        var texts = new[] { "de", "en", "fr", "it" }.All(l =>
+        {
+            var j = Src(Path.Combine("Web", "I18n", l + ".json"));
+            return j.Contains("\"lesedienst.error.decisionNotSaved\"") && j.Contains("\"lesedienst.shareUnsaved\"");
+        });
+        Check("bug10348: texts in de/en/fr/it", texts && Src(Path.Combine("Web", "settings.js")).Contains("lesedienst.shareUnsaved"));
+        // BUG-10350: every response read with the bounded metadata reader is sent with ResponseHeadersRead.
+        var uses = 0;
+        var allHeadersRead = true;
+        foreach (var file in new[] { "HelperModern.vb", "HelperClient.vb" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(askRoot, file));
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (!lines[i].Contains("ReadMetadataAsync(res") && !lines[i].Contains("ReadMetadataAsync(response")) continue;
+                uses++;
+                var k = i;
+                while (k > 0 && !lines[k].Contains("HttpResponseMessage = Await")) k--;
+                if (!lines[k].Contains("HttpCompletionOption.ResponseHeadersRead")) { allHeadersRead = false; Console.WriteLine($"  not ResponseHeadersRead: {file}:{k + 1}"); }
+            }
+        }
+        Check("bug10350: metadata calls use ResponseHeadersRead before the bounded reader", allHeadersRead && uses >= 7, uses.ToString());
+        Check("bug10350: bounded body read keeps the client timeout", Src("HelperModern.vb").Contains("bodyTimeout.CancelAfter(HelperClient.Http.Timeout)"));
+    }
 }
 
 try { Directory.Delete(linkDir); } catch { }

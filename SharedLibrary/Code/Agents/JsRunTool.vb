@@ -50,13 +50,14 @@ Namespace Agents
 
             Dim def =
 "{""name"":""" & ToolName & """," &
-"""description"":""Run sandboxed JavaScript inside a hidden WebView2. The 'code' parameter is executed as the BODY of an async function. Therefore, do NOT wrap it in 'async function ... { }' and do NOT invent wrapper parameters such as browser_mode. Always produce the final value with an explicit top-level 'return'. Use this tool for deterministic programmable operations such as exact word counts, character counts, line counts, regex extraction/counting, exact parsing, JSON reshaping, sorting, deduplication, and other rule-based text/data transformations. console.log/console.warn/console.error output is captured. This is a browser-style sandbox, NOT a Node.js runtime: do not use require(...), fs, process, __dirname, or __filename. This tool cannot access the host filesystem, cannot enumerate directories, and cannot read arbitrary local files; use the designated file/text/workspace tools to obtain data first, then use js_run only for in-memory computation on that data. Network access is DISABLED by default; set allow_network=true to permit fetch or controlled page navigation. Browser mode: set navigate_url to load a page into the hidden browser before the code runs against the live DOM. Optional wait_for_selector and wait_after_load_ms may be used. Security: only absolute http/https URLs are allowed; localhost, loopback, and private-network destinations are blocked. Default timeout 15s.""," &
+"""description"":""Run sandboxed JavaScript inside a hidden WebView2. The 'code' parameter is executed as the BODY of an async function. Therefore, do NOT wrap it in 'async function ... { }' and do NOT invent wrapper parameters such as browser_mode. Always produce the final value with an explicit top-level 'return'. Use this tool for deterministic programmable operations such as exact word counts, character counts, line counts, regex extraction/counting, exact parsing, JSON reshaping, sorting, deduplication, and other rule-based text/data transformations. console.log/console.warn/console.error output is captured. This is a browser-style sandbox, NOT a Node.js runtime: do not use require(...), fs, process, __dirname, or __filename. This tool cannot access the host filesystem, cannot enumerate directories, and cannot read arbitrary local files; use the designated file/text/workspace tools to obtain data first, then use js_run only for in-memory computation on that data. Network access is DISABLED by default; request allow_network=true with navigate_url or network_origin. Only the user may allow one public HTTPS origin per run. Unattended jobs stay offline. Browser mode: set navigate_url to load a page into the hidden browser before the code runs against the live DOM. Optional wait_for_selector and wait_after_load_ms may be used. Security: only absolute HTTPS URLs are allowed; localhost, loopback, and private-network destinations are blocked. Default timeout 15s.""," &
 """parameters"":{""type"":""object""," &
 """properties"":{" &
 """code"":{""type"":""string"",""description"":""JavaScript source. IMPORTANT: this is already the BODY of an async function. Write statements directly and end with a top-level return of the final value.""}," &
 """timeout_ms"":{""type"":""integer"",""description"":""Wall-clock limit (500..120000; default 15000).""}," &
-"""allow_network"":{""type"":""boolean"",""description"":""Permit network requests or browser navigation (default false).""}," &
-"""navigate_url"":{""type"":""string"",""description"":""Optional absolute http/https URL to open in the hidden browser before the code runs. Requires allow_network=true.""}," &
+"""allow_network"":{""type"":""boolean"",""description"":""Request one interactive host decision for one public HTTPS origin. Default false.""}," &
+"""network_origin"":{""type"":""string"",""description"":""Required public HTTPS origin for fetch when navigate_url is absent.""}," &
+"""navigate_url"":{""type"":""string"",""description"":""Optional absolute HTTPS URL to open in the hidden browser before the code runs. Requires allow_network=true.""}," &
 """wait_after_load_ms"":{""type"":""integer"",""description"":""Optional extra delay after page load before executing code (0..30000; default 1500 when navigate_url is set).""}," &
 """wait_for_selector"":{""type"":""string"",""description"":""Optional CSS selector to wait for before running the code. Shadow-DOM roots are searched recursively.""}}," &
 """required"":[""code""]}}"
@@ -111,7 +112,7 @@ Namespace Agents
                     navigateUrl:=GetStr(arguments, "navigate_url"),
                     waitAfterLoadMs:=GetInt(arguments, "wait_after_load_ms", 1500),
                     waitForSelector:=GetStr(arguments, "wait_for_selector"),
-                    cancellationToken:=cancellationToken).ConfigureAwait(False)
+                    cancellationToken:=cancellationToken, networkOrigin:=GetStr(arguments, "network_origin")).ConfigureAwait(False)
             Catch ex As Exception
                 Return JsonConvert.SerializeObject(New With {Key .error = "js_run_failed", Key .message = ex.Message})
             End Try

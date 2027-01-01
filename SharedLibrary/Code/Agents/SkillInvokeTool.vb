@@ -237,6 +237,72 @@ Namespace Agents
                 New Newtonsoft.Json.Linq.JProperty("unavailable", unavailable))
         End Function
 
+        ' Only host-resolved names may enter the notice. Never copy skill
+        ' instructions, arguments, result bodies or file paths to the chat.
+        Public Shared Function SkillToolNotice(skill As Newtonsoft.Json.Linq.JObject, availability As Newtonsoft.Json.Linq.JObject,
+                                               unmatched As System.Collections.Generic.IEnumerable(Of System.String)) As System.String
+            Dim unavailable = DirectCast(availability("unavailable"), Newtonsoft.Json.Linq.JArray)
+            Dim missing As New System.Collections.Generic.List(Of System.String)()
+            Dim unique As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            For Each token In unavailable
+                If unique.Add(token.ToString()) Then missing.Add(token.ToString())
+            Next
+            For Each token As System.String In unmatched
+                If unique.Add(token) Then
+                    missing.Add(token)
+                    unavailable.Add(token)
+                End If
+            Next
+            ' A prerequisite can be declared separately and fall outside
+            ' allowed_tools. Report it without expanding the actual grant.
+            Dim exposed As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            For Each item In DirectCast(availability("exposed"), Newtonsoft.Json.Linq.JArray)
+                exposed.Add(item.ToString())
+            Next
+            Dim required As New System.Collections.Generic.List(Of System.String)()
+            Dim beforeWrite As New System.Collections.Generic.List(Of System.String)()
+            For Each field As System.String In {"declared_required_successful_tools", "declared_required_successful_tools_before_final_mutation"}
+                Dim names = TryCast(skill(field), Newtonsoft.Json.Linq.JArray)
+                If names Is Nothing Then Continue For
+                Dim absent = If(field = "declared_required_successful_tools", required, beforeWrite)
+                For Each item In names
+                    Dim name As System.String = item.ToString().Trim()
+                    If name.Length = 0 OrElse exposed.Contains(name) Then Continue For
+                    absent.Add(name)
+                    If unique.Add(name) Then
+                        missing.Add(name)
+                        unavailable.Add(name)
+                    End If
+                Next
+            Next
+            If missing.Count = 0 Then Return ""
+            availability("missing_required") = New Newtonsoft.Json.Linq.JArray(required)
+            availability("missing_before_final_mutation") = New Newtonsoft.Json.Linq.JArray(beforeWrite)
+            availability("guidance") = If(required.Count > 0,
+                "A mandatory tool is unavailable. Do not claim completion or substitute an unapproved tool. Explain the missing prerequisite.",
+                "Use only exposed tools. Continue where the skill permits. If the requested work depends on an unavailable tool, explain the limitation.") &
+                If(beforeWrite.Count > 0, " A prerequisite for final changes is unavailable. Do not perform those changes.", "")
+            missing.Sort(System.StringComparer.OrdinalIgnoreCase)
+            missing = required.Concat(beforeWrite).Concat(missing).Distinct(System.StringComparer.OrdinalIgnoreCase).ToList()
+            Dim skillName = SafeNoticeName(If(skill("name")?.ToString(), ""), "unnamed skill")
+            Dim detail As New System.Collections.Generic.List(Of System.String)()
+            For Each name As System.String In missing
+                If detail.Count = 6 Then Exit For
+                detail.Add(SafeNoticeName(name, "unknown tool"))
+            Next
+            Dim more = If(missing.Count > detail.Count, " and " & (missing.Count - detail.Count).ToString(System.Globalization.CultureInfo.InvariantCulture) & " more", "")
+            Dim message = "The skill «" & skillName & "» may not work correctly. This chat has no access to " &
+                System.String.Join(", ", detail) & more & "."
+            If required.Count > 0 Then message &= " A required tool is missing."
+            If beforeWrite.Count > 0 Then message &= " A tool needed before applying final changes is missing."
+            Return message & " Check Settings > Agents."
+        End Function
+
+        Private Shared Function SafeNoticeName(value As System.String, fallback As System.String) As System.String
+            If value.Length > 128 OrElse Not System.Text.RegularExpressions.Regex.IsMatch(value, "\A[\p{L}\p{N}_.@*? -]+\z") Then Return fallback
+            Return value
+        End Function
+
         Private Shared Function BuildResourceIndex() As JObject
             Dim idx As New JObject()
 
@@ -766,6 +832,25 @@ Namespace Agents
             End Try
 
             Return result
+        End Function
+
+        ' Descriptive data only. An inspection neither invokes a skill nor normalizes
+        ' its arguments, registers slots, activates tools or changes session state.
+        Friend Shared Function InspectRegisteredSkill(toolName As System.String) As Newtonsoft.Json.Linq.JObject
+            Dim selected As SkillDescriptor = Nothing
+            For Each candidate In AgentResources.Skills
+                If candidate Is Nothing OrElse Not System.String.Equals(ToolRegistryBuilder.BuildSkillToolName(candidate.Name), toolName,
+                    System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                If selected IsNot Nothing Then Return Nothing
+                selected = candidate
+            Next
+            If selected Is Nothing Then Return Nothing
+            Return New Newtonsoft.Json.Linq.JObject(
+                New Newtonsoft.Json.Linq.JProperty("mode", "inspection_only"),
+                New Newtonsoft.Json.Linq.JProperty("skill", selected.Name),
+                New Newtonsoft.Json.Linq.JProperty("directory", selected.DirectoryPath),
+                New Newtonsoft.Json.Linq.JProperty("reference_text", selected.LoadBody()),
+                New Newtonsoft.Json.Linq.JProperty("references", Newtonsoft.Json.Linq.JArray.FromObject(InventoryDir(selected.ReferencesDir))))
         End Function
 
         Private Shared Function InventoryDir(dir As String) As List(Of Object)

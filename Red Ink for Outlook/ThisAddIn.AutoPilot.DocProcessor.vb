@@ -41,7 +41,7 @@
 '
 ' Notes:
 '  - Compare document generation for Word files is handled by tooling logic in
-'    `ThisAddIn.AutoPIlot.Tools.vb` (`CreateWordCompareDocumentForAutoPilot`).
+'    `ThisAddIn.AutoPIlot.Tools.Office.vb` (`CreateWordCompareDocumentForAutoPilotAsync`).
 ' =============================================================================
 
 Option Explicit On
@@ -237,21 +237,48 @@ Partial Public Class ThisAddIn
     ' ═══════════════════════════════════════════════════════════════════════════
 
 
+    Private NotInheritable Class DocumentProcessingState
+        Public Code As System.String = "document_processing"
+        Public Diagnostics As System.String
+    End Class
+
+    Private Shared Function DocumentProcessingNotice(code As System.String) As System.String
+        Select Case code
+            Case "document_open", "document_main_part"
+                Return "I could not open the Word document. Please save it as a new DOCX in Word and try again."
+            Case "document_text_read", "document_no_editable_text"
+                Return "I could not read editable paragraphs in the document. Please send the original PDF or a Word file with selectable body text."
+            Case "document_body"
+                Return "I could not finish processing the main text. Please try again or send the document in smaller sections."
+            Case "document_apply", "document_parts"
+                Return "I could not apply the changes to all parts of the Word document. Please try a new DOCX export."
+            Case "document_save", "document_output_missing", "document_output_empty"
+                Return "I could not save a usable result file. Please retry. If this persists, ask support to check the output folder."
+            Case "document_processing"
+                Return "I could not complete the document. Please check that it opens and send a fresh copy."
+            Case "document_batch_incomplete"
+                Return "I could not finish every file. Please retry the outstanding documents separately."
+        End Select
+        Return ""
+    End Function
+
     ''' <summary>
     ''' Processes a DOCX file by applying the given instruction via LLM to all text paragraphs.
     ''' </summary>
     Private Async Function ProcessDocxForAutoPilot(inputPath As String, outputPath As String,
-                                                    instruction As String, ct As CancellationToken) As Task(Of Boolean)
+                                                    instruction As System.String, ct As System.Threading.CancellationToken,
+                                                    state As DocumentProcessingState) As System.Threading.Tasks.Task(Of System.Boolean)
         Dim tempDir As String = Path.Combine(Path.GetTempPath(), AP_TempPrefix & "xml_" & Guid.NewGuid().ToString("N"))
 
         Try
+            state.Code = "document_open"
+            ct.ThrowIfCancellationRequested()
             ApDashboardLog("DocProcessor: starting document processing", "step")
 
-            ' Copy input to output (we modify the copy)
-            File.Copy(inputPath, outputPath, overwrite:=True)
-
-            ' Extract DOCX (ZIP)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ' Extract into a private working directory. An early return must never
+            ' leave a copy of the source at the requested result path.
+            System.IO.Compression.ZipFile.ExtractToDirectory(inputPath, tempDir)
+            state.Code = "document_main_part"
 
             ' Process document.xml
             Dim documentXmlPath = Path.Combine(tempDir, "word", "document.xml")
@@ -264,14 +291,18 @@ Partial Public Class ThisAddIn
             Dim nsMgr As New System.Xml.XmlNamespaceManager(xmlDoc.NameTable)
             nsMgr.AddNamespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")
 
+            state.Code = "document_text_read"
             Dim paragraphs = APExtractParagraphs(xmlDoc, nsMgr)
+            state.Code = "document_no_editable_text"
             If paragraphs.Count = 0 OrElse paragraphs.All(Function(p) p.IsEmpty) Then Return False
 
             ApDashboardLog($"DocProcessor: extracted {paragraphs.Count} paragraphs from document.xml", "step")
 
+            state.Code = "document_body"
             Dim success = Await APProcessBatches(paragraphs, instruction, ct, "main body")
             If Not success Then Return False
 
+            state.Code = "document_apply"
             APApplyTranslations(paragraphs)
 
             ' Expand multi-line fills into separate XML paragraphs
@@ -281,18 +312,20 @@ Partial Public Class ThisAddIn
 
             ' Process headers, footers, comments, footnotes, endnotes
             ApDashboardLog("DocProcessor: processing sub-parts (headers, footers, etc.)", "step")
+            state.Code = "document_parts"
             Await APProcessSubParts(tempDir, instruction, ct)
 
-            ' Repack DOCX
-            File.Delete(outputPath)
-            ZipFile.CreateFromDirectory(tempDir, outputPath, CompressionLevel.Optimal, False)
+            state.Code = "document_save"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
+            state.Code = Nothing
 
             ApDashboardLog("DocProcessor: document processing complete", "success")
             Return True
 
+        Catch ex As System.OperationCanceledException When ct.IsCancellationRequested
+            Throw
         Catch ex As System.Exception
-            Debug.WriteLine("ProcessDocxForAutoPilot error: " & ex.Message)
-            ApDashboardLog("DocProcessor: error - " & ex.Message, "error")
+            state.Diagnostics = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             Return False
         Finally
             If Directory.Exists(tempDir) Then
@@ -1539,9 +1572,9 @@ Partial Public Class ThisAddIn
     ''' <param name="useOfflineDocs">True for simple tasks (translate/correct) where OfflineDocs should be used;
     ''' False for complex tasks (anonymization, restructuring, etc.) that need the primary model.</param>
     Private Async Function ProcessDocumentForAutoPilot(inputPath As String, outputPath As String,
-                                                       instruction As String, ct As CancellationToken,
-                                                       Optional sheetFilter As List(Of String) = Nothing,
-                                                       Optional useOfflineDocs As Boolean = True) As Task(Of Boolean)
+                                                       instruction As System.String, ct As System.Threading.CancellationToken,
+                                                       sheetFilter As System.Collections.Generic.List(Of System.String),
+                                                       useOfflineDocs As System.Boolean, state As DocumentProcessingState) As System.Threading.Tasks.Task(Of System.Boolean)
 
         ' ── Parse and strip task_type tag from instruction ──
         Dim taskTypeMatch = Regex.Match(instruction, "\s*\(task_type\s*=\s*(\w+)\)\s*$", RegexOptions.IgnoreCase)
@@ -1606,7 +1639,7 @@ Partial Public Class ThisAddIn
         Try
             Select Case ext
                 Case ".docx", ".doc"
-                    Return Await ProcessDocxForAutoPilot(inputPath, outputPath, instruction, ct)
+                    Return Await ProcessDocxForAutoPilot(inputPath, outputPath, instruction, ct, state)
                 Case ".pptx"
                     Return Await ProcessPptxForAutoPilot(inputPath, outputPath, instruction, ct)
                 Case ".xlsx"
@@ -1645,11 +1678,8 @@ Partial Public Class ThisAddIn
         Try
             ApDashboardLog("DocProcessor: starting PowerPoint processing", "step")
 
-            ' Copy input to output (we modify the copy)
-            File.Copy(inputPath, outputPath, overwrite:=True)
-
-            ' Extract PPTX (ZIP)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ' Publish only after all slides and notes have been processed.
+            ZipFile.ExtractToDirectory(inputPath, tempDir)
 
             Dim pptDir As String = Path.Combine(tempDir, "ppt")
             If Not Directory.Exists(pptDir) Then
@@ -1731,8 +1761,7 @@ Partial Public Class ThisAddIn
             End If
 
             ' Repack PPTX
-            File.Delete(outputPath)
-            ZipFile.CreateFromDirectory(tempDir, outputPath, CompressionLevel.Optimal, False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
 
             ApDashboardLog($"DocProcessor: PowerPoint processing complete ({slideCount} slides)", "success")
             Return True
@@ -2041,8 +2070,7 @@ Partial Public Class ThisAddIn
         Try
             ApDashboardLog("DocProcessor: starting Excel processing", "step")
 
-            File.Copy(inputPath, outputPath, True)
-            ZipFile.ExtractToDirectory(outputPath, tempDir)
+            ZipFile.ExtractToDirectory(inputPath, tempDir)
 
             ' ── 1. Load shared strings table (may not exist) ──
             Dim sstPath = Path.Combine(tempDir, "xl", "sharedStrings.xml")
@@ -2178,23 +2206,7 @@ Partial Public Class ThisAddIn
 
             ' ── 5. Repack .xlsx with forward-slash entry paths (OOXML requirement) ──
             If anyProcessed Then
-                File.Delete(outputPath)
-                Using zipStream As New FileStream(outputPath, FileMode.Create, FileAccess.Write)
-                    Using archive As New ZipArchive(zipStream, ZipArchiveMode.Create)
-                        For Each filePath In Directory.GetFiles(tempDir, "*", SearchOption.AllDirectories)
-                            ' Build the entry name relative to tempDir, then normalize to forward slashes
-                            Dim entryName = filePath.Substring(tempDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                            entryName = entryName.Replace("\"c, "/"c)
-
-                            Dim entry = archive.CreateEntry(entryName, CompressionLevel.Fastest)
-                            Using entryStream = entry.Open()
-                                Using fileStream As New FileStream(filePath, FileMode.Open, FileAccess.Read)
-                                    fileStream.CopyTo(entryStream)
-                                End Using
-                            End Using
-                        Next
-                    End Using
-                End Using
+                Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, outputPath, overwrite:=False, ct:=ct)
             End If
 
             ApDashboardLog($"DocProcessor: Excel processing complete", "success")

@@ -34,9 +34,6 @@
 
 ' The compiled version of Red Ink also ...
 '
-' Includes qpdf 12.4.2 in the Word and Excel add-ins, licensed under Apache-2.0 (https://github.com/qpdf/qpdf).
-' Includes zlib 1.4 in the Word and Excel PDF worker, licensed under the zlib license (https://github.com/madler/zlib).
-' Includes libjpeg-turbo 3.2.1 in the Word and Excel PDF worker under its IJG and BSD-style licenses (https://github.com/libjpeg-turbo/libjpeg-turbo). Both deployments include full copyright, license and runtime notices in Resources/PdfTools/THIRD-PARTY-NOTICES.txt.
 Option Strict On
 Option Explicit On
 
@@ -247,7 +244,7 @@ Namespace SharedLibrary
             System.Diagnostics.Debug.WriteLine(
                 "[LLM TRANSIENT TRANSPORT EXHAUSTED] profile=" & retryProfile.ToString() & "; " & errMsg)
             If context IsNot Nothing AndAlso context.INI_APIDebug Then
-                WriteDebugError(errMsg, endpoint, requestBody)
+                WriteApiDiagnostic(ApiEvent.RetryLimit, statusCode)
             End If
 
             ' Never surface a transport failure as model content. Hidden/headless and
@@ -262,6 +259,32 @@ Namespace SharedLibrary
             ShowCustomMessageBox(errMsg)
             Return ""
         End Function
+
+        ' A structured editor formats only the generated fields after parsing.
+        ' A logical call scope also covers asynchronous model switches and retries
+        ' without changing the host settings or another concurrent request.
+        Private Shared ReadOnly DeferDashConversion As New System.Threading.AsyncLocal(Of System.Boolean)()
+
+        Public Shared Function BeginDeferredDashConversion() As System.IDisposable
+            Return New DashConversionScope()
+        End Function
+
+        Private NotInheritable Class DashConversionScope
+            Implements System.IDisposable
+            Private ReadOnly _previous As System.Boolean
+            Private _disposed As System.Boolean
+
+            Friend Sub New()
+                _previous = DeferDashConversion.Value
+                DeferDashConversion.Value = True
+            End Sub
+
+            Public Sub Dispose() Implements System.IDisposable.Dispose
+                If _disposed Then Return
+                _disposed = True
+                DeferDashConversion.Value = _previous
+            End Sub
+        End Class
 
         ''' <summary>
         ''' Applies the Swiss orthography display preference only to ordinary presentation prose.
@@ -297,7 +320,7 @@ Namespace SharedLibrary
             Catch ex As System.Exception
                 ' A display preference must never corrupt output if Markdown parsing itself fails.
                 System.Diagnostics.Debug.WriteLine(
-                    "[DOUBLE-S PRESENTATION] Markdig parse failed; preserving original text. " & ex.Message)
+                    "[DOUBLE-S PRESENTATION] Markdig parse failed; preserving original text. ")
                 Return value
             End Try
 
@@ -788,9 +811,25 @@ Namespace SharedLibrary
         ''' <param name="ToolExecution">If <c>True</c> then LLM expects to be in the tooling execution mode when calling an LLM (necessary for building APICall).</c>.</param>
         ''' <param name="transportRetryProfile">Provider-agnostic transport retry profile. Inherit uses the current async-flow scope and otherwise falls back to Interactive.</param>
         ''' <returns>Extracted text from the JSON response. Caller cancellation is propagated; request timeout is surfaced as System.TimeoutException.</returns>
-        Public Shared Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit) As System.Threading.Tasks.Task(Of String)
+        Public Shared Function LLM(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit,
+                Optional reviewAliases As Global.SharedLibrary.SharedLibrary.AnonymizationModule.RequestAliases = Nothing) As System.Threading.Tasks.Task(Of System.String)
+            Dim reviewing As System.Boolean = reviewAliases IsNot Nothing
+            If reviewing AndAlso (Not TypeOf context Is IsolatedModelCallContext OrElse
+                                  transportRetryProfile <> LlmTransportRetryProfile.Unattended OrElse
+                                  Not System.String.IsNullOrWhiteSpace(FileObject)) Then
+                Throw New System.InvalidOperationException("A review requires an isolated unattended text request.")
+            End If
             Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Model, Temperature, Timeout, UseSecondAPI, Hidesplash,
-                                        AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile)
+                                        AddUserPrompt, FileObject, cancellationToken, ToolExecution, binaryOutputDirectory, transportRetryProfile,
+                                        propagateFailure:=reviewing, rejectPromptTruncation:=reviewing,
+                                        isolationRequired:=reviewing, reviewAliases:=reviewAliases)
+        End Function
+
+        ' Callers that can recover from an oversized request require a complete prompt or a failure.
+        Public Shared Function RequestCompleteTextAsync(context As ISharedContext, promptSystem As System.String,
+                promptUser As System.String, secondary As System.Boolean, instruction As System.String) As System.Threading.Tasks.Task(Of System.String)
+            Return LlmWithFileMimeAsync(context, promptSystem, promptUser, UseSecondAPI:=secondary, Hidesplash:=True,
+                                        AddUserPrompt:=instruction, propagateFailure:=True, rejectPromptTruncation:=True)
         End Function
 
         Private Shared ReadOnly reviewEndpoints As New System.Collections.Concurrent.ConcurrentDictionary(Of System.String, System.Threading.SemaphoreSlim)(System.StringComparer.OrdinalIgnoreCase)
@@ -801,24 +840,73 @@ Namespace SharedLibrary
             Return LlmWithFileMimeAsync(context, promptSystem, promptUser, Timeout:=timeout, UseSecondAPI:=secondary, Hidesplash:=True, cancellationToken:=cancellation, propagateFailure:=True)
         End Function
 
-        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False) As System.Threading.Tasks.Task(Of String)
+        ' An unattended review may use the isolated transport only. Never queue it
+        ' on the foreground gate or let presentation cleanup change quoted evidence.
+        Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
+                systemText As System.String, data As System.String, timeoutMs As System.Int32,
+                cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases) As System.Threading.Tasks.Task(Of System.String)
+            Return RequestIsolatedReviewAsync(model, systemText, data, timeoutMs, cancellation, aliases, 0, 0)
+        End Function
+
+        ' Resolve once when the host accepts its two models. A special-task
+        ' assignment must never inherit the active primary's context window.
+        Public Shared Function ReviewWindowTokens(model As IsolatedSpecialTaskModel) As System.Int32
+            If model.UsesSecondApi OrElse model.ContextWindowTokens > 0 Then Return model.ContextWindowTokens
+            Return PrimaryModelManager.ReviewModelSetting(PrimaryModelManager.GetCurrentModelNumber(), "ContextWindowTokens")
+        End Function
+
+        Public Shared Function RequestIsolatedReviewAsync(model As IsolatedSpecialTaskModel,
+                systemText As System.String, data As System.String, timeoutMs As System.Int32,
+                cancellation As System.Threading.CancellationToken, aliases As AnonymizationModule.RequestAliases,
+                windowTokens As System.Int32, reservedTokens As System.Int32) As System.Threading.Tasks.Task(Of System.String)
+            cancellation.ThrowIfCancellationRequested()
+            If aliases Is Nothing Then Throw New System.ArgumentNullException(NameOf(aliases))
+            Dim isolated As ISharedContext = CreateIsolatedModelCallContext(model.Context)
+            If windowTokens > 0 Then
+                ' Enforce the window against the final serialized request, including
+                ' aliases, the provider template, instructions and response allowance.
+                Dim bounded = DirectCast(isolated, IsolatedModelCallContext)
+                bounded.RequestBudgetTokens = windowTokens
+                bounded.ReservedResponseTokens = reservedTokens
+            End If
+            Dim endpoint As System.String = If(model.UsesSecondApi, isolated.INI_Endpoint_2, isolated.INI_Endpoint)
+            If System.Text.RegularExpressions.Regex.IsMatch(endpoint, "\{(?:promptuser|promptsystem|userinstruction)\}", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+                Throw New System.NotSupportedException("Review data requires a request body.")
+            End If
+            ' Reviews use only request-local anonymization. No shared diagnostics or interactive maps.
+            isolated.INI_APIDebug = False
+            isolated.INI_DoubleS = False
+            isolated.INI_NoDash = False
+            isolated.INI_Clean = False
+            Return LLM(isolated, systemText, data, Timeout:=timeoutMs,
+                UseSecondAPI:=model.UsesSecondApi, Hidesplash:=True, cancellationToken:=cancellation,
+                transportRetryProfile:=LlmTransportRetryProfile.Unattended, reviewAliases:=aliases)
+        End Function
+
+        Private Shared Async Function LlmWithFileMimeAsync(context As ISharedContext, ByVal promptSystem As String, ByVal promptUser As String, Optional ByVal Model As String = "", Optional ByVal Temperature As String = "", Optional ByVal Timeout As Long = 0, Optional ByVal UseSecondAPI As Boolean = False, Optional ByVal Hidesplash As Boolean = False, Optional ByVal AddUserPrompt As String = "", Optional FileObject As String = "", Optional cancellationToken As System.Threading.CancellationToken = Nothing, Optional ToolExecution As Boolean = False, Optional binaryOutputDirectory As String = Nothing, Optional transportRetryProfile As LlmTransportRetryProfile = LlmTransportRetryProfile.Inherit, Optional fileObjectMimeType As System.String = Nothing, Optional propagateFailure As System.Boolean = False, Optional rejectPromptTruncation As System.Boolean = False, Optional isolationRequired As System.Boolean = False, Optional reviewAliases As AnonymizationModule.RequestAliases = Nothing) As System.Threading.Tasks.Task(Of String)
             cancellationToken.ThrowIfCancellationRequested()
 
             Dim transportRetryPolicy As LlmTransportRetryPolicy =
                 LlmTransportRetryPolicy.ForProfile(transportRetryProfile)
 
+            If reviewAliases IsNot Nothing AndAlso Not isolationRequired Then Throw New System.InvalidOperationException("Background review requires isolated transport.")
             Dim isolatedGate As System.Threading.SemaphoreSlim = Nothing
             If propagateFailure AndAlso TypeOf context Is IsolatedModelCallContext AndAlso Not context.INI_APIDebug Then
                 Dim configuredModel = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
-                Dim anon = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
                 Dim template = If(UseSecondAPI, context.INI_APICall_2, context.INI_APICall)
                 Dim endpoint As System.Uri = Nothing
                 ' Interactive parameters, anonymization maps and diagnostic files use shared state.
-                If System.String.IsNullOrWhiteSpace(anon) AndAlso System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel)) AndAlso
+                Dim independent As System.Boolean = reviewAliases IsNot Nothing OrElse
+                    (System.String.IsNullOrWhiteSpace(If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)) AndAlso
+                     System.String.IsNullOrWhiteSpace(LoadAnonSettingsForModel(configuredModel, isolationRequired)))
+                If independent AndAlso
                     Not System.Text.RegularExpressions.Regex.IsMatch(If(configuredModel, "") & If(template, ""), "\{\s*parameter", System.Text.RegularExpressions.RegexOptions.IgnoreCase) AndAlso
                     System.Uri.TryCreate(If(UseSecondAPI, context.INI_Endpoint_2, context.INI_Endpoint), System.UriKind.Absolute, endpoint) Then
                     isolatedGate = reviewEndpoints.GetOrAdd(endpoint.Authority, Function(key) New System.Threading.SemaphoreSlim(4, 4))
                 End If
+            End If
+            If isolationRequired AndAlso isolatedGate Is Nothing Then
+                Throw New System.NotSupportedException("This configuration requires interactive or shared model state.")
             End If
             If isolatedGate Is Nothing Then
                 Await Agents.AgentGate.EnterAsync(cancellationToken).ConfigureAwait(False)
@@ -841,11 +929,38 @@ Namespace SharedLibrary
                 ' Anonymization features
 
                 Dim ModelName As String = If(UseSecondAPI, context.INI_Model_2, context.INI_Model)
-                Dim AnonSetting As String = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
-                Dim OverrideAnonSetting As String = LoadAnonSettingsForModel(ModelName)
+                Dim hasObject As System.Boolean = Not System.String.IsNullOrWhiteSpace(FileObject)
+                Dim AnonSetting As System.String = If(UseSecondAPI, context.INI_Anon_2, context.INI_Anon)
+                Dim OverrideAnonSetting As System.String = LoadAnonSettingsForModel(ModelName, isolationRequired OrElse hasObject)
                 Dim AnonActive As Boolean = False
                 If Not String.IsNullOrWhiteSpace(OverrideAnonSetting) Then AnonSetting = OverrideAnonSetting
-                If Not String.IsNullOrWhiteSpace(AnonSetting) Then
+                Dim requestMap As AnonymizationModule.RequestAliases = Nothing
+                Dim protectObject As System.Boolean = False
+                Dim mode = GetModeFromSettings(AnonSetting)
+                Dim partsAnon = If(AnonSetting, "").Split(";"c)
+                Dim disabled = mode = "none" OrElse (partsAnon.Length = 2 AndAlso partsAnon(1).Trim() = "0")
+                Dim needsProtection = Not System.String.IsNullOrWhiteSpace(AnonSetting) AndAlso Not disabled
+                Dim automaticRules = mode = "silent" AndAlso GetTypeFromSettings(AnonSetting) = 3
+                If needsProtection AndAlso (isolationRequired OrElse hasObject) AndAlso automaticRules Then
+                    Dim localMap = If(reviewAliases, New AnonymizationModule.RequestAliases())
+                    localMap.Load(ModelName)
+                    If isolationRequired Then
+                        ' Protect decoded text, never JSON syntax. The caller restores decoded
+                        ' response values before checking the original Word/Outlook ranges.
+                        promptUser = localMap.ProtectRequest(promptUser)
+                    Else
+                        requestMap = localMap
+                        promptUser = localMap.Protect(promptUser)
+                        AddUserPrompt = localMap.Protect(AddUserPrompt)
+                        protectObject = True
+                    End If
+                    promptSystem &= " Keep all [[RI...]] placeholders verbatim. Never edit a placeholder or infer its contents."
+                ElseIf needsProtection AndAlso isolationRequired Then
+                    Throw New AnonymizationModule.AnonymizationUnavailableException("Background review needs file-based anonymization (silent;3). No text sent.")
+                ElseIf needsProtection AndAlso hasObject AndAlso (Hidesplash OrElse IsHeadlessExecution OrElse ToolExecution OrElse propagateFailure) Then
+                    Throw New AnonymizationModule.AnonymizationUnavailableException("Cannot anonymize this attachment without user interaction. Upload stopped.")
+                ElseIf needsProtection Then
+                    protectObject = hasObject
                     Dim AnonType As Integer = GetTypeFromSettings(AnonSetting)
                     If AnonType > 0 And Not String.IsNullOrWhiteSpace(promptUser) Then
                         Dim AnonMode As String = GetModeFromSettings(AnonSetting)
@@ -1162,6 +1277,12 @@ Namespace SharedLibrary
                     restartCountdownAndTimeout(Nothing)
 
                     ValidateIsolatedEndpointPromptBudget(context, Endpoint, promptSystem, promptUser)
+                    ' Check the final size after any anonymization and before legacy URL substitution.
+                    If rejectPromptTruncation AndAlso
+                        ((Endpoint.Contains("{promptuser}") AndAlso If(promptUser, "").Length > 32000) OrElse
+                         (Endpoint.Contains("{promptsystem}") AndAlso If(promptSystem, "").Length > 32000)) Then
+                        Throw New System.IO.InvalidDataException("The complete prompt exceeds the endpoint's 32000-character URL limit.")
+                    End If
                     Endpoint = Endpoint.Replace("{promptsystem}", CleanString(Left(promptSystem, 32000)))
                     Endpoint = Endpoint.Replace("{promptuser}", CleanString(Left(promptUser, 32000).Replace("<TEXTTOPROCESS>", "").Replace("</TEXTTOPROCESS>", "").Trim()))
                     Endpoint = Endpoint.Replace("{userinstruction}", CleanString(AddUserPrompt))
@@ -1196,17 +1317,7 @@ Namespace SharedLibrary
                         Endpoint = Endpoint.Substring(4)
                     End If
 
-                    If context.INI_APIDebug Then
-                        Dim dbg As New StringBuilder()
-                        dbg.AppendLine("[LLM Debug] Pre-request state")
-                        dbg.AppendLine($"  Endpoint        = {Endpoint}")
-                        dbg.AppendLine($"  HeaderA         = {HeaderA}")
-                        dbg.AppendLine($"  HeaderB         = {HeaderB}")
-                        dbg.AppendLine($"  DecodedAPI      = {If(UseSecondAPI, context.DecodedAPI_2, context.DecodedAPI)}")
-                        dbg.AppendLine($"  DecodedAPI len  = {If(UseSecondAPI, context.DecodedAPI_2, context.DecodedAPI).Length}")
-                        dbg.AppendLine($"  useGetMethod    = {useGetMethod}")
-                        WriteDebugError(dbg.ToString())
-                    End If
+                    If context.INI_APIDebug Then WriteApiDiagnostic(If(UseSecondAPI, ApiEvent.SecondaryRequest, ApiEvent.PrimaryRequest))
 
                     ' Replace placeholders in the request body
                     Dim requestBody As String = APICall
@@ -1244,7 +1355,31 @@ Namespace SharedLibrary
                         Try
                             Dim encodedData As String = ""
 
-                            If FileObject.Equals("clipboard", StringComparison.OrdinalIgnoreCase) Then
+                            Dim protectedBytes As System.Byte() = Nothing
+                            If protectObject Then
+                                If requestMap IsNot Nothing AndAlso Not FileObject.Equals("clipboard", System.StringComparison.OrdinalIgnoreCase) Then
+                                    Dim ext = System.IO.Path.GetExtension(FileObject).ToLowerInvariant()
+                                    If ext = ".txt" OrElse ext = ".md" Then
+                                        Dim utf8 As New System.Text.UTF8Encoding(False, True)
+                                        Dim content = utf8.GetString(System.IO.File.ReadAllBytes(FileObject))
+                                        If content.IndexOf(Microsoft.VisualBasic.ChrW(0)) >= 0 Then Throw New System.IO.InvalidDataException()
+                                        protectedBytes = utf8.GetBytes(requestMap.Protect(content))
+                                        fileName = "attachment" & ext
+                                        mimeType = FixMimeType(If(fileObjectMimeType, "text/plain"))
+                                    End If
+                                End If
+                                If protectedBytes Is Nothing Then
+                                    Global.SharedLibrary.SharedLibrary.RiCrashLogger.LogMarker("OBJECT_ANONYMIZATION_UNAVAILABLE", "Original upload requires interactive consent.")
+                                    If Hidesplash OrElse IsHeadlessExecution OrElse ToolExecution OrElse propagateFailure Then
+                                        Throw New AnonymizationModule.AnonymizationUnavailableException("Cannot anonymize this attachment. Upload stopped.")
+                                    End If
+                                    If ShowCustomYesNoBox("The attachment cannot be anonymized with these settings. Send the original attachment for this request?", "Cancel", "Send original", AN) <> 2 Then Return ""
+                                End If
+                            End If
+                            If protectedBytes IsNot Nothing Then
+                                fileBytes = protectedBytes
+                                encodedData = System.Convert.ToBase64String(protectedBytes)
+                            ElseIf FileObject.Equals("clipboard", StringComparison.OrdinalIgnoreCase) Then
                                 Dim mime As String = Nothing, data As String = Nothing
                                 If Not TryGetClipboardObject(mime, data) Then
                                     If Not Hidesplash Then ShowCustomMessageBox("No supported data found in the clipboard.") Else Return "No supported data found in the clipboard."
@@ -1342,9 +1477,11 @@ Namespace SharedLibrary
                                 Next
                             End If
 
+                        Catch ex As AnonymizationModule.AnonymizationUnavailableException
+                            Throw
                         Catch ex As System.Exception
-                    If propagateFailure Then Throw
-                            If Not Hidesplash Then ShowCustomMessageBox($"Error encoding '{FileObject}': {ex.Message}") Else Return $"Error encoding '{FileObject}': {ex.Message}"
+                            If propagateFailure OrElse (protectObject AndAlso (Hidesplash OrElse IsHeadlessExecution)) Then Throw New System.IO.IOException("Cannot encode the selected file.")
+                            If Not Hidesplash Then ShowCustomMessageBox("Cannot encode the selected file.") Else Return "Cannot encode the selected file."
                             Return ""
                         End Try
 
@@ -1359,7 +1496,7 @@ Namespace SharedLibrary
                     If requiresMultipart Then
 
                         Try
-                            Using handler As New System.Net.Http.HttpClientHandler()
+                            Using handler As New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False}
                                 handler.AutomaticDecompression = System.Net.DecompressionMethods.GZip Or System.Net.DecompressionMethods.Deflate
 
                                 Using client As New System.Net.Http.HttpClient(handler)
@@ -1368,7 +1505,6 @@ Namespace SharedLibrary
                                     Try
                                         Dim maxRetries As Integer = transportRetryPolicy.MaxRetries
                                         Dim responseText As String = ""
-                                        Dim lastContentType As String = Nothing
                                         Dim pendingRetryDelayMs As Integer = 0
                                         Dim cumulativeRetryDelayMs As Integer = 0
                                         Dim lastTransientStatusCode As System.Int32 = 0
@@ -1422,42 +1558,11 @@ Namespace SharedLibrary
 
                                             restartCountdownAndTimeout(Nothing)
 
-                                            If context.INI_APIDebug Then
-                                                Dim multipartInfo As New System.Text.StringBuilder()
-                                                multipartInfo.AppendLine($"SENT TO API ({Endpoint}) as multipart:")
-                                                For Each content As System.Net.Http.HttpContent In attemptMultipart
-                                                    Dim contentName As String = ""
-                                                    If content.Headers.ContentDisposition IsNot Nothing Then
-                                                        contentName = content.Headers.ContentDisposition.Name
-                                                        If Not String.IsNullOrEmpty(contentName) Then
-                                                            contentName = contentName.Trim(""""c)
-                                                        End If
-                                                    End If
-                                                    If TypeOf content Is System.Net.Http.StringContent Then
-                                                        Dim val As String = Await content.ReadAsStringAsync()
-                                                        multipartInfo.AppendLine($" - {contentName}: '{val}'")
-                                                    ElseIf TypeOf content Is System.Net.Http.ByteArrayContent Then
-                                                        Dim fileNamex As String = ""
-                                                        If content.Headers.ContentDisposition IsNot Nothing Then
-                                                            fileNamex = content.Headers.ContentDisposition.FileName?.Trim(""""c)
-                                                        End If
-                                                        multipartInfo.AppendLine($" - {contentName}: <file: '{fileNamex}', type: {content.Headers.ContentType}>")
-                                                    Else
-                                                        multipartInfo.AppendLine($" - {contentName}: <unknown part type>")
-                                                    End If
-                                                Next
-                                                Debug.WriteLine(multipartInfo.ToString())
-                                                Try
-                                                    Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                                    System.IO.File.WriteAllText(System.IO.Path.Combine(desktopPath, "RI_Debug_Sent.json"), multipartInfo.ToString())
-                                                Catch
-                                                End Try
-                                            End If
+                                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.MultipartSent)
 
                                             Dim response = Await client.SendAsync(postReq, System.Net.Http.HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(False)
 
-                                            lastContentType = If(response.Content IsNot Nothing AndAlso response.Content.Headers IsNot Nothing AndAlso response.Content.Headers.ContentType IsNot Nothing,
-                                                     response.Content.Headers.ContentType.ToString(), Nothing)
+                                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.MultipartResponse, CInt(response.StatusCode))
 
                                             If response.IsSuccessStatusCode Then
                                                 responseText = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
@@ -1493,26 +1598,16 @@ Namespace SharedLibrary
                                                 LlmTransportRetryPolicyScope.ReportTransientAttempt(transportRetryPolicy.Profile, CInt(response.StatusCode), attempt + 1, maxRetries + 1, pendingRetryDelayMs)
                                                 Continue For
                                             Else
-                                                Dim errorContent As String = Await response.Content.ReadAsStringAsync().ConfigureAwait(False)
-                                                If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(response.StatusCode).ToString() & ". Check the model connection and service limits.")
-                                                Dim errMsg As String = $"HTTP Error {response.StatusCode} when accessing the LLM endpoint: {errorContent}"
-                                                If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, errorContent)
+                                                If propagateFailure Then Throw New SafeApiFailure(CInt(response.StatusCode))
+                                                Dim errMsg As System.String = New SafeApiFailure(CInt(response.StatusCode)).Message
                                                 If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                                 Return ""
                                             End If
                                         Next
 
-                                        If context.INI_APIDebug Then
-                                            Debug.WriteLine($"RECEIVED FROM API:{Environment.NewLine}{responseText}")
-                                            Try
-                                                Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                                System.IO.File.WriteAllText(System.IO.Path.Combine(desktopPath, "RI_Debug_Received.json"), responseText)
-                                            Catch
-                                            End Try
-                                        End If
 
                                         If String.IsNullOrWhiteSpace(responseText) Then
-                                            If context.INI_APIDebug Then WriteDebugError("Empty response from the endpoint.", Endpoint, requestBody)
+                                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.EmptyResponse)
                                             If Not Hidesplash Then ShowCustomMessageBox("Empty response from the endpoint.")
                                             Return ""
                                         End If
@@ -1537,13 +1632,11 @@ Namespace SharedLibrary
                                                 Next
                                                 Dim resultString As String = String.Join("|", floats)
                                                 If context.INI_APIDebug Then
-                                                    System.Diagnostics.Debug.WriteLine($"[Array Extractor] Target Path: '{arrayPath}'")
                                                     System.Diagnostics.Debug.WriteLine($"[Array Extractor] Extracted {floats.Count} float nodes.")
-                                                    System.Diagnostics.Debug.WriteLine($"[Array Extractor] Value Preview: {If(resultString.Length > 100, resultString.Substring(0, 100) & "...", resultString)}")
                                                 End If
                                                 Return resultString
                                             Else
-                                                If context.INI_APIDebug Then WriteDebugError("Expected JSON array at path: " & arrayPath, Endpoint, requestBody, responseText)
+                                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.MissingArray)
                                                 Return ""
                                             End If
                                         End If
@@ -1551,7 +1644,7 @@ Namespace SharedLibrary
 
                                         Select Case root.Type
                                             Case Newtonsoft.Json.Linq.JTokenType.Object
-                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                Returnvalue = HandleObject(CType(root, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                             Case Newtonsoft.Json.Linq.JTokenType.Array
                                                 Dim hasLoop = Regex.IsMatch(ResponseKey, "\{\%\s*for\s+", RegexOptions.Singleline)
                                                 If hasLoop Then
@@ -1559,34 +1652,35 @@ Namespace SharedLibrary
                                                 Else
                                                     For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                         If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
-                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                            Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject), ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                         End If
                                                     Next
                                                 End If
                                             Case Else
-                                                Dim errMsg As String = $"Unexpected JSON root type: {root.Type} ({responseText})"
-                                                If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, responseText)
+                                                Dim errMsg As System.String = "The model returned an unexpected JSON structure. Check the response configuration."
+                                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.UnexpectedRoot)
                                                 If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                         End Select
 
                                     Catch ex As System.Net.Http.HttpRequestException When Not ct.IsCancellationRequested
-                                        If propagateFailure Then Throw
-                                        If context.INI_APIDebug Then WriteDebugError("HTTP request exception (multipart).", Endpoint, requestBody, "", ex)
-                                        If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint.")
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.TransportFailure)
+                                        If propagateFailure Then Throw New System.IO.IOException("The model connection failed. Check the network and endpoint.")
+                                        If Not Hidesplash Then ShowCustomMessageBox("The model connection failed. Check the network and endpoint.")
                                     Catch ex As TaskCanceledException When ct.IsCancellationRequested
                                         Throw New OperationCanceledException(ct)
                                     Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
-                                        If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
-                                        If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
+                                        If propagateFailure Then Throw New System.TimeoutException("The model request timed out.")
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.Timeout)
                                         If splash IsNot Nothing Then splash.Close()
                                         If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                                     Catch ex As LlmTransientTransportException
                                         Throw
                                     Catch ex As System.Exception When Not ct.IsCancellationRequested
-                                        If propagateFailure Then Throw
-                                        If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.InvalidResponse)
+                                        If TypeOf ex Is SafeApiFailure AndAlso propagateFailure Then Throw
+                                        If propagateFailure Then Throw New System.IO.IOException("The model response could not be processed. Check the response settings.")
                                         If splash IsNot Nothing Then splash.Close()
-                                        If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
+                                        If Not Hidesplash Then ShowCustomMessageBox(If(TypeOf ex Is SafeApiFailure, ex.Message, "The model response could not be processed. Check the response settings."))
                                     End Try
                                 End Using
                             End Using
@@ -1617,7 +1711,6 @@ Namespace SharedLibrary
 
                             Dim maxRetries As Integer = transportRetryPolicy.MaxRetries
                             Dim responseText As String = ""
-                            Dim lastContentType As String = Nothing
                             Dim pendingRetryDelayMs As Integer = 0
                             Dim cumulativeRetryDelayMs As Integer = 0
                             Dim lastTransientStatusCode As System.Int32 = 0
@@ -1649,20 +1742,7 @@ Namespace SharedLibrary
 
                                 restartCountdownAndTimeout(Nothing)
 
-                                If context.INI_APIDebug Then
-                                    If useGetMethod Then
-                                        Debug.WriteLine($"SENT TO API as GET ({Endpoint}):{Environment.NewLine}{String.Empty}")
-                                    Else
-                                        Debug.WriteLine($"SENT TO API ({Endpoint}):{Environment.NewLine}{requestBody}")
-                                        Try
-                                            Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                            Dim debugFilePath As String = System.IO.Path.Combine(desktopPath, "RI_Debug_Sent.json")
-                                            System.IO.File.WriteAllText(debugFilePath, requestBody)
-                                        Catch
-                                            ' Silent fail
-                                        End Try
-                                    End If
-                                End If
+                                If context.INI_APIDebug Then WriteApiDiagnostic(If(useGetMethod, ApiEvent.GetSent, ApiEvent.PostSent))
 
                                 Dim result = Await SendViaWebRequestAsync(
                                     Endpoint,
@@ -1673,7 +1753,7 @@ Namespace SharedLibrary
                                     TimeoutValue,
                                     ct).ConfigureAwait(False)
 
-                                lastContentType = result.ContentType
+                                If context.INI_APIDebug Then WriteApiDiagnostic(If(useGetMethod, ApiEvent.GetResponse, ApiEvent.Response), result.StatusCode)
 
                                 If result.StatusCode >= 200 AndAlso result.StatusCode < 300 Then
                                     responseText = result.Body
@@ -1709,10 +1789,8 @@ Namespace SharedLibrary
                                     LlmTransportRetryPolicyScope.ReportTransientAttempt(transportRetryPolicy.Profile, result.StatusCode, attempt + 1, maxRetries + 1, pendingRetryDelayMs)
                                     Continue For
                                 Else
-                                    If propagateFailure Then Throw New System.IO.IOException("The model endpoint returned HTTP " & CInt(result.StatusCode).ToString() & ". Check the model connection and service limits.")
-                                    Dim errMsg As String = $"HTTP Error {result.StatusCode} when accessing the LLM endpoint: {result.Body}"
-                                    System.Diagnostics.Debug.WriteLine($"[LLM FATAL] " & errMsg)
-                                    If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, result.Body)
+                                    If propagateFailure Then Throw New SafeApiFailure(result.StatusCode)
+                                    Dim errMsg As System.String = New SafeApiFailure(result.StatusCode).Message
                                     If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                     Return ""
                                 End If
@@ -1720,16 +1798,6 @@ Namespace SharedLibrary
 
                             restartCountdownAndTimeout("Waiting for the AI to respond...")
 
-                            If context.INI_APIDebug Then
-                                Debug.WriteLine($"RECEIVED FROM API:{Environment.NewLine}{responseText}")
-                                Try
-                                    Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                    Dim debugFilePath As String = System.IO.Path.Combine(desktopPath, "RI_Debug_Received.json")
-                                    System.IO.File.WriteAllText(debugFilePath, responseText)
-                                Catch
-                                    ' Silent fail
-                                End Try
-                            End If
 
                             ' Normalize/validate response BEFORE JSON parse.
                             Dim respTrim As String = If(responseText, String.Empty)
@@ -1766,15 +1834,14 @@ Namespace SharedLibrary
                             respTrim = If(responseText, String.Empty).TrimStart()
 
                             If String.IsNullOrWhiteSpace(respTrim) Then
-                                If context.INI_APIDebug Then WriteDebugError("Empty response from the endpoint.", Endpoint, requestBody)
+                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.EmptyResponse)
                                 If Not Hidesplash Then ShowCustomMessageBox("Empty response from the endpoint.")
                                 Return ""
                             End If
 
                             If Not (respTrim.StartsWith("{") OrElse respTrim.StartsWith("[")) Then
-                                Dim preview As String = If(respTrim.Length > 400, respTrim.Substring(0, 400) & "...", respTrim)
-                                Dim errMsg As String = $"Endpoint returned non‑JSON (Content-Type={lastContentType}). First bytes: {preview}"
-                                If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, respTrim)
+                                Dim errMsg As System.String = "The model returned invalid JSON. Check the endpoint and response settings."
+                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.InvalidResponse)
                                 If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                 Return ""
                             End If
@@ -1818,16 +1885,7 @@ Namespace SharedLibrary
                                 End If
 
                                 ValidateIsolatedSerializedRequestBudget(context, rawGetEndpoint, rawGetBody)
-                                If context.INI_APIDebug Then
-                                    Debug.WriteLine($"SENT TO API as GET ({rawGetEndpoint}):{Environment.NewLine}{rawGetBody}")
-                                    Try
-                                        Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                        Dim debugFilePath As String = System.IO.Path.Combine(desktopPath, "RI_Debug_Sent_Get.json")
-                                        System.IO.File.WriteAllText(debugFilePath, rawGetBody)
-                                    Catch
-                                        ' Silent fail
-                                    End Try
-                                End If
+                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.GetSent)
 
                                 restartCountdownAndTimeout(Nothing)
 
@@ -1865,7 +1923,7 @@ Namespace SharedLibrary
                                     Dim getResult = Await SendViaWebRequestAsync(
                                         rawGetEndpoint, "GET", HeaderA, HeaderB,
                                         rawGetBody, TimeoutValue, ct).ConfigureAwait(False)
-
+                                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.GetResponse, getResult.StatusCode)
                                     If getResult.StatusCode >= 200 AndAlso getResult.StatusCode < 300 Then
                                         getResponseText = getResult.Body
                                         Exit For
@@ -1902,19 +1960,9 @@ Namespace SharedLibrary
                                         Continue For
                                     End If
 
-                                    Throw New System.Exception($"HTTP GET Error {getResult.StatusCode}: {getResult.Body}")
+                                    Throw New SafeApiFailure(getResult.StatusCode)
                                 Next
 
-                                If context.INI_APIDebug Then
-                                    Debug.WriteLine($"RECEIVED FROM API (GET):{Environment.NewLine}{getResponseText}")
-                                    Try
-                                        Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                                        Dim debugFilePath As String = System.IO.Path.Combine(desktopPath, "RI_Debug_Received_GET.json")
-                                        System.IO.File.WriteAllText(debugFilePath, getResponseText)
-                                    Catch
-                                        ' Silent fail
-                                    End Try
-                                End If
 
                                 ' 5) Process GET response using the same extraction logic as POST-only mode.
                                 Dim root2 As Newtonsoft.Json.Linq.JToken = Newtonsoft.Json.Linq.JToken.Parse(getResponseText)
@@ -1922,7 +1970,7 @@ Namespace SharedLibrary
                                 Select Case root2.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim obj2 As Newtonsoft.Json.Linq.JObject = CType(root2, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                        Returnvalue = HandleObject(obj2, getResponseKey, getResponseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1935,14 +1983,14 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                    ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                 End If
                                             Next
                                         End If
 
                                     Case Else
-                                        Dim errMsg As String = $"Unexpected JSON root type: {root2.Type} ({getResponseText})"
-                                        If context.INI_APIDebug Then WriteDebugError(errMsg, rawGetEndpoint, rawGetBody, getResponseText)
+                                        Dim errMsg As System.String = "The model returned an unexpected JSON structure. Check the response configuration."
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.UnexpectedRoot)
                                         If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                 End Select
 
@@ -1967,14 +2015,12 @@ Namespace SharedLibrary
 
                                         Dim resultString As String = String.Join("|", floats)
                                         If context.INI_APIDebug Then
-                                            System.Diagnostics.Debug.WriteLine($"[Array Extractor] Target Path: '{arrayPath}'")
                                             System.Diagnostics.Debug.WriteLine($"[Array Extractor] Extracted {floats.Count} float nodes.")
-                                            System.Diagnostics.Debug.WriteLine($"[Array Extractor] Value Preview: {If(resultString.Length > 100, resultString.Substring(0, 100) & "...", resultString)}")
                                         End If
 
                                         Return resultString
                                     Else
-                                        If context.INI_APIDebug Then WriteDebugError("Expected JSON array at path: " & arrayPath, Endpoint, requestBody, responseText)
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.MissingArray)
                                         Return ""
                                     End If
                                 End If
@@ -1982,7 +2028,7 @@ Namespace SharedLibrary
                                 Select Case root.Type
                                     Case Newtonsoft.Json.Linq.JTokenType.Object
                                         Dim jsonObject As Newtonsoft.Json.Linq.JObject = CType(root, Newtonsoft.Json.Linq.JObject)
-                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                        Returnvalue = HandleObject(jsonObject, ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
 
                                     Case Newtonsoft.Json.Linq.JTokenType.Array
                                         ' If template has a loop, process entire array at once
@@ -1995,14 +2041,14 @@ Namespace SharedLibrary
                                             For Each item As Newtonsoft.Json.Linq.JToken In CType(root, Newtonsoft.Json.Linq.JArray)
                                                 If item.Type = Newtonsoft.Json.Linq.JTokenType.Object Then
                                                     Returnvalue &= HandleObject(CType(item, Newtonsoft.Json.Linq.JObject),
-                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure)
+                                                        ResponseKey, responseText, RKMode, DetectToolCall, binaryOutputDirectory, Hidesplash, propagateFailure, isolationRequired)
                                                 End If
                                             Next
                                         End If
 
                                     Case Else
-                                        Dim errMsg As String = $"Unexpected JSON root type: {root.Type} ({responseText})"
-                                        If context.INI_APIDebug Then WriteDebugError(errMsg, Endpoint, requestBody, responseText)
+                                        Dim errMsg As System.String = "The model returned an unexpected JSON structure. Check the response configuration."
+                                        If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.UnexpectedRoot)
                                         If Not Hidesplash Then ShowCustomMessageBox(errMsg)
                                 End Select
                             End If
@@ -2011,21 +2057,22 @@ Namespace SharedLibrary
                         Catch ex As SemanticSearchRequestBudgetException
                             Throw
                         Catch ex As System.Net.WebException When Not ct.IsCancellationRequested
-                            If propagateFailure Then Throw
-                            If context.INI_APIDebug Then WriteDebugError("HTTP request exception when accessing the LLM endpoint (2).", Endpoint, requestBody, "", ex)
-                            If Not Hidesplash Then ShowCustomMessageBox($"An HTTP request exception occurred: {ex.Message} when accessing the LLM endpoint (2).")
+                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.TransportFailure)
+                            If propagateFailure Then Throw New System.IO.IOException("The model connection failed. Check the network and endpoint.")
+                            If Not Hidesplash Then ShowCustomMessageBox("The model connection failed. Check the network and endpoint.")
                         Catch ex As TaskCanceledException When ct.IsCancellationRequested
                             Throw New OperationCanceledException(ct)
                         Catch ex As TaskCanceledException When Not ct.IsCancellationRequested
-                            If propagateFailure Then Throw New System.TimeoutException("The model request timed out.", ex)
-                            If context.INI_APIDebug Then WriteDebugError("Request to the endpoint timed out.", Endpoint, requestBody, "", ex)
+                            If propagateFailure Then Throw New System.TimeoutException("The model request timed out.")
+                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.Timeout)
                             If splash IsNot Nothing Then splash.Close()
                             If Not Hidesplash Then ShowCustomMessageBox($"The request to the endpoint timed out. Please try again or increase the timeout setting.")
                         Catch ex As System.Exception When Not ct.IsCancellationRequested
-                            If propagateFailure Then Throw
-                            If context.INI_APIDebug Then WriteDebugError("Response from the endpoint resulted in an error.", Endpoint, requestBody, "", ex)
+                            If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.InvalidResponse)
+                            If TypeOf ex Is SafeApiFailure AndAlso propagateFailure Then Throw
+                            If propagateFailure Then Throw New System.IO.IOException("The model response could not be processed. Check the response settings.")
                             If splash IsNot Nothing Then splash.Close()
-                            If Not Hidesplash Then ShowCustomMessageBox($"The response from the endpoint resulted in an error: {ex.Message}")
+                            If Not Hidesplash Then ShowCustomMessageBox(If(TypeOf ex Is SafeApiFailure, ex.Message, "The model response could not be processed. Check the response settings."))
                         End Try
                     Catch ex As System.OperationCanceledException
                         If splash IsNot Nothing Then splash.ThrowIfFailed()
@@ -2048,7 +2095,7 @@ PostProcess:
                     If context.INI_DoubleS Then
                         Returnvalue = ApplyDoubleSForPresentation(Returnvalue)
                     End If
-                    If context.INI_NoDash Then
+                    If context.INI_NoDash AndAlso Not DeferDashConversion.Value Then
                         Returnvalue = System.Text.RegularExpressions.Regex.Replace(
                                             Returnvalue,
                                             "([A-Za-z0-9,])\s*—\s*([A-Za-z0-9])",
@@ -2083,6 +2130,7 @@ PostProcess:
 
                     End If
 
+                    If requestMap IsNot Nothing Then Returnvalue = requestMap.Restore(Returnvalue)
                     If AnonActive Then Returnvalue = ReidentifyText(Returnvalue)
 
                     Return Returnvalue
@@ -2090,7 +2138,7 @@ PostProcess:
                 Catch ex As Global.SharedLibrary.SharedLibrary.SplashScreenCountDown.SplashDisplayException
                     ' The controller has logged technical details. Do not continue an
                     ' interactive request without its expected progress/ESC surface.
-                    If context.INI_APIDebug Then WriteDebugError("Progress display unavailable.", "", "", "", ex)
+                    If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.DisplayUnavailable)
                     If Not Hidesplash Then ShowCustomMessageBox(ex.Message)
                     Throw New System.OperationCanceledException("The request was stopped because the progress window was unavailable.", ex)
 
@@ -2107,18 +2155,11 @@ PostProcess:
                     Throw
 
                 Catch ex As System.Exception
-                    If propagateFailure Then Throw
-                    If IsHeadlessExecution Then Throw
-
-#If DEBUG Then
-                    Debug.WriteLine("Error: " & ex.Message)
-                    Debug.WriteLine("Stacktrace: " & ex.StackTrace)
-
-                    System.Diagnostics.Debugger.Break()
-#End If
-
-                    If context.INI_APIDebug Then WriteDebugError("Unexpected error when accessing the LLM endpoint.", "", "", "", ex)
-                    If Not Hidesplash Then ShowCustomMessageBox($"An unexpected error occurred when accessing the LLM endpoint: {ex.Message}") Else Return $"An unexpected error occurred when accessing the LLM endpoint: {ex.Message}"
+                    If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.UnexpectedFailure)
+                    If TypeOf ex Is SafeApiFailure Then Throw
+                    Const failure As System.String = "The model request failed. Check the endpoint and API settings."
+                    If propagateFailure OrElse IsHeadlessExecution Then Throw New System.IO.IOException(failure)
+                    If Not Hidesplash Then ShowCustomMessageBox(failure) Else Return failure
                     Return ""
                 Finally
                     ' Covers early validation failures, startup failure, both transport
@@ -2157,6 +2198,7 @@ PostProcess:
         ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of (StatusCode As Integer, Body As String, ContentType As String, RetryAfterMilliseconds As Integer))
 
             Dim req As System.Net.HttpWebRequest = DirectCast(System.Net.WebRequest.Create(endpoint), System.Net.HttpWebRequest)
+            req.AllowAutoRedirect = False
 
             req.Method = method
             req.Timeout = CInt(System.Math.Min(System.Int32.MaxValue, System.Math.Max(1L, timeoutMs)))
@@ -2347,6 +2389,7 @@ PostProcess:
             ct As System.Threading.CancellationToken) As Task(Of (StatusCode As Integer, Body As String, ContentType As String))
 
             Dim req As System.Net.HttpWebRequest = DirectCast(System.Net.WebRequest.Create(endpoint), System.Net.HttpWebRequest)
+            req.AllowAutoRedirect = False
             req.Method = method
             req.Timeout = CInt(timeoutMs)
             req.ReadWriteTimeout = CInt(timeoutMs)
@@ -2441,106 +2484,81 @@ PostProcess:
         End Function
 
 
+        Private Enum ApiEvent
+            PrimaryRequest
+            SecondaryRequest
+            PostSent
+            GetSent
+            MultipartSent
+            Response
+            GetResponse
+            MultipartResponse
+            SseRequest
+            SseResponse
+            EmptyResponse
+            InvalidResponse
+            UnexpectedRoot
+            MissingArray
+            HttpFailure
+            TransportFailure
+            Timeout
+            RetryLimit
+            DisplayUnavailable
+            UnexpectedFailure
+            AuthStarted
+            AuthCached
+            AuthRefresh
+            AuthReady
+            AuthFailure
+        End Enum
 
-
-
-        ''' <summary>
-        ''' Redacts credential material before API debug content is persisted to disk.
-        ''' This is enforced at the logging sink so callers cannot accidentally bypass it.
-        ''' </summary>
-        Private Shared Function RedactSensitiveDebugText(ByVal value As System.String) As System.String
-            If System.String.IsNullOrEmpty(value) Then Return value
-
-            Dim result As System.String = value
-
-            result = System.Text.RegularExpressions.Regex.Replace(
-                result,
-                "(?i)(""(?:(?:authorization)|(?:access_token)|(?:refresh_token)|(?:client_secret)|(?:api[_-]?key)|(?:apikey)|(?:password)|(?:private_key))""\s*:\s*"")[^""]*("")",
-                "$1[REDACTED]$2")
-
-            result = System.Text.RegularExpressions.Regex.Replace(
-                result,
-                "(?im)(Authorization\s*:\s*)[^\r\n]+",
-                "$1[REDACTED]")
-
-            result = System.Text.RegularExpressions.Regex.Replace(
-                result,
-                "(?i)\bBearer\s+[A-Za-z0-9._~+\-/=]+",
-                "Bearer [REDACTED]")
-
-            result = System.Text.RegularExpressions.Regex.Replace(
-                result,
-                "(?i)((?:access_token|refresh_token|client_secret|api[_-]?key|apikey|password)=)[^&\s]+",
-                "$1[REDACTED]")
-
-            result = System.Text.RegularExpressions.Regex.Replace(
-                result,
-                "(?is)-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----.*?-----END(?: [A-Z0-9]+)? PRIVATE KEY-----",
-                "[REDACTED PRIVATE KEY]")
-
-            Return result
+        ' Accept only typed, finite metadata. No exception, header, URI or payload can reach this sink.
+        Private Shared Function ApiDiagnosticRecord(kind As ApiEvent, status As System.Int32) As System.String
+            If Not System.Enum.IsDefined(GetType(ApiEvent), kind) Then kind = ApiEvent.UnexpectedFailure
+            If status < 100 OrElse status > 599 Then status = 0
+            Return Newtonsoft.Json.JsonConvert.SerializeObject(New With {
+                .utc = System.DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                .category = kind.ToString(),
+                .status = status,
+                .failed = (status >= 300 OrElse (kind >= ApiEvent.EmptyResponse AndAlso kind <= ApiEvent.UnexpectedFailure) OrElse kind = ApiEvent.AuthFailure)
+            })
         End Function
 
-
-        ''' <summary>
-        ''' When API debug mode is active, appends a timestamped error entry (with endpoint, request body,
-        ''' response text, exception details, and any additional context) to <c>RI_API_Log.txt</c> on the Desktop.
-        ''' Silently ignores any I/O failures.
-        ''' </summary>
-        ''' <param name="errorMessage">Primary error description.</param>
-        ''' <param name="endpoint">The endpoint URL that was called (may be empty).</param>
-        ''' <param name="requestBody">The request body that was sent (may be empty).</param>
-        ''' <param name="responseText">The raw response text received (may be empty).</param>
-        ''' <param name="ex">Optional exception whose Message and StackTrace will be included.</param>
-        Private Shared Sub WriteDebugError(errorMessage As String,
-                                           Optional endpoint As String = "",
-                                           Optional requestBody As String = "",
-                                           Optional responseText As String = "",
-                                           Optional ex As System.Exception = Nothing)
+        Private Shared ReadOnly ApiDiagnosticLock As New System.Object()
+        Private Shared Sub WriteApiDiagnostic(kind As ApiEvent, Optional status As System.Int32 = 0)
             Try
-                Dim sb As New StringBuilder()
-                sb.AppendLine("========== RED INK API LOG ==========")
-                sb.AppendLine("Timestamp: " & DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))
-                sb.AppendLine("Error: " & If(RedactSensitiveDebugText(errorMessage), "(no message)"))
-                If Not String.IsNullOrWhiteSpace(endpoint) Then
-                    sb.AppendLine("Endpoint: " & RedactSensitiveDebugText(endpoint))
-                End If
-                If Not String.IsNullOrWhiteSpace(requestBody) Then
-                    sb.AppendLine("Request Body:")
-                    Dim safeRequestBody As System.String = RedactSensitiveDebugText(requestBody)
-                    sb.AppendLine(If(safeRequestBody.Length > 8000, safeRequestBody.Substring(0, 8000) & "... (truncated)", safeRequestBody))
-                End If
-                If Not String.IsNullOrWhiteSpace(responseText) Then
-                    sb.AppendLine("Response Text:")
-                    Dim safeResponseText As System.String = RedactSensitiveDebugText(responseText)
-                    sb.AppendLine(If(safeResponseText.Length > 8000, safeResponseText.Substring(0, 8000) & "... (truncated)", safeResponseText))
-                End If
-                If ex IsNot Nothing Then
-                    sb.AppendLine("Exception Type: " & ex.GetType().FullName)
-                    sb.AppendLine("Exception Message: " & RedactSensitiveDebugText(ex.Message))
-                    If ex.StackTrace IsNot Nothing Then
-                        sb.AppendLine("Stack Trace:")
-                        sb.AppendLine(ex.StackTrace)
-                    End If
-                    If ex.InnerException IsNot Nothing Then
-                        sb.AppendLine("Inner Exception: " & ex.InnerException.GetType().FullName & ": " & RedactSensitiveDebugText(ex.InnerException.Message))
-                    End If
-                End If
-                sb.AppendLine("=======================================")
-                sb.AppendLine()
-
-                Dim desktopPath As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
-                Dim filePath As String = System.IO.Path.Combine(desktopPath, "RI_API_Log.txt")
-                System.IO.File.AppendAllText(filePath, sb.ToString(), Encoding.UTF8)
+                Dim entry = ApiDiagnosticRecord(kind, status)
+                System.Diagnostics.Debug.WriteLine(entry)
+                Dim desktop = System.Environment.GetFolderPath(System.Environment.SpecialFolder.DesktopDirectory)
+                If System.String.IsNullOrEmpty(desktop) Then Return
+                Dim name As System.String = Nothing
+                Select Case kind
+                    Case ApiEvent.GetSent
+                        name = "RI_Debug_Sent_Get.json"
+                    Case ApiEvent.GetResponse
+                        name = "RI_Debug_Received_GET.json"
+                    Case ApiEvent.PostSent, ApiEvent.MultipartSent, ApiEvent.SseRequest
+                        name = "RI_Debug_Sent.json"
+                    Case ApiEvent.Response, ApiEvent.MultipartResponse, ApiEvent.SseResponse
+                        name = "RI_Debug_Received.json"
+                End Select
+                SyncLock ApiDiagnosticLock
+                    System.IO.File.AppendAllText(System.IO.Path.Combine(desktop, "RI_API_Log.txt"), entry & System.Environment.NewLine, System.Text.Encoding.UTF8)
+                    If name IsNot Nothing Then System.IO.File.WriteAllText(System.IO.Path.Combine(desktop, name), entry, System.Text.Encoding.UTF8)
+                End SyncLock
             Catch
-                ' Silent fail — debug logging must never disrupt the main flow.
+                System.Diagnostics.Trace.TraceWarning("Red Ink could not save the API diagnostic event.")
             End Try
         End Sub
 
-
-
-
-
+        Public NotInheritable Class SafeApiFailure
+            Inherits System.IO.IOException
+            Public ReadOnly Property StatusCode As System.Int32
+            Public Sub New(code As System.Int32)
+                MyBase.New("The model endpoint returned HTTP " & code.ToString(System.Globalization.CultureInfo.InvariantCulture) & ". Check the endpoint and service limits.")
+                If code >= 300 AndAlso code <= 599 Then StatusCode = code
+            End Sub
+        End Class
         ''' <summary>
         ''' Splits <paramref name="headerNames"/> and <paramref name="headerValues"/> on the "¦" separator
         ''' and adds each valid (non-empty) pair to <paramref name="headers"/>.
@@ -2829,12 +2847,17 @@ PostProcess:
 
             ' 7) if all attempts fail, show error dialog
             If Not written Then
-                Debug.WriteLine(
-            $"Error writing log file '{filePath}'. " &
-            $"Entry was:{Environment.NewLine}{entryText}"
-        )
+                System.Diagnostics.Debug.WriteLine("Red Ink could not save a usage log entry.")
             End If
         End Sub
+
+        ' Apply the same bound to raw response extraction and both hosts.
+        ' A timeout must never promote an unclassified response to final prose.
+        Public Shared Function MatchesToolResponse(response As System.String, pattern As System.String) As System.Boolean
+            Return System.Text.RegularExpressions.Regex.IsMatch(response, pattern,
+                System.Text.RegularExpressions.RegexOptions.Singleline Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                System.TimeSpan.FromMilliseconds(500))
+        End Function
 
         ''' <summary>
         ''' Extracts response content from a JSON object using the configured response key/template and handles error payloads.
@@ -2846,23 +2869,22 @@ PostProcess:
         ''' <param name="DetectToolCall">Regex pattern for tool call detection.</param>
         ''' <param name="binaryOutputDirectory">Optional directory where binary outputs (images) are saved instead of the Desktop.</param>
         ''' <returns>Extracted response text; empty string on handled error.</returns>
-        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False) As String
+        Private Shared Function HandleObject(jsonObject As Newtonsoft.Json.Linq.JObject, ResponseKey As String, ResponseText As String, RKMode As Integer, DetectToolCall As String, Optional binaryOutputDirectory As String = Nothing, Optional Hidesplash As Boolean = False, Optional propagateFailure As System.Boolean = False, Optional textOnly As System.Boolean = False) As String
 
             ' Extract the "error" segment
             Dim text As String = FindJsonProperty(jsonObject, "error")
 
             If Not String.IsNullOrEmpty(text) Then
-                text = FindJsonProperty(jsonObject, "message")
-                If propagateFailure Then Throw New System.IO.IOException("The model service rejected the request. " & Left(If(text, ""), 256))
+                If propagateFailure Then Throw New System.IO.IOException("The model service rejected the request. Check the API settings.")
                 If Not Hidesplash Then
-                    ShowCustomMessageBox($"The LLM API generated the following error message: {Environment.NewLine}{text}{Environment.NewLine}{ResponseText}")
+                    ShowCustomMessageBox("The model service rejected the request. Check the API settings.")
                 End If
                 Return ""
             Else
 
                 text = ""
 
-                Dim ImageFile As String = ImageDecoder.DecodeAndSaveImage(jsonObject, binaryOutputDirectory)
+                Dim ImageFile As System.String = If(textOnly, System.String.Empty, ImageDecoder.DecodeAndSaveImage(jsonObject, binaryOutputDirectory))
                 If Not String.IsNullOrWhiteSpace(ImageFile) Then
                     text = vbCrLf & "Image saved to: " & ImageFile & vbCrLf
                     text = text.Replace("\", "\\")
@@ -2870,7 +2892,7 @@ PostProcess:
 
                 If ResponseKey = "JSON" OrElse
                   (Not String.IsNullOrWhiteSpace(DetectToolCall) AndAlso
-                   Regex.IsMatch(ResponseText, DetectToolCall, RegexOptions.Singleline Or RegexOptions.CultureInvariant)) Then
+                   MatchesToolResponse(ResponseText, DetectToolCall)) Then
 
                     text = ResponseText
                 Else
@@ -2996,16 +3018,14 @@ PostProcess:
 
                 ' 5. Build output: if any citation was found, format them; otherwise fall back.
                 If citationList.Count > 0 Then
-                    Debug.WriteLine("Citations: " & String.Join(", ", citationList))
                     Return FormatCitations(citationList)
                 Else
                     Dim result As String = ExtractSimpleCitations(OriginalJsonObj)
-                    Debug.WriteLine("Fallback Result = " & result)
                     Return result
                 End If
 
             Catch ex As Exception
-                Debug.WriteLine("Error parsing citations: " & ex.Message)
+                Debug.WriteLine("Error parsing citations: ")
             End Try
 
             Return String.Empty
@@ -3068,7 +3088,7 @@ PostProcess:
                 End If
 
             Catch ex As Exception
-                Debug.WriteLine("Error processing citation object: " & ex.Message)
+                Debug.WriteLine("Error processing citation object: ")
             End Try
         End Sub
 
@@ -3089,7 +3109,7 @@ PostProcess:
                     citationList.Add($"Source: {title} | Authors: {If(authors, "Unknown")} | DOI: {If(doi, "N/A")} | URL: {uri}")
                 End If
             Catch ex As Exception
-                Debug.WriteLine("Error processing metadata source: " & ex.Message)
+                Debug.WriteLine("Error processing metadata source: ")
             End Try
         End Sub
 
@@ -3148,7 +3168,7 @@ PostProcess:
                 citationList.Add(sb.ToString())
                 sourceUris.Add(uri)
             Catch ex As Exception
-                Debug.WriteLine("Error adding source: " & ex.Message)
+                Debug.WriteLine("Error adding source: ")
             End Try
         End Sub
 
@@ -3169,7 +3189,7 @@ PostProcess:
                     End If
                 Next
             Catch ex As Exception
-                Debug.WriteLine("Error processing legacy citations: " & ex.Message)
+                Debug.WriteLine("Error processing legacy citations: ")
             End Try
         End Sub
 
@@ -3186,7 +3206,7 @@ PostProcess:
                     Return $"https://doi.org/{doiMatch.Groups(1).Value.TrimEnd("."c)}"
                 End If
             Catch ex As Exception
-                Debug.WriteLine("DOI extraction error: " & ex.Message)
+                Debug.WriteLine("DOI extraction error: ")
             End Try
             Return String.Empty
         End Function
@@ -3203,7 +3223,7 @@ PostProcess:
                     Return uriMatch.Groups(1).Value
                 End If
             Catch ex As Exception
-                Debug.WriteLine("Harvard URI extraction error: " & ex.Message)
+                Debug.WriteLine("Harvard URI extraction error: ")
             End Try
             Return String.Empty
         End Function
@@ -3277,7 +3297,7 @@ PostProcess:
                 Return simpleCitationOutput.ToString()
 
             Catch ex As Exception
-                Debug.WriteLine("Error parsing JSON for simple citations: " & ex.Message)
+                Debug.WriteLine("Error parsing JSON for simple citations: ")
             End Try
 
             Return String.Empty
@@ -3362,7 +3382,7 @@ PostProcess:
                 Next
 
             Catch ex As System.Exception
-                System.Diagnostics.Debug.WriteLine("Error processing groundingSupports: " & ex.Message)
+                System.Diagnostics.Debug.WriteLine("Error processing groundingSupports: ")
             End Try
         End Sub
 
@@ -3506,22 +3526,7 @@ PostProcess:
                     currentexpiry = context.TokenExpiry
                 End If
 
-                If context.INI_APIDebug Then
-                    Dim dbg As New StringBuilder()
-                    dbg.AppendLine("[OAuth2 Debug] GetFreshAccessToken called")
-                    dbg.AppendLine($"  SecondAPI       = {SecondAPI}")
-                    dbg.AppendLine($"  clientEmail     = {If(String.IsNullOrWhiteSpace(clientEmail), "(empty)", clientEmail)}")
-                    dbg.AppendLine($"  ClientScopes    = {If(String.IsNullOrWhiteSpace(ClientScopes), "(empty)", ClientScopes)}")
-                    dbg.AppendLine($"  AuthServer      = {If(String.IsNullOrWhiteSpace(AuthServer), "(empty)", AuthServer)}")
-                    dbg.AppendLine($"  TLife           = {TLife}")
-                    dbg.AppendLine($"  PrivateKey len  = {If(PrivateKey IsNot Nothing, PrivateKey.Length.ToString(), "Nothing")}")
-                    dbg.AppendLine($"  Private key     = {If(System.String.IsNullOrEmpty(PrivateKey), "(empty)", "present")}")
-                    dbg.AppendLine($"  Cached token    = {If(System.String.IsNullOrEmpty(accessToken), "(empty)", "present")}")
-                    dbg.AppendLine($"  Token expiry    = {currentexpiry:yyyy-MM-dd HH:mm:ss} UTC")
-                    dbg.AppendLine($"  UtcNow          = {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC")
-                    dbg.AppendLine($"  Token expired?  = {DateTime.UtcNow >= currentexpiry}")
-                    WriteDebugError(dbg.ToString())
-                End If
+                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.AuthStarted)
 
                 If Not String.IsNullOrWhiteSpace(AuthServer) AndAlso AuthServer.Contains("¦") Then
                     Dim cacheKey As String = BuildMCPTokenCacheKey(clientEmail, AuthServer)
@@ -3533,14 +3538,14 @@ PostProcess:
                        DateTime.UtcNow < cached.ExpiryUtc Then
 
                         If context.INI_APIDebug Then
-                            WriteDebugError("[OAuth2 Debug] Using cached MCP access token from MCP token cache.")
+                            WriteApiDiagnostic(ApiEvent.AuthCached)
                         End If
 
                         Return cached.AccessToken
                     End If
 
                     If context.INI_APIDebug Then
-                        WriteDebugError("[OAuth2 Debug] MCP token cache miss, expired, or forced refresh — acquiring fresh token via interactive flow.")
+                        WriteApiDiagnostic(ApiEvent.AuthRefresh)
                     End If
 
                     If IsHeadlessExecution Then RequireInteractiveExecution("model OAuth authorization", "noninteractive_auth_required")
@@ -3608,25 +3613,15 @@ PostProcess:
                 GoogleOAuthHelper.token_uri = AuthServer
                 GoogleOAuthHelper.token_life = If(TLife > 0, TLife, 3600)
 
-                If context.INI_APIDebug Then
-                    Dim dbg As New StringBuilder()
-                    dbg.AppendLine("[OAuth2 Debug] PEM key prepared")
-                    dbg.AppendLine($"  Formatted key length = {GoogleOAuthHelper.private_key.Length}")
-                    dbg.AppendLine($"  Starts with BEGIN    = {GoogleOAuthHelper.private_key.StartsWith("-----BEGIN")}")
-                    dbg.AppendLine($"  Contains real LF     = {GoogleOAuthHelper.private_key.Contains(vbLf)}")
-                    dbg.AppendLine($"  Contains literal \n  = {GoogleOAuthHelper.private_key.Contains("\n")}")
-                    dbg.AppendLine($"  token_life           = {GoogleOAuthHelper.token_life}")
-                    WriteDebugError(dbg.ToString())
-                End If
 
                 If String.IsNullOrEmpty(accessToken) OrElse DateTime.UtcNow >= currentexpiry Then
                     ' Token is missing or expired, fetch a new one.
-                    If context.INI_APIDebug Then WriteDebugError("[OAuth2 Debug] Token missing or expired — calling GetAccessToken()...")
+                    If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.AuthRefresh)
 
                     accessToken = Await GoogleOAuthHelper.GetAccessToken()
 
                     If context.INI_APIDebug Then
-                        WriteDebugError($"[OAuth2 Debug] GetAccessToken() returned: {If(System.String.IsNullOrEmpty(accessToken), "(empty — FAILED)", "token present")}")
+                        WriteApiDiagnostic(If(System.String.IsNullOrEmpty(accessToken), ApiEvent.AuthFailure, ApiEvent.AuthReady))
                     End If
 
                     If SecondAPI Then
@@ -3637,7 +3632,7 @@ PostProcess:
                         context.DecodedAPI = accessToken
                     End If
                 Else
-                    If context.INI_APIDebug Then WriteDebugError("[OAuth2 Debug] Using cached token (not expired).")
+                    If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.AuthCached)
                 End If
 
                 Return accessToken
@@ -3645,11 +3640,11 @@ PostProcess:
             Catch ex As System.OperationCanceledException When cancellationToken.IsCancellationRequested
                 Throw
             Catch ex As System.Exception
-                If IsHeadlessExecution OrElse TypeOf context Is IsolatedModelCallContext Then Throw
+                If IsHeadlessExecution OrElse TypeOf context Is IsolatedModelCallContext Then Throw New System.InvalidOperationException("OAuth authentication failed. Verify the account and service settings.")
                 ' Handle exceptions explicitly with System.Exception
-                If context.INI_APIDebug Then WriteDebugError("[OAuth2 Debug] Exception in GetFreshAccessToken.", "", "", "", ex)
+                If context.INI_APIDebug Then WriteApiDiagnostic(ApiEvent.AuthFailure)
                 If Not silent Then
-                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error while fetching an access token: " & ex.Message, "Error")
+                    Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("OAuth authentication failed. Verify the account and service settings.", "Error")
                 End If
                 If SecondAPI Then
                     context.DecodedAPI_2 = String.Empty

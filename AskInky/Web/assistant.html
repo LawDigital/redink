@@ -25,6 +25,7 @@
         <textarea id="question" class="desktop-field" maxlength="200000" spellcheck="true" data-title="desktop.questionTip" data-placeholder="desktop.questionPlaceholder" disabled></textarea>
         <div class="action-rail"><button id="send-button" type="button" class="action-btn-primary icon-button" data-title="desktop.sendTip" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-6.8 18-3.6-7.6L3 9.8 21 3Z"/><path d="M21 3 10.6 13.4"/></svg>
+            <svg class="stop-sign" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
         </button></div>
     <div id="mode-row" class="mode-row" hidden>
         <label class="mode-toggle" id="web-option" hidden data-title="desktop.mode.webTip"><input id="web-mode" type="checkbox"><span data-text="desktop.mode.web"></span></label>
@@ -35,6 +36,7 @@
         <div id="answer-scroll" class="answer-scroll" tabindex="0" data-title="desktop.answerTip">
             <div id="answer" class="answer-content result-text"></div>
         </div>
+        <div id="replace-missing" class="replace-missing" role="note" hidden></div>
         <div id="answer-navigation" class="answer-navigation" hidden>
             <button id="copy-source-button" type="button" class="quick-access-btn icon-button" data-title="desktop.copySourceTip" disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h1"/></svg>

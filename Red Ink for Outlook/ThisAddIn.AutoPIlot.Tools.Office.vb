@@ -103,6 +103,13 @@ Partial Public Class ThisAddIn
         Dim repositoryDefaultsExplicitlyDisabled As System.Boolean =
             Not GetArgBool(args, "use_repository_default_design", True)
 
+        Dim userDesign = context.SequencingState.RequestedDesign
+        Dim authorizedDesign = explicitRepositoryDesign AndAlso Not System.String.IsNullOrWhiteSpace(userDesign) AndAlso
+            System.String.Equals(userDesign, GetArgString(args, "design_name").Trim(), System.StringComparison.OrdinalIgnoreCase)
+        context.Log($"Source format routing: application={applicationName}; namedDesign={explicitRepositoryDesign}; userAuthorized={authorizedDesign}; externalTemplate={explicitExternalTemplateCarrier}; defaultDisabled={repositoryDefaultsExplicitlyDisabled}", "diag")
+        If explicitRepositoryDesign AndAlso Not authorizedDesign Then
+            Return "The supplied source controls the design. Remove design_name and preserve the source. For a necessary reconstruction disable the repository default explicitly."
+        End If
         If explicitRepositoryDesign OrElse explicitExternalTemplateCarrier OrElse repositoryDefaultsExplicitlyDisabled Then
             Return System.String.Empty
         End If
@@ -504,6 +511,18 @@ Partial Public Class ThisAddIn
                     End If
                 End If
 
+            End If
+
+            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "PowerPoint", context)
+            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
+                response.Success = False
+                response.ErrorMessage = sourceFormatRoutingError
+                response.Response = sourceFormatRoutingError
+                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
+                Return response
+            End If
+
+            If context IsNot Nothing Then
                 If Not String.IsNullOrWhiteSpace(requestedDesignName) Then context.RequiredPowerPointDesignName = requestedDesignName
                 If Not String.IsNullOrWhiteSpace(requestedTemplateAttachmentName) Then context.RequiredPowerPointTemplateAttachmentName = requestedTemplateAttachmentName
             End If
@@ -514,15 +533,6 @@ Partial Public Class ThisAddIn
                 New String() {"style_preset", "accent_color", "secondary_color", "font_name", "aspect_ratio", "footer_text", "show_slide_numbers", "text_color", "muted_color", "light_color", "line_color", "green_color", "red_color", "amber_color", "preserve_template_slides"},
                 New String() {".pptx", ".potx"},
                 context)
-
-            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "PowerPoint", context)
-            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
-                response.Success = False
-                response.ErrorMessage = sourceFormatRoutingError
-                response.Response = sourceFormatRoutingError
-                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
-                Return response
-            End If
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
@@ -740,6 +750,7 @@ Partial Public Class ThisAddIn
                 DiagnoseAutoPilotPowerPointOpenXmlPackage(outputPath, context)
 
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
                 Dim templateNote As String = If(templatePath IsNot Nothing, $", based on template '{templateName}'", "")
                 Dim designNote As String = BuildDesignExecutionNote(design)
                 response.Success = True
@@ -6203,7 +6214,8 @@ Partial Public Class ThisAddIn
                         Dim sCells As JArray = Nothing
                         Dim sCellsToken = sheetObj("cells")
                         If TypeOf sCellsToken Is JArray Then sCells = DirectCast(sCellsToken, JArray)
-                        If sCells IsNot Nothing AndAlso sCells.Count > 0 Then
+                        If (sCells IsNot Nothing AndAlso sCells.Count > 0) OrElse sheetObj("data_validations") IsNot Nothing Then
+                            If sCells Is Nothing Then sCells = New JArray()
                             sheetDefs.Add((sName, sCells))
                             sheetObjs.Add(sheetObj)
                         End If
@@ -6231,13 +6243,6 @@ Partial Public Class ThisAddIn
                 sheetObjs.Add(Nothing)
             End If
 
-            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
-                toolCall.Arguments,
-                "Excel",
-                New String() {"professional_layout", "style_preset", "accent_color", "secondary_color", "font_name", "smart_format", "header_row", "show_gridlines", "zoom", "text_color", "light_color", "line_color", "band_color"},
-                New String() {".xltx"},
-                context)
-
             Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Excel", context)
             If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
                 response.Success = False
@@ -6246,6 +6251,13 @@ Partial Public Class ThisAddIn
                 If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
                 Return response
             End If
+
+            Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
+                toolCall.Arguments,
+                "Excel",
+                New String() {"professional_layout", "style_preset", "accent_color", "secondary_color", "font_name", "smart_format", "header_row", "show_gridlines", "zoom", "text_color", "light_color", "line_color", "band_color"},
+                New String() {".xltx"},
+                context)
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
@@ -6284,7 +6296,7 @@ Partial Public Class ThisAddIn
             Dim mergeRanges = GetArgStringArray(toolCall.Arguments, "merge_ranges")
             Dim freezePane = GetArgString(toolCall.Arguments, "freeze_pane")
             Dim autoFilter = GetArgString(toolCall.Arguments, "auto_filter")
-            Dim dataValidations = ParseJsonArray(toolCall.Arguments, "data_validations")
+            Dim validationCount As System.Int32 = 0
             Dim conditionalFormats = ParseJsonArray(toolCall.Arguments, "conditional_formats")
             Dim charts = ParseJsonArray(toolCall.Arguments, "charts")
             Dim tables = ParseJsonArray(toolCall.Arguments, "tables")
@@ -6381,7 +6393,6 @@ Partial Public Class ThisAddIn
                                                            Dim sMergeRanges = GetArgStringArray(sArgs, "merge_ranges")
                                                            Dim sFreezePane = GetArgString(sArgs, "freeze_pane")
                                                            Dim sAutoFilter = GetArgString(sArgs, "auto_filter")
-                                                           Dim sDataValidations = ParseJsonArray(sArgs, "data_validations")
                                                            Dim sConditionalFormats = ParseJsonArray(sArgs, "conditional_formats")
                                                            Dim sPrintSetup As JObject = Nothing
                                                            If sArgs.ContainsKey("print_setup") Then
@@ -6460,11 +6471,6 @@ Partial Public Class ThisAddIn
                                                                End Try
                                                            End If
 
-                                                           ' ── Data validations ──
-                                                           If sDataValidations IsNot Nothing Then
-                                                               ApplyDataValidations(ws, sDataValidations)
-                                                           End If
-
                                                            ' ── Conditional formatting ──
                                                            If sConditionalFormats IsNot Nothing Then
                                                                ApplyConditionalFormats(ws, sConditionalFormats)
@@ -6508,6 +6514,25 @@ Partial Public Class ThisAddIn
                                                        Next
                                                    End If
 
+                                                   ' Resolve list sources only after all sheets, tables and workbook names exist.
+                                                   For sheetIdx = 0 To sheetDefs.Count - 1
+                                                       Dim args = BuildSheetArgs(excelArgs, sheetIdx = 0, If(sheetIdx < sheetObjs.Count, sheetObjs(sheetIdx), Nothing))
+                                                       If Not args.ContainsKey("data_validations") Then Continue For
+                                                       Dim rules = TryCast(args("data_validations"), Newtonsoft.Json.Linq.JArray)
+                                                       If rules Is Nothing Then Throw New System.ArgumentException("data_validations must be an array.")
+                                                       Dim ws = CType(wb.Worksheets(sheetIdx + 1), Microsoft.Office.Interop.Excel.Worksheet)
+                                                       Try
+                                                           For Each token In rules
+                                                               Dim rule = TryCast(token, Newtonsoft.Json.Linq.JObject)
+                                                               If rule Is Nothing Then Throw New System.ArgumentException("Expected a data validation object.")
+                                                               ApplyDataValidation(wb, ws, rule)
+                                                               validationCount += 1
+                                                           Next
+                                                       Finally
+                                                           APExcelReleaseComObject(ws)
+                                                       End Try
+                                                   Next
+
                                                    ' ── VBA modules ──
                                                    If hasVba AndAlso vbaModules IsNot Nothing Then
                                                        ApplyVbaModules(wb, vbaModules)
@@ -6518,9 +6543,6 @@ Partial Public Class ThisAddIn
                                                    session.SaveWorkbook(wb, outputPath, CType(fmt, Microsoft.Office.Interop.Excel.XlFileFormat))
                                                    Return True
 
-                                               Catch ex As System.Exception
-                                                   Debug.WriteLine($"CreateExcel error: {ex.Message}")
-                                                   Return False
                                                Finally
                                                    If session IsNot Nothing Then session.CloseWorkbook(wb)
                                                End Try
@@ -6528,12 +6550,13 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) Then
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
 
                 Dim featureList As New List(Of String)()
                 If sheetDefs.Count > 1 Then featureList.Add($"{sheetDefs.Count} sheets")
                 featureList.Add($"{totalCells} cells")
                 If mergeRanges.Count > 0 Then featureList.Add($"{mergeRanges.Count} merged range(s)")
-                If dataValidations IsNot Nothing AndAlso dataValidations.Count > 0 Then featureList.Add($"{dataValidations.Count} validation(s)")
+                If validationCount > 0 Then featureList.Add($"{validationCount} validation(s)")
                 If conditionalFormats IsNot Nothing AndAlso conditionalFormats.Count > 0 Then featureList.Add($"{conditionalFormats.Count} conditional format(s)")
                 If tables IsNot Nothing AndAlso tables.Count > 0 Then featureList.Add($"{tables.Count} table(s)")
                 If charts IsNot Nothing AndAlso charts.Count > 0 Then featureList.Add($"{charts.Count} chart(s)")
@@ -7483,103 +7506,188 @@ Partial Public Class ThisAddIn
         Return result
     End Function
 
+    Private Shared Function FindExcelListName(names As Microsoft.Office.Interop.Excel.Names, key As System.String) As Microsoft.Office.Interop.Excel.Name
+        Try
+            Return names.Item(key)
+        Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H800A03EC OrElse ex.ErrorCode = &H8002000B
+            Return Nothing
+        End Try
+    End Function
+
+    Private Shared Function ResolveExcelListFormula(wb As Microsoft.Office.Interop.Excel.Workbook, target As Microsoft.Office.Interop.Excel.Worksheet, rule As JObject, formula As System.String) As System.String
+        Dim sheetName = rule.Value(Of System.String)("source_sheet")
+        Dim address = rule.Value(Of System.String)("source_range")
+        Dim raw = If(formula, System.String.Empty).Trim()
+        Const a1 As System.String = "\$?[A-Za-z]{1,3}\$?[1-9][0-9]*(?::\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)?"
+        If sheetName Is Nothing AndAlso address Is Nothing Then
+            Dim reference = System.Text.RegularExpressions.Regex.Match(raw, "^=?('(?:[^']|'')+'|[^=!'(),]+)!(" & a1 & ")$")
+            If Not reference.Success Then
+                If raw.Length = 0 Then Throw New System.ArgumentException("Specify a list formula or source_sheet and source_range.")
+                Return raw
+            End If
+            sheetName = reference.Groups(1).Value
+            If sheetName.StartsWith("'") Then sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'")
+            address = reference.Groups(2).Value
+        ElseIf raw.Length > 0 Then
+            Throw New System.ArgumentException("Supply either formula1 or a worksheet source.")
+        End If
+        If System.String.IsNullOrWhiteSpace(sheetName) OrElse Not System.Text.RegularExpressions.Regex.IsMatch(If(address, ""), "^" & a1 & "$") Then
+            Throw New System.ArgumentException("Specify a source worksheet and a one-dimensional A1 range.")
+        End If
+
+        Dim source As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+        Dim cells As Microsoft.Office.Interop.Excel.Range = Nothing
+        Dim listName As Microsoft.Office.Interop.Excel.Name = Nothing
+        Try
+            source = CType(wb.Worksheets(sheetName), Microsoft.Office.Interop.Excel.Worksheet)
+            cells = source.Range(address)
+            If cells.Rows.Count > 1 AndAlso cells.Columns.Count > 1 Then Throw New System.ArgumentException("A list source must occupy one row or column.")
+            Dim absolute = cells.Address(True, True)
+            Dim refersTo = "='" & source.Name.Replace("'", "''") & "'!" & absolute
+            Dim stem = "_RI_List_" & source.CodeName & "_" & absolute.Replace("$", "").Replace(":", "_")
+            Dim key = stem
+            ' Never overwrite existing names. Reuse only the exact same source, including after a retry.
+            Dim names As Microsoft.Office.Interop.Excel.Names = wb.Names
+            Try
+                For suffix As System.Int32 = 0 To names.Count + 1
+                    If suffix > 0 Then key = stem & "_" & suffix.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    Dim localName As Microsoft.Office.Interop.Excel.Name = FindExcelListName(names, "'" & target.Name.Replace("'", "''") & "'!" & key)
+                    If localName IsNot Nothing Then
+                        APExcelReleaseComObject(localName)
+                        Continue For
+                    End If
+                    listName = FindExcelListName(names, key)
+                    If listName Is Nothing Then
+                        listName = names.Add(Name:=key, RefersTo:=refersTo)
+                        Return "=" & key
+                    End If
+                    Dim bound As Microsoft.Office.Interop.Excel.Range = Nothing
+                    Try
+                        Try
+                            bound = listName.RefersToRange
+                        Catch ex As System.Runtime.InteropServices.COMException
+                            ' A pre-existing name may refer to a constant.
+                        End Try
+                        If bound IsNot Nothing AndAlso System.String.Equals(bound.Address(True, True, External:=True), cells.Address(True, True, External:=True), System.StringComparison.OrdinalIgnoreCase) Then Return "=" & key
+                    Finally
+                        APExcelReleaseComObject(bound)
+                        APExcelReleaseComObject(listName)
+                        listName = Nothing
+                    End Try
+                Next
+                Throw New System.InvalidOperationException("Could not reserve a workbook name for the list source.")
+            Finally
+                APExcelReleaseComObject(names)
+            End Try
+        Finally
+            APExcelReleaseComObject(listName)
+            APExcelReleaseComObject(cells)
+            APExcelReleaseComObject(source)
+        End Try
+    End Function
+
     ''' <summary>
     ''' Applies data validation rules to a worksheet.
     ''' </summary>
-    Private Shared Sub ApplyDataValidations(ws As Microsoft.Office.Interop.Excel.Worksheet,
-                                              validations As List(Of JObject))
-        For Each dvObj In validations
-            Dim dvRange As Microsoft.Office.Interop.Excel.Range = Nothing
-            Try
-                Dim rangeName = dvObj.Value(Of String)("range")
-                If String.IsNullOrWhiteSpace(rangeName) Then Continue For
+    Private Shared Sub ApplyDataValidation(wb As Microsoft.Office.Interop.Excel.Workbook, ws As Microsoft.Office.Interop.Excel.Worksheet, dvObj As JObject)
+        Dim dvRange As Microsoft.Office.Interop.Excel.Range = Nothing
+        Try
+            Dim rangeName = dvObj.Value(Of String)("range")
+            If String.IsNullOrWhiteSpace(rangeName) Then Throw New System.ArgumentException("Missing validation target range.")
 
-                dvRange = ws.Range(rangeName)
-                dvRange.Validation.Delete() ' Clear existing validation
+            dvRange = ws.Range(rangeName)
 
-                Dim dvType = If(dvObj.Value(Of String)("type"), "list").ToLowerInvariant()
-                Dim formula1 = dvObj.Value(Of String)("formula1")
-                Dim formula2 = dvObj.Value(Of String)("formula2")
-                Dim operatorStr = If(dvObj.Value(Of String)("operator"), "between").ToLowerInvariant()
+            Dim dvType = If(dvObj.Value(Of String)("type"), "list").ToLowerInvariant()
+            Dim formula1 = dvObj.Value(Of String)("formula1")
+            Dim formula2 = dvObj.Value(Of String)("formula2")
+            Dim operatorStr = If(dvObj.Value(Of String)("operator"), "between").ToLowerInvariant()
 
-                ' Map type to Excel constant
-                Dim xlType As Integer
-                Select Case dvType
-                    Case "list" : xlType = 3 ' xlValidateList
-                    Case "whole_number" : xlType = 1 ' xlValidateWholeNumber
-                    Case "decimal" : xlType = 2 ' xlValidateDecimal
-                    Case "date" : xlType = 4 ' xlValidateDate
-                    Case "text_length" : xlType = 6 ' xlValidateTextLength
-                    Case "custom" : xlType = 7 ' xlValidateCustom
-                    Case Else : xlType = 3
-                End Select
+            ' Map type to Excel constant
+            Dim xlType As Integer
+            Select Case dvType
+                Case "list" : xlType = 3 ' xlValidateList
+                Case "whole_number" : xlType = 1 ' xlValidateWholeNumber
+                Case "decimal" : xlType = 2 ' xlValidateDecimal
+                Case "date" : xlType = 4 ' xlValidateDate
+                Case "text_length" : xlType = 6 ' xlValidateTextLength
+                Case "custom" : xlType = 7 ' xlValidateCustom
+                Case Else : xlType = 3
+            End Select
 
-                ' Map operator to Excel constant
-                Dim xlOp As Integer = 1 ' xlBetween
-                Select Case operatorStr
-                    Case "between" : xlOp = 1
-                    Case "not_between" : xlOp = 2
-                    Case "equal" : xlOp = 3
-                    Case "not_equal" : xlOp = 4
-                    Case "greater_than" : xlOp = 5
-                    Case "less_than" : xlOp = 6
-                    Case "greater_than_or_equal" : xlOp = 7
-                    Case "less_than_or_equal" : xlOp = 8
-                End Select
+            ' Map operator to Excel constant
+            Dim xlOp As Integer = 1 ' xlBetween
+            Select Case operatorStr
+                Case "between" : xlOp = 1
+                Case "not_between" : xlOp = 2
+                Case "equal" : xlOp = 3
+                Case "not_equal" : xlOp = 4
+                Case "greater_than" : xlOp = 5
+                Case "less_than" : xlOp = 6
+                Case "greater_than_or_equal" : xlOp = 7
+                Case "less_than_or_equal" : xlOp = 8
+            End Select
 
-                If dvType = "list" Then
-                    Dim cleanedFormula1 = formula1
-                    If Not String.IsNullOrWhiteSpace(cleanedFormula1) Then
-                        Dim parts = cleanedFormula1.Split(","c)
-                        For i = 0 To parts.Length - 1
-                            parts(i) = parts(i).Trim().Trim(""""c).Trim("'"c)
-                        Next
-                        cleanedFormula1 = String.Join(",", parts)
-                    End If
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Formula1:=cleanedFormula1)
-                ElseIf Not String.IsNullOrWhiteSpace(formula2) Then
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Operator:=xlOp,
-                                           Formula1:=formula1, Formula2:=formula2)
-                Else
-                    dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
-                                           Operator:=xlOp,
-                                           Formula1:=formula1)
+            If xlType = 3 Then
+                formula1 = ResolveExcelListFormula(wb, ws, dvObj, formula1)
+            End If
+            dvRange.Validation.Delete()
+            If xlType = 3 Then
+                Dim cleanedFormula1 = formula1
+                If Not cleanedFormula1.StartsWith("=", System.StringComparison.Ordinal) Then
+                    Dim parts = cleanedFormula1.Split(","c)
+                    For i = 0 To parts.Length - 1
+                        parts(i) = parts(i).Trim().Trim(""""c).Trim("'"c)
+                    Next
+                    cleanedFormula1 = String.Join(",", parts)
                 End If
-
-                ' Show dropdown for list type
-                Dim showDropdown = dvObj("show_dropdown")
-                If showDropdown IsNot Nothing AndAlso showDropdown.Type = JTokenType.Boolean Then
-                    dvRange.Validation.InCellDropdown = CBool(showDropdown)
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Formula1:=cleanedFormula1)
+                Dim savedSource = CStr(dvRange.Validation.Formula1)
+                If CInt(dvRange.Validation.Type) <> xlType OrElse System.String.IsNullOrWhiteSpace(savedSource) OrElse
+                   (cleanedFormula1.StartsWith("=_RI_List_", System.StringComparison.OrdinalIgnoreCase) AndAlso Not System.String.Equals(savedSource, cleanedFormula1, System.StringComparison.OrdinalIgnoreCase)) Then
+                    Throw New System.InvalidOperationException("Excel did not retain the requested list source.")
                 End If
+            ElseIf Not String.IsNullOrWhiteSpace(formula2) Then
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Operator:=xlOp,
+                                       Formula1:=formula1, Formula2:=formula2)
+            Else
+                dvRange.Validation.Add(Type:=xlType, AlertStyle:=1,
+                                       Operator:=xlOp,
+                                       Formula1:=formula1)
+            End If
 
-                ' Input message
-                Dim inputTitle = dvObj.Value(Of String)("input_title")
-                Dim inputMsg = dvObj.Value(Of String)("input_message")
-                If Not String.IsNullOrWhiteSpace(inputTitle) OrElse Not String.IsNullOrWhiteSpace(inputMsg) Then
-                    dvRange.Validation.ShowInput = True
-                    If Not String.IsNullOrWhiteSpace(inputTitle) Then dvRange.Validation.InputTitle = inputTitle
-                    If Not String.IsNullOrWhiteSpace(inputMsg) Then dvRange.Validation.InputMessage = inputMsg
-                End If
+            ' Show dropdown for list type
+            Dim showDropdown = dvObj("show_dropdown")
+            If showDropdown IsNot Nothing AndAlso showDropdown.Type = JTokenType.Boolean Then
+                dvRange.Validation.InCellDropdown = CBool(showDropdown)
+            End If
 
-                ' Error message
-                Dim errorTitle = dvObj.Value(Of String)("error_title")
-                Dim errorMsg = dvObj.Value(Of String)("error_message")
-                If Not String.IsNullOrWhiteSpace(errorTitle) OrElse Not String.IsNullOrWhiteSpace(errorMsg) Then
-                    dvRange.Validation.ShowError = True
-                    If Not String.IsNullOrWhiteSpace(errorTitle) Then dvRange.Validation.ErrorTitle = errorTitle
-                    If Not String.IsNullOrWhiteSpace(errorMsg) Then dvRange.Validation.ErrorMessage = errorMsg
-                End If
+            ' Input message
+            Dim inputTitle = dvObj.Value(Of String)("input_title")
+            Dim inputMsg = dvObj.Value(Of String)("input_message")
+            If Not String.IsNullOrWhiteSpace(inputTitle) OrElse Not String.IsNullOrWhiteSpace(inputMsg) Then
+                dvRange.Validation.ShowInput = True
+                If Not String.IsNullOrWhiteSpace(inputTitle) Then dvRange.Validation.InputTitle = inputTitle
+                If Not String.IsNullOrWhiteSpace(inputMsg) Then dvRange.Validation.InputMessage = inputMsg
+            End If
 
-            Catch ex As System.Exception
-                Debug.WriteLine($"Data validation error: {ex.Message}")
-            Finally
-                If dvRange IsNot Nothing Then
-                    Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(dvRange) : Catch : End Try
-                End If
-            End Try
-        Next
+            ' Error message
+            Dim errorTitle = dvObj.Value(Of String)("error_title")
+            Dim errorMsg = dvObj.Value(Of String)("error_message")
+            If Not String.IsNullOrWhiteSpace(errorTitle) OrElse Not String.IsNullOrWhiteSpace(errorMsg) Then
+                dvRange.Validation.ShowError = True
+                If Not String.IsNullOrWhiteSpace(errorTitle) Then dvRange.Validation.ErrorTitle = errorTitle
+                If Not String.IsNullOrWhiteSpace(errorMsg) Then dvRange.Validation.ErrorMessage = errorMsg
+            End If
+
+        Catch ex As System.Exception
+            Throw New System.InvalidOperationException($"Validation on {ws.Name}!{dvObj.Value(Of String)("range")} failed: {ex.Message}", ex)
+        Finally
+            If dvRange IsNot Nothing Then
+                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(dvRange) : Catch : End Try
+            End If
+        End Try
     End Sub
 
     ''' <summary>
@@ -11540,7 +11648,8 @@ Partial Public Class ThisAddIn
     Private Shared Function RefreshAutoPilotGeneratedWordFields(
             outputPath As System.String,
             ByRef updatedFieldCount As System.Int32,
-            ByRef refreshError As System.String) As System.Boolean
+            ByRef refreshError As System.String,
+            ByRef refreshPhase As System.String) As System.Boolean
 
         updatedFieldCount = 0
         refreshError = System.String.Empty
@@ -11549,6 +11658,7 @@ Partial Public Class ThisAddIn
             Return False
         End If
 
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
         Try
@@ -11556,11 +11666,12 @@ Partial Public Class ThisAddIn
             ' present, use one isolated hidden Word instance at the very end so Word itself
             ' resolves its native heading/list numbering and writes the field-result cache.
             ' Never reuse the user's interactive Word instance and never persist updateFields.
-            wordApp = New Microsoft.Office.Interop.Word.Application()
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, refreshPhase)
+            refreshPhase = "word_field_refresh"
             wordApp.Visible = False
             wordApp.ScreenUpdating = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch ex As System.Exception : End Try
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
 
             doc = wordApp.Documents.Open(
                 FileName:=outputPath,
@@ -11592,10 +11703,20 @@ Partial Public Class ThisAddIn
                         fields = currentStory.Fields
                         Dim count As System.Int32 = 0
                         Try : count = fields.Count : Catch ex As System.Exception : End Try
-                        If count > 0 Then
-                            fields.Update()
-                            updatedFieldCount += count
-                        End If
+                        For fieldIndex As System.Int32 = count To 1 Step -1
+                            Dim currentField As Microsoft.Office.Interop.Word.Field = fields.Item(fieldIndex)
+                            Try
+                                ' Do not refresh external data, attached objects or nested link fields.
+                                Dim code As System.String = If(currentField.Code.Text, System.String.Empty)
+                                If System.Text.RegularExpressions.Regex.IsMatch(code, "(?i)\b(?:DDEAUTO|DDE|LINK|DATABASE|INCLUDETEXT|INCLUDEPICTURE|IMPORT|RD|INCLUDE|AUTOTEXT|ADDIN)\b") Then
+                                    System.Diagnostics.Trace.TraceWarning("Word skipped a field with external dependencies.")
+                                    Continue For
+                                End If
+                                If currentField.Update() Then updatedFieldCount += 1
+                            Finally
+                                If currentField IsNot Nothing Then System.Runtime.InteropServices.Marshal.ReleaseComObject(currentField)
+                            End Try
+                        Next
                         Try : nextStory = currentStory.NextStoryRange : Catch ex As System.Exception : nextStory = Nothing : End Try
                     Finally
                         If fields IsNot Nothing Then Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(fields) : Catch ex As System.Exception : End Try
@@ -11620,7 +11741,30 @@ Partial Public Class ThisAddIn
                 Try : wordApp.Quit(SaveChanges:=False) : Catch ex As System.Exception : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch ex As System.Exception : End Try
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
         End Try
+    End Function
+
+    ' Validate only the renderer input, after source integrity checks. Keep valid
+    ' surrogate pairs and XML whitespace intact, including Word line and tab controls.
+    Private Shared Function WordXmlText(value As System.String, ByRef replacements As System.Int32) As System.String
+        replacements = 0
+        If System.String.IsNullOrEmpty(value) Then Return value
+        Dim cleaned As System.Text.StringBuilder = Nothing
+        Dim offset As System.Int32 = 0
+        While offset < value.Length
+            If System.Char.IsSurrogatePair(value, offset) Then
+                offset += 2
+                Continue While
+            End If
+            If Not System.Xml.XmlConvert.IsXmlChar(value(offset)) Then
+                If cleaned Is Nothing Then cleaned = New System.Text.StringBuilder(value)
+                cleaned(offset) = Microsoft.VisualBasic.ChrW(&HFFFD)
+                replacements += 1
+            End If
+            offset += 1
+        End While
+        Return If(cleaned Is Nothing, value, cleaned.ToString())
     End Function
 
     Private Async Function ExecuteCreateWordDocTool(
@@ -11632,6 +11776,7 @@ Partial Public Class ThisAddIn
 
         Try
             ct.ThrowIfCancellationRequested()
+            response.DiagnosticCode = "word_content_invalid"
             Dim markdownContent As System.String = GetArgString(toolCall.Arguments, "markdown_content")
             Dim markdownPath As System.String = GetArgString(toolCall.Arguments, "markdown_path")
             Dim expectedSourceHash As System.String = GetArgString(toolCall.Arguments, "expected_source_sha256")
@@ -11667,21 +11812,31 @@ Partial Public Class ThisAddIn
             End If
             ct.ThrowIfCancellationRequested()
 
+            Dim xmlReplacements As System.Int32
+            markdownContent = WordXmlText(markdownContent, xmlReplacements)
+            Dim xmlNotice As System.String = ""
+            If xmlReplacements > 0 Then
+                xmlNotice = $"Replaced {xmlReplacements} invalid XML character(s) with U+FFFD in the Word document. Check the marked positions."
+                If context IsNot Nothing Then context.Log(xmlNotice, "warn")
+            End If
+
+            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Word", context)
+            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
+                response.Success = False
+                response.DiagnosticCode = "word_source_format"
+                response.ErrorCode = response.DiagnosticCode
+                response.ErrorMessage = sourceFormatRoutingError
+                response.Response = sourceFormatRoutingError
+                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
+                Return response
+            End If
+
             Dim design As AutoPilotDesignResolution = ResolveAutoPilotDocumentDesign(
                 toolCall.Arguments,
                 "Word",
                 New String() {"base_font_name", "base_font_size", "page_orientation", "professional_layout", "style_preset", "accent_color", "secondary_color", "text_color", "muted_color", "light_color", "line_color", "table_style_name", "header_text", "footer_text", "show_page_numbers", "use_template_styles"},
                 New String() {".dotx", ".dotm", ".docx"},
                 context)
-
-            Dim sourceFormatRoutingError As System.String = GetSourceFormatCreatorRoutingError(toolCall.Arguments, "Word", context)
-            If Not System.String.IsNullOrWhiteSpace(sourceFormatRoutingError) Then
-                response.Success = False
-                response.ErrorMessage = sourceFormatRoutingError
-                response.Response = sourceFormatRoutingError
-                If context IsNot Nothing Then context.Log(sourceFormatRoutingError, "warn")
-                Return response
-            End If
 
             If context IsNot Nothing AndAlso context.SequencingState IsNot Nothing Then
                 SharedLibrary.Agents.ToolCallSequencing.CaptureRetryInvariantArguments(toolCall.ToolName, toolCall.Arguments, context.SequencingState, toolCall.CallId)
@@ -11691,6 +11846,7 @@ Partial Public Class ThisAddIn
                HasMeaningfulToolArgument(toolCall.Arguments, "document_type") AndAlso
                (design Is Nothing OrElse design.Descriptor Is Nothing) Then
                 response.Success = False
+                response.DiagnosticCode = "word_design_missing"
                 response.ErrorMessage = If(If(design Is Nothing, System.String.Empty, design.TemplateWarning), System.String.Empty)
                 If System.String.IsNullOrWhiteSpace(response.ErrorMessage) Then response.ErrorMessage = "No configured Word design matched the requested document type. The host will not silently substitute a generic/blank design."
                 response.Response = response.ErrorMessage
@@ -11708,6 +11864,7 @@ Partial Public Class ThisAddIn
                     wordTemplateContractError) Then
 
                     response.Success = False
+                    response.DiagnosticCode = "word_template_contract"
                     response.ErrorMessage = wordTemplateContractError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11718,6 +11875,7 @@ Partial Public Class ThisAddIn
             If wordTemplateContract IsNot Nothing AndAlso wordTemplateContract.HasSlots Then
                 If String.IsNullOrWhiteSpace(design.TemplatePath) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_template_missing"
                     response.ErrorMessage = "The selected Word design declares structured template slots, but no usable Word template carrier is available."
                     response.Response = response.ErrorMessage
                     Return response
@@ -11726,6 +11884,7 @@ Partial Public Class ThisAddIn
                 Dim templateInputError As String = String.Empty
                 If Not ValidateAutoPilotWordTemplateContractInputs(wordTemplateContract, templateFields, markdownContent, templateInputError) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_template_input"
                     response.ErrorMessage = templateInputError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11747,6 +11906,7 @@ Partial Public Class ThisAddIn
                 Dim markdownStyleError As String = System.String.Empty
                 If Not SharedMethods.ValidateMarkdownParagraphStyleMap(markdownContent, paragraphStyleMap, markdownStyleError) Then
                     response.Success = False
+                    response.DiagnosticCode = "word_style_invalid"
                     response.ErrorMessage = markdownStyleError
                     response.Response = response.ErrorMessage
                     Return response
@@ -11761,6 +11921,7 @@ Partial Public Class ThisAddIn
             Dim footnoteContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordFootnoteContract(markdownContent, footnotes, footnoteContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_footnote_invalid"
                 response.ErrorMessage = footnoteContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11770,6 +11931,7 @@ Partial Public Class ThisAddIn
             If Not ValidateAutoPilotWordTableOptions(toolCall.Arguments, tableOptionsError) Then
                 response.Success = False
                 response.ErrorCode = "invalid_table_options"
+                response.DiagnosticCode = "word_table_invalid"
                 response.ErrorMessage = tableOptionsError
                 response.Response = tableOptionsError
                 Return response
@@ -11779,6 +11941,7 @@ Partial Public Class ThisAddIn
             Dim crossReferenceContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordCrossReferenceContract(markdownContent, requestedCrossReferenceCount, crossReferenceContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_reference_invalid"
                 response.ErrorMessage = crossReferenceContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11788,6 +11951,7 @@ Partial Public Class ThisAddIn
             Dim visualContractError As System.String = System.String.Empty
             If Not ValidateAutoPilotWordVisualContract(markdownContent, visuals, context, visualContractError) Then
                 response.Success = False
+                response.DiagnosticCode = "word_visual_invalid"
                 response.ErrorMessage = visualContractError
                 response.Response = response.ErrorMessage
                 Return response
@@ -11795,6 +11959,7 @@ Partial Public Class ThisAddIn
             Dim pseudoGraphicDiagnostic As System.String = System.String.Empty
             If ContainsLikelyWordPseudoGraphic(markdownContent, pseudoGraphicDiagnostic) Then
                 response.Success = False
+                response.DiagnosticCode = "word_visual_format"
                 response.ErrorMessage = pseudoGraphicDiagnostic & "Diagram-like ASCII/Unicode/Mermaid/block-character content is not allowed in create_word_document. Requested graphics must use native editable visuals with one exact [[visual:ID]] placeholder each. For an organization chart use type='org_chart' with nodes [{id,label,detail,parent_id}]; for quantitative graphics use bar_chart/column_chart/line_chart/area_chart/pie_chart/doughnut_chart."
                 response.Response = response.ErrorMessage
                 Return response
@@ -11838,6 +12003,7 @@ Partial Public Class ThisAddIn
                         context.Log("Structured Word template renderer selected: OOXML-only; Word/COM will not be started.")
                     End If
                 End If
+                response.DiagnosticCode = "word_template_render"
                 success = TryCreateAutoPilotStructuredWordDocumentOpenXml(
                     design.TemplatePath,
                     outputPath,
@@ -11855,6 +12021,7 @@ Partial Public Class ThisAddIn
                         context.Log("Generic Word renderer selected: OOXML-only; Word/COM will not be started.")
                     End If
                 End If
+                response.DiagnosticCode = "word_openxml_render"
                 success = TryCreateAutoPilotGenericWordDocumentOpenXml(
                     outputPath,
                     markdownContent,
@@ -11864,19 +12031,20 @@ Partial Public Class ThisAddIn
             Else
                 If context IsNot Nothing Then context.Log("Legacy Word carrier renderer selected: Word/COM compatibility path.")
                 success = Await SwitchToUi(Function()
+                                               Dim wordGuard As OfficeWorkerGuard = Nothing
                                                Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
                                                Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-                                               Dim weCreated As Boolean = False
+                                               
                                                Dim sel As Microsoft.Office.Interop.Word.Selection = Nothing
 
                                                Try
+                                                   Dim workerStage As System.String = "word_worker_create"
                                                    Try
-                                                       wordApp = DirectCast(GetObject(, "Word.Application"), Microsoft.Office.Interop.Word.Application)
-                                                   Catch
-                                                       wordApp = New Microsoft.Office.Interop.Word.Application()
-                                                       wordApp.Visible = False
-                                                       weCreated = True
+                                                       wordGuard = OfficeWorkerGuard.StartWord(wordApp, workerStage)
+                                                   Finally
+                                                       response.DiagnosticCode = workerStage
                                                    End Try
+                                                   response.DiagnosticCode = "word_automation_render"
 
                                                    wordApp.ScreenUpdating = False
                                                    If design IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(design.TemplatePath) Then
@@ -11893,14 +12061,18 @@ Partial Public Class ThisAddIn
                                                                Throw New System.Exception(carrierPreparationError)
                                                            End If
                                                            templateBindingSummary &= carrierPreparationSummary
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
                                                            doc = wordApp.Documents.Open(outputPath, ReadOnly:=False, AddToRecentFiles:=False, Visible:=False)
                                                        ElseIf designExt = ".dotx" OrElse designExt = ".dotm" Then
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, design.TemplatePath, False, ".dotx", ".dotm")
                                                            doc = wordApp.Documents.Add(Template:=design.TemplatePath, NewTemplate:=False)
                                                        Else
                                                            ' A .docx design source is cloned before use. Legacy style carriers keep
                                                            ' the established clear-body behavior. A slot-bound template is a native
                                                            ' document structure carrier, so its body must remain intact for binding.
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(design.TemplatePath, False, ".docx")
                                                            System.IO.File.Copy(design.TemplatePath, outputPath, overwrite:=False)
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, outputPath, False, ".docx")
                                                            doc = wordApp.Documents.Open(outputPath, ReadOnly:=False, AddToRecentFiles:=False, Visible:=False)
                                                            If wordTemplateContract Is Nothing OrElse Not wordTemplateContract.HasSlots Then
                                                                Try
@@ -12005,6 +12177,7 @@ Partial Public Class ThisAddIn
                                                    Return True
 
                                                Catch ex As System.Exception
+                                                   response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
                                                    creationError = ex.Message
                                                    Debug.WriteLine($"CreateWordDoc error: {ex.Message}")
                                                    Return False
@@ -12024,13 +12197,14 @@ Partial Public Class ThisAddIn
                                                    Catch
                                                    End Try
 
-                                                   If weCreated AndAlso wordApp IsNot Nothing Then
+                                                   If wordApp IsNot Nothing Then
                                                        Try : wordApp.Quit(False) : Catch : End Try
                                                    End If
 
                                                    If wordApp IsNot Nothing Then
                                                        Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
                                                    End If
+                                                   If wordGuard IsNot Nothing Then wordGuard.Dispose()
                                                End Try
                                            End Function)
             End If
@@ -12043,6 +12217,7 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) AndAlso footnotes.Count > 0 Then
                 Dim footnoteInsertionError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_footnote_insert"
                 If Not InsertAutoPilotWordFootnotesOpenXml(outputPath, footnotes, insertedFootnoteCount, footnoteInsertionError) Then
                     success = False
                     creationError = footnoteInsertionError
@@ -12050,11 +12225,13 @@ Partial Public Class ThisAddIn
             End If
 
             If success AndAlso File.Exists(outputPath) AndAlso visuals.Count > 0 Then
+                response.DiagnosticCode = "word_visual_insert"
                 If Not InsertAutoPilotWordVisualsOpenXml(outputPath, visuals, fontName:=GetArgString(toolCall.Arguments, "base_font_name"), accentHexRaw:=GetArgString(toolCall.Arguments, "accent_color"), embeddedCount:=embeddedVisualCount, warnings:=visualWarnings) Then
                     success = False
                     creationError = "Native OOXML Word visual insertion failed: " & String.Join(" | ", visualWarnings)
                 Else
                     Dim persistenceError As String = String.Empty
+                    response.DiagnosticCode = "word_visual_verify"
                     If Not ValidateSavedAutoPilotWordVisualPersistenceOpenXml(outputPath, visuals, persistenceError) Then
                         success = False
                         creationError = persistenceError
@@ -12071,6 +12248,7 @@ Partial Public Class ThisAddIn
 
             If success AndAlso File.Exists(outputPath) AndAlso crossReferenceSyntaxPresent Then
                 Dim crossReferenceInsertionError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_reference_insert"
                 If Not InsertAutoPilotWordCrossReferencesOpenXml(
                     outputPath,
                     insertedCrossReferenceAnchorCount,
@@ -12091,12 +12269,16 @@ Partial Public Class ThisAddIn
                 ct.ThrowIfCancellationRequested()
                 If context IsNot Nothing Then context.Log("Native Word cross-references detected; running one final hidden Word field-refresh pass.")
                 Dim fieldRefreshError As System.String = System.String.Empty
+                response.DiagnosticCode = "word_field_refresh"
+                Dim refreshPhase As System.String = "word_field_refresh"
                 Dim fieldRefreshSucceeded As System.Boolean = Await SwitchToUi(
-                    Function() RefreshAutoPilotGeneratedWordFields(outputPath, refreshedFieldCount, fieldRefreshError))
+                    Function() RefreshAutoPilotGeneratedWordFields(outputPath, refreshedFieldCount, fieldRefreshError, refreshPhase))
                 If Not fieldRefreshSucceeded Then
+                    response.DiagnosticCode = refreshPhase
                     success = False
                     creationError = fieldRefreshError
                 Else
+                    response.DiagnosticCode = "word_field_verify"
                     Dim fieldStateError As System.String = System.String.Empty
                     If Not NormalizeAutoPilotWordOpenXmlFieldUpdateStateOnDisk(outputPath, fieldStateError) Then
                         success = False
@@ -12112,8 +12294,11 @@ Partial Public Class ThisAddIn
             End If
 
             If success AndAlso File.Exists(outputPath) Then
+                response.DiagnosticCode = "word_registration"
                 RegisterAutoPilotGeneratedOutputFile(outputPath)
+                response.HostPublishedOutputPaths = New System.String() {System.IO.Path.GetFullPath(outputPath)}
 
+                response.DiagnosticCode = Nothing
                 response.Success = True
                 Dim designSummary As String = BuildDesignExecutionNote(design)
                 Dim footnoteSummary As System.String = System.String.Empty
@@ -12136,6 +12321,7 @@ Partial Public Class ThisAddIn
                                             " field(s) in one final Word pass."
                 End If
                 response.Response = $"Word document created: {fileName} ({New FileInfo(outputPath).Length / 1024:F0} KB). The file will be attached to the reply.{designSummary}{templateBindingSummary}{footnoteSummary}{visualSummary}{crossReferenceSummary}"
+                If xmlNotice.Length > 0 Then response.Response &= System.Environment.NewLine & xmlNotice
                 If sourceSnapshot IsNot Nothing Then
                     ' Additive compact metadata; legacy inline responses remain unchanged.
                     response.Response &= System.Environment.NewLine & Newtonsoft.Json.JsonConvert.SerializeObject(New With {
@@ -12167,6 +12353,7 @@ Partial Public Class ThisAddIn
             response.Response = response.ErrorMessage
         Catch ex As System.Exception
             response.Success = False
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.ErrorMessage = ex.Message
             response.Response = $"Error creating Word document: {ex.Message}"
         End Try
@@ -12233,7 +12420,7 @@ Partial Public Class ThisAddIn
                 End If
 
                 Dim outputName = Path.GetFileNameWithoutExtension(att.OriginalFileName) & "_commented.docx"
-                Dim outputPath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName)
+                Dim outputPath = GetUniqueFilePath(Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName))
                 outputName = System.IO.Path.GetFileName(outputPath)
 
                 Dim success = Await CommentDocxForAutoPilot(att.TempFilePath, outputPath, instruction, ct, author)
@@ -12327,14 +12514,17 @@ Partial Public Class ThisAddIn
             End If
 
             Dim compareName = $"Comparison_{Path.GetFileNameWithoutExtension(originalAtt.OriginalFileName)}_vs_{Path.GetFileNameWithoutExtension(revisedAtt.OriginalFileName)}.docx"
-            Dim comparePath = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, compareName)
+            Dim comparePath = GetUniqueFilePath(Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, compareName))
             compareName = System.IO.Path.GetFileName(comparePath)
 
             context.Log($"Comparing: {originalFilename} (original) vs {revisedFilename} (revised)")
             ApDashboardLog($"📊 Comparing: {originalFilename} vs {revisedFilename}", "step")
 
-            Dim success As Boolean = Await SwitchToUi(Function() CreateWordCompareDocumentForAutoPilot(
-                originalAtt.TempFilePath, revisedAtt.TempFilePath, comparePath))
+            ' Saving the revised input does not perform an explicitly requested comparison.
+            ' Constrain recovery at the actual comparison attempt, after preflight.
+            response.RequireSameToolRecovery = True
+            Dim success As System.Boolean = Await CreateWordCompareDocumentForAutoPilotAsync(
+                originalAtt.TempFilePath, revisedAtt.TempFilePath, comparePath, response, context, ct)
 
             If success AndAlso File.Exists(comparePath) Then
                 ' Register on a real attachment if possible; for transient objects the
@@ -12351,16 +12541,13 @@ Partial Public Class ThisAddIn
                 Dim summaryText As String = ""
                 Try
                     summaryText = Await SwitchToUi(Function()
+                                                       Dim wordGuard As OfficeWorkerGuard = Nothing
                                                        Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
                                                        Dim doc As Microsoft.Office.Interop.Word.Document = Nothing
-                                                       Dim weCreated As Boolean = False
+                                                       
                                                        Try
-                                                           Try
-                                                               wordApp = DirectCast(GetObject(, "Word.Application"), Microsoft.Office.Interop.Word.Application)
-                                                           Catch
-                                                               wordApp = New Microsoft.Office.Interop.Word.Application() With {.Visible = False}
-                                                               weCreated = True
-                                                           End Try
+                                                           wordGuard = OfficeWorkerGuard.StartWord(wordApp)
+                                                           Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, comparePath, False, ".docx")
                                                            doc = wordApp.Documents.Open(comparePath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                                                            Dim revCount = doc.Revisions.Count
                                                            Dim sb As New StringBuilder()
@@ -12386,11 +12573,10 @@ Partial Public Class ThisAddIn
                                                                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(doc) : Catch : End Try
                                                            End If
                                                            If wordApp IsNot Nothing Then
-                                                               If weCreated Then
-                                                                   Try : wordApp.Quit(False) : Catch : End Try
-                                                               End If
+                                                               Try : wordApp.Quit(False) : Catch : End Try
                                                                Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
                                                            End If
+                                                           If wordGuard IsNot Nothing Then wordGuard.Dispose()
                                                        End Try
                                                    End Function)
                 Catch ex As System.Exception
@@ -12402,7 +12588,8 @@ Partial Public Class ThisAddIn
                 ApDashboardLog($"✓ Comparison complete: {compareName}", "info")
             Else
                 response.Success = False
-                response.ErrorMessage = "Word comparison failed. The documents may be incompatible or corrupted."
+                If System.String.IsNullOrEmpty(response.ErrorCode) Then response.ErrorCode = "word_compare_output_missing"
+                response.ErrorMessage = "Word comparison could not be completed (" & response.ErrorCode & "). Verify both inputs. A saved copy of the revised file does not contain a verified comparison."
                 response.Response = response.ErrorMessage
                 ApDashboardLog($"⚠ Comparison failed for: {originalFilename} vs {revisedFilename}", "warn")
             End If
@@ -12413,6 +12600,8 @@ Partial Public Class ThisAddIn
             response.Response = response.ErrorMessage
         Catch ex As System.Exception
             response.Success = False
+            response.ErrorCode = "word_compare_dispatch_failed"
+            response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.ErrorMessage = $"Error comparing documents: {ex.Message}"
             response.Response = response.ErrorMessage
         End Try
@@ -12615,6 +12804,7 @@ Partial Public Class ThisAddIn
                 End If
                 Dim success As System.Boolean
                 Dim pdfDetail As System.String = System.String.Empty
+                Dim documentState As New DocumentProcessingState()
                 Try
                     If isPdf Then
                         If _apActive Then ApDashboardLog($"Translating {att.OriginalFileName} to {targetLanguage}", "step")
@@ -12622,20 +12812,44 @@ Partial Public Class ThisAddIn
                             "Translate to " & targetLanguage & ". " & processorInstruction, _context, _apUseSecondApi,
                             Sub() ct.ThrowIfCancellationRequested(), CreateAutoPilotPdfProgress(context, att.OriginalFileName), ct, preferWording:=System.String.Equals(GetArgString(toolCall.Arguments, "translation_style"), "close", System.StringComparison.OrdinalIgnoreCase), targetLanguage:=targetLanguage)
                         If Not System.IO.File.Exists(outputPath) Then Throw New System.IO.IOException("The translated PDF could not be found.")
+                        pdfDetail = Global.SharedLibrary.Agents.PdfFileTranslation.PublicTranslationNotes(pdfDetail)
                         If _apActive Then ApDashboardLog($"Saved {outputName}", "info")
                         success = True
                     Else
-                        success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs)
+                        success = Await ProcessDocumentForAutoPilot(inputPath, outputPath, processorInstruction, ct, sheetFilter, useOfflineDocs, documentState)
                     End If
                 Catch ex As System.Exception When isPdf AndAlso Not TypeOf ex Is System.OperationCanceledException
                     processingFailed = True
-                    context.Log("PDF translation: " & ex.Message)
-                    If _apActive Then ApDashboardLog($"PDF translation failed for {att.OriginalFileName}: {ex.Message}", "warn")
-                    resultMessages.Add($"✗ {att.OriginalFileName}: {ex.Message}")
+                    Dim cause = ex.GetBaseException()
+                    Dim code As System.String = "pdf_translation_failed"
+                    If TypeOf cause Is System.TimeoutException Then
+                        code = "pdf_translation_timeout"
+                    ElseIf TypeOf cause Is System.IO.InvalidDataException Then
+                        code = "pdf_translation_validation_failed"
+                    ElseIf TypeOf cause Is System.IO.IOException OrElse TypeOf cause Is System.UnauthorizedAccessException Then
+                        code = "pdf_translation_io_failed"
+                    End If
+                    response.ErrorCode = If(System.String.IsNullOrEmpty(response.ErrorCode) OrElse response.ErrorCode = code, code, "pdf_translation_batch_failed")
+                    Dim issue = Global.SharedLibrary.Agents.PdfFileTranslation.DescribeIssue(ex)
+                    response.DiagnosticCode = code
+                    response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(cause)
+                    context.Log("PDF translation code=" & code & response.DiagnosticException, "diag")
+                    Dim notice = att.OriginalFileName & " — " & issue.Explanation & " No final PDF is available for this file."
+                    context.Log(notice)
+                    If _apActive Then ApDashboardLog(notice, "warn")
+                    resultMessages.Add(notice)
                     Continue For
                 End Try
 
-                success = success AndAlso System.IO.File.Exists(outputPath) AndAlso New System.IO.FileInfo(outputPath).Length > 0
+                If success Then
+                    If Not System.IO.File.Exists(outputPath) Then
+                        documentState.Code = "document_output_missing"
+                        success = False
+                    ElseIf New System.IO.FileInfo(outputPath).Length = 0 Then
+                        documentState.Code = "document_output_empty"
+                        success = False
+                    End If
+                End If
                 If success AndAlso translatePdf AndAlso Not isPdf AndAlso Not isXlsx AndAlso
                     System.String.Equals(GetArgString(toolCall.Arguments, "translation_length"), "fit", System.StringComparison.OrdinalIgnoreCase) Then
                     Dim fitDetail = Await Global.SharedLibrary.SharedLibrary.SharedMethods.CheckTranslationFit(outputPath, _context, processorInstruction, _apUseSecondApi, ct)
@@ -12671,7 +12885,9 @@ Partial Public Class ThisAddIn
                             cmpCounter += 1
                         End While
 
-                        Dim compareSuccess = Await SwitchToUi(Function() CreateWordCompareDocumentForAutoPilot(inputPath, outputPath, comparePath))
+                        Dim compareFailure As New ToolResponse()
+                        Dim compareSuccess As System.Boolean = Await CreateWordCompareDocumentForAutoPilotAsync(
+                            inputPath, outputPath, comparePath, compareFailure, context, ct)
                         If compareSuccess Then
                             registrationTarget.OutputFiles.Add(comparePath)
                             If metadata IsNot Nothing AndAlso metadata.ProducesUserDeliverable Then
@@ -12683,14 +12899,22 @@ Partial Public Class ThisAddIn
                             End If
                             resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Created files: {outputName}; {Path.GetFileName(comparePath)} (tracked-changes compare).")
                         Else
-                            resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName} (compare document creation failed).")
+                            resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName} (comparison failed: {compareFailure.ErrorCode}).")
+                            If _apActive Then ApDashboardLog("Word comparison failed: " & compareFailure.ErrorCode, "warn")
                         End If
                     Else
                         resultMessages.Add($"✓ {att.OriginalFileName}: Processed successfully. Output: {outputName}" & If(isPdf AndAlso Not System.String.IsNullOrWhiteSpace(pdfDetail), ". " & pdfDetail, ""))
                     End If
                 Else
                     processingFailed = True
-                    resultMessages.Add($"✗ {att.OriginalFileName}: Processing failed or the primary output file is missing or empty.")
+                    response.ErrorCode = If(System.String.IsNullOrEmpty(response.ErrorCode) OrElse response.ErrorCode = documentState.Code,
+                        documentState.Code, "document_batch_incomplete")
+                    response.DiagnosticCode = response.ErrorCode
+                    response.DiagnosticException = documentState.Diagnostics
+                    context.Log("Document processing code=" & documentState.Code & " " & documentState.Diagnostics, "diag")
+                    Dim problem = DocumentProcessingNotice(documentState.Code)
+                    resultMessages.Add(att.OriginalFileName & " — " & problem)
+                    If _apActive Then ApDashboardLog(problem, "warn")
                 End If
             Next
 
@@ -12720,41 +12944,81 @@ Partial Public Class ThisAddIn
         Return response
     End Function
 
-    ''' <summary>
-    ''' Creates a Word tracked-changes comparison document from an original and revised file.
-    ''' </summary>
-    ''' <param name="originalPath">Path to the baseline/original Word file.</param>
-    ''' <param name="processedPath">Path to the revised/processed Word file.</param>
-    ''' <param name="comparePath">Destination path for the generated comparison document.</param>
-    ''' <returns><c>True</c> if comparison output is created successfully; otherwise <c>False</c>.</returns>
-    Private Function CreateWordCompareDocumentForAutoPilot(originalPath As String, processedPath As String, comparePath As String) As Boolean
+    ' All comparison callers enter the same Outlook STA. A companion failure is
+    ' reported separately from the successful primary file and never registers a substitute.
+    Private Async Function CreateWordCompareDocumentForAutoPilotAsync(
+            originalPath As System.String, processedPath As System.String, comparePath As System.String,
+            failure As ToolResponse, context As ToolExecutionContext,
+            ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Boolean)
+        Dim phase As System.String = "word_compare_dispatch"
+        Try
+            ct.ThrowIfCancellationRequested()
+            Await SwitchToUi(
+                Sub()
+                    CreateWordCompareDocumentForAutoPilot(originalPath, processedPath, comparePath, phase, ct)
+                End Sub)
+            Return True
+        Catch ex As System.OperationCanceledException When ct.IsCancellationRequested
+            Throw
+        Catch ex As System.Exception
+            failure.ErrorCode = phase & "_failed"
+            failure.DiagnosticCode = phase
+            failure.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
+            context.Log("Word comparison code=" & failure.ErrorCode & failure.DiagnosticException, "diag")
+            Return False
+        End Try
+    End Function
+
+    Private Sub CreateWordCompareDocumentForAutoPilot(
+            originalPath As System.String, processedPath As System.String, comparePath As System.String,
+            ByRef phase As System.String, ct As System.Threading.CancellationToken)
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim originalDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim processedDoc As Microsoft.Office.Interop.Word.Document = Nothing
         Dim compareDoc As Microsoft.Office.Interop.Word.Document = Nothing
+        Dim folder As System.String = Nothing
 
         Try
-            ' Always use a dedicated hidden Word instance for comparison. Never attach to an
-            ' existing user/host instance: the compare lifecycle is owned by this method and
-            ' must be closed deterministically when the comparison finishes.
-            wordApp = New Microsoft.Office.Interop.Word.Application()
-            wordApp.Visible = False
-            wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            wordApp.ScreenUpdating = False
-            Try : wordApp.Options.UpdateLinksAtOpen = False : Catch : End Try
+            ct.ThrowIfCancellationRequested()
+            phase = "word_compare_stage"
+            ' Use short, distinct local names even for long attachment paths or matching file names.
+            folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "RI_compare_" & System.Guid.NewGuid().ToString("N"))
+            System.IO.Directory.CreateDirectory(folder)
+            Dim baseline As System.String = System.IO.Path.Combine(folder, "original" & System.IO.Path.GetExtension(originalPath))
+            Dim revised As System.String = System.IO.Path.Combine(folder, "revised" & System.IO.Path.GetExtension(processedPath))
+            Dim resultPath As System.String = System.IO.Path.Combine(folder, "comparison.docx")
+            System.IO.File.Copy(originalPath, baseline)
+            System.IO.File.SetAttributes(baseline, System.IO.FileAttributes.Normal)
+            System.IO.File.Copy(processedPath, revised)
+            System.IO.File.SetAttributes(revised, System.IO.FileAttributes.Normal)
 
+            phase = "word_compare_validate_original"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(baseline, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+            phase = "word_compare_validate_revised"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(revised, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
+
+            ct.ThrowIfCancellationRequested()
+            phase = "word_compare_worker"
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, phase)
+            phase = "word_compare_open_original"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, baseline, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             originalDoc = wordApp.Documents.Open(
-                FileName:=originalPath,
+                FileName:=baseline,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            phase = "word_compare_open_revised"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, revised, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             processedDoc = wordApp.Documents.Open(
-                FileName:=processedPath,
+                FileName:=revised,
                 ReadOnly:=True,
                 Visible:=False,
                 AddToRecentFiles:=False)
 
+            ct.ThrowIfCancellationRequested()
+            phase = "word_compare_execute"
             compareDoc = wordApp.CompareDocuments(
                 OriginalDocument:=originalDoc,
                 RevisedDocument:=processedDoc,
@@ -12772,25 +13036,20 @@ Partial Public Class ThisAddIn
                 RevisedAuthor:=AN6,
                 IgnoreAllComparisonWarnings:=True)
 
-            compareDoc.SaveAs2(comparePath, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument)
+            If compareDoc Is Nothing Then Throw New System.InvalidOperationException("Word returned no comparison document.")
+            phase = "word_compare_save"
+            compareDoc.SaveAs2(FileName:=resultPath, FileFormat:=Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument,
+                               AddToRecentFiles:=False)
 
+            phase = "word_compare_close"
             compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
             Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(compareDoc) : Catch : End Try
             compareDoc = Nothing
 
-            processedDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(processedDoc) : Catch : End Try
-            processedDoc = Nothing
-
-            originalDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges)
-            Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(originalDoc) : Catch : End Try
-            originalDoc = Nothing
-
-            Return File.Exists(comparePath)
-
-        Catch ex As System.Exception
-            Debug.WriteLine($"CreateWordCompareDocumentForAutoPilot error: {ex.Message}")
-            Return False
+            phase = "word_compare_verify"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(resultPath, False, ".docx")
+            phase = "word_compare_publish"
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PublishVerifiedOfficePackage(resultPath, comparePath, ct)
         Finally
             If compareDoc IsNot Nothing Then
                 Try : compareDoc.Close(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
@@ -12808,8 +13067,22 @@ Partial Public Class ThisAddIn
                 Try : wordApp.Quit(Microsoft.Office.Interop.Word.WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(wordApp) : Catch : End Try
             End If
+            If wordGuard IsNot Nothing Then
+                Try
+                    wordGuard.Dispose()
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("Word worker cleanup HRESULT {0}.", cleanup.HResult)
+                End Try
+            End If
+            If folder IsNot Nothing Then
+                Try
+                    System.IO.Directory.Delete(folder, recursive:=True)
+                Catch cleanup As System.Exception
+                    System.Diagnostics.Trace.TraceWarning("Word comparison cleanup HRESULT {0}.", cleanup.HResult)
+                End Try
+            End If
         End Try
-    End Function
+    End Sub
 
 
     ' ═══════════════════════════════════════════════════════════════════════════
@@ -13503,14 +13776,15 @@ Partial Public Class ThisAddIn
     ' COM objects are created, used and released on this one dedicated STA. No existing Word
     ' instance is borrowed. A timed-out worker never publishes into the run's artifact directory.
     Private Shared Sub RunWordPdfConversion(attempt As WordPdfConversionAttempt, inputPath As System.String)
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim app As Microsoft.Office.Interop.Word.Application = Nothing
         Dim document As Microsoft.Office.Interop.Word.Document = Nothing
         Dim errorMessage As System.String = System.String.Empty
         Try
-            app = New Microsoft.Office.Interop.Word.Application()
+            wordGuard = OfficeWorkerGuard.StartWord(app)
             app.Visible = False
             app.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
-            app.AutomationSecurity = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(app, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             app.Options.ConfirmConversions = False
             app.ScreenUpdating = False
             Dim unavailablePassword As System.String = System.Guid.NewGuid().ToString("N")
@@ -13531,6 +13805,7 @@ Partial Public Class ThisAddIn
                 Try : app.Quit(False) : Catch ex As System.Exception : End Try
                 Try : System.Runtime.InteropServices.Marshal.FinalReleaseComObject(app) : Catch ex As System.Exception : End Try
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
             If System.Threading.Volatile.Read(attempt.Abandoned) <> 0 Then DeleteWordPdfTemporaryOutput(attempt.TemporaryPath)
             WordPdfConversionGate.Release()
             attempt.Completion.TrySetResult(errorMessage)
@@ -13539,7 +13814,8 @@ Partial Public Class ThisAddIn
 
     Private Async Function ExecuteWordToPdfTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
-        Dim response As New ToolResponse() With {.CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = System.DateTime.UtcNow}
+        ' Success requires a verified, published PDF registered on the attachment.
+        Dim response As New ToolResponse() With {.Success = False, .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = System.DateTime.UtcNow}
         Dim attempt As WordPdfConversionAttempt = Nothing
         Try
             Dim fileName As System.String = GetArgString(toolCall.Arguments, "attachment_name")
@@ -13548,6 +13824,7 @@ Partial Public Class ThisAddIn
             If att Is Nothing Then Throw New System.IO.FileNotFoundException("Attachment not found: " & fileName)
             Dim extension As System.String = System.IO.Path.GetExtension(att.TempFilePath).ToLowerInvariant()
             If extension <> ".doc" AndAlso extension <> ".docx" Then Throw New System.ArgumentException("The attachment is not a Word document: " & fileName)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.CheckWordInput(att.TempFilePath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
             ct.ThrowIfCancellationRequested()
             Dim outputName As System.String = System.IO.Path.GetFileNameWithoutExtension(att.OriginalFileName) & ".pdf"
             Dim outputPath As System.String = Global.SharedLibrary.Agents.FilePathBudget.GeneratedFilePath(_apCurrentTempDir, outputName, 37)
@@ -13714,6 +13991,8 @@ Partial Public Class ThisAddIn
             Dim wordBuild As System.String = "build unavailable"
             Dim wordAutomationErrorCode As System.String = System.String.Empty
             Dim wordAutomationError As System.String = System.String.Empty
+            Dim diagnostic As System.String = System.String.Empty
+            Dim phase As System.String = System.String.Empty
 
             ' Primary path: create a dedicated Microsoft Word automation instance without using
             ' diagnostic command-line modes, then let Word open and save the PDF using its normal
@@ -13725,7 +14004,7 @@ Partial Public Class ThisAddIn
                                             att.TempFilePath,
                                             outputPath,
                                             wordAutomationErrorCode,
-                                            wordAutomationError, wordBuild)
+                                            wordAutomationError, wordBuild, phase, diagnostic)
                                     End Function)
 
             Dim timeoutTask = System.Threading.Tasks.Task.Delay(System.TimeSpan.FromSeconds(120), ct)
@@ -13754,12 +14033,35 @@ Partial Public Class ThisAddIn
 
             If Not success Then
                 response.Success = False
+                response.DiagnosticCode = phase
+                response.DiagnosticException = diagnostic
+                context.Log("PDF conversion phase=" & phase & diagnostic, "diag")
                 response.ErrorCode = If(System.String.IsNullOrWhiteSpace(wordAutomationErrorCode), "word_automation_conversion_failed", wordAutomationErrorCode)
                 Dim conversionFailureDetail As System.String = If(wordAutomationError, System.String.Empty).Trim()
                 If conversionFailureDetail.Length = 0 Then conversionFailureDetail = "Microsoft Word did not produce the requested DOCX through its configured conversion environment."
                 response.ErrorMessage = conversionFailureDetail
                 response.AllowCrossScopeAlternativeRecovery = True
-                response.AlternativeRecoveryRequiredArtifactExtension = ".docx"
+                Dim outputSet As System.String = Nothing
+                response.AlternativeRecoveryRequiredArtifactExtension = PdfConversionRecoveryFormat(
+                    context.SequencingState, toolCall.Arguments, att.OriginalFileName, conversionMode, outputSet)
+                If Not System.String.IsNullOrEmpty(outputSet) Then
+                    Try
+                        Dim sourcePath = System.IO.Path.GetFullPath(att.TempFilePath)
+                        Dim sourceVersion = Global.SharedLibrary.Agents.TextFileSnapshot.ComputeFileHash(sourcePath)
+                        response.AlternativeSourceRead = New Global.SharedLibrary.Agents.ToolCallSequencing.InputReadRequirement(
+                            sourcePath, sourceVersion, New System.IO.FileInfo(sourcePath).Length, outputSet, Function(actual) False,
+                            "Use a complete verified text export of the same source before creating every required output. Preserve any layout and format requirements.",
+                            allowVerifiedExport:=True)
+                        response.AlternativeOutputSet = outputSet
+                    Catch snapshotFailure As System.Exception
+                        outputSet = Nothing
+                        response.AlternativeRecoveryRequiredArtifactExtension = ".docx"
+                        System.Diagnostics.Trace.WriteLine("No source proof for conversion " & snapshotFailure.GetType().Name)
+                    End Try
+                End If
+                context.Log("PDF conversion recovery requires verified output format=" & response.AlternativeRecoveryRequiredArtifactExtension &
+                    "; phase=conversion_recovery; outputSetBound=" & (Not System.String.IsNullOrEmpty(outputSet)).ToString() &
+                    "; expectedFormat=" & response.AlternativeRecoveryRequiredArtifactExtension.TrimStart("."c), "diag")
                 response.Response = BuildPdfWordConversionResponse(
                     fileName,
                     outputName,
@@ -13767,7 +14069,8 @@ Partial Public Class ThisAddIn
                     "none",
                     True,
                     response.ErrorCode,
-                    conversionFailureDetail & " The workflow may continue with an explicit reconstruction fallback.")
+                    conversionFailureDetail & " The workflow may continue with an explicit reconstruction fallback." &
+                    If(response.AlternativeSourceRead Is Nothing, System.String.Empty, " " & response.AlternativeSourceRead.RecoveryHint))
                 Return response
             End If
 
@@ -13873,22 +14176,63 @@ Partial Public Class ThisAddIn
         Return response
     End Function
 
+    ' A failed conversion may be an internal detour. Never reinterpret an explicit
+    ' DOCX target, an ambiguous source or an authoritative layout. Multiple
+    ' outputs require an explicit intermediate role and a pinned single source.
+    Private Function PdfConversionRecoveryFormat(state As Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState,
+            arguments As System.Collections.Generic.Dictionary(Of System.String, System.Object),
+            source As System.String, mode As System.String, ByRef outputSet As System.String) As System.String
+        outputSet = Nothing
+        If state Is Nothing OrElse mode <> "auto" OrElse state.UserSuppliedSourceFormatAuthority OrElse
+            state.OutputContractReviewRequired OrElse Not state.OutputContractPinned OrElse
+            (state.RequiredSuccessfulTools IsNot Nothing AndAlso state.RequiredSuccessfulTools.Contains(AP_Tool_PdfToWord)) OrElse
+            (state.RequiredSuccessfulToolsBeforeFinalMutation IsNot Nothing AndAlso state.RequiredSuccessfulToolsBeforeFinalMutation.Contains(AP_Tool_PdfToWord)) OrElse
+            state.ExpectedDeliverableSlots Is Nothing OrElse state.ExpectedDeliverableSlots.Count = 0 OrElse
+            System.String.IsNullOrWhiteSpace(source) OrElse arguments Is Nothing Then Return ".docx"
+        For Each key In New System.String() {"logical_deliverable_id", "output_slot_id", "supersedes_artifact_id", "expected_artifacts"}
+            If Not System.String.IsNullOrWhiteSpace(GetArgString(arguments, key)) Then Return ".docx"
+        Next
+        Dim role = If(GetArgString(arguments, "artifact_state"), "").Trim().ToLowerInvariant()
+        Dim intent = If(GetArgString(arguments, "artifact_delivery_intent"), "").Trim().ToLowerInvariant()
+        If (role <> "" AndAlso role <> "intermediate") OrElse (intent <> "" AndAlso intent <> "none") Then Return ".docx"
+        If role <> "intermediate" AndAlso Not System.String.IsNullOrWhiteSpace(GetArgString(arguments, "artifact_id")) Then Return ".docx"
+        If state.ExpectedDeliverableSlots.Count > 1 Then
+            If role <> "intermediate" OrElse _apCurrentAttachments Is Nothing OrElse
+               _apCurrentAttachments.Where(Function(item) item IsNot Nothing AndAlso
+                   System.String.Equals(item.OriginalFileName, source, System.StringComparison.OrdinalIgnoreCase)).Take(2).Count() <> 1 Then Return ".docx"
+            outputSet = state.PinnedAlternativeOutputSet(".pdf", source)
+            Return If(System.String.IsNullOrEmpty(outputSet), ".docx", ".pdf")
+        End If
+        Dim slot = state.ExpectedDeliverableSlots(0)
+        If slot Is Nothing OrElse Not System.String.Equals(slot.RequiredFileExtension, ".pdf", System.StringComparison.OrdinalIgnoreCase) OrElse
+            System.String.IsNullOrWhiteSpace(slot.LogicalDeliverableId) OrElse System.String.IsNullOrWhiteSpace(slot.OutputSlotId) Then Return ".docx"
+        Dim inputName = slot.SourceInputName
+        If System.String.IsNullOrWhiteSpace(inputName) AndAlso state.OutputContractInputs IsNot Nothing AndAlso state.OutputContractInputs.Count = 1 Then
+            inputName = state.OutputContractInputs(0)
+        End If
+        If Not System.String.Equals(inputName, source, System.StringComparison.OrdinalIgnoreCase) Then Return ".docx"
+        Return ".pdf"
+    End Function
+
     Private Shared Function TryConvertPdfWithWordAutomation(
             inputPath As System.String,
             outputPath As System.String,
             ByRef errorCode As System.String,
             ByRef errorMessage As System.String,
-            ByRef wordBuild As System.String) As System.Boolean
+            ByRef wordBuild As System.String,
+            ByRef phase As System.String, ByRef diagnostic As System.String) As System.Boolean
 
+        phase = "word_pdf_worker"
+        diagnostic = System.String.Empty
         errorCode = System.String.Empty
         errorMessage = System.String.Empty
 
+        Dim wordGuard As OfficeWorkerGuard = Nothing
         Dim wordApp As Microsoft.Office.Interop.Word.Application = Nothing
         Dim convertedDoc As Microsoft.Office.Interop.Word.Document = Nothing
 
         Try
-            Dim wordType As System.Type = System.Type.GetTypeFromProgID("Word.Application", True)
-            wordApp = DirectCast(System.Activator.CreateInstance(wordType), Microsoft.Office.Interop.Word.Application)
+            wordGuard = OfficeWorkerGuard.StartWord(wordApp, phase)
             If wordApp Is Nothing Then
                 errorCode = "word_automation_instance_missing"
                 errorMessage = "Microsoft Word automation could not create an Application instance."
@@ -13900,19 +14244,22 @@ Partial Public Class ThisAddIn
             Catch ex As System.Exception
                 System.Diagnostics.Debug.WriteLine(ex.Message)
             End Try
+            phase = "word_pdf_configure"
             wordApp.Visible = False
             wordApp.DisplayAlerts = Microsoft.Office.Interop.Word.WdAlertLevel.wdAlertsNone
             wordApp.ScreenUpdating = False
-            wordApp.AutomationSecurity = Microsoft.Office.Core.MsoAutomationSecurity.msoAutomationSecurityForceDisable
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, False, ".pdf")
 
             Try
                 wordApp.Options.ConfirmConversions = False
             Catch ex As System.Exception
+                diagnostic = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
                 errorCode = "word_confirm_conversions_setting_failed"
                 errorMessage = "Could not disable Word conversion confirmation: " & ex.Message
                 Return False
             End Try
 
+            phase = "word_pdf_open"
             convertedDoc = wordApp.Documents.Open(
                 FileName:=inputPath,
                 [ReadOnly]:=False,
@@ -13922,10 +14269,23 @@ Partial Public Class ThisAddIn
                 OpenAndRepair:=False,
                 Format:=Microsoft.Office.Interop.Word.WdOpenFormat.wdOpenFormatAuto)
 
+            If convertedDoc Is Nothing Then
+                errorCode = "word_automation_document_missing"
+                errorMessage = "Word returned no document for the supplied PDF."
+                Return False
+            End If
+            phase = "word_pdf_save"
             convertedDoc.SaveAs2(outputPath, Microsoft.Office.Interop.Word.WdSaveFormat.wdFormatXMLDocument)
-            Return System.IO.File.Exists(outputPath)
+            phase = "word_pdf_verify"
+            If Not System.IO.File.Exists(outputPath) OrElse New System.IO.FileInfo(outputPath).Length = 0 Then
+                errorCode = "word_automation_output_missing"
+                errorMessage = "Word did not produce a non-empty DOCX."
+                Return False
+            End If
+            Return True
 
         Catch ex As System.Exception
+            diagnostic = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             If System.String.IsNullOrWhiteSpace(errorCode) Then errorCode = "word_automation_conversion_failed"
             errorMessage = ex.Message
             System.Diagnostics.Debug.WriteLine("PdfToWord Word automation error: " & ex.Message)
@@ -13958,6 +14318,7 @@ Partial Public Class ThisAddIn
                 End Try
                 wordApp = Nothing
             End If
+            If wordGuard IsNot Nothing Then wordGuard.Dispose()
         End Try
     End Function
 

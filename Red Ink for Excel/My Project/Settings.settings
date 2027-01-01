@@ -102,13 +102,16 @@
       <Value Profile="(Default)" />
     </Setting>
     <Setting Name="ChatInkyMemory" Type="System.Boolean" Scope="User">
-      <Value Profile="(Default)">False</Value>
+      <Value Profile="(Default)">True</Value>
     </Setting>
     <Setting Name="DIR_Prompt" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
     </Setting>
     <Setting Name="DIR_ChunkSize" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">10</Value>
+    </Setting>
+    <Setting Name="DIR_ContextTokens" Type="System.Int32" Scope="User">
+      <Value Profile="(Default)">0</Value>
     </Setting>
     <Setting Name="DIR_MaxContentChars" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">4000</Value>

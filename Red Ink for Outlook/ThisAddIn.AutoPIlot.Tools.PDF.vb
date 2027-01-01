@@ -38,7 +38,7 @@
 '   - PDF processing:
 '       * Direct PDF operations via PdfSharp for watermarking and merging.
 '       * PdfPig for text extraction with OCR-aware handling.
-'       * Rasterization fallback for encrypted/restricted PDFs.
+'       * Windows.Data.Pdf rasterization when direct editing fails.
 '       * Font resolution via `EnsureApPdfSharpFontResolver`.
 '   - Error handling:
 '       * Returns structured `ToolResponse` with success flag, message, and
@@ -87,6 +87,462 @@ Imports SharedLibrary.SharedLibrary
 Imports SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
+
+    ' Local Chat PDF inputs (begin)
+    ' The same tools are also registered for unattended mail. Clone the selected
+    ' session definitions only. Retain their parameter names and artifact protocol.
+    Private Shared Function LocalChatFileTool(tool As Global.SharedLibrary.SharedLibrary.ModelConfig) As Global.SharedLibrary.SharedLibrary.ModelConfig
+        If tool Is Nothing Then Return Nothing
+        Dim summary As System.String
+        Dim key As System.String = Nothing
+        Dim reader As System.Boolean = False
+        Select Case tool.ToolName
+            Case Global.SharedLibrary.Agents.WorkspaceTools.ToolExtractText
+                summary = "Use for workspace PDF page numbers. Returns 1-based physical pages with text, including empty pages."
+                reader = True
+            Case Global.SharedLibrary.Agents.WorkspaceTools.ToolExtractTextMany
+                summary = "Multiple workspace PDFs with physical page numbers. For one use workspace_extract_text."
+                reader = True
+            Case AP_Tool_ExtractPdfText
+                summary = "Use for session PDF page numbers. Choose output_format=text for physical pages and their text."
+                reader = True
+            Case AP_Tool_ReadAttachment
+                summary = "General attachment reader. For PDF page numbers use extract_pdf_text with output_format=text."
+                reader = True
+            Case CA_Tool_WorkspaceRead
+                summary = "Stage a workspace file for session tools. For PDF page numbers prefer workspace_extract_text."
+                reader = True
+            Case AP_Tool_SplitPdf
+                summary = "Copy an inclusive physical page range from a workspace or session PDF. The first page is 1."
+                key = "attachment_name"
+            Case AP_Tool_MergePdfs
+                summary = "Merge workspace or session PDFs. Use placements to insert before or after physical pages of the first PDF."
+                key = "attachment_names"
+            Case AP_Tool_ListAttachments
+                summary = "List files loaded in this Local Chat session. Discover other workspace files with agent_workspace_find_files. For session-only tools, use agent_workspace_read and its session_file_name."
+            Case Else
+                Return tool
+        End Select
+
+        ' Both selected tools and the additional workspace tools pass here.
+        ' Keep the compact discovery text at the front even after lazy loading.
+        Dim heading As System.String = tool.ToolName & " - " & summary
+        If If(tool.ToolInstructionsPrompt, "").StartsWith(heading, System.StringComparison.Ordinal) Then Return tool
+        Dim local = tool.Clone()
+        Dim definition As Newtonsoft.Json.Linq.JObject
+        Try
+            definition = Newtonsoft.Json.Linq.JObject.Parse(tool.ToolDefinition)
+            If key IsNot Nothing Then
+                Dim inputs = TryCast(definition("parameters")?("properties"), Newtonsoft.Json.Linq.JObject)
+                If inputs Is Nothing OrElse TryCast(inputs(key), Newtonsoft.Json.Linq.JObject) Is Nothing OrElse
+                   TryCast(inputs("output_filename"), Newtonsoft.Json.Linq.JObject) Is Nothing Then Return tool
+            End If
+        Catch ex As System.Exception
+            ToolingFileLogger.LogWarn("Unexpected schema, keeping the original tool definition.", details:=tool.ToolName, ex:=ex)
+            Return tool
+        End Try
+        Dim detail As System.String = ""
+        If reader Then
+            Dim guidance As System.String = If(tool.ToolInstructionsPrompt, "")
+            Dim originalDescription As System.String = If(definition("description")?.ToString(), "")
+            If tool.ToolName = CA_Tool_WorkspaceRead Then
+                guidance = "Use this to stage an Office document or other file. Use start_char with next_offset for subsequent windows. Pass the exact session_file_name to tools that need a staged copy."
+            ElseIf tool.ToolName = AP_Tool_ExtractPdfText Then
+                originalDescription = "Read one or more session PDFs. Default text output includes page metadata. Markdown has no physical page coordinates."
+                guidance = "Use attachment_names with exact session filenames. A single string is accepted. For one file attachment_name and filename are aliases. Do not combine conflicting selectors. Omit selectors or pass [] only for all eligible PDFs. An invalid, missing, ambiguous or non-PDF target fails the request. " &
+                    "Use markdown only for layout. Text-based PDFs convert directly to Markdown without OCR. Honor OCR engine requests using ocr_engine. Windows OCR requires text output when OCR is needed."
+                definition("parameters")("properties")("output_format")("description") = "Default text gives physical page numbers with the extracted text when verified. Markdown is for layout only."
+            ElseIf tool.ToolName = Global.SharedLibrary.Agents.WorkspaceTools.ToolExtractText Then
+                Dim arguments = DirectCast(definition("parameters")("properties"), Newtonsoft.Json.Linq.JObject)
+                arguments("max_chars")("description") = "Inline character limit, default 100000, minimum 1000, maximum 500000. Use context_expand with result_ref for omitted ranges."
+                For Each hint As System.String In New System.String() {"start_page", "end_page", "start_char", "offset"}
+                    If arguments(hint) IsNot Nothing Then arguments(hint)("description") = "Unused in Local Chat. Omit this hint. Read physical PDF page numbers in pages and expand any truncated result using result_ref."
+                Next
+            End If
+            If tool.ToolName = Global.SharedLibrary.Agents.WorkspaceTools.ToolExtractText OrElse
+               tool.ToolName = Global.SharedLibrary.Agents.WorkspaceTools.ToolExtractTextMany OrElse tool.ToolName = AP_Tool_ExtractPdfText Then
+                detail = " Read pages[].page and pages[].text. Check physical_pages_available, extraction_complete and any truncation before relying on page positions."
+            End If
+            definition("description") = summary & detail & " " & originalDescription
+            local.ToolDefinition = definition.ToString(Newtonsoft.Json.Formatting.None)
+            local.ToolInstructionsPrompt = heading & detail & " " & guidance
+            Return local
+        End If
+        If key IsNot Nothing Then
+            Dim props = DirectCast(definition("parameters")("properties"), Newtonsoft.Json.Linq.JObject)
+            detail = " Use exact workspace-relative PDF paths or session filenames in " & key &
+                ". Use workspace: or session: before the name to resolve a collision. Keep commas inside names."
+            If key = "attachment_names" Then
+                detail &= " Supply all requested inputs in an ordered array. Omitted or empty means all session PDFs only. Without placements, concatenate in that order."
+                props("placements") = Newtonsoft.Json.Linq.JObject.FromObject(New With {
+                    .type = "array", .description = "For page-relative merges only. Give exactly one object for each input AFTER the first, in attachment_names order. Use either before_page or after_page. Count original physical pages from 1, including blanks. All pages of all inputs are retained.",
+                    .items = New With {.type = "object", .properties = New With {
+                        .before_page = New With {.type = "integer", .description = "Immediately before this physical page of input 1."},
+                        .after_page = New With {.type = "integer", .description = "Immediately after this physical page of input 1."}
+                    }}})
+                detail &= " For page-relative merges keep input 1 intact and use placements. Read physical page numbers from the PDF extraction. Do not infer them from line breaks, printed text or output offsets. Equal positions preserve input order."
+            End If
+            props(key)("description") = detail.Trim()
+            If key = "attachment_name" Then
+                props("start_page")("description") = "First physical page, inclusive. The first page is 1. Count blank pages."
+                props("end_page")("description") = "Last physical page, inclusive. Equal to start_page for a single page."
+            End If
+            props("output_filename")("description") = "Output PDF filename only. Reuse the returned session name in later calls. Use agent_workspace_save_session_file for a requested workspace copy."
+            detail &= " To locate content by page, first use workspace_extract_text for a workspace PDF or extract_pdf_text with output_format=text for a session PDF. Use the returned PDF filename for later calls."
+        End If
+        definition("description") = summary
+        local.ToolDefinition = definition.ToString(Newtonsoft.Json.Formatting.None)
+        local.ToolInstructionsPrompt = heading & detail
+        Return local
+    End Function
+
+    Private _localChatFileRegistry As System.Collections.Generic.List(Of AutoPilotAttachmentInfo)
+
+    Private Function IsLocalChatFileSession() As System.Boolean
+        ' Batch jobs can mirror both chat fields. Only ChatAgentSetupToolContext
+        ' pins its fresh per-turn registry here. Do not infer the caller from paths.
+        Return Not _apActive AndAlso _chatAgentActive AndAlso _chatAgentFiles IsNot Nothing AndAlso
+            _apCurrentAttachments Is _localChatFileRegistry AndAlso _apCurrentAttachments Is _chatAgentFiles AndAlso
+            Not System.String.IsNullOrWhiteSpace(_chatAgentTempDir) AndAlso
+            System.String.Equals(_apCurrentTempDir, _chatAgentTempDir, System.StringComparison.OrdinalIgnoreCase)
+    End Function
+
+    Private Shared Function LocalPdfInputs(callData As ToolCall, merge As System.Boolean) As System.Collections.Generic.List(Of System.String)
+        Dim names As New System.Collections.Generic.List(Of System.String)()
+        Dim selectors As System.String() = If(merge, New System.String() {"attachment_names", "file_paths", "files", "paths"},
+                                                      New System.String() {"attachment_name", "file_path", "path", "file_name"})
+        Dim supplied As System.Boolean = False
+        If callData.Arguments IsNot Nothing Then
+            For Each pair In callData.Arguments
+                If Not selectors.Contains(pair.Key, System.StringComparer.OrdinalIgnoreCase) Then Continue For
+                If supplied OrElse pair.Value Is Nothing Then Throw New System.ArgumentException("Supply one PDF input selector.")
+                supplied = True
+                Dim token As Newtonsoft.Json.Linq.JToken = Newtonsoft.Json.Linq.JToken.FromObject(pair.Value)
+                If merge AndAlso token.Type = Newtonsoft.Json.Linq.JTokenType.String AndAlso token.ToString().TrimStart().StartsWith("[", System.StringComparison.Ordinal) Then
+                    token = Newtonsoft.Json.Linq.JArray.Parse(token.ToString())
+                End If
+                Dim entries = TryCast(token, Newtonsoft.Json.Linq.JArray)
+                If entries Is Nothing Then entries = New Newtonsoft.Json.Linq.JArray(token)
+                For Each entry As Newtonsoft.Json.Linq.JToken In entries
+                    If entry.Type <> Newtonsoft.Json.Linq.JTokenType.String OrElse System.String.IsNullOrWhiteSpace(entry.ToString()) Then
+                        Throw New System.ArgumentException("Each PDF reference must be a non-empty string.")
+                    End If
+                    names.Add(entry.ToString().Trim())
+                Next
+            Next
+        End If
+        If Not merge AndAlso names.Count <> 1 Then Throw New System.ArgumentException("Supply exactly one PDF in attachment_name.")
+        If merge AndAlso Not supplied AndAlso callData.Arguments IsNot Nothing Then
+            ' Optional delivery metadata does not change the legacy all-session selector.
+            For Each key As System.String In callData.Arguments.Keys
+                Select Case key.ToLowerInvariant()
+                    Case "output_filename", "repair_of_failure", "expected_artifacts", "artifact_id", "logical_deliverable_id",
+                         "output_slot_id", "supersedes_artifact_id", "artifact_state", "artifact_delivery_intent", "storage_kind"
+                        Continue For
+                    Case Else
+                        Throw New System.ArgumentException("Supply attachment_names as an ordered array. Use [] only for all eligible PDFs in this session.")
+                End Select
+            Next
+        End If
+        Return names
+    End Function
+
+    Private Function CheckedLocalPdf(root As System.String, path As System.String, workspace As System.Boolean) As System.String
+        If System.String.IsNullOrWhiteSpace(path) OrElse Not System.IO.File.Exists(path) OrElse
+           Not IsPathWithinOrEqual(path, root) OrElse ContainsReparsePointBetween(root, path) OrElse
+           Not System.String.Equals(System.IO.Path.GetExtension(path), ".pdf", System.StringComparison.OrdinalIgnoreCase) OrElse
+           (System.IO.File.GetAttributes(path) And System.IO.FileAttributes.ReparsePoint) <> 0 Then
+            Throw New System.IO.InvalidDataException("The PDF is missing or outside the permitted location.")
+        End If
+        If workspace Then
+            Dim current As System.String = path
+            Dim boundary = root.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar)
+            While Not System.String.Equals(current.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar), boundary, System.StringComparison.OrdinalIgnoreCase)
+                If ShouldSkipHiddenSystem(current) Then Throw New System.UnauthorizedAccessException("The workspace excludes this PDF or its folder.")
+                current = System.IO.Path.GetDirectoryName(current)
+                If System.String.IsNullOrEmpty(current) OrElse Not IsPathWithinOrEqual(current, root) Then Throw New System.UnauthorizedAccessException("Invalid workspace path.")
+            End While
+            If Not _chatAgentWorkspace.AllowRead Then Throw New System.UnauthorizedAccessException("Workspace reading is disabled.")
+            Return Global.SharedLibrary.Agents.PathPolicy.Resolve(path, Global.SharedLibrary.Agents.PathAccess.Read)
+        End If
+        Return path
+    End Function
+
+    Private Function ResolveLocalChatPdf(reference As System.String) As System.String
+        Dim useWorkspace = reference.StartsWith("workspace:", System.StringComparison.OrdinalIgnoreCase)
+        Dim useSession = reference.StartsWith("session:", System.StringComparison.OrdinalIgnoreCase)
+        Dim name = If(useWorkspace OrElse useSession, reference.Substring(reference.IndexOf(":"c) + 1).Trim(), reference)
+        If name.Length = 0 OrElse name.Contains(":") OrElse System.IO.Path.IsPathRooted(name) OrElse
+           name.StartsWith("\", System.StringComparison.Ordinal) OrElse
+           name.Split("/"c, "\"c).Any(Function(part) part = ".." OrElse part.Length = 0) OrElse
+           Not name.EndsWith(".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+            Throw New System.ArgumentException("Use a relative PDF path or an exact session filename.")
+        End If
+        Dim staged As AutoPilotAttachmentInfo = Nothing
+        If Not useWorkspace Then
+            For Each entry As AutoPilotAttachmentInfo In _chatAgentFiles
+                If entry Is Nothing OrElse Not System.String.Equals(entry.OriginalFileName, name, System.StringComparison.OrdinalIgnoreCase) Then Continue For
+                If staged IsNot Nothing Then Throw New System.IO.InvalidDataException("The session filename is ambiguous. Use an exact workspace: path.")
+                staged = entry
+            Next
+        End If
+
+        Dim candidate As System.String = Nothing
+        If Not useSession AndAlso IsChatAgentWorkspaceConnected() AndAlso _chatAgentWorkspace.AllowRead Then
+            Dim full = ResolveWorkspacePath(name)
+            If full IsNot Nothing AndAlso System.IO.File.Exists(full) Then
+                Dim root = Global.SharedLibrary.Agents.FilePathBudget.GetFullPath(_chatAgentWorkspace.RootPath)
+                candidate = CheckedLocalPdf(root, full, True)
+            End If
+        End If
+        If staged IsNot Nothing Then
+            If candidate IsNot Nothing AndAlso Not System.String.Equals(candidate, staged.SourcePath, System.StringComparison.OrdinalIgnoreCase) AndAlso
+               Not System.String.Equals(candidate, staged.TempFilePath, System.StringComparison.OrdinalIgnoreCase) Then
+                Throw New System.IO.InvalidDataException("Both locations have that name. Use workspace: or session: to identify the intended PDF.")
+            End If
+            If staged.IsOverSizeLimit Then Throw New System.IO.InvalidDataException("This session PDF exceeds the allowed size.")
+            Return CheckedLocalPdf(_chatAgentTempDir, staged.TempFilePath, False)
+        End If
+        If candidate IsNot Nothing Then Return candidate
+        If Not useSession AndAlso IsChatAgentWorkspaceConnected() AndAlso Not _chatAgentWorkspace.AllowRead Then
+            Throw New System.UnauthorizedAccessException("Workspace reading is disabled.")
+        End If
+        Throw New System.IO.FileNotFoundException("No accessible PDF with this name. Check the session filename or list the connected workspace and use the exact relative path.")
+    End Function
+
+    ' Physical PDF pages are one-based in both directions. Do not reconstruct
+    ' page breaks from Content: a line break can also occur within a page.
+    Private Shared Function LocalPdfTextForAgent(pdf As Global.SharedLibrary.SharedLibrary.SharedMethods.PdfReadResult) As System.String
+        If pdf Is Nothing Then Return System.String.Empty
+        Dim count As System.Int32 = pdf.PageCount.GetValueOrDefault()
+        Dim aligned As System.Boolean = count > 0 AndAlso pdf.PageTexts IsNot Nothing AndAlso pdf.PageTexts.Count = count AndAlso
+            (pdf.TextPageSequenceComplete OrElse (pdf.OcrUsed AndAlso pdf.ExtractionComplete.GetValueOrDefault()))
+        Dim data As New Newtonsoft.Json.Linq.JObject()
+        If count > 0 Then data("page_count") = count
+        data("physical_pages_available") = aligned
+        data("extraction_complete") = pdf.ExtractionComplete.GetValueOrDefault()
+        If Not System.String.IsNullOrWhiteSpace(pdf.UnverifiedOcrPages) Then data("unverified_ocr_pages") = pdf.UnverifiedOcrPages
+        If Not System.String.IsNullOrWhiteSpace(pdf.ErrorCode) Then data("read_error") = pdf.ErrorCode
+        If aligned Then
+            Dim pages As New Newtonsoft.Json.Linq.JArray()
+            For index As System.Int32 = 0 To count - 1
+                pages.Add(New Newtonsoft.Json.Linq.JObject(
+                    New Newtonsoft.Json.Linq.JProperty("page", index + 1),
+                    New Newtonsoft.Json.Linq.JProperty("text", If(pdf.PageTexts(index), System.String.Empty))))
+            Next
+            data("pages") = pages
+        Else
+            data("text") = If(pdf.Content, System.String.Empty)
+            data("warning") = "No verified page boundaries. Do not infer physical page numbers from this text."
+            ToolingFileLogger.LogWarn("Local Chat PDF reader could not verify the page map.", details:=$"pages={count} code={pdf.ErrorCode}")
+        End If
+        Return data.ToString(Newtonsoft.Json.Formatting.None)
+    End Function
+
+    ' Boundary k is the gap after k original pages. A placement refers only to
+    ' the unchanged first input. Other inputs never advance this coordinate.
+    Private Shared Function LocalPdfPlacements(callData As ToolCall, originalCount As System.Int32, inputCount As System.Int32) As System.Collections.Generic.SortedDictionary(Of System.Int32, System.Collections.Generic.List(Of System.Int32))
+        Dim groups As System.Collections.Generic.SortedDictionary(Of System.Int32, System.Collections.Generic.List(Of System.Int32)) = Nothing
+        For Each pair In callData.Arguments
+            If Not System.String.Equals(pair.Key, "placements", System.StringComparison.OrdinalIgnoreCase) Then Continue For
+            If groups IsNot Nothing OrElse pair.Value Is Nothing Then
+                Throw New System.ArgumentException("placements requires an explicit ordered merge of at least two inputs.")
+            End If
+            Dim entries = TryCast(Newtonsoft.Json.Linq.JToken.FromObject(pair.Value), Newtonsoft.Json.Linq.JArray)
+            If entries Is Nothing OrElse entries.Count <> inputCount - 1 Then
+                Throw New System.ArgumentException($"Supply exactly {inputCount - 1} placements, one for each input after the first.")
+            End If
+            groups = New System.Collections.Generic.SortedDictionary(Of System.Int32, System.Collections.Generic.List(Of System.Int32))()
+            For index As System.Int32 = 1 To entries.Count
+                Dim position = TryCast(entries(index - 1), Newtonsoft.Json.Linq.JObject)
+                Dim value As Newtonsoft.Json.Linq.JToken = Nothing
+                If position Is Nothing OrElse position.Count <> 1 Then Throw New System.ArgumentException($"Placement {index} must specify exactly one of before_page and after_page.")
+                Dim before As System.Boolean = position.TryGetValue("before_page", System.StringComparison.OrdinalIgnoreCase, value)
+                If Not before AndAlso Not position.TryGetValue("after_page", System.StringComparison.OrdinalIgnoreCase, value) Then
+                    Throw New System.ArgumentException($"Placement {index} must specify before_page or after_page.")
+                End If
+                Dim page As System.Int32
+                If (value.Type <> Newtonsoft.Json.Linq.JTokenType.Integer AndAlso value.Type <> Newtonsoft.Json.Linq.JTokenType.String) OrElse
+                    Not System.Int32.TryParse(value.ToString().Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, page) OrElse page < 1 Then
+                    Throw New System.ArgumentException($"Placement {index} requires a positive physical page number.")
+                End If
+                If page > originalCount Then Throw New System.ArgumentException($"Placement {index} refers to page {page}. Input 1 has {originalCount} physical pages.")
+                Dim boundary As System.Int32 = If(before, page - 1, page)
+                If Not groups.ContainsKey(boundary) Then groups.Add(boundary, New System.Collections.Generic.List(Of System.Int32)())
+                groups(boundary).Add(index)
+            Next
+        Next
+        Return groups
+    End Function
+
+    Private Function OpenLocalPdf(path As System.String, registry As System.Collections.Generic.List(Of AutoPilotAttachmentInfo),
+                                  readers As System.Collections.Generic.List(Of Global.SharedLibrary.Agents.FilePathBudget.ReaderInput)) As Global.PdfSharp.Pdf.PdfDocument
+        If Not IsLocalChatFileSession() OrElse registry IsNot _localChatFileRegistry Then Throw New System.OperationCanceledException()
+        If Not IsPathWithinOrEqual(path, _chatAgentTempDir) Then
+            If Not IsChatAgentWorkspaceConnected() Then Throw New System.UnauthorizedAccessException("Workspace disconnected.")
+            CheckedLocalPdf(_chatAgentWorkspace.RootPath, path, True)
+        End If
+        Dim copy = Global.SharedLibrary.Agents.FilePathBudget.PrepareReaderInput(path)
+        readers.Add(copy)
+        Return Global.PdfSharp.Pdf.IO.PdfReader.Open(copy.Path, Global.PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+    End Function
+
+    Private Shared Sub CopyLocalPdfRange(source As Global.PdfSharp.Pdf.PdfDocument, result As Global.PdfSharp.Pdf.PdfDocument,
+                                         inputNumber As System.Int32, first As System.Int32, last As System.Int32,
+                                         ranges As System.Collections.Generic.List(Of System.String), ct As System.Threading.CancellationToken)
+        If first < 1 OrElse last < first OrElse last > source.PageCount Then
+            Throw New System.IO.InvalidDataException($"Invalid range {first}-{last} for input {inputNumber}. Available pages = {source.PageCount}.")
+        End If
+        Dim prior As System.Int32 = result.PageCount
+        For page As System.Int32 = first To last
+            ct.ThrowIfCancellationRequested()
+            result.AddPage(source.Pages(page - 1))
+        Next
+        If result.PageCount - prior <> last - first + 1 Then Throw New System.IO.InvalidDataException($"Incomplete copy of input {inputNumber}.")
+        ranges.Add($"input {inputNumber} pages {first}-{last} -> output {prior + 1}-{result.PageCount}")
+    End Sub
+
+    Private Function ExecuteLocalChatPdf(callData As ToolCall, context As ToolExecutionContext,
+                                         ct As System.Threading.CancellationToken) As ToolResponse
+        Dim response As New ToolResponse With {.CallId = callData.CallId, .ToolName = callData.ToolName, .Timestamp = System.DateTime.UtcNow}
+        Dim temporary As System.String = Nothing
+        ' An importer may still need a bounded reader copy when writing the final document.
+        Dim readers As New System.Collections.Generic.List(Of Global.SharedLibrary.Agents.FilePathBudget.ReaderInput)()
+        Dim stepName As System.String = "PDF inputs"
+        Try
+            ct.ThrowIfCancellationRequested()
+            Dim merge As System.Boolean = System.String.Equals(callData.ToolName, AP_Tool_MergePdfs, System.StringComparison.OrdinalIgnoreCase)
+            Dim names = LocalPdfInputs(callData, merge)
+            Dim positioned As System.Boolean = callData.Arguments IsNot Nothing AndAlso callData.Arguments.Keys.Any(Function(k) System.String.Equals(k, "placements", System.StringComparison.OrdinalIgnoreCase))
+            If positioned AndAlso (Not merge OrElse names.Count < 2) Then Throw New System.ArgumentException("Use placements only with an explicit list of at least two PDFs in merge_pdfs.")
+            Dim outputName As System.String = If(GetArgString(callData.Arguments, "output_filename"), "").Trim()
+            If outputName = "" Then outputName = If(merge, "merged.pdf", "split.pdf")
+            If outputName.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0 OrElse outputName.IndexOfAny(New System.Char() {"/"c, "\"c, ":"c}) >= 0 OrElse
+               Not outputName.EndsWith(".pdf", System.StringComparison.OrdinalIgnoreCase) OrElse outputName.Length <= 4 Then
+                Throw New System.ArgumentException("Provide output_filename as a PDF filename without directories.")
+            End If
+            Dim firstPage = GetArgInt(callData.Arguments, "start_page", 0)
+            Dim lastPage = GetArgInt(callData.Arguments, "end_page", 0)
+            If Not merge AndAlso (firstPage < 1 OrElse lastPage < firstPage) Then Throw New System.ArgumentException("Use an inclusive page range starting at page 1 or later.")
+
+            ' Refresh once for a whole batch, including earlier split/merge outputs.
+            ' Never turn a failed explicit selector into a merge of the available subset.
+            RefreshSessionStagingAttachments()
+            If merge AndAlso names.Count = 0 Then
+                For Each entry As AutoPilotAttachmentInfo In _chatAgentFiles
+                    If entry IsNot Nothing AndAlso Not entry.IsOverSizeLimit AndAlso System.String.Equals(entry.Extension, ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+                        names.Add("session:" & entry.OriginalFileName)
+                    End If
+                Next
+            End If
+            If merge AndAlso names.Count < 2 Then Throw New System.ArgumentException("Provide at least two PDFs. List workspace paths explicitly in attachment_names.")
+            Dim registry = _localChatFileRegistry
+            Dim paths As New System.Collections.Generic.List(Of System.String)()
+            For Each name As System.String In names
+                ct.ThrowIfCancellationRequested()
+                stepName = "Input " & (paths.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) & " (" & name & ")"
+                paths.Add(ResolveLocalChatPdf(name))
+            Next
+
+            If context IsNot Nothing Then context.Log($"Local Chat PDF inputs resolved: {paths.Count}.")
+            Dim count As System.Int32 = 0
+            Dim ranges As New System.Collections.Generic.List(Of System.String)()
+            Dim destination = Global.SharedLibrary.Agents.FilePathBudget.UniqueCopyPath(_chatAgentTempDir, UniqueSessionFileName(outputName),
+                Global.SharedLibrary.Agents.FilePathBudget.ToolWorkingReserve)
+            Dim actualName = System.IO.Path.GetFileName(destination)
+            Dim pending = Global.SharedLibrary.Agents.FilePathBudget.UniqueCopyPath(_chatAgentTempDir, System.Guid.NewGuid().ToString("N") & ".tmp")
+            Using result As New Global.PdfSharp.Pdf.PdfDocument()
+                If Not positioned Then
+                    For index As System.Int32 = 0 To paths.Count - 1
+                        ct.ThrowIfCancellationRequested()
+                        stepName = $"Input {index + 1} ({names(index)})"
+                        Using input = OpenLocalPdf(paths(index), registry, readers)
+                            Dim first As System.Int32 = If(merge, 1, firstPage)
+                            Dim last As System.Int32 = If(merge, input.PageCount, lastPage)
+                            CopyLocalPdfRange(input, result, index + 1, first, last, ranges, ct)
+                            count += last - first + 1
+                        End Using
+                    Next
+                Else
+                    stepName = "Input 1"
+                    Using original = OpenLocalPdf(paths(0), registry, readers)
+                        count = original.PageCount
+                        If count < 1 Then Throw New System.IO.InvalidDataException("The first PDF has no pages.")
+                        Dim copied As System.Int32 = 0
+                        Dim consumed As System.Int32 = 1
+                        For Each group In LocalPdfPlacements(callData, original.PageCount, paths.Count)
+                            If group.Key > copied Then
+                                CopyLocalPdfRange(original, result, 1, copied + 1, group.Key, ranges, ct)
+                                copied = group.Key
+                            End If
+                            For Each index As System.Int32 In group.Value
+                                ct.ThrowIfCancellationRequested()
+                                stepName = $"Input {index + 1} ({names(index)})"
+                                Using input = OpenLocalPdf(paths(index), registry, readers)
+                                    CopyLocalPdfRange(input, result, index + 1, 1, input.PageCount, ranges, ct)
+                                    count += input.PageCount
+                                    consumed += 1
+                                End Using
+                            Next
+                        Next
+                        If copied < original.PageCount Then CopyLocalPdfRange(original, result, 1, copied + 1, original.PageCount, ranges, ct)
+                        If consumed <> paths.Count Then Throw New System.IO.InvalidDataException("The merge did not consume every declared input.")
+                    End Using
+                End If
+                stepName = "PDF output"
+                ct.ThrowIfCancellationRequested()
+                If result.PageCount <> count Then Throw New System.IO.InvalidDataException("The page count differs from the requested total.")
+                temporary = pending
+                result.Save(temporary)
+            End Using
+            ct.ThrowIfCancellationRequested()
+            Using check = Global.PdfSharp.Pdf.IO.PdfReader.Open(temporary, Global.PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+                If check.PageCount <> count Then Throw New System.IO.InvalidDataException("The saved PDF did not pass the page count check.")
+            End Using
+            If context IsNot Nothing Then
+                For Each item As System.String In ranges
+                    context.Log("Local Chat PDF copy: " & item, level:="diag")
+                Next
+            End If
+            ct.ThrowIfCancellationRequested()
+            If Not IsLocalChatFileSession() OrElse registry IsNot _localChatFileRegistry Then Throw New System.InvalidOperationException("The original Local Chat session is no longer available.")
+            System.IO.File.Move(temporary, destination)
+            temporary = destination
+            ' Publish the verified file to both the current file list (follow-up calls)
+            ' and the existing output registry (normal artifact delivery).
+            If RegisterSessionFile(destination, "Local Chat PDF", isToolOutput:=True) Is Nothing Then
+                Throw New System.IO.IOException("The verified PDF could not be registered.")
+            End If
+            RegisterAutoPilotGeneratedOutputFile(destination)
+            temporary = Nothing
+            response.Success = True
+            response.Response = $"Created session PDF {actualName} with {count} pages from {paths.Count} input(s). Use session:{actualName} in split_pdf or merge_pdfs." &
+                System.Environment.NewLine & "Physical pages (1-based, inclusive): " & System.String.Join(" | ", ranges)
+        Catch ex As System.OperationCanceledException
+            Throw
+        Catch ex As System.Exception
+            response.Success = False
+            response.ResultKind = "error"
+            response.ErrorCode = "local_pdf_failed"
+            response.ErrorMessage = stepName & " - " & ex.Message
+            response.Response = response.ErrorMessage
+            ToolingFileLogger.LogWarn("Local Chat PDF operation failed.", details:=stepName, ex:=ex)
+        Finally
+            For Each reader As Global.SharedLibrary.Agents.FilePathBudget.ReaderInput In readers
+                reader.Dispose()
+            Next
+            If temporary IsNot Nothing Then
+                Try
+                    System.IO.File.Delete(temporary)
+                Catch cleanup As System.Exception
+                    ToolingFileLogger.LogWarn("Local Chat could not remove an incomplete PDF.", ex:=cleanup)
+                End Try
+            End If
+        End Try
+        Return response
+    End Function
+    ' Local Chat PDF inputs (end)
+
 
 
     ' ═══════════════════════════════════════════════════════════════════════════
@@ -348,12 +804,14 @@ Partial Public Class ThisAddIn
         For Each argument As System.Collections.Generic.KeyValuePair(Of System.String, System.Object) In arguments
             Dim key As System.String = argument.Key.ToLowerInvariant()
             Select Case key
-                Case "output_format", "operation_id", "step_id"
+                Case "output_format", "operation_id", "step_id",
+                     "ocr_engine", "ocr_language", "ocr_batch_pages", "ocr_large_min_pages"
+                    ' AgentPdfOcrPolicy.Parse validates these options after filename selection.
                     Continue For
                 Case "attachment_names", "attachment_name", "filename"
                     ' Only these selector names are accepted. Unknown fields must not cause a batch fallback.
                 Case Else
-                    failureMessage = "Unsupported argument for extract_pdf_text. Use attachment_names (or attachment_name/filename for one PDF), output_format, and any supported operation_id/step_id metadata."
+                    failureMessage = "Unsupported argument for extract_pdf_text. Use attachment_names (or attachment_name/filename for one PDF), output_format, supported OCR options and operation_id/step_id metadata."
                     Return False
             End Select
 
@@ -532,7 +990,11 @@ Partial Public Class ThisAddIn
                     context.Log($"OCR {att.OriginalFileName}: " & System.String.Join(" | ", pdfResult.ExtractionWarnings))
                     If Not pdfResult.ExtractionComplete.GetValueOrDefault() Then sb.AppendLine("(OCR coverage incomplete.)")
                 End If
-                sb.AppendLine(If(System.String.IsNullOrWhiteSpace(pdfResult.Content), "(no extractable text)", pdfResult.Content))
+                If IsLocalChatFileSession() AndAlso Not returnMarkdown Then
+                    sb.AppendLine(LocalPdfTextForAgent(pdfResult))
+                Else
+                    sb.AppendLine(If(System.String.IsNullOrWhiteSpace(pdfResult.Content), "(no extractable text)", pdfResult.Content))
+                End If
                 sb.AppendLine()
             Next
 
@@ -558,6 +1020,8 @@ Partial Public Class ThisAddIn
 
     Private Async Function ExecuteMergePdfsTool(
             toolCall As ToolCall, context As ToolExecutionContext, ct As CancellationToken) As Task(Of ToolResponse)
+
+        If IsLocalChatFileSession() Then Return ExecuteLocalChatPdf(toolCall, context, ct)
 
         Dim response As New ToolResponse() With {
             .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = DateTime.UtcNow
@@ -1201,7 +1665,9 @@ Partial Public Class ThisAddIn
     ' ═══════════════════════════════════════════════════════════════════════════
     '  TOOL EXECUTION: split_pdf
     ' ═══════════════════════════════════════════════════════════════════════════
-    Private Function ExecuteSplitPdfTool(toolCall As ToolCall, context As ToolExecutionContext) As ToolResponse
+    Private Function ExecuteSplitPdfTool(toolCall As ToolCall, context As ToolExecutionContext, ct As System.Threading.CancellationToken) As ToolResponse
+        If IsLocalChatFileSession() Then Return ExecuteLocalChatPdf(toolCall, context, ct)
+
         Dim response As New ToolResponse() With {
             .CallId = toolCall.CallId, .ToolName = toolCall.ToolName, .Timestamp = DateTime.UtcNow
         }
@@ -2103,93 +2569,26 @@ Partial Public Class ThisAddIn
     End Sub
 
     ''' <summary>
-    ''' Rasterize fallback for watermark: renders every page via PdfiumViewer, then
-    ''' invokes a callback to draw the watermark on each rasterized page.
-    ''' CRITICAL: PdfiumViewer types must NOT appear in the calling method's signature
-    ''' to avoid JIT resolution before pdfium.dll is loaded.
+    ''' Draw the watermark on each complete Windows-rendered page.
     ''' </summary>
     Private Shared Sub APOverlayViaRasterize(
             inputPath As String,
             outputPath As String,
             drawCallback As Action(Of PdfSharp.Drawing.XGraphics, Double, Double, Integer))
 
-        APRedactEnsurePdfiumLoaded()
         EnsureApPdfSharpFontResolver()
-        APOverlayViaRasterizeCore(inputPath, outputPath, drawCallback)
-    End Sub
-
-    ''' <summary>
-    ''' Core rasterize implementation for watermark, separated to ensure pdfium.dll
-    ''' is loaded before PdfiumViewer types are JIT-resolved.
-    ''' </summary>
-    <Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>
-    Private Shared Sub APOverlayViaRasterizeCore(
-            inputPath As String,
-            outputPath As String,
-            drawCallback As Action(Of PdfSharp.Drawing.XGraphics, Double, Double, Integer))
-
-        Const renderDpi As Integer = 200
-
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-            If pdf.PageCount = 0 Then
-                Throw New InvalidOperationException("The PDF contains no pages.")
-            End If
-
-            Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-
-            Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                PdfiumViewer.PdfRenderFlags.Annotations Or
-                PdfiumViewer.PdfRenderFlags.LcdText Or
-                PdfiumViewer.PdfRenderFlags.ForPrinting
-
-            For pageIndex As Integer = 0 To pdf.PageCount - 1
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                Dim widthPx As Integer = CInt(Math.Round(sizePt.Width / 72.0 * renderDpi))
-                Dim heightPx As Integer = CInt(Math.Round(sizePt.Height / 72.0 * renderDpi))
-
-                ' Declare outPage OUTSIDE the Using rendered block so it stays in scope
-                Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                Using rendered As System.Drawing.Image =
-                    pdf.Render(pageIndex, widthPx, heightPx, renderDpi, renderDpi, renderFlags)
-
-                    ' Draw rasterized page image
-                    Using ms As New MemoryStream()
-                        Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                        For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                            If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                        Next
-                        If jpegEncoder IsNot Nothing Then
-                            Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                            ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                System.Drawing.Imaging.Encoder.Quality, 85L)
-                            rendered.Save(ms, jpegEncoder, ep)
-                        Else
-                            rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        End If
-
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-
-                ' Draw overlay content on top of the rasterized page
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                    PdfSharp.Drawing.XGraphics.FromPdfPage(outPage, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
-                    drawCallback(gfx, outPage.Width.Point, outPage.Height.Point, pageIndex)
+        Dim pages As System.Int32
+        Using document = RenderWindowsPdfDocument(inputPath, 200, System.Threading.CancellationToken.None, pages)
+            For index As System.Int32 = 0 To pages - 1
+                Dim page = document.Pages(index)
+                Using gfx = PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                    drawCallback(gfx, page.Width.Point, page.Height.Point, index)
                 End Using
             Next
-
-            outDoc.Save(outputPath)
-            outDoc.Close()
+            SaveRenderedPdf(document, outputPath)
         End Using
     End Sub
+
     Private Sub APOverlayViaRasterizeWithElements(
             inputPath As String,
             outputPath As String,
@@ -2201,241 +2600,11 @@ Partial Public Class ThisAddIn
 
         EnsureApPdfSharpFontResolver()
 
-        Dim usedWindowsPdf As Boolean = False
-
-#If HAS_WINRT Then
-        If Environment.OSVersion.Version.Major >= 10 Then
-            Try
-                APOverlayViaRasterizeWithElementsWindowsPdf(inputPath, outputPath, elementsArray,
-                                                             imageCache, context, textCount, imageCount)
-                usedWindowsPdf = True
-            Catch ex As Exception
-                Debug.WriteLine($"APOverlayViaRasterizeWithElements: Windows.Data.Pdf failed: {ex.Message} — falling back to PdfiumViewer")
-                usedWindowsPdf = False
-            End Try
-        End If
-#End If
-
-        If Not usedWindowsPdf Then
-            APRedactEnsurePdfiumLoaded()
-            APOverlayViaRasterizeWithElementsCore(inputPath, outputPath, elementsArray,
-                                                   imageCache, context, textCount, imageCount)
-        End If
-    End Sub
-
-    Private Sub APOverlayViaRasterizeWithElementsWindowsPdf(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Dim tc As Integer = 0
-        Dim ic As Integer = 0
-        Dim renderException As Exception = Nothing
-
-        Dim staThread As New System.Threading.Thread(
-            Sub()
-                Try
-                    APOverlayViaRasterizeWithElementsWindowsPdfCore(
-                        inputPath, outputPath, elementsArray, imageCache, context, tc, ic)
-                Catch ex As Exception
-                    renderException = ex
-                End Try
-            End Sub)
-
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA)
-        staThread.IsBackground = True
-        staThread.Start()
-
-        If Not staThread.Join(TimeSpan.FromMinutes(5)) Then
-            Try : staThread.Abort() : Catch : End Try
-            Throw New TimeoutException("Windows.Data.Pdf rendering timed out after 5 minutes.")
-        End If
-
-        textCount = tc
-        imageCount = ic
-
-        If renderException IsNot Nothing Then
-            Throw renderException
-        End If
-#End If
-    End Sub
-
-    Private Sub APOverlayViaRasterizeWithElementsWindowsPdfCore(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-#If Not HAS_WINRT Then
-        Throw New PlatformNotSupportedException("Windows.Data.Pdf is not available.")
-#Else
-        Const renderDpi As Integer = 200
-
-        Dim storageFile As Windows.Storage.StorageFile =
-            Windows.Storage.StorageFile.GetFileFromPathAsync(inputPath).GetAwaiter().GetResult()
-        Dim winPdf As Windows.Data.Pdf.PdfDocument =
-            Windows.Data.Pdf.PdfDocument.LoadFromFileAsync(storageFile).GetAwaiter().GetResult()
-
-        If winPdf.PageCount = 0 Then
-            Throw New InvalidOperationException("The PDF contains no pages.")
-        End If
-
-        Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-        Dim totalPages As Integer = CInt(winPdf.PageCount)
-        Dim scaleFactor As Double = renderDpi / 96.0
-
-        ' Rasterize all pages
-        For pageIndex As UInteger = 0 To CUInt(totalPages - 1)
-            Dim page As Windows.Data.Pdf.PdfPage = winPdf.GetPage(pageIndex)
-
-            Dim pageWidthPt As Double = page.Size.Width * 72.0 / 96.0
-            Dim pageHeightPt As Double = page.Size.Height * 72.0 / 96.0
-            Dim renderWidthPx As UInteger = CUInt(Math.Round(page.Size.Width * scaleFactor))
-            Dim renderHeightPx As UInteger = CUInt(Math.Round(page.Size.Height * scaleFactor))
-
-            Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-            outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(pageWidthPt)
-            outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(pageHeightPt)
-
-            Using renderStream As New Windows.Storage.Streams.InMemoryRandomAccessStream()
-                Dim renderOptions As New Windows.Data.Pdf.PdfPageRenderOptions()
-                renderOptions.DestinationWidth = renderWidthPx
-                renderOptions.DestinationHeight = renderHeightPx
-                renderOptions.BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId
-
-                page.RenderToStreamAsync(renderStream, renderOptions).GetAwaiter().GetResult()
-                renderStream.Seek(0)
-
-                Dim netStream As System.IO.Stream =
-                    System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(renderStream)
-
-                Using pngMs As New MemoryStream()
-                    netStream.CopyTo(pngMs)
-                    pngMs.Position = 0
-
-                    Using bmp As New System.Drawing.Bitmap(pngMs)
-                        Using jpegMs As New MemoryStream()
-                            Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                            For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                            Next
-                            If jpegEncoder IsNot Nothing Then
-                                Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                                ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                bmp.Save(jpegMs, jpegEncoder, ep)
-                            Else
-                                bmp.Save(jpegMs, System.Drawing.Imaging.ImageFormat.Png)
-                            End If
-                            jpegMs.Position = 0
-
-                            Using xgfx As PdfSharp.Drawing.XGraphics =
-                                PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                Using ximg As PdfSharp.Drawing.XImage =
-                                    PdfSharp.Drawing.XImage.FromStream(jpegMs)
-                                    xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                End Using
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            End Using
-
-            page.Dispose()
-        Next
-
-        ' Draw overlay elements on the rasterized pages
-        APOverlayDrawElements(outDoc, totalPages, elementsArray, imageCache, context,
-                              textCount, imageCount)
-
-        outDoc.Save(outputPath)
-        outDoc.Close()
-#End If
-    End Sub
-
-    ''' <summary>
-    ''' Core rasterize + overlay implementation, separated to ensure pdfium.dll
-    ''' is loaded before PdfiumViewer types are JIT-resolved.
-    ''' </summary>
-    <Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>
-    Private Sub APOverlayViaRasterizeWithElementsCore(
-            inputPath As String,
-            outputPath As String,
-            elementsArray As JArray,
-            imageCache As Dictionary(Of String, String),
-            context As ToolExecutionContext,
-            ByRef textCount As Integer,
-            ByRef imageCount As Integer)
-
-        Const renderDpi As Integer = 200
-
-        Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-            If pdf.PageCount = 0 Then
-                Throw New InvalidOperationException("The PDF contains no pages.")
-            End If
-
-            Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-            Dim totalPages = pdf.PageCount
-
-            Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                PdfiumViewer.PdfRenderFlags.Annotations Or
-                PdfiumViewer.PdfRenderFlags.LcdText Or
-                PdfiumViewer.PdfRenderFlags.ForPrinting
-
-            ' Rasterize all pages first
-            For pageIndex As Integer = 0 To totalPages - 1
-                Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(pageIndex)
-                Dim widthPx As Integer = CInt(Math.Round(sizePt.Width / 72.0 * renderDpi))
-                Dim heightPx As Integer = CInt(Math.Round(sizePt.Height / 72.0 * renderDpi))
-
-                ' Declare outPage OUTSIDE the Using rendered block so it stays in scope
-                Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                Using rendered As System.Drawing.Image =
-                    pdf.Render(pageIndex, widthPx, heightPx, renderDpi, renderDpi, renderFlags)
-
-                    Using ms As New MemoryStream()
-                        Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                        For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                            If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                        Next
-                        If jpegEncoder IsNot Nothing Then
-                            Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                            ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                System.Drawing.Imaging.Encoder.Quality, 85L)
-                            rendered.Save(ms, jpegEncoder, ep)
-                        Else
-                            rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                        End If
-
-                        ms.Position = 0
-                        Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                            Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                            End Using
-                        End Using
-                    End Using
-                End Using
-            Next
-
-            ' Now draw overlay elements on the rasterized pages
-            APOverlayDrawElements(outDoc, totalPages, elementsArray, imageCache, context,
-                                  textCount, imageCount)
-
-            outDoc.Save(outputPath)
-            outDoc.Close()
+        Dim pages As System.Int32
+        Using document = RenderWindowsPdfDocument(inputPath, 200, System.Threading.CancellationToken.None, pages)
+            APOverlayDrawElements(document, pages, elementsArray, imageCache, context, textCount, imageCount)
+            SaveRenderedPdf(document, outputPath)
         End Using
     End Sub
-
 
 End Class

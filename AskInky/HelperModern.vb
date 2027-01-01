@@ -35,7 +35,17 @@ Public NotInheritable Class AskOptions
     Public Property Web As Boolean
     Public Property ConversationId As String = ""
     Public Property ThreadId As String = ""
+    ' 2.1.40 (BUG-19211): run id and thread id, as soon as the Helper has accepted the question.
+    Public Property Started As System.Action(Of String, String)
+    ' What happens to the run on the Helper when the waiting is stopped.
+    Public Property StopRun As System.Func(Of RunStop)
 End Class
+
+Public Enum RunStop
+    Cancel                  ' the person stopped: at once, without holding up the window
+    CancelAndWait           ' Ask Inky ends: up to five seconds
+    Keep                    ' the question goes on after an installation
+End Enum
 
 Public NotInheritable Class AskOutcome
     Public Property Text As String = ""
@@ -53,6 +63,32 @@ End Class
 Public NotInheritable Class SignInOffer
     Public Property MailPairing As Boolean
     Public Property Microsoft As Boolean
+    ' 2.1.13 (BUG-11901): False when the server did not answer at all (wrong address or not reachable).
+    Public Property Reachable As Boolean
+End Class
+
+' 2.1.18 W925 (BUG-14481): result of the server search from the e-mail address.
+Friend NotInheritable Class HelperDiscovery
+    Public Property Url As String = ""
+    Public Property Domain As String = ""
+    Public Property UnlistedHost As String = ""     ' a Red Ink server answered, but its list does not name the domain
+    Public Property AnyReached As Boolean           ' at least one checked host answered (any HTTP status)
+    Public ReadOnly Property Checked As New System.Collections.Generic.List(Of String)()
+
+    ' The failure the person sees (kind stays desktop.helperNotFound, so the server field opens as before).
+    Friend Function Failure() As HelperFailure
+        Dim values As New System.Collections.Generic.Dictionary(Of String, String) From {
+            {"domain", Domain}, {"host", UnlistedHost}, {"hosts", String.Join(", ", Checked)}}
+        If UnlistedHost.Length > 0 Then Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotListed", values)
+        If Domain.Length = 0 Then Return New HelperFailure("desktop.helperNotFound")
+        If Not AnyReached Then Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotReachable", values)
+        Return New HelperFailure("desktop.helperNotFound", "desktop.helperNotFoundFor", values)
+    End Function
+End Class
+
+Friend NotInheritable Class DiscoveryProbe
+    Public Property Doc As System.Text.Json.JsonElement?
+    Public Property Reached As Boolean
 End Class
 
 Public NotInheritable Class ClientUpdateInfo
@@ -84,7 +120,7 @@ Public NotInheritable Class HelperModern
         End Try
         Return "0.0.0"
     End Function
-    Private Shared ReadOnly TerminalStates As New System.Collections.Generic.HashSet(Of String)({"COMPLETED", "FAILED", "BLOCKED", "CANCELLED"}, System.StringComparer.Ordinal)
+    ' The final states of a run: see RunWait (shared with macOS).
     ' Organisations whose Authenticode signature Ask Inky accepts for a self-update.
     Private Shared ReadOnly AllowedSigners As String() = {"VISCHER AG", "LawDigital AG"}
 
@@ -96,9 +132,9 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(20))
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/capabilities?channel=office_web")
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                         If Not res.IsSuccessStatusCode Then Return Nothing
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Return ParseCapabilities(doc.RootElement)
                         End Using
                     End Using
@@ -159,8 +195,8 @@ Public NotInheritable Class HelperModern
     End Function
 
     Public Shared Async Function AskAsync(config As ClientConfig, caps As HelperCapabilities, prompt As String, text As String, options As AskOptions,
-                                          progress As System.Action(Of String), cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
-        Dim userContent As String = If(String.IsNullOrWhiteSpace(text), prompt, "Ausgewählter Text:" & vbLf & text & vbLf & vbLf & "Frage:" & vbLf & prompt)
+                                          progress As System.Action(Of Integer, Boolean), cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
+        Dim userContent As String = RedInk.AskInky.ModelTexts.UserContent(prompt, text, True)
         Dim body As New System.Collections.Generic.Dictionary(Of String, Object) From {
             {"channel", "office_web"},
             {"interaction_mode", If(options.Agent AndAlso caps.AgentAvailable, "AGENT", "STANDARD")},
@@ -182,51 +218,85 @@ Public NotInheritable Class HelperModern
         HelperClient.LastResponse = ""
         Dim runId As String
         Dim outcome As New AskOutcome()
-        Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Post, "runtime/v1/interactive/runs")
-            AddDesktopHeaders(req, options.ConversationId)
-            req.Content = New System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json")
-            Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, cancellation)
-                Dim answer As String = Await res.Content.ReadAsStringAsync(cancellation)
-                If Not res.IsSuccessStatusCode Then
-                    If CInt(res.StatusCode) = 413 Then Throw New HelperFailure("desktop.historyTooLong", 413)
-                    Throw HelperClient.StatusFailure(res.StatusCode, config)
-                End If
-                Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(answer)
-                    runId = HelperClient.TextValue(doc.RootElement, "run_id")
-                    outcome.ThreadId = HelperClient.TextValue(doc.RootElement, "thread_id")
-                End Using
+        ' 2.1.42 (BUG-19412): stopped before the Helper has told the number of the run: the run is cancelled as soon as the number is
+        ' known. That holds for every kind of stop: without its number a run cannot be kept for later either.
+        Using res As System.Net.Http.HttpResponseMessage = Await RedInk.AskInky.RunStart.SendAsync(HelperClient.Http,
+            Function() As System.Net.Http.HttpRequestMessage
+                Dim req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Post, "runtime/v1/interactive/runs")
+                AddDesktopHeaders(req, options.ConversationId)
+                req.Content = New System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json")
+                Return req
+            End Function,
+            Sub(started As String) CancelQuietly(config, started, options.ConversationId), cancellation)
+            Dim answer As String = Await res.Content.ReadAsStringAsync()
+            If Not res.IsSuccessStatusCode Then
+                If CInt(res.StatusCode) = 413 Then Throw New HelperFailure("desktop.historyTooLong", 413)
+                Throw HelperClient.QuestionFailure(res, config)
+            End If
+            Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(answer)
+                runId = HelperClient.TextValue(doc.RootElement, "run_id")
+                outcome.ThreadId = HelperClient.TextValue(doc.RootElement, "thread_id")
             End Using
         End Using
         If Not System.Text.RegularExpressions.Regex.IsMatch(runId, "^[0-9a-fA-F-]{36}$") Then Throw New HelperFailure("desktop.invalidResponse")
-        Dim started As System.DateTime = System.DateTime.UtcNow
-        Dim delay As Integer = 700
+        If options.Started IsNot Nothing Then options.Started.Invoke(runId, outcome.ThreadId)
+        Dim finished As AskOutcome = Await WaitForRunAsync(config, runId, options, progress, cancellation)
+        If finished Is Nothing Then Throw New HelperFailure("desktop.runGone", 404)
+        finished.ThreadId = outcome.ThreadId
+        Return finished
+    End Function
+
+    ' Replaced in the self-test only (shorter pauses).
+    Friend Shared NewRunWait As System.Func(Of RedInk.AskInky.RunWait) = Function() New RedInk.AskInky.RunWait()
+
+    ' Waits for a run the Helper has accepted, also for one of an earlier try. Nothing = the Helper does not know it (any more).
+    ' progress: seconds, and whether the connection is interrupted at the moment.
+    Public Shared Async Function WaitForRunAsync(config As ClientConfig, runId As String, options As AskOptions, progress As System.Action(Of Integer, Boolean),
+                                                 cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
+        Dim reply As RedInk.AskInky.RunReply
+        Dim ending As RunStop = RunStop.Keep
+        Dim cancelling As System.Threading.Tasks.Task = System.Threading.Tasks.Task.CompletedTask
+        Dim noted As Boolean = False
+        ' 2.1.42: decided and noted within the stop itself. The code after the waiting may come too late when Ask Inky ends.
+        Dim note As System.Action =
+            Sub()
+                If noted Then Return
+                noted = True
+                ending = If(options.StopRun Is Nothing, RunStop.CancelAndWait, options.StopRun.Invoke())
+                If ending = RunStop.Keep Then Return
+                cancelling = RedInk.AskInky.RunStart.InBackground(
+                    Function() As System.Threading.Tasks.Task
+                        CancelQuietly(config, runId, options.ConversationId)
+                        Return System.Threading.Tasks.Task.CompletedTask
+                    End Function)
+            End Sub
+        Dim watch As System.Threading.CancellationTokenRegistration = cancellation.Register(note)
         Try
-            Do
-                Await System.Threading.Tasks.Task.Delay(delay, cancellation)
-                delay = System.Math.Min(2000, delay + 200)
-                Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/runs/" & runId)
+            reply = Await NewRunWait().WaitAsync(HelperClient.Http,
+                Function() As System.Net.Http.HttpRequestMessage
+                    Dim req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/runs/" & runId)
                     AddDesktopHeaders(req, options.ConversationId)
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, cancellation)
-                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
-                        Dim content As String = Await res.Content.ReadAsStringAsync(cancellation)
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
-                            Dim status As String = HelperClient.TextValue(doc.RootElement, "status")
-                            If TerminalStates.Contains(status) Then
-                                If config.ShowLlmDebug Then HelperClient.LastResponse = content
-                                outcome.Status = status
-                                outcome.Text = TerminalText(doc.RootElement, status)
-                                Return outcome
-                            End If
-                        End Using
-                    End Using
-                End Using
-                If progress IsNot Nothing Then progress((System.DateTime.UtcNow - started).TotalSeconds.ToString("0", System.Globalization.CultureInfo.InvariantCulture))
-            Loop While (System.DateTime.UtcNow - started).TotalMinutes < 30
-        Catch ex As System.OperationCanceledException
-            CancelQuietly(config, runId, options.ConversationId)
+                    Return req
+                End Function,
+                Function(res As System.Net.Http.HttpResponseMessage) System.Threading.Tasks.Task.FromResult(Of System.Exception)(HelperClient.StatusFailure(res, config)),
+                progress, cancellation)
+        Catch ex As System.OperationCanceledException          ' only when the person or the end of Ask Inky stopped the waiting
+            watch.Dispose()                                      ' from here on the stop has been noted, or it never will be
+            note()
+            If ending = RunStop.CancelAndWait Then cancelling.Wait()
             Throw
+        Finally
+            watch.Dispose()
         End Try
-        Throw New System.TimeoutException("run did not finish")
+        Select Case reply.Outcome
+            Case RedInk.AskInky.RunEnd.Gone : Return Nothing
+            Case RedInk.AskInky.RunEnd.Interrupted : Throw New HelperFailure("desktop.interruptedKept")
+            Case RedInk.AskInky.RunEnd.Unfinished : Throw New HelperFailure("desktop.stillRunning")
+        End Select
+        If config.ShowLlmDebug Then HelperClient.LastResponse = reply.Body
+        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(reply.Body)
+            Return New AskOutcome With {.Status = reply.Status, .Text = TerminalText(doc.RootElement, reply.Status, config.UiLanguage)}
+        End Using
     End Function
 
     Private Shared Sub CancelQuietly(config As ClientConfig, runId As String, conversationId As String)
@@ -242,7 +312,7 @@ Public NotInheritable Class HelperModern
     End Sub
 
     ' The Helper's terminal projection: 'result' is the answer; failures carry a user 'presentation'.
-    Friend Shared Function TerminalText(root As System.Text.Json.JsonElement, status As String) As String
+    Friend Shared Function TerminalText(root As System.Text.Json.JsonElement, status As String, language As String) As String
         Dim answer As String = HelperClient.TextValue(root, "result")
         Dim presentation As String = ""
         Dim value As System.Text.Json.JsonElement
@@ -260,7 +330,7 @@ Public NotInheritable Class HelperModern
         If answer.Trim().Length > 0 AndAlso presentation.Trim().Length > 0 AndAlso Not presentation.Contains(answer.Trim()) Then Return presentation & vbLf & vbLf & answer
         If presentation.Trim().Length > 0 Then Return presentation
         If answer.Trim().Length > 0 Then Return answer
-        Return "*" & If(status = "CANCELLED", "Abgebrochen.", "Keine Antwort erhalten (" & status & ").") & "*"
+        Return "*" & If(status = "CANCELLED", UiStrings.GetText("desktop.cancelled", language), UiStrings.GetText("desktop.noAnswer", language).Replace("{status}", status)) & "*"
     End Function
 
     ' ---------------------------------------------------------------- finding the Helper from the e-mail address
@@ -270,14 +340,28 @@ Public NotInheritable Class HelperModern
     ' https://redink.<domain>, https://inky.<domain>. A candidate counts only when ITS OWN discovery document
     ' says product redink-helper AND lists the e-mail domain (so a foreign server cannot claim the domain).
     Public Shared Async Function DiscoverHelperAsync(email As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Return (Await DiscoverHelperDetailedAsync(email, cancellation)).Url
+    End Function
+
+    ' 2.1.18 W925 (DARO UID 2258, BUG-14481): the same search, but it also tells WHY nothing was found: which host
+    ' names were checked, whether any of them answered, and whether a Red Ink server answered that does not list the
+    ' e-mail domain (on Inky02 the admin switched the domain list off, OfficeDiscoveryDomainsMode=off, so the person
+    ' only read "kein Server gefunden"). Such a server is NEVER taken automatically (a foreign or test server must not
+    ' claim a domain); the person only gets its name and may type it as the server address.
+    Friend Shared Async Function DiscoverHelperDetailedAsync(email As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of HelperDiscovery)
+        Dim result As New HelperDiscovery()
         Dim at As Integer = If(email, "").LastIndexOf("@"c)
-        If at < 1 Then Return ""
+        If at < 1 Then Return result
         Dim domain As String = email.Substring(at + 1).Trim().ToLowerInvariant()
-        If Not System.Text.RegularExpressions.Regex.IsMatch(domain, "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$") Then Return ""
+        If Not System.Text.RegularExpressions.Regex.IsMatch(domain, "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$") Then Return result
+        result.Domain = domain
         Dim candidates As New System.Collections.Generic.List(Of String)()
         Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
             timeout.CancelAfter(System.TimeSpan.FromSeconds(25))
-            Dim pointer As System.Text.Json.JsonElement? = Await GetJsonAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token)
+            result.Checked.Add(domain)
+            Dim first As DiscoveryProbe = Await LookUpDetailedAsync("https://" & domain & "/.well-known/redink-helper", timeout.Token, cancellation)
+            If first.Reached Then result.AnyReached = True
+            Dim pointer As System.Text.Json.JsonElement? = first.Doc
             If pointer.HasValue Then
                 Dim helper As String = HelperClient.TextValue(pointer.Value, "helper")
                 If helper.Length = 0 Then helper = HelperClient.TextValue(pointer.Value, "origin")
@@ -293,19 +377,73 @@ Public NotInheritable Class HelperModern
                     Continue For
                 End Try
                 If Not root.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase) Then Continue For
-                Dim doc As System.Text.Json.JsonElement? = Await GetJsonAsync(root & "/.well-known/redink-helper", timeout.Token)
+                Dim host As String = root
+                Try
+                    host = New System.Uri(root).Host
+                Catch
+                End Try
+                If Not result.Checked.Contains(host, System.StringComparer.OrdinalIgnoreCase) Then result.Checked.Add(host)
+                Dim probe As DiscoveryProbe = Await LookUpDetailedAsync(root & "/.well-known/redink-helper", timeout.Token, cancellation)
+                If probe.Reached Then result.AnyReached = True
+                Dim doc As System.Text.Json.JsonElement? = probe.Doc
                 If Not doc.HasValue OrElse HelperClient.TextValue(doc.Value, "product") <> "redink-helper" Then Continue For
                 Dim domains As System.Text.Json.JsonElement
                 If doc.Value.TryGetProperty("domains", domains) AndAlso domains.ValueKind = System.Text.Json.JsonValueKind.Array AndAlso
                    domains.EnumerateArray().Any(Function(d) d.ValueKind = System.Text.Json.JsonValueKind.String AndAlso String.Equals(d.GetString(), domain, System.StringComparison.OrdinalIgnoreCase)) Then
                     Dim origin As String = HelperClient.TextValue(doc.Value, "origin")
                     ClientLog.Write("helper.discovery.found")
-                    Return If(origin.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase), HelperClient.NormalizeHelperUrl(origin), root)
+                    result.Url = If(origin.StartsWith("https://", System.StringComparison.OrdinalIgnoreCase), HelperClient.NormalizeHelperUrl(origin), root)
+                    Return result
                 End If
+                If result.UnlistedHost.Length = 0 Then result.UnlistedHost = host
             Next
         End Using
-        ClientLog.Write("helper.discovery.none")
-        Return ""
+        ClientLog.Write(If(result.UnlistedHost.Length > 0, "helper.discovery.unlisted", If(result.AnyReached, "helper.discovery.none", "helper.discovery.unreachable")))
+        Return result
+    End Function
+
+    ' One discovery request: the document (if any) and whether the host answered at all (any HTTP status).
+    Friend Shared Async Function LookUpDetailedAsync(url As String, overall As System.Threading.CancellationToken, caller As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of DiscoveryProbe)
+        caller.ThrowIfCancellationRequested()
+        Dim probe As New DiscoveryProbe()
+        If overall.IsCancellationRequested Then Return probe
+        Using one As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(overall)
+            one.CancelAfter(System.TimeSpan.FromSeconds(LookUpSeconds))
+            Try
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, one.Token)
+                    probe.Reached = True
+                    If res.IsSuccessStatusCode Then
+                        Dim text As String = Await ReadMetadataAsync(res, one.Token)
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
+                            If doc.RootElement.ValueKind = System.Text.Json.JsonValueKind.Object Then probe.Doc = doc.RootElement.Clone()
+                        End Using
+                    End If
+                End Using
+            Catch ex As System.OperationCanceledException When Not caller.IsCancellationRequested
+                ClientLog.Write("helper.discovery.timeout")
+            Catch ex As System.Exception When Not (TypeOf ex Is System.OperationCanceledException)
+                ' not reachable, no TLS, not JSON: not a Red Ink server
+            End Try
+        End Using
+        Return probe
+    End Function
+
+    ' 2.1.14 (BUG-13348, P41-O006): the search has its own time limits (8 s per address, 25 s in total). When one of
+    ' them ends, the address counts as not found, so the person can type it; only a real cancel stops the sign-in.
+    Friend Shared Property LookUpSeconds As Double = 8
+
+    Friend Shared Async Function LookUpAsync(url As String, overall As System.Threading.CancellationToken, caller As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Text.Json.JsonElement?)
+        caller.ThrowIfCancellationRequested()
+        If overall.IsCancellationRequested Then Return Nothing
+        Using one As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(overall)
+            one.CancelAfter(System.TimeSpan.FromSeconds(LookUpSeconds))
+            Try
+                Return Await GetJsonAsync(url, one.Token)
+            Catch ex As System.OperationCanceledException When Not caller.IsCancellationRequested
+                ClientLog.Write("helper.discovery.timeout")
+                Return Nothing
+            End Try
+        End Using
     End Function
 
     Private Shared Async Function GetJsonAsync(url As String, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Text.Json.JsonElement?)
@@ -314,10 +452,7 @@ Public NotInheritable Class HelperModern
             ' cap, so an oversized discovery answer is refused without being loaded into memory first.
             Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
                 If Not res.IsSuccessStatusCode Then Return Nothing
-                Dim announced As Long? = res.Content.Headers.ContentLength
-                If announced.HasValue AndAlso announced.Value > DiscoveryMaxBytes Then Return Nothing
-                Dim text As String = Await ReadCappedUtf8Async(res.Content, DiscoveryMaxBytes, cancellation)
-                If text Is Nothing Then Return Nothing
+                Dim text As String = Await ReadMetadataAsync(res, cancellation)
                 Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(text)
                     If doc.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object Then Return Nothing
                     Return doc.RootElement.Clone()
@@ -331,9 +466,39 @@ Public NotInheritable Class HelperModern
     End Function
 
     Friend Const DiscoveryMaxBytes As Integer = 65536
+    ' BUG-10097: discovery, status, options and update metadata are small JSON documents. They share one bounded
+    ' reader (announced length checked first, then at most 64 KiB read from the stream, UTF-8 with or without BOM).
+    ' Chat answers and file transfers keep their own limits.
+    Friend Const MetadataMaxBytes As Integer = 65536
+
+    ''' <summary>Reads a small metadata answer. Throws HelperFailure("desktop.answerTooLarge") when the Helper sends
+    ''' more than MetadataMaxBytes.</summary>
+    Friend Shared Function ReadMetadataAsync(res As System.Net.Http.HttpResponseMessage, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Return ReadMetadataAsync(res, MetadataMaxBytes, cancellation)
+    End Function
+
+    ' The /config document of the connection check may carry a larger settings block: 1 MiB there.
+    Friend Const ConfigMaxBytes As Integer = 1048576
+
+    Friend Shared Async Function ReadMetadataAsync(res As System.Net.Http.HttpResponseMessage, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        Dim announced As Long? = res.Content.Headers.ContentLength
+        If announced.HasValue AndAlso announced.Value > maxBytes Then Throw New HelperFailure("desktop.answerTooLarge")
+        Dim text As String = Await ReadCappedUtf8Async(res.Content, maxBytes, cancellation)
+        If text Is Nothing Then Throw New HelperFailure("desktop.answerTooLarge")
+        Return text
+    End Function
 
     ' Reads at most maxBytes + 1 bytes; returns Nothing when the body is larger than maxBytes.
     Friend Shared Async Function ReadCappedUtf8Async(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
+        ' BUG-10350: callers send with ResponseHeadersRead, so the HttpClient timeout no longer covers the body.
+        ' The body read keeps the same 120-second bound (or the caller's shorter one).
+        Using bodyTimeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
+            bodyTimeout.CancelAfter(HelperClient.Http.Timeout)
+            Return Await ReadCappedUtf8CoreAsync(content, maxBytes, bodyTimeout.Token)
+        End Using
+    End Function
+
+    Private Shared Async Function ReadCappedUtf8CoreAsync(content As System.Net.Http.HttpContent, maxBytes As Integer, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of String)
         Using stream As System.IO.Stream = Await content.ReadAsStreamAsync(cancellation)
             Dim buffer(maxBytes) As Byte
             Dim total As Integer = 0
@@ -362,9 +527,10 @@ Public NotInheritable Class HelperModern
         Try
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
-                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/.well-known/redink-helper", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    offer.Reachable = True
                     If res.IsSuccessStatusCode Then
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim signIn, pairing As System.Text.Json.JsonElement
                             offer.MailPairing = doc.RootElement.TryGetProperty("signIn", signIn) AndAlso signIn.TryGetProperty("mailPairing", pairing) AndAlso HelperClient.IsTrue(pairing, "enabled")
                         End Using
@@ -378,9 +544,10 @@ Public NotInheritable Class HelperModern
         Try
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(10))
-                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", timeout.Token)
+                Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.GetAsync(root & "/auth/entra/status", System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    offer.Reachable = True
                     If res.IsSuccessStatusCode Then
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             Dim desktop As System.Text.Json.JsonElement
                             offer.Microsoft = HelperClient.IsTrue(doc.RootElement, "enabled") AndAlso doc.RootElement.TryGetProperty("desktopSso", desktop) AndAlso desktop.ValueKind = System.Text.Json.JsonValueKind.Number
                         End Using
@@ -391,6 +558,33 @@ Public NotInheritable Class HelperModern
             ClientLog.Write("signin.offer.unavailable", ex)
         End Try
         Return offer
+    End Function
+
+    ' 2.1.13 (BUG-11903): a licence refusal of a sign-in says WHY (seats full, licence not set up, licence server
+    ' not reachable ...). The Helper sends the reason as licenseReason (Microsoft) or reason (confirmation mail).
+    Friend Shared Function LicenseFailure(body As String) As HelperFailure
+        Dim reason As String = ""
+        Try
+            Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(If(body, ""))
+                If doc.RootElement.ValueKind = System.Text.Json.JsonValueKind.Object Then
+                    reason = HelperClient.TextValue(doc.RootElement, "licenseReason")
+                    If reason.Length = 0 Then reason = HelperClient.TextValue(doc.RootElement, "reason")
+                End If
+            End Using
+        Catch ex As System.Exception
+            reason = ""
+        End Try
+        Dim key As String
+        Select Case reason.Trim().ToUpperInvariant()
+            Case "SEATS_FULL" : key = "desktop.license.seatsFull"
+            Case "NOT_CONFIGURED" : key = "desktop.license.notConfigured"
+            Case "IDENTITY" : key = "desktop.license.identity"
+            Case "SERVER_UNREACHABLE" : key = "desktop.license.serverUnreachable"
+            Case "ACTIVATION_UNCERTAIN" : key = "desktop.license.uncertain"
+            Case "CHANGED" : key = "desktop.license.changed"
+            Case Else : key = "desktop.license.refused"
+        End Select
+        Return New HelperFailure(key, 402)
     End Function
 
     Private Shared Async Function PostJsonAsync(url As String, payload As Object, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.Tuple(Of Integer, String))
@@ -427,7 +621,7 @@ Public NotInheritable Class HelperModern
             Await System.Threading.Tasks.Task.Delay(pairing.PollAfterSeconds * 1000, cancellation)
             Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/office-pairing/poll", New With {.handle = pairing.Handle}, cancellation)
             If answer.Item1 = 202 Then Continue Do
-            If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+            If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
             If answer.Item1 = 410 Then
                 Throw New HelperFailure(If(answer.Item2.Contains("DECLINED"), "desktop.pairingDeclined", "desktop.pairingExpired"), 410)
             End If
@@ -530,7 +724,7 @@ Public NotInheritable Class HelperModern
     Public Shared Async Function RedeemSetupAsync(helperUrl As String, token As String, deviceName As String, current As ClientConfig, cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ClientConfig)
         Dim root As String = HelperClient.NormalizeHelperUrl(helperUrl)
         Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/askinky/setup-redeem", New With {.setupToken = token, .deviceName = deviceName}, cancellation)
-        If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+        If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
         If answer.Item1 = 409 Then Throw New HelperFailure("desktop.setup.used", 409)
         If answer.Item1 = 410 Then Throw New HelperFailure(If(answer.Item2.Contains("REVOKED"), "desktop.setup.revoked", "desktop.setup.expired"), 410)
         If answer.Item1 = 403 Then Throw New HelperFailure("desktop.setup.forbidden", 403)
@@ -581,7 +775,7 @@ Public NotInheritable Class HelperModern
                         End If
                         Await WriteHtmlAsync(stream, 200, RedInkPage.SignInResult(current.UiLanguage, True))
                         Dim answer As System.Tuple(Of Integer, String) = Await PostJsonAsync(root & "/auth/entra/desktop-exchange", New With {.code = query("code"), .code_verifier = verifier}, cancellation)
-                        If answer.Item1 = 402 Then Throw New HelperFailure("desktop.licenseRequired", 402)
+                        If answer.Item1 = 402 Then Throw LicenseFailure(answer.Item2)
                         If answer.Item1 = 403 Then Throw New HelperFailure("desktop.microsoftNotLinked", 403)
                         If answer.Item1 <> 200 Then Throw New HelperFailure("desktop.microsoftFailed", answer.Item1)
                         Return ApplyIssuedDevice(answer.Item2, root, current)
@@ -624,8 +818,8 @@ Public NotInheritable Class HelperModern
                     form.Add(content, "file", System.IO.Path.GetFileName(fileName))
                     form.Add(New System.Net.Http.StringContent("true"), "allow_ocr")
                     req.Content = form
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
-                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
                             Dim success As System.Text.Json.JsonElement
                             If doc.RootElement.TryGetProperty("success", success) AndAlso success.ValueKind = System.Text.Json.JsonValueKind.False Then Throw New HelperFailure("desktop.fileUnreadable")
@@ -660,11 +854,11 @@ Public NotInheritable Class HelperModern
             Using timeout As System.Threading.CancellationTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation)
                 timeout.CancelAfter(System.TimeSpan.FromSeconds(20))
                 Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "askinky/update.json")
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, timeout.Token)
+                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                         If CInt(res.StatusCode) = 404 Then outcome.Answered = True
                         If Not res.IsSuccessStatusCode Then Return outcome
                         outcome.Answered = True
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await res.Content.ReadAsStringAsync(timeout.Token))
+                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(Await ReadMetadataAsync(res, timeout.Token))
                             outcome.Info = ParseUpdate(doc.RootElement)
                             Return outcome
                         End Using
@@ -709,7 +903,7 @@ Public NotInheritable Class HelperModern
         Dim temporary As String = target & ".part"
         Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, info.DownloadPath.TrimStart("/"c))
             Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, cancellation)
-                If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res.StatusCode, config)
+                If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
                 Using input As System.IO.Stream = Await res.Content.ReadAsStreamAsync(cancellation)
                     Using output As New System.IO.FileStream(temporary, System.IO.FileMode.Create, System.IO.FileAccess.Write)
                         Dim buffer(81919) As Byte
@@ -746,7 +940,7 @@ Public NotInheritable Class HelperModern
 
     ' P18 W430: removes downloaded installers of versions that are not newer than the running one (they are no longer
     ' needed once the update is installed). Never throws.
-    Public Shared Sub CleanupUpdates()
+    Public Shared Sub CleanupUpdates(Optional helperToo As Boolean = False)
         Try
             Dim folder As String = System.IO.Path.Combine(StoragePaths.Root, "updates")
             If Not System.IO.Directory.Exists(folder) Then Return
@@ -756,7 +950,8 @@ Public NotInheritable Class HelperModern
                 Dim age As System.TimeSpan = System.DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(file)
                 Dim stale As Boolean = (name.EndsWith(".part", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
                     (m.Success AndAlso Not IsNewer(m.Groups(1).Value, ClientVersion) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
-                    (name.EndsWith(".install.log", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromDays(30))
+                    (name.EndsWith(".install.log", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromDays(30)) OrElse
+                    (helperToo AndAlso String.Equals(name, UpdateWatch.ProgramName, System.StringComparison.OrdinalIgnoreCase))
                 If stale Then
                     Try
                         System.IO.File.Delete(file)
@@ -768,17 +963,6 @@ Public NotInheritable Class HelperModern
         Catch ex As System.Exception
             ClientLog.Write("update.cleanup.failed", ex)
         End Try
-    End Sub
-
-    Public Shared Sub StartInstaller(msiPath As String)
-        ' MajorUpgrade in the MSI replaces the running version; Ask Inky exits right after.
-        ' P18 W430: no question (/passive = progress only), Ask Inky restarts itself after the install, and the
-        ' installer writes a log next to the package for support (no secrets in it).
-        Dim info As New System.Diagnostics.ProcessStartInfo("msiexec.exe") With {.UseShellExecute = False}
-        For Each argument As String In {"/i", msiPath, "/passive", "/norestart", "/l*", msiPath & ".install.log", "AUTOSTARTAFTERINSTALL=1"}
-            info.ArgumentList.Add(argument)
-        Next
-        System.Diagnostics.Process.Start(info)
     End Sub
 End Class
 

@@ -46,7 +46,8 @@ Partial Public Class ThisAddIn
     Private _lastCompletedToolResponses As New List(Of ToolResponse)()
 
     Private Async Function ExecuteInternalM365Tool(toolCall As ToolCall,
-                                                   context As ToolExecutionContext) As Task(Of ToolResponse)
+                                                   context As ToolExecutionContext,
+                                                   cancellationToken As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
         Dim resp As New ToolResponse() With {
             .CallId = toolCall.CallId,
             .ToolName = toolCall.ToolName
@@ -57,7 +58,7 @@ Partial Public Class ThisAddIn
             toolCall.ToolName,
             toolCall.Arguments,
             log:=Sub(s) context.Log(s),
-            ct:=Nothing)
+            ct:=cancellationToken)
 
         resp.Success = r.Success
         resp.Response = r.Response

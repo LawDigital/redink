@@ -1,15 +1,15 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <!-- P18 W472: everything of Ask Inky lives in this one folder; the shared library, its tests and the
          Mac sources are sub folders and are not part of this project. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);Lesedienst.Core\**;Lesedienst.Tests\**;mac\**;dist\**;.tools\**;.wix\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Lesedienst.Core\**;Lesedienst.Tests\**;mac\**;SelfTest\**;dist\**;.tools\**;.wix\**;Setup\**</DefaultItemExcludes>
     <UseWindowsForms>true</UseWindowsForms>
     <!-- P18 W367: UI Automation (System.Windows.Automation) for selection capture. -->
     <UseWPF>true</UseWPF>
-    <Version>2.1.9</Version>
-    <FileVersion>2.1.9.0</FileVersion>
+    <Version>2.1.44</Version>
+    <FileVersion>2.1.44.0</FileVersion>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky (Red Ink)</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
@@ -25,6 +25,10 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
+    <!-- 2.1.24 W994 (DARO UID 2427, BUG-16860): the embedded .NET runtime must be at least 10.0.16 (security release of
+         08.12.2026). Built with an SDK that bundles 10.0.16 (10.0.405 or newer); build\build-askinky.ps1 refuses an older
+         SDK and checks every embedded runtime pack after the publish. -->
+    <RedInkMinimumDotnetRuntime>10.0.16</RedInkMinimumDotnetRuntime>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AskInky.SelfTest" />
@@ -56,6 +60,8 @@
     <EmbeddedResource Include="Web\rendering.js" LogicalName="AskInky.Web.rendering.js" WithCulture="false" />
     <EmbeddedResource Include="Web\settings.html" LogicalName="AskInky.Web.settings.html" WithCulture="false" />
     <EmbeddedResource Include="Web\settings.js" LogicalName="AskInky.Web.settings.js" WithCulture="false" />
+    <EmbeddedResource Include="Web\confirm.html" LogicalName="AskInky.Web.confirm.html" WithCulture="false" />
+    <EmbeddedResource Include="Web\confirm.js" LogicalName="AskInky.Web.confirm.js" WithCulture="false" />
   </ItemGroup>
     <!-- P18 W367: no certificate thumbprint in the project. Signing is done after publish by
          build\sign-askinky.ps1 (or Alles-signieren on the release mirror), which selects the

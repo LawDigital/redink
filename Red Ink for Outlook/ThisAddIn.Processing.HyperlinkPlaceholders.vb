@@ -14,7 +14,8 @@
 '
 ' Architecture:
 '   - Surface: ThisAddIn (host partial/UI).
-'   - Entry points/helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
+'   - ReadMailCommandText supplies verified links and text to the read-only Markdown converter.
+'   - Other helpers: EncodeHyperlinksAsMarkdown, ConvertAnchorsToMarkdown,
 '     EscapeMarkdownLinkLabel.
 ' =============================================================================
 
@@ -27,6 +28,111 @@ Imports HtmlAgilityPack
 Imports Microsoft.Office.Interop.Word
 
 Partial Public Class ThisAddIn
+
+    ' WordEditor positions and text lengths need not match. Keep each validated link
+    ' atomic and use the chat's verified text slices for the intervening text.
+    Private NotInheritable Class MailCommandLink
+        Friend First, Finish As System.Int32
+        Friend Markdown As System.String
+    End Class
+
+    ' A duplicate range is still attached to the draft. Build plain text by reading
+    ' document spans. Word positions can include invisible hyperlink field codes.
+    Private Shared Function MailLinkText(source As Microsoft.Office.Interop.Word.Range,
+                                         spans As System.Collections.Generic.List(Of MailCommandLink)) As System.String
+        Dim original As System.String = If(source.Text, System.String.Empty)
+        If source.Hyperlinks.Count = 0 Then Return original
+        Dim links As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Word.Hyperlink)()
+        For Each link As Microsoft.Office.Interop.Word.Hyperlink In source.Hyperlinks
+            links.Add(link)
+        Next
+        links.Sort(Function(a, b) a.Range.Start.CompareTo(b.Range.Start))
+        Dim plain As New System.Text.StringBuilder()
+        Dim result As New System.Text.StringBuilder()
+        Dim gap As Microsoft.Office.Interop.Word.Range = source.Duplicate
+        Dim position As System.Int32 = source.Start
+        For Each link As Microsoft.Office.Interop.Word.Hyperlink In links
+            Dim area As Microsoft.Office.Interop.Word.Range = link.Range
+            If area.Document IsNot source.Document OrElse area.StoryType <> source.StoryType OrElse
+               area.Start < position OrElse area.End > source.End OrElse area.End < area.Start Then
+                Throw New System.InvalidOperationException("Select the entire hyperlink and try again.")
+            End If
+            Dim prefix As System.String = System.String.Empty
+            If position < area.Start Then
+                gap.SetRange(position, area.Start)
+                prefix = gap.Text
+            End If
+            Dim display As System.String = If(area.Text, System.String.Empty)
+            Dim url As System.String = If(link.Address, System.String.Empty)
+            If Not System.String.IsNullOrEmpty(link.SubAddress) Then url &= "#" & link.SubAddress
+            plain.Append(prefix).Append(display)
+            Dim encoded As System.String = display
+            If Not System.String.IsNullOrEmpty(url) Then
+                If display.Length = 0 Then display = url
+                encoded = "[" & EscapeMarkdownLinkLabel(display) & "](" & EscapeMarkdownLinkUrl(url) & ")"
+            End If
+            result.Append(prefix).Append(encoded)
+            If spans IsNot Nothing Then spans.Add(New MailCommandLink With {.First = area.Start, .Finish = area.End, .Markdown = encoded})
+            position = area.End
+        Next
+        Dim tail As System.String = System.String.Empty
+        If position < source.End Then
+            gap.SetRange(position, source.End)
+            tail = gap.Text
+        End If
+        If Not System.String.Equals(plain.Append(tail).ToString(), original, System.StringComparison.Ordinal) Then
+            Throw New System.InvalidOperationException("The hyperlink text could not be isolated.")
+        End If
+        Return result.Append(tail).ToString()
+    End Function
+
+    ' Inspect WordEditor's actual selection. Never run Word Find/Replace, edit a
+    ' duplicate, or load the selection into a separate Word application.
+    Private Shared Function ReadMailCommandText(source As Microsoft.Office.Interop.Word.Range, markdown As System.Boolean,
+                                                elapsed As System.Diagnostics.Stopwatch) As System.String
+        Dim stage As System.String = "selection"
+        Dim beforeRead As System.Int64 = elapsed.ElapsedMilliseconds
+        Dim beforeFormatting As System.Int64 = -1
+        Dim beforeVerification As System.Int64 = -1
+        Try
+            Dim first As System.Int32 = source.Start
+            Dim finish As System.Int32 = source.End
+            Dim original As System.String = If(source.Text, System.String.Empty)
+            Dim spans As New System.Collections.Generic.List(Of MailCommandLink)()
+            stage = "hyperlinks"
+            Dim projected As System.String = MailLinkText(source, spans)
+            If Not markdown OrElse first = finish Then Return projected
+
+            beforeFormatting = elapsed.ElapsedMilliseconds
+            stage = "paragraphs and character formatting"
+            Dim result As System.String = ConvertRangeToMarkdown(source, projected, spans)
+            beforeVerification = elapsed.ElapsedMilliseconds
+            stage = "selection verification"
+            If source.Start <> first OrElse source.End <> finish OrElse
+               Not System.String.Equals(source.Text, original, System.StringComparison.Ordinal) OrElse
+               source.Hyperlinks.Count <> spans.Count OrElse
+               (spans.Count > 0 AndAlso Not System.String.Equals(MailLinkText(source, Nothing), projected, System.StringComparison.Ordinal)) Then
+                Throw New MailTargetChanged()
+            End If
+            Return result
+        Catch ex As MailTargetChanged
+            Throw
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.TraceWarning("Outlook command could not read {0} ({1}, 0x{2:X8}).", stage, ex.GetType().Name, ex.HResult)
+            Dim advice As System.String = If(stage = "hyperlinks", "Select complete links and try again.", "Reselect the text or use Inky Chat.")
+            Throw New System.InvalidOperationException("Outlook could not read the " & stage & ". Red Ink left the draft unchanged. " & advice, ex)
+        Finally
+            ' Record cumulative times only. Keep message text, addresses and URLs out of the log.
+            Try
+                If _context IsNot Nothing AndAlso _context.INI_APIDebug Then
+                    Global.SharedLibrary.SharedLogger.Log(_context, _context.RDV,
+                        $"Outlook command input (ms) read={beforeRead} format={beforeFormatting} verify={beforeVerification} end={elapsed.ElapsedMilliseconds} stage={stage}")
+                End If
+            Catch logError As System.Exception
+                System.Diagnostics.Trace.TraceWarning("Outlook input timing log failed (0x{0:X8}).", logError.HResult)
+            End Try
+        End Try
+    End Function
 
     ''' <summary>
     ''' Replaces every hyperlink inside <paramref name="range"/> with a Markdown

@@ -542,7 +542,7 @@ Friend NotInheritable Class CollectionAnalyzerDialog
             Else
                 ShowRedInkMessage("A partial report was saved. " & result.UnreadableSourceCount.ToString() &
                     " source(s) were unreadable and " & result.FailedPackageCount.ToString() &
-                    " analysis package(s) were not accepted. Open the report for details. " &
+                    " analysis package(s) remain incomplete. Red Ink kept the verified findings. Open the report for details. " &
                     "Fix the source issues if needed, then start again and select this same unfinished run to retry the missing work." &
                     Environment.NewLine & result.ReportPath)
             End If

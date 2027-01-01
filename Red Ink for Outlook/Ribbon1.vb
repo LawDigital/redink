@@ -289,6 +289,9 @@ Public Class Ribbon1
         End If
 
         RibbonControlsHiddenByConfiguration.Clear()
+        ' Inky commands are part of both layouts. MenuBlock is still applied last.
+        SetRibbonControlVisibleByConfiguration(RI_InkyChat, True)
+        SetRibbonControlVisibleByConfiguration(RI_InkyAuto, True)
 
         For Each rawName As String In names
             Dim controlName As String = rawName.Trim()
@@ -306,6 +309,7 @@ Public Class Ribbon1
                     Continue For
                 End If
 
+                If ribbonControl Is RI_InkyChat OrElse ribbonControl Is RI_InkyAuto Then Continue For
                 If simpleMode Then
                     ribbonControl.Visible = False
                 Else
@@ -378,6 +382,16 @@ Public Class Ribbon1
 
         Return result.ToString()
     End Function
+
+    Private Sub OpenMailChat(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyChat.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailChat(e?.Control?.Context, readWindow:=False)
+    End Sub
+
+    Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailReview(e.Control.Context)
+    End Sub
 
     Public Sub RI_Correct_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Correct.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Correct_Outlook invoked")
@@ -518,7 +532,10 @@ Public Class Ribbon2
 
     Private startupRibbonBinding As OfficeStartupRibbon
 
+    Private WithEvents _inlineEvents As Microsoft.Office.Interop.Outlook.ExplorerEvents_10_Event
+
     Private Async Function RefreshAfterStartup() As System.Threading.Tasks.Task
+        RefreshInlineReview()
         Await UpdateRibbon()
     End Function
 
@@ -547,8 +564,45 @@ Public Class Ribbon2
     End Sub
 
     Private Sub Ribbon2_Load(sender As Object, e As RibbonUIEventArgs) Handles MyBase.Load
+        RefreshInlineReview()
         ApplyThemeAwareMenuIcon()
         ApplyRibbonVisibilityConfiguration()
+    End Sub
+
+    ' Only this Explorer's inline reply can be reviewed. The reading pane
+    ' and its selection remain usable by Chat, including without a draft.
+    Private Sub RefreshInlineReview()
+        Try
+            Dim explorer = TryCast(Me.Context, Microsoft.Office.Interop.Outlook.Explorer)
+            _inlineEvents = TryCast(explorer, Microsoft.Office.Interop.Outlook.ExplorerEvents_10_Event)
+            SetInlineReview(explorer?.ActiveInlineResponse)
+        Catch ex As System.Exception
+            RI_InkyAuto.Enabled = False
+            System.Diagnostics.Trace.WriteLine("Outlook.Ribbon.Inline: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Sub SetInlineReview(item As System.Object) Handles _inlineEvents.InlineResponse
+        Dim draft = TryCast(item, Microsoft.Office.Interop.Outlook.MailItem)
+        Try
+            RI_InkyAuto.Enabled = ThisAddIn.StartupCommandsAvailable AndAlso draft IsNot Nothing AndAlso
+                Not draft.Sent AndAlso Not draft.Submitted
+        Catch ex As System.Exception
+            RI_InkyAuto.Enabled = False
+            System.Diagnostics.Trace.WriteLine("Outlook.Ribbon.Draft: " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    Private Sub InlineReviewClosed() Handles _inlineEvents.InlineResponseClose
+        RI_InkyAuto.Enabled = False
+    End Sub
+
+    Private Sub UnbindInlineReview() Handles _inlineEvents.Close
+        Try
+            _inlineEvents = Nothing
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("Outlook.Ribbon.Close: " & ex.GetType().Name)
+        End Try
     End Sub
 
     Private Function DetectOfficeTheme() As OfficeTheme
@@ -634,7 +688,7 @@ Public Class Ribbon2
         End Try
     End Function
 
-    Private Function SplitRibbonControlNames(ByVal controlNames As String) As String()
+    Friend Shared Function SplitRibbonControlNames(ByVal controlNames As System.String) As System.String()
         If System.String.IsNullOrWhiteSpace(controlNames) Then
             Return New String() {}
         End If
@@ -785,6 +839,9 @@ Public Class Ribbon2
         End If
 
         RibbonControlsHiddenByConfiguration.Clear()
+        ' Inky commands are part of both layouts. MenuBlock is still applied last.
+        SetRibbonControlVisibleByConfiguration(RI_InkyChat, True)
+        SetRibbonControlVisibleByConfiguration(RI_InkyAuto, True)
 
         For Each rawName As String In names
             Dim controlName As String = rawName.Trim()
@@ -802,6 +859,7 @@ Public Class Ribbon2
                     Continue For
                 End If
 
+                If ribbonControl Is RI_InkyChat OrElse ribbonControl Is RI_InkyAuto Then Continue For
                 If simpleMode Then
                     ribbonControl.Visible = False
                 Else
@@ -874,6 +932,16 @@ Public Class Ribbon2
 
         Return result.ToString()
     End Function
+
+    Private Sub OpenMailChat(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyChat.Click
+        If Not ThisAddIn.StartupCommandsAvailable Then Return
+        Globals.ThisAddIn.ShowMailChat(e?.Control?.Context, readWindow:=False)
+    End Sub
+
+    Private Sub OpenAutoReview(sender As System.Object, e As Microsoft.Office.Tools.Ribbon.RibbonControlEventArgs) Handles RI_InkyAuto.Click
+        If Not ThisAddIn.StartupCommandsAvailable OrElse Not RI_InkyAuto.Enabled Then Return
+        Globals.ThisAddIn.ShowMailReview(e.Control.Context)
+    End Sub
 
     Public Sub RI_Correct_Click(sender As Object, e As RibbonControlEventArgs) Handles RI_Correct.Click
         SharedLogger.Log(ThisAddIn._context, ThisAddIn._context.RDV, "Correct_Outlook invoked")

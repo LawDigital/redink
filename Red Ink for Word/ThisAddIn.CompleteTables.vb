@@ -532,20 +532,18 @@ Partial Public Class ThisAddIn
         Try
             If Path.GetExtension(inputPath).ToLowerInvariant() = ".doc" Then
                 tempDocxPath = Path.Combine(Path.GetTempPath(), $"{AN2}_tblconv_{Guid.NewGuid():N}.docx")
-                wordApp = Globals.ThisAddIn.Application
-                wordApp.ScreenUpdating = False
+                wordApp = New Microsoft.Office.Interop.Word.Application()
+                Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, inputPath, ThisAddIn.INI_AllowLegacyDocFiles, ".doc", ".docx")
                 doc = wordApp.Documents.Open(inputPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
                 doc.SaveAs2(tempDocxPath, WdSaveFormat.wdFormatXMLDocument)
                 doc.Close(WdSaveOptions.wdDoNotSaveChanges)
                 doc = Nothing
-                wordApp.ScreenUpdating = True
+                Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             Else
                 tempDocxPath = inputPath
             End If
 
-            File.Copy(tempDocxPath, outputPath, overwrite:=True)
-
-            Dim success As Boolean = Await ProcessDocxTables(outputPath, userInstructions, useSecondAPI, retrievalContext)
+            Dim success As Boolean = Await ProcessDocxTables(tempDocxPath, outputPath, userInstructions, useSecondAPI, retrievalContext)
             If Not success Then Return False
 
             Dim compareSourcePath As String = tempDocxPath
@@ -553,10 +551,8 @@ Partial Public Class ThisAddIn
                 compareSourcePath = inputPath
             End If
 
-            Dim compareCreated As Boolean = TableCreateWordCompareDocument(compareSourcePath, outputPath)
-            If Not compareCreated Then
-                ShowCustomMessageBox("The completed document was created, but the compare document could not be generated.", AN & " Complete Tables")
-            End If
+            Await TryCreateWordComparisonAsync(compareSourcePath, outputPath,
+                                               GetTableCompletionCompareFilePath(outputPath), AN & " Complete Tables")
 
             Return True
 
@@ -564,6 +560,7 @@ Partial Public Class ThisAddIn
             If doc IsNot Nothing Then
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
             If tempDocxPath IsNot Nothing AndAlso tempDocxPath <> inputPath AndAlso File.Exists(tempDocxPath) Then
                 Try : File.Delete(tempDocxPath) : Catch : End Try
             End If
@@ -571,7 +568,7 @@ Partial Public Class ThisAddIn
     End Function
 
 
-    Private Async Function ProcessDocxTables(docxPath As String,
+    Private Async Function ProcessDocxTables(sourcePath As System.String, docxPath As System.String,
                                          userInstructions As String,
                                          Optional useSecondAPI As Boolean = False,
                                          Optional retrievalContext As System.String = Nothing) As System.Threading.Tasks.Task(Of System.Boolean)
@@ -579,9 +576,9 @@ Partial Public Class ThisAddIn
         Dim tempDir As String = Path.Combine(Path.GetTempPath(), $"{AN2}_tbl_{Guid.NewGuid():N}")
 
         Try
-            ZipFile.ExtractToDirectory(docxPath, tempDir)
+            ZipFile.ExtractToDirectory(sourcePath, tempDir)
 
-            If TableCompleteDebugIncludePackageDump Then DumpDocxPackageDiagnostics(docxPath)
+            If TableCompleteDebugIncludePackageDump Then DumpDocxPackageDiagnostics(sourcePath)
 
             Dim documentXmlPath As String = Path.Combine(tempDir, "word", "document.xml")
             If Not File.Exists(documentXmlPath) Then
@@ -655,8 +652,7 @@ Partial Public Class ThisAddIn
             ApplyBodySectionUpdates(bodySections, completionResult.BodySectionUpdates, nsMgr)
 
             xmlDoc.Save(documentXmlPath)
-            File.Delete(docxPath)
-            ZipFile.CreateFromDirectory(tempDir, docxPath, CompressionLevel.Optimal, False)
+            Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(tempDir, docxPath, overwrite:=True)
 
             If TableCompleteDebugVerifySavedDocx Then
                 VerifySavedDocxCellUpdates(docxPath, completionResult.TableUpdates)
@@ -692,77 +688,6 @@ Partial Public Class ThisAddIn
 
         Return Path.Combine(dir, nameWithoutExt & ext)
     End Function
-
-    Private Function TableCreateWordCompareDocument(originalPath As String, completedPath As String) As Boolean
-        Dim wordApp As Word.Application = Nothing
-        Dim originalDoc As Word.Document = Nothing
-        Dim completedDoc As Word.Document = Nothing
-        Dim compareDoc As Word.Document = Nothing
-        Dim wasScreenUpdating As Boolean = True
-
-        Try
-            If String.IsNullOrWhiteSpace(originalPath) OrElse String.IsNullOrWhiteSpace(completedPath) Then Return False
-            If Not File.Exists(originalPath) OrElse Not File.Exists(completedPath) Then Return False
-
-            wordApp = Globals.ThisAddIn.Application
-            wasScreenUpdating = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
-
-            Dim comparePath As String = GetTableCompletionCompareFilePath(completedPath)
-
-            originalDoc = wordApp.Documents.Open(originalPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
-            completedDoc = wordApp.Documents.Open(completedPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
-
-            compareDoc = wordApp.CompareDocuments(
-                OriginalDocument:=originalDoc,
-                RevisedDocument:=completedDoc,
-                Destination:=WdCompareDestination.wdCompareDestinationNew,
-                Granularity:=WdGranularity.wdGranularityWordLevel,
-                CompareFormatting:=True,
-                CompareCaseChanges:=True,
-                CompareWhitespace:=True,
-                CompareTables:=True,
-                CompareHeaders:=True,
-                CompareFootnotes:=True,
-                CompareTextboxes:=True,
-                CompareFields:=True,
-                CompareComments:=True,
-                RevisedAuthor:=GetMarkupAuthorOrCurrent(wordApp),
-                IgnoreAllComparisonWarnings:=True
-            )
-
-            compareDoc.SaveAs2(GetTableCompletionCompareFilePath(completedPath), WdSaveFormat.wdFormatXMLDocument)
-
-            compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            compareDoc = Nothing
-
-            completedDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            completedDoc = Nothing
-
-            originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            originalDoc = Nothing
-
-            wordApp.ScreenUpdating = wasScreenUpdating
-            Return True
-
-        Catch
-            Return False
-        Finally
-            If compareDoc IsNot Nothing Then
-                Try : compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If completedDoc IsNot Nothing Then
-                Try : completedDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If originalDoc IsNot Nothing Then
-                Try : originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = wasScreenUpdating : Catch : End Try
-            End If
-        End Try
-    End Function
-
 
 #End Region
 
@@ -3642,12 +3567,10 @@ Partial Public Class ThisAddIn
 
         Dim wordApp As Word.Application = Nothing
         Dim doc As Word.Document = Nothing
-        Dim oldScreenUpdating As Boolean = True
 
         Try
-            wordApp = Globals.ThisAddIn.Application
-            oldScreenUpdating = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, docxPath, ThisAddIn.INI_AllowLegacyDocFiles, ".docx")
 
             doc = wordApp.Documents.Open(
                 docxPath,
@@ -3708,9 +3631,7 @@ Partial Public Class ThisAddIn
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
 
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = oldScreenUpdating : Catch : End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Sub
 

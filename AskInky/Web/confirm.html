@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- Part of Red Ink (Ask Inky). Copyright (c) LawDigital AG, Switzerland.
+     File: confirm.html; Purpose: one yes/no question in the Red Ink design (2.1.13, BUG-11906).
+     License: Red Ink License; notices in bundled LICENSE.txt. -->
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Red Ink</title><link rel="stylesheet" href="office-web.css"><link rel="stylesheet" href="desktop.css">
+<script src="common.js" defer></script><script src="confirm.js" defer></script>
+</head>
+<body class="confirm-page">
+<main class="desktop-settings confirm-main">
+<div class="settings-scroll">
+    <section class="settings-group welcome-intro"><div class="welcome-brand"><img src="redink-logo.png" alt=""><span>Ask Inky</span></div>
+        <h1 class="welcome-title" data-text="confirm.title"></h1>
+        <p id="confirm-question" class="ms-font-s confirm-question"></p></section>
+</div>
+<footer class="settings-actions"><span id="status" class="desktop-status" role="status" aria-live="polite"></span><button id="confirm-no" type="button" class="quick-access-btn" data-text="confirm.no"></button><button id="confirm-yes" type="button" class="action-btn-primary" data-text="confirm.yes"></button></footer>
+</main>
+</body>
+</html>

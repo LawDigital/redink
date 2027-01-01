@@ -4,7 +4,7 @@
 ' =============================================================================
 ' File: ThisAddIn.WordHelpers.Stamper.vb
 ' Purpose: Exhibit stamp overlay for PDF files. Places a user-provided image
-'          (exhibit stamp graphic) on the top-right area of every page and
+'          (exhibit stamp graphic) on the top-right area of the first page or all pages and
 '          renders an exhibit number text on top of it. The exhibit number is
 '          extracted from each filename using either regex or LLM-based parsing.
 '
@@ -12,7 +12,7 @@
 '  - UI Parameter Collection: Uses SharedMethods.InputParameter and
 '    ShowCustomVariableInputForm to collect stamp parameters (image path,
 '    offsets, text size, prefix/suffix, extraction mode, output paths).
-'    All parameters are persisted in My.Settings for reuse.
+'    Placement settings persist. Page selection and forced rasterization are per run.
 '  - Exhibit Number Extraction:
 '      - Regex mode: Extracts any number-like pattern (including dotted,
 '        hyphenated, alphanumeric identifiers) from the filename stem.
@@ -94,7 +94,8 @@ Partial Public Class ThisAddIn
             Dim p12 As SLib.InputParameter = New SLib.InputParameter("Output filename extension", defaultExtension)
             Dim p13 As SLib.InputParameter = New SLib.InputParameter("Force rasterize before stamping (use if stamp is invisible on some PDFs)", False)
 
-            Dim params() As SLib.InputParameter = {p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13}
+            Dim p14 As New SLib.InputParameter("Stamp every page (off: first page only)", False)
+            Dim params() As SLib.InputParameter = {p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13, p14}
 
             If ShowCustomVariableInputForm("Please set the exhibit stamp parameters (1 cm ≈ 28.35 pts, 1 in = 72 pts):",
                                            AN & " Exhibit Stamp", params) = False Then
@@ -181,6 +182,7 @@ Partial Public Class ThisAddIn
             config.OutputSubdir = If(outSubdir, "")
             config.OutputExtension = If(outExtension, "")
             config.ForceRasterize = forceRasterize
+            config.StampEveryPage = System.Convert.ToBoolean(params(14).Value)
 
             ' ── 7) Select PDF file or folder via unified drag & drop (FileOrDirectory) ──
             Dim selectedPath As System.String = Nothing
@@ -489,10 +491,11 @@ Partial Public Class ThisAddIn
             ''' <summary>Suffix appended to the filename before .pdf extension (optional).</summary>
             Public Property OutputExtension As System.String
             ''' <summary>
-            ''' If True, always rasterize the first page before stamping (guarantees visibility
+            ''' If True, always rasterize the selected pages before stamping (guarantees visibility
             ''' at the cost of losing text selectability). Not persisted — temporary per-run option.
             ''' </summary>
             Public Property ForceRasterize As System.Boolean
+            Public Property StampEveryPage As System.Boolean
         End Class
 
         ' ── Conversion constants ──
@@ -798,7 +801,7 @@ Partial Public Class ThisAddIn
         End Class
 
         ''' <summary>
-        ''' Applies the exhibit stamp image and exhibit number text to the first page of a PDF.
+        ''' Applies the exhibit stamp image and exhibit number text to the first or every page of a PDF.
         ''' When ForceRasterize is set, always uses the rasterize path for guaranteed visibility.
         ''' Otherwise tries direct PdfSharp stamping first, verifies output grew, and falls back
         ''' to rasterize-then-stamp on any failure.
@@ -850,7 +853,7 @@ Partial Public Class ThisAddIn
                 ' Rasterize mode — either user-requested or due to encryption detection
                 ApplyStampViaRasterize(inputPath, outputPath, labelText, canUseArial, imgBytes, config)
                 If forceRasterizeDueToEncryption Then
-                    result.RasterizeWarning = "PDF is encrypted or restricted — was rasterized to ensure stamp visibility (text no longer selectable)."
+                    result.RasterizeWarning = "Windows rendered the selected pages to stamp a restricted PDF. Text on rendered pages is no longer selectable."
                 End If
                 ValidateOutput(inputPath, outputPath)
                 Return result
@@ -885,10 +888,10 @@ Partial Public Class ThisAddIn
                     Try : System.IO.File.Delete(outputPath) : Catch : End Try
                 End If
 
-                ' Fallback: rasterize page 1 via PdfiumViewer, then stamp the clean rasterized page
+                ' Fallback: rasterize page 1 via Windows.Data.Pdf, then stamp the clean rasterized page
                 Try
                     ApplyStampViaRasterize(inputPath, outputPath, labelText, canUseArial, imgBytes, config)
-                    result.RasterizeWarning = "PDF could not be stamped directly (may be encrypted or restricted) — was rasterized instead (text no longer selectable)."
+                    result.RasterizeWarning = "Windows rendered the selected pages for stamping. Text on rendered pages is no longer selectable."
                 Catch rasterEx As System.Exception
                     ' Both direct and rasterize failed — throw a clear error
                     Dim msg As System.String = rasterEx.Message
@@ -1016,34 +1019,35 @@ Partial Public Class ThisAddIn
             Try
                 If document.Pages.Count = 0 Then Return False
 
-                Dim page As PdfSharp.Pdf.PdfPage = document.Pages(0)
-                Dim rotation As System.Int32 = page.Rotate
+                For stampIndex As System.Int32 = 0 To If(config.StampEveryPage, document.PageCount - 1, 0)
+                    Dim page As PdfSharp.Pdf.PdfPage = document.Pages(stampIndex)
+                    Dim rotation As System.Int32 = page.Rotate
 
-                Dim pageW As System.Double
-                Dim pageH As System.Double
-                If rotation = 90 OrElse rotation = 270 Then
-                    pageW = page.Height.Point
-                    pageH = page.Width.Point
-                Else
-                    pageW = page.Width.Point
-                    pageH = page.Height.Point
-                End If
+                    Dim pageW As System.Double
+                    Dim pageH As System.Double
+                    If rotation = 90 OrElse rotation = 270 Then
+                        pageW = page.Height.Point
+                        pageH = page.Width.Point
+                    Else
+                        pageW = page.Width.Point
+                        pageH = page.Height.Point
+                    End If
 
-                ' Sanity: if dimensions look wrong, bail to rasterize fallback
-                If pageW <= 0 OrElse pageH <= 0 OrElse pageW > 20000 OrElse pageH > 20000 Then
-                    Return False
-                End If
+                    ' Sanity: if dimensions look wrong, bail to rasterize fallback
+                    If pageW <= 0 OrElse pageH <= 0 OrElse pageW > 20000 OrElse pageH > 20000 Then
+                        Return False
+                    End If
 
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                        PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                    Using gfx As PdfSharp.Drawing.XGraphics =
+                            PdfSharp.Drawing.XGraphics.FromPdfPage(page, PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
 
-                    Dim gfxState As PdfSharp.Drawing.XGraphicsState = gfx.Save()
+                        Dim gfxState As PdfSharp.Drawing.XGraphicsState = gfx.Save()
 
-                    DrawStampContent(gfx, pageW, labelText, canUseArial, imgBytes, config)
+                        DrawStampContent(gfx, pageW, labelText, canUseArial, imgBytes, config)
 
-                    gfx.Restore(gfxState)
-                End Using
-
+                        gfx.Restore(gfxState)
+                    End Using
+                Next
                 document.Save(outputPath)
                 Return True
 
@@ -1056,9 +1060,8 @@ Partial Public Class ThisAddIn
         End Function
 
         ''' <summary>
-        ''' Rasterize fallback: renders page 1 via Windows.Data.Pdf (preferred) or PdfiumViewer,
-        ''' creates a clean page, stamps it, then copies all remaining pages as-is from the
-        ''' original PDF. Handles password-protected, corrupt, and problematic PDFs.
+        ''' Stamp the selected rendered pages. Import any remaining original pages if possible.
+        ''' If import fails partway through, discard that document before rendering all pages.
         ''' </summary>
         Private Shared Sub ApplyStampViaRasterize(inputPath As System.String,
                                                     outputPath As System.String,
@@ -1067,181 +1070,37 @@ Partial Public Class ThisAddIn
                                                     imgBytes As System.Byte(),
                                                     config As StampConfig)
 
-            Dim tempPath As System.String = System.IO.Path.Combine(
-                System.IO.Path.GetTempPath(),
-                System.Guid.NewGuid().ToString("N") & ".pdf")
-
+            Const renderDpi As System.Int32 = 200
+            Dim count As System.Int32
+            Dim document = RenderWindowsPdfDocument(inputPath, renderDpi, System.Threading.CancellationToken.None, count, firstPageOnly:=Not config.StampEveryPage)
             Try
-                Dim totalPageCount As System.Int32 = 0
-                Dim outDoc As New PdfSharp.Pdf.PdfDocument()
-                Const renderDpi As System.Int32 = 200
-
-                ' ── Try Windows.Data.Pdf first for page 0 ──
-                Dim usedWindowsPdf As System.Boolean = False
-                Dim page0Result As System.Tuple(Of System.IO.MemoryStream, System.Double, System.Double) = Nothing
-
-                Try
-                    page0Result = RenderPageViaWindowsPdf(inputPath, 0, renderDpi)
-                Catch
-                End Try
-
-                If page0Result IsNot Nothing Then
-                    usedWindowsPdf = True
-                    Dim jpegMs As System.IO.MemoryStream = page0Result.Item1
-                    Dim pageWidthPt As System.Double = page0Result.Item2
-                    Dim pageHeightPt As System.Double = page0Result.Item3
-
-                    Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                    outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(pageWidthPt)
-                    outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(pageHeightPt)
-
-                    Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                        Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(jpegMs)
-                            xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                        End Using
-                    End Using
-                    jpegMs.Dispose()
-
-                    totalPageCount = ExhibitStampService.GetPdfPageCount(inputPath)
-                    If totalPageCount < 1 Then totalPageCount = 1
-                End If
-
-                ' ── Fallback to PdfiumViewer if Windows.Data.Pdf failed ──
-                If Not usedWindowsPdf Then
-                    PdfRedactionService.EnsurePdfiumLoadedPublic()
-
-                    Using pdf As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-                        totalPageCount = pdf.PageCount
-                        If totalPageCount = 0 Then
-                            Throw New System.InvalidOperationException("The PDF contains no pages.")
-                        End If
-
-                        Dim sizePt As System.Drawing.SizeF = pdf.PageSizes(0)
-                        Dim widthPx As System.Int32 = CInt(System.Math.Round(sizePt.Width / 72.0 * renderDpi))
-                        Dim heightPx As System.Int32 = CInt(System.Math.Round(sizePt.Height / 72.0 * renderDpi))
-
-                        Dim renderFlags As PdfiumViewer.PdfRenderFlags =
-                            PdfiumViewer.PdfRenderFlags.Annotations Or
-                            PdfiumViewer.PdfRenderFlags.LcdText Or
-                            PdfiumViewer.PdfRenderFlags.ForPrinting
-
-                        Using rendered As System.Drawing.Image = pdf.Render(0, widthPx, heightPx, renderDpi, renderDpi, renderFlags)
-                            Dim outPage As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                            outPage.Width = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Width)
-                            outPage.Height = PdfSharp.Drawing.XUnit.FromPoint(sizePt.Height)
-
-                            Using ms As New System.IO.MemoryStream()
-                                Dim jpegEncoder As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                                For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                    If codec.MimeType = "image/jpeg" Then jpegEncoder = codec : Exit For
-                                Next
-                                If jpegEncoder IsNot Nothing Then
-                                    Dim ep As New System.Drawing.Imaging.EncoderParameters(1)
-                                    ep.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                        System.Drawing.Imaging.Encoder.Quality, 85L)
-                                    rendered.Save(ms, jpegEncoder, ep)
-                                Else
-                                    rendered.Save(ms, System.Drawing.Imaging.ImageFormat.Png)
-                                End If
-
-                                ms.Position = 0
-                                Using xgfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(outPage)
-                                    Using ximg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(ms)
-                                        xgfx.DrawImage(ximg, 0, 0, outPage.Width.Point, outPage.Height.Point)
-                                    End Using
-                                End Using
-                            End Using
-                        End Using
-                    End Using
-                End If
-
-                ' Draw stamp on the rasterized page 0
-                Using gfx As PdfSharp.Drawing.XGraphics =
-                        PdfSharp.Drawing.XGraphics.FromPdfPage(outDoc.Pages(0), PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
-                    DrawStampContent(gfx, outDoc.Pages(0).Width.Point, labelText, canUseArial, imgBytes, config)
-                End Using
-
-                ' Copy remaining pages (1..N) as-is from the original PDF
-                If totalPageCount > 1 Then
-                    Dim srcDoc As PdfSharp.Pdf.PdfDocument = Nothing
+                If count > 1 AndAlso Not config.StampEveryPage Then
                     Try
-                        srcDoc = PdfSharp.Pdf.IO.PdfReader.Open(inputPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
-                        For pageIdx As System.Int32 = 1 To srcDoc.PageCount - 1
-                            outDoc.AddPage(srcDoc.Pages(pageIdx))
-                        Next
-                    Catch
-                        ' If Import mode fails, rasterize all remaining pages
-                        For pageIdx As System.Int32 = 1 To totalPageCount - 1
-                            Dim pageResult As System.Tuple(Of System.IO.MemoryStream, System.Double, System.Double) = Nothing
-                            Try
-                                pageResult = RenderPageViaWindowsPdf(inputPath, pageIdx, renderDpi)
-                            Catch
-                            End Try
-
-                            If pageResult IsNot Nothing Then
-                                Dim pg As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                                pg.Width = PdfSharp.Drawing.XUnit.FromPoint(pageResult.Item2)
-                                pg.Height = PdfSharp.Drawing.XUnit.FromPoint(pageResult.Item3)
-
-                                Using pgGfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(pg)
-                                    Using pgImg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(pageResult.Item1)
-                                        pgGfx.DrawImage(pgImg, 0, 0, pg.Width.Point, pg.Height.Point)
-                                    End Using
-                                End Using
-                                pageResult.Item1.Dispose()
-                            Else
-                                ' Final fallback: PdfiumViewer
-                                PdfRedactionService.EnsurePdfiumLoadedPublic()
-                                Using pdf2 As PdfiumViewer.PdfDocument = PdfiumViewer.PdfDocument.Load(inputPath)
-                                    Dim pgSize As System.Drawing.SizeF = pdf2.PageSizes(pageIdx)
-                                    Dim pgWPx As System.Int32 = CInt(System.Math.Round(pgSize.Width / 72.0 * renderDpi))
-                                    Dim pgHPx As System.Int32 = CInt(System.Math.Round(pgSize.Height / 72.0 * renderDpi))
-
-                                    Dim pgRenderFlags As PdfiumViewer.PdfRenderFlags =
-                                        PdfiumViewer.PdfRenderFlags.Annotations Or
-                                        PdfiumViewer.PdfRenderFlags.LcdText Or
-                                        PdfiumViewer.PdfRenderFlags.ForPrinting
-
-                                    Using pgRendered As System.Drawing.Image = pdf2.Render(pageIdx, pgWPx, pgHPx, renderDpi, renderDpi, pgRenderFlags)
-                                        Dim pg As PdfSharp.Pdf.PdfPage = outDoc.AddPage()
-                                        pg.Width = PdfSharp.Drawing.XUnit.FromPoint(pgSize.Width)
-                                        pg.Height = PdfSharp.Drawing.XUnit.FromPoint(pgSize.Height)
-
-                                        Using pgMs As New System.IO.MemoryStream()
-                                            Dim jpgEnc As System.Drawing.Imaging.ImageCodecInfo = Nothing
-                                            For Each codec In System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
-                                                If codec.MimeType = "image/jpeg" Then jpgEnc = codec : Exit For
-                                            Next
-                                            If jpgEnc IsNot Nothing Then
-                                                Dim ep2 As New System.Drawing.Imaging.EncoderParameters(1)
-                                                ep2.Param(0) = New System.Drawing.Imaging.EncoderParameter(
-                                                    System.Drawing.Imaging.Encoder.Quality, 85L)
-                                                pgRendered.Save(pgMs, jpgEnc, ep2)
-                                            Else
-                                                pgRendered.Save(pgMs, System.Drawing.Imaging.ImageFormat.Png)
-                                            End If
-
-                                            pgMs.Position = 0
-                                            Using pgGfx As PdfSharp.Drawing.XGraphics = PdfSharp.Drawing.XGraphics.FromPdfPage(pg)
-                                                Using pgImg As PdfSharp.Drawing.XImage = PdfSharp.Drawing.XImage.FromStream(pgMs)
-                                                    pgGfx.DrawImage(pgImg, 0, 0, pg.Width.Point, pg.Height.Point)
-                                                End Using
-                                            End Using
-                                        End Using
-                                    End Using
-                                End Using
-                            End If
-                        Next
+                        Using original = PdfSharp.Pdf.IO.PdfReader.Open(inputPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)
+                            If original.PageCount <> count Then Throw New System.IO.InvalidDataException("Page counts disagree.")
+                            For pageIndex As System.Int32 = 1 To count - 1
+                                document.AddPage(original.Pages(pageIndex))
+                            Next
+                        End Using
+                    Catch ex As System.Exception When Not TypeOf ex Is System.OutOfMemoryException AndAlso
+                                                       Not TypeOf ex Is System.OperationCanceledException
+                        System.Diagnostics.Debug.WriteLine("Stamp page import failed. Rendering the entire PDF with Windows. " & ex.Message)
+                        document.Dispose()
+                        document = Nothing
+                        Dim renderedCount As System.Int32
+                        document = RenderWindowsPdfDocument(inputPath, renderDpi, System.Threading.CancellationToken.None, renderedCount)
                     End Try
                 End If
-
-                outDoc.Save(outputPath)
-                outDoc.Close()
-
+                If document.PageCount <> count Then Throw New System.IO.InvalidDataException("Incomplete stamped PDF.")
+                For stampIndex As System.Int32 = 0 To If(config.StampEveryPage, document.PageCount - 1, 0)
+                    Using gfx As PdfSharp.Drawing.XGraphics =
+                            PdfSharp.Drawing.XGraphics.FromPdfPage(document.Pages(stampIndex), PdfSharp.Drawing.XGraphicsPdfPageOptions.Append)
+                        DrawStampContent(gfx, document.Pages(stampIndex).Width.Point, labelText, canUseArial, imgBytes, config)
+                    End Using
+                Next
+                SaveRenderedPdf(document, outputPath)
             Finally
-                If System.IO.File.Exists(tempPath) Then
-                    Try : System.IO.File.Delete(tempPath) : Catch : End Try
-                End If
+                document?.Dispose()
             End Try
         End Sub
 

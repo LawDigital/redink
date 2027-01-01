@@ -11,11 +11,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>askinky-core</AssemblyName>
     <RootNamespace>RedInk.AskInky.Mac</RootNamespace>
-    <Version>2.2.4</Version>
+    <Version>2.2.35</Version>
     <Company>LawDigital AG</Company>
     <Product>Ask Inky</Product>
     <Copyright>Copyright (c) LawDigital AG, Switzerland</Copyright>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- 2.2.19 W994 (DARO UID 2427, BUG-16861): minimum embedded .NET runtime (security release 08.12.2026);
+         AskInkyMac/build-mac.sh uses only an SDK that bundles at least this runtime and checks the published core. -->
+    <RedInkMinimumDotnetRuntime>10.0.16</RedInkMinimumDotnetRuntime>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\Lesedienst.Core\Lesedienst.Core.csproj" />

@@ -554,13 +554,10 @@ Partial Public Class ThisAddIn
             Dim outputName As String = Path.GetFileNameWithoutExtension(primaryPath) & AssembleOutputSuffix & ".docx"
             Dim outputPath As String = Path.Combine(outputDir, outputName)
 
-            ' Copy primary template as base (preserves styles.xml, numbering, theme, headers, footers, etc.)
-            File.Copy(primaryPath, outputPath, overwrite:=True)
-
-            ' Open the output DOCX and replace w:body content
+            ' Expand the primary template without replacing the destination before validation.
             Dim outputTempDir As String = Path.Combine(Path.GetTempPath(), $"{AN2}_asm_{Guid.NewGuid():N}")
             Try
-                ZipFile.ExtractToDirectory(outputPath, outputTempDir)
+                ZipFile.ExtractToDirectory(primaryPath, outputTempDir)
 
                 Dim documentXmlPath As String = Path.Combine(outputTempDir, "word", "document.xml")
                 If Not File.Exists(documentXmlPath) Then
@@ -606,8 +603,7 @@ Partial Public Class ThisAddIn
 
                 ' Save and repack
                 outputXmlDoc.Save(documentXmlPath)
-                File.Delete(outputPath)
-                ZipFile.CreateFromDirectory(outputTempDir, outputPath, CompressionLevel.Optimal, False)
+                Global.SharedLibrary.SharedLibrary.SharedMethods.RepackOfficeDocument(outputTempDir, outputPath, overwrite:=True)
 
             Finally
                 If Directory.Exists(outputTempDir) Then
@@ -623,6 +619,7 @@ Partial Public Class ThisAddIn
 
             If Not ProgressBarModule.CancelOperation Then
                 ProgressBarModule.GlobalProgressLabel = "Cleaning up empty paragraphs..."
+                Await EnsureUIThread()
                 AssembleCleanupViaWord(outputPath)
             End If
 
@@ -646,7 +643,7 @@ Partial Public Class ThisAddIn
                     outputDir,
                     Path.GetFileNameWithoutExtension(primaryPath) & AssembleOutputSuffix & "_compare.docx")
 
-                Dim compareSuccess As Boolean = AssembleCreateCompareDocument(primaryPath, outputPath, comparePath)
+                Dim compareSuccess As System.Boolean = Await TryCreateWordComparisonAsync(primaryPath, outputPath, comparePath, AN & " Assembly")
 
                 If compareSuccess Then
                     ShowCustomMessageBox(
@@ -654,8 +651,6 @@ Partial Public Class ThisAddIn
                         $"  {Path.GetFileName(comparePath)}" & vbCrLf & vbCrLf &
                         $"Output: {comparePath}",
                         AN & " Assembly")
-                Else
-                    ShowCustomMessageBox("Failed to create compare document.", AN & " Assembly")
                 End If
             End If
 
@@ -1496,15 +1491,10 @@ Partial Public Class ThisAddIn
     Private Sub AssembleCleanupViaWord(docxPath As String)
         Dim wordApp As Word.Application = Nothing
         Dim doc As Word.Document = Nothing
-        Dim prevScreenUpdating As Boolean = True
-        Dim prevAlerts As Word.WdAlertLevel = Word.WdAlertLevel.wdAlertsNone
 
         Try
-            wordApp = Globals.ThisAddIn.Application
-            prevScreenUpdating = wordApp.ScreenUpdating
-            prevAlerts = wordApp.DisplayAlerts
-            wordApp.ScreenUpdating = False
-            wordApp.DisplayAlerts = Word.WdAlertLevel.wdAlertsNone
+            wordApp = New Microsoft.Office.Interop.Word.Application()
+            Global.SharedLibrary.SharedLibrary.SharedMethods.PreparePrivateWordInput(wordApp, docxPath, ThisAddIn.INI_AllowLegacyDocFiles, ".docx")
 
             doc = wordApp.Documents.Open(
                 docxPath, ReadOnly:=False, Visible:=False, AddToRecentFiles:=False)
@@ -1579,96 +1569,8 @@ Partial Public Class ThisAddIn
             If doc IsNot Nothing Then
                 Try : doc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
             End If
-            If wordApp IsNot Nothing Then
-                Try
-                    wordApp.DisplayAlerts = prevAlerts
-                    wordApp.ScreenUpdating = prevScreenUpdating
-                Catch
-                End Try
-            End If
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ClosePrivateWord(wordApp)
         End Try
     End Sub
-
-    ''' <summary>
-    ''' Creates a Word compare document showing differences between the
-    ''' primary template (original) and the assembled output (revised).
-    ''' Uses Word's built-in CompareDocuments feature with tracked changes.
-    ''' </summary>
-    ''' <param name="originalPath">Path to the primary template.</param>
-    ''' <param name="revisedPath">Path to the assembled output document.</param>
-    ''' <param name="comparePath">Path where the compare document will be saved.</param>
-    ''' <returns>True if successful, False otherwise.</returns>
-    Private Function AssembleCreateCompareDocument(
-        originalPath As String,
-        revisedPath As String,
-        comparePath As String) As Boolean
-
-        Dim wordApp As Word.Application = Nothing
-        Dim originalDoc As Word.Document = Nothing
-        Dim revisedDoc As Word.Document = Nothing
-        Dim compareDoc As Word.Document = Nothing
-
-        Try
-            wordApp = Globals.ThisAddIn.Application
-            Dim wasScreenUpdating As Boolean = wordApp.ScreenUpdating
-            wordApp.ScreenUpdating = False
-
-            ' Open both documents
-            originalDoc = wordApp.Documents.Open(originalPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
-            revisedDoc = wordApp.Documents.Open(revisedPath, ReadOnly:=True, Visible:=False, AddToRecentFiles:=False)
-
-            ' Create comparison document using Word's built-in compare feature
-            compareDoc = wordApp.CompareDocuments(
-                OriginalDocument:=originalDoc,
-                RevisedDocument:=revisedDoc,
-                Destination:=WdCompareDestination.wdCompareDestinationNew,
-                Granularity:=WdGranularity.wdGranularityWordLevel,
-                CompareFormatting:=True,
-                CompareCaseChanges:=True,
-                CompareWhitespace:=True,
-                CompareTables:=True,
-                CompareHeaders:=True,
-                CompareFootnotes:=True,
-                CompareTextboxes:=True,
-                CompareFields:=True,
-                CompareComments:=True,
-                RevisedAuthor:=GetMarkupAuthorOrCurrent(wordApp),
-                IgnoreAllComparisonWarnings:=True
-            )
-
-            ' Save the compare document
-            compareDoc.SaveAs2(comparePath, WdSaveFormat.wdFormatXMLDocument)
-
-            ' Close documents
-            compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            compareDoc = Nothing
-
-            revisedDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            revisedDoc = Nothing
-
-            originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges)
-            originalDoc = Nothing
-
-            wordApp.ScreenUpdating = wasScreenUpdating
-            Return True
-
-        Catch ex As Exception
-            Debug.WriteLine($"[Assemble] CreateCompareDocument error: {ex.Message}")
-            Return False
-        Finally
-            If compareDoc IsNot Nothing Then
-                Try : compareDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If revisedDoc IsNot Nothing Then
-                Try : revisedDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If originalDoc IsNot Nothing Then
-                Try : originalDoc.Close(WdSaveOptions.wdDoNotSaveChanges) : Catch : End Try
-            End If
-            If wordApp IsNot Nothing Then
-                Try : wordApp.ScreenUpdating = True : Catch : End Try
-            End If
-        End Try
-    End Function
 
 End Class

@@ -27,6 +27,7 @@ public static class Agent
                 await WaitForChange(store, grants, configStamp, hasRoots, ct).ConfigureAwait(false);
                 continue;
             }
+            sharing.SetConnection(SharingFiles.BindingOf(config.HelperUrl, config.UserId));   // P36-035 (BUG-10094)
             var token = config.DeviceToken;
             using var client = new LesedienstClient(new LesedienstConnection
             {

@@ -27,7 +27,6 @@ Option Strict On
 Option Explicit On
 
 Imports System.IO
-Imports System.Threading.Tasks
 Imports SharedLibrary.SharedLibrary
 Imports SharedLibrary.SharedLibrary.SharedMethods
 Imports SLib = SharedLibrary.SharedLibrary.SharedMethods
@@ -245,7 +244,7 @@ Partial Public Class ThisAddIn
 
                         ' Filename row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Filename:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = System.IO.Path.GetFileName(filePath)
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), System.IO.Path.GetFileName(filePath))
                         outRow += 1
 
                         ' Date row
@@ -255,7 +254,7 @@ Partial Public Class ThisAddIn
 
                         ' Instruction row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Prompt:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = OtherPrompt
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), OtherPrompt)
 
                         ' Ensure the column where the prompt is inserted has width 100 Characters and wraps
                         Dim promptColumn As Excel.Range = CType(ws.Columns(outCol + 1), Excel.Range)
@@ -267,7 +266,7 @@ Partial Public Class ThisAddIn
 
                         ' Model row
                         CType(ws.Cells(outRow, outCol), Excel.Range).Value = "Model:"
-                        CType(ws.Cells(outRow, outCol + 1), Excel.Range).Value = If(UseSecondAPI, INI_Model_2, INI_Model)
+                        WriteLiteralCell(CType(ws.Cells(outRow, outCol + 1), Excel.Range), If(UseSecondAPI, INI_Model_2, INI_Model))
                         outRow += 1
 
                         ' Chunksize row
@@ -335,8 +334,8 @@ Partial Public Class ThisAddIn
             Dim cancelled As Boolean = False
 
             ' Local flush to handle both full and final partial chunks
-            Dim FlushChunk As Func(Of Task) =
-                            Async Function() As Task
+            Dim FlushChunk As System.Func(Of System.Threading.Tasks.Task) =
+                            Async Function() As System.Threading.Tasks.Task
                                 If chunkCounter <= 0 OrElse chunkFirstLine <= 0 Then Return
 
                                 ' Ensure header line is present even for the last, partial chunk
@@ -468,7 +467,7 @@ Partial Public Class ThisAddIn
                 originalConfigLoaded = False
             End If
 
-        Catch ex As Exception
+        Catch ex As System.Exception
             ShowCustomMessageBox("Error in AnalyzeCsvWithLLM: " & ex.Message)
         Finally
 
@@ -504,6 +503,8 @@ Partial Public Class ThisAddIn
     ''' <param name="ws">Target Excel worksheet.</param>
     ''' <param name="outCol">Starting output column (Line(s) column).</param>
     ''' <param name="separator">CSV separator used.</param>
+    ''' <param name="directoryHeader">Only Analyze TXT supplies this. Each body row represents one independent, flattened file.</param>
+    ''' <param name="capture">Optional single-file TXT collector for section recovery before worksheet output.</param>
     Private Async Function ProcessOneChunk(
                         ByVal sysPrompt As String,
                         ByVal chunkBody As String,
@@ -516,8 +517,10 @@ Partial Public Class ThisAddIn
                         ByVal advanceOutRow As System.Action(Of Integer),
                         ByVal ws As Microsoft.Office.Interop.Excel.Worksheet,
                         ByVal outCol As Integer,
-                        ByVal separator As String
-                    ) As Task
+                        ByVal separator As String,
+                        Optional ByVal directoryHeader As String = Nothing,
+                        Optional ByVal capture As System.Action(Of System.String, System.String) = Nothing
+                    ) As System.Threading.Tasks.Task
 
         Dim userPrompt As String = "<LINESTOPROCESS>" & chunkBody & "</LINESTOPROCESS>"
 
@@ -525,15 +528,24 @@ Partial Public Class ThisAddIn
         Dim parsed As List(Of Tuple(Of String, String)) = Nothing
         Dim noResult As Boolean = False
 
-        For retry = 1 To Math.Max(1, attempts)
+        Dim splitOnFailure = directoryHeader IsNot Nothing AndAlso chunkLastLine > chunkFirstLine
+        For retry = 1 To If(splitOnFailure, 1, Math.Max(1, attempts))
+            If directoryHeader IsNot Nothing AndAlso ProgressBarModule.CancelOperation Then Return
             Dim resp As String = ""
+            If directoryHeader IsNot Nothing Then lastError = ""
             Try
-                resp = Await LLM(sysPrompt, userPrompt, "", "", 0, useSecond, True, OtherPrompt)
-            Catch ex As Exception
+                If directoryHeader Is Nothing Then
+                    resp = Await LLM(sysPrompt, userPrompt, "", "", 0, useSecond, True, OtherPrompt)
+                Else
+                    resp = Await SLib.RequestCompleteTextAsync(_context, sysPrompt, userPrompt, useSecond, OtherPrompt)
+                End If
+            Catch ex As System.Exception
                 resp = ""
-                lastError = "LLM call failed: " & ex.Message
+                lastError = If(directoryHeader Is Nothing, "LLM call failed: " & ex.Message,
+                               "Model call failed (" & ex.GetType().Name & ").")
             End Try
 
+            If directoryHeader IsNot Nothing Then Await EnsureUIThread()
             resp = If(resp, "").Trim()
 
             If String.Equals(resp, "[NORESULT]", StringComparison.OrdinalIgnoreCase) Then
@@ -544,7 +556,17 @@ Partial Public Class ThisAddIn
 
             If Not String.IsNullOrWhiteSpace(resp) Then
                 parsed = TryParseLLMResponse(resp)
+                If directoryHeader IsNot Nothing AndAlso parsed IsNot Nothing Then
+                    Dim parts = resp.Split(New String() {"§§§"}, StringSplitOptions.RemoveEmptyEntries)
+                    If parts.Count(Function(part) Not String.IsNullOrWhiteSpace(part)) <> parsed.Count OrElse
+                        parsed.Any(Function(pair) String.IsNullOrWhiteSpace(pair.Item2) OrElse
+                                   Not IsDirectoryKey(pair.Item1, chunkFirstLine, chunkLastLine)) Then parsed = Nothing
+                End If
                 If parsed IsNot Nothing AndAlso parsed.Count > 0 Then
+                    If capture IsNot Nothing Then
+                        capture(System.String.Join(vbLf, parsed.Select(Function(pair) pair.Item2)), Nothing)
+                        Return
+                    End If
                     ' success
                     ensureHeader?.Invoke()
 
@@ -554,8 +576,8 @@ Partial Public Class ThisAddIn
                     For Each t In parsed
                         Dim lineKey As String = t.Item1.Trim()
                         Dim result As String = t.Item2
-                        CType(ws.Cells(row, outCol), Excel.Range).Value = lineKey
-                        CType(ws.Cells(row, outCol + 1), Excel.Range).Value = result
+                        WriteLiteralCell(CType(ws.Cells(row, outCol), Excel.Range), lineKey)
+                        WriteLiteralCell(CType(ws.Cells(row, outCol + 1), Excel.Range), result)
                         row += 1
                     Next
 
@@ -582,28 +604,58 @@ Partial Public Class ThisAddIn
                 Else
                     lastError = "Could not parse the LLM response."
                 End If
-            Else
+            ElseIf directoryHeader Is Nothing OrElse String.IsNullOrEmpty(lastError) Then
                 lastError = "Empty response from LLM."
             End If
 
-            ' Backoff before retry
-            Await Task.Delay(750 * retry)
+            If directoryHeader Is Nothing OrElse (Not splitOnFailure AndAlso retry < attempts) Then
+                Await System.Threading.Tasks.Task.Delay(750 * retry)
+                If directoryHeader IsNot Nothing Then Await EnsureUIThread()
+            End If
         Next
 
         ' If NORESULT: insert nothing and return silently
         If noResult Then
+            capture?.Invoke("", Nothing)
             Return
+        End If
+        If capture IsNot Nothing Then
+            capture(Nothing, lastError)
+            Return
+        End If
+
+        If splitOnFailure Then
+            ' Never split CSV records here. Only the directory adapter guarantees one physical line per file.
+            Dim lines = chunkBody.Split(New String() {Environment.NewLine}, StringSplitOptions.RemoveEmptyEntries)
+            If lines.Length = chunkLastLine - chunkFirstLine + 2 AndAlso lines(0) = directoryHeader Then
+                LogDirectoryEvent($"#{chunkFirstLine}-#{chunkLastLine} retrying individual files after a batch failure.")
+                For i As Integer = 1 To lines.Length - 1
+                    If ProgressBarModule.CancelOperation Then Return
+                    Dim fileId As Long = chunkFirstLine + i - 1
+                    Await ProcessOneChunk(sysPrompt, directoryHeader & Environment.NewLine & lines(i) & Environment.NewLine,
+                                          fileId, fileId, useSecond, attempts, ensureHeader, getOutRow, advanceOutRow,
+                                          ws, outCol, separator, directoryHeader)
+                Next
+                Return
+            End If
         End If
 
         ' For other failures, write one diagnostic line
         ensureHeader?.Invoke()
         Dim startErrRow As Integer = If(getOutRow Is Nothing, 1, getOutRow())
         Dim rangeKey As String = If(chunkFirstLine = chunkLastLine, chunkFirstLine.ToString(), $"{chunkFirstLine}-{chunkLastLine}")
-        CType(ws.Cells(startErrRow, outCol), Excel.Range).Value = rangeKey
-        CType(ws.Cells(startErrRow, outCol + 1), Excel.Range).Value = If(String.IsNullOrWhiteSpace(lastError), "Empty or unparsable response.", lastError)
+        WriteLiteralCell(CType(ws.Cells(startErrRow, outCol), Excel.Range), rangeKey)
+        WriteLiteralCell(CType(ws.Cells(startErrRow, outCol + 1), Excel.Range), If(String.IsNullOrWhiteSpace(lastError), "Empty or unparsable response.", lastError))
         If advanceOutRow IsNot Nothing Then
             advanceOutRow(1)
         End If
+    End Function
+
+    Private Shared Function IsDirectoryKey(key As String, first As Long, last As Long) As Boolean
+        Dim bounds = key.Split("-"c)
+        Dim low, high As Long
+        If bounds.Length > 2 OrElse Not Long.TryParse(bounds(0), low) OrElse Not Long.TryParse(bounds(bounds.Length - 1), high) Then Return False
+        Return low >= first AndAlso high >= low AndAlso high <= last
     End Function
 
     ''' <summary>

@@ -200,9 +200,7 @@ Namespace SharedLibrary
                     Try
                         jwt = GenerateJWT(clientEmail, signingKey, requestedScopes, tokenEndpoint, lifetime)
                     Catch ex As System.Exception
-                        ReportOAuthFailure($"Error generating OAuth JWT token:{vbCrLf}{vbCrLf}" &
-                                           $"This usually indicates a problem with the private key format.{vbCrLf}{vbCrLf}" &
-                                           $"Details: {ex.Message}", silent)
+                        ReportOAuthFailure("OAuth signing failed. Check the private key format.", silent)
                         Return ""
                     End Try
 
@@ -212,7 +210,7 @@ Namespace SharedLibrary
                         {"assertion", jwt}
                     }
 
-                    Using client As New HttpClient()
+                    Using client As New System.Net.Http.HttpClient(New System.Net.Http.HttpClientHandler() With {.AllowAutoRedirect = False})
                         client.Timeout = TimeSpan.FromSeconds(30)
 
                         Dim content As New FormUrlEncodedContent(formData)
@@ -230,12 +228,12 @@ Namespace SharedLibrary
                                     Return ""
                                 End If
                             Catch ex As System.Exception
-                                ReportOAuthFailure($"OAuth error: Failed to parse token response.{vbCrLf}{vbCrLf}Details: {ex.Message}", silent)
+                                ReportOAuthFailure("OAuth returned an invalid token response. Check the endpoint.", silent)
                                 Return ""
                             End Try
                         Else
                             ' Try to extract error details from Google's error response
-                            Dim errorMessage = BuildOAuthErrorMessage(response.StatusCode, response.ReasonPhrase, responseBody)
+                            Dim errorMessage As System.String = $"OAuth token request failed with HTTP {CInt(response.StatusCode)}. Check the endpoint and credentials."
                             ReportOAuthFailure(errorMessage, silent)
                             Return ""
                         End If
@@ -245,20 +243,18 @@ Namespace SharedLibrary
                     Throw
 
                 Catch ex As System.Net.Http.HttpRequestException
-                    If silent Then Throw New System.Net.Http.HttpRequestException("OAuth token request failed to connect to the authentication server.", ex)
-                    ReportOAuthFailure($"Network error while requesting OAuth token:{vbCrLf}{vbCrLf}" &
-                                       $"Unable to connect to the authentication server. Please check your internet connection.{vbCrLf}{vbCrLf}" &
-                                       $"Details: {ex.Message}", silent)
+                    If silent Then Throw New System.Net.Http.HttpRequestException("OAuth token request failed to connect to the authentication server.")
+                    ReportOAuthFailure("Cannot reach the OAuth service. Check the endpoint and network.", silent)
                     Return ""
 
                 Catch ex As System.Threading.Tasks.TaskCanceledException
-                    If silent Then Throw New System.TimeoutException("OAuth token request timed out.", ex)
+                    If silent Then Throw New System.TimeoutException("OAuth token request timed out.")
                     ReportOAuthFailure("OAuth request timed out." & vbCrLf & vbCrLf &
                                        "The authentication server did not respond in time. Please try again later.", silent)
                     Return ""
 
                 Catch ex As System.Exception
-                    ReportOAuthFailure($"Unexpected error during OAuth authentication:{vbCrLf}{vbCrLf}{ex.Message}", silent)
+                    ReportOAuthFailure("OAuth authentication failed. Check the service settings.", silent)
                     Return ""
                 End Try
             End Function

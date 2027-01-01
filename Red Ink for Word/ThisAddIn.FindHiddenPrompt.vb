@@ -32,7 +32,7 @@
 '  - File Import: Optionally analyzes external files (.txt, .rtf, .doc, .docx, .pdf, .pptx)
 '    with OCR support for scanned PDFs.
 '  - Result Presentation: Findings displayed as Word comments (bubbles) with prefix "-FHP";
-'    footnote/endnote findings shown in summary comment at document end.
+'    non-commentable findings shown in summary comment at document end.
 '  - External Dependencies: SharedLibrary.SharedMethods for LLM calls, UI dialogs, file I/O,
 '    and PDF/PowerPoint processing; ProgressBarModule for cancellable progress tracking.
 ' =============================================================================
@@ -82,7 +82,7 @@ Partial Public Class ThisAddIn
 
             ' Prompt user for scope if no text selected
             If sel.Type = WdSelectionType.wdSelectionIP Then
-                Dim answer As Integer = ShowCustomYesNoBox("You have not selected any text. Check the all text (including foot- and endnotes) or instead check a file?", "Check all text", "Check file")
+                Dim answer As Integer = ShowCustomYesNoBox("You have not selected any text. Check all text (including headers, footers, footnotes and endnotes) or instead check a file?", "Check all text", "Check file")
                 If answer = 0 Then Return
                 If answer = 1 Then
                     ' Mode: Check all text in active document
@@ -157,8 +157,7 @@ Partial Public Class ThisAddIn
 
             ' ===== Check all text mode: iterate all document stories =====
             If CheckAll AndAlso Not JumpRoundA Then
-                Dim originalStart As Integer = sel.Start
-                Dim originalEnd As Integer = sel.End
+                Dim originalSelection As Microsoft.Office.Interop.Word.Range = sel.Range.Duplicate
 
                 ' Build flat list of all story ranges (including linked header/footer sections)
                 Dim storyList As New List(Of (rng As Word.Range, st As Word.WdStoryType))()
@@ -172,9 +171,7 @@ Partial Public Class ThisAddIn
                     Loop
                 Next
 
-                ' Aggregate findings for non-commentable stories (footnotes/endnotes)
-                Dim footnoteLines As New List(Of String)()
-                Dim endnoteLines As New List(Of String)()
+                Dim notices As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String))()
 
                 ' Pass 1: Deterministic formatting checks across ALL stories
                 For Each s In storyList
@@ -185,28 +182,11 @@ Partial Public Class ThisAddIn
                     Dim roundA As String = BuildSuspicionBubbleString(tr)
                     Debug.WriteLine($"FindHiddenPrompts[RoundA][{st}]: {roundA}")
 
-                    If Not String.IsNullOrEmpty(roundA) Then
-                        If IsFootnoteOrEndnote(st) Then
-                            ' Aggregate for summary notice (cannot add comments directly)
-                            If st = Word.WdStoryType.wdFootnotesStory Then
-                                footnoteLines.AddRange(ConvertSetBubblesToLines(roundA))
-                            ElseIf st = Word.WdStoryType.wdEndnotesStory Then
-                                endnoteLines.AddRange(ConvertSetBubblesToLines(roundA))
-                            End If
-                        ElseIf IsCommentableStory(st) Then
-                            ' Add bubble comments directly to commentable stories
-                            Try
-                                tr.Select()
-                                SetBubbles(roundA, app.Selection, True, Prefix)
-                            Catch
-                                ' Silently skip if comments fail for this story
-                            End Try
-                        End If
-                    End If
+                    RecordPromptFindings(tr, roundA, Prefix, notices)
                 Next
 
                 ' Pass 2: LLM-based semantic checks across ALL stories
-                ShowCustomMessageBox("Now having your LLM check the document (including foot- and endnotes) for potentially malicious content...", autoCloseSeconds:=5, Defaulttext:="")
+                ShowCustomMessageBox("Now having your LLM check the document (including headers, footers, footnotes and endnotes) for potentially malicious content...", autoCloseSeconds:=5, Defaulttext:="")
                 Dim systemPrompt As String = InterpolateAtRuntime(SP_FindPrompts & " " & SP_Add_Bubbles)
 
                 For Each s In storyList
@@ -218,55 +198,23 @@ Partial Public Class ThisAddIn
                     Dim llmResult As String = Await LLM(systemPrompt, userPrompt, "", "", 0, False)
                     llmResult = If(llmResult, "").Trim()
 
-                    If Not String.IsNullOrEmpty(llmResult) Then
-                        If IsFootnoteOrEndnote(st) Then
-                            ' Aggregate for summary notice
-                            If st = Word.WdStoryType.wdFootnotesStory Then
-                                footnoteLines.AddRange(ConvertSetBubblesToLines(llmResult))
-                            ElseIf st = Word.WdStoryType.wdEndnotesStory Then
-                                endnoteLines.AddRange(ConvertSetBubblesToLines(llmResult))
-                            End If
-                        ElseIf IsCommentableStory(st) Then
-                            ' Add bubble comments directly
-                            Try
-                                tr.Select()
-                                SetBubbles(llmResult, app.Selection, True, Prefix)
-                            Catch
-                                ' Silently skip if comments fail for this story
-                            End Try
-                        End If
-                    End If
+                    RecordPromptFindings(tr, llmResult, Prefix, notices)
                 Next
 
-                ' Add summary comments for footnote/endnote findings at end of main story
-                Dim mainEnd As Integer = doc.StoryRanges(Word.WdStoryType.wdMainTextStory).End
-
-                If footnoteLines.Count > 0 Then
-                    Dim notice As String = BuildNoticeText("Footnote", footnoteLines)
-                    Debug.WriteLine("Footnote Notice: " & notice)
-                    LegacyAddNoticeBubbleAt(doc, mainEnd, notice, Prefix)
-                End If
-
-                If endnoteLines.Count > 0 Then
-                    Dim notice As String = BuildNoticeText("Endnote", endnoteLines)
-                    Debug.WriteLine("Endnote Notice: " & notice)
-                    LegacyAddNoticeBubbleAt(doc, mainEnd, notice, Prefix)
-                End If
-
-                ' Restore original selection
+                PublishPromptNotices(doc, Prefix, notices)
                 Try
-                    app.Selection.SetRange(originalStart, originalEnd)
-                Catch
+                    originalSelection.Select()
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("Word selection restore: " & ex.GetType().Name)
                 End Try
 
-                ShowCustomMessageBox("Analysis completed. See bubble comments and the final notice for footnote/endnote results.")
                 Return
             End If
 
             ' ===== Selection-based or imported file mode =====
 
-            Dim selStart As System.Int32 = sel.Start
-            Dim selEnd As System.Int32 = sel.End
+            Dim selectionNotices As New System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String))()
+            Dim selectedRange As Microsoft.Office.Interop.Word.Range = sel.Range.Duplicate
             Dim sameSel As Microsoft.Office.Interop.Word.Selection = Nothing
 
             If Not JumpRoundA Then
@@ -275,11 +223,11 @@ Partial Public Class ThisAddIn
                 Debug.WriteLine("FindHiddenPrompts: Formatting-based findings: " & roundA)
 
                 If Not System.String.IsNullOrEmpty(roundA) Then
-                    SetBubbles(roundA, sel, True, Prefix)
+                    RecordPromptFindings(sel.Range.Duplicate, roundA, Prefix, selectionNotices)
                 End If
 
                 ' Restore original selection for LLM check
-                app.Selection.SetRange(selStart, selEnd)
+                selectedRange.Select()
                 sameSel = app.Selection
                 If sameSel Is Nothing OrElse sameSel.Range Is Nothing OrElse sameSel.Range.Text Is Nothing _
                OrElse sameSel.Range.Text.Length = 0 Then
@@ -304,22 +252,78 @@ Partial Public Class ThisAddIn
                 End If
             End If
 
-            SetBubbles(llmResult2, sameSel, True, Prefix)
-            ShowCustomMessageBox("Analysis completed. See bubble comments for the results.")
+            If JumpRoundA Then
+                SetBubbles(llmResult2, sameSel, True, Prefix)
+                ShowCustomMessageBox("Analysis completed. See bubble comments for the results.")
+            Else
+                RecordPromptFindings(sameSel.Range.Duplicate, llmResult2, Prefix, selectionNotices)
+                PublishPromptNotices(doc, Prefix, selectionNotices)
+            End If
 
         Catch ex As System.Exception
             ShowCustomMessageBox("An error occurred in FindHiddenPrompts: " & ex.Message)
         End Try
     End Function
 
-    ''' <summary>
-    ''' Determines whether the specified story type is a footnote or endnote story.
-    ''' </summary>
-    ''' <param name="st">Story type to check.</param>
-    ''' <returns>True if story is footnotes or endnotes; otherwise False.</returns>
-    Private Function IsFootnoteOrEndnote(st As Word.WdStoryType) As Boolean
-        Return st = Word.WdStoryType.wdFootnotesStory OrElse st = Word.WdStoryType.wdEndnotesStory
-    End Function
+    Private Sub RecordPromptFindings(source As Microsoft.Office.Interop.Word.Range, raw As System.String, prefix As System.String,
+                                     notices As System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String)))
+        If System.String.IsNullOrWhiteSpace(raw) Then Return
+        Dim scope As System.String
+        Select Case source.StoryType
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory
+                scope = "Footnote"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory
+                scope = "Endnote"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdPrimaryHeaderStory
+                scope = "Header"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdPrimaryFooterStory
+                scope = "Footer"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdEvenPagesHeaderStory
+                scope = "Even-page header"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdEvenPagesFooterStory
+                scope = "Even-page footer"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdFirstPageHeaderStory
+                scope = "First-page header"
+            Case Microsoft.Office.Interop.Word.WdStoryType.wdFirstPageFooterStory
+                scope = "First-page footer"
+            Case Else
+                If Not IsCommentableStory(source.StoryType) Then Return
+                Try
+                    source.Select()
+                    SetBubbles(raw, source.Application.Selection, True, prefix)
+                    Return
+                Catch ex As System.Exception
+                    System.Diagnostics.Trace.WriteLine("Word inline comment: " & ex.GetType().Name)
+                    scope = source.StoryType.ToString()
+                End Try
+        End Select
+        If source.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdFootnotesStory AndAlso
+           source.StoryType <> Microsoft.Office.Interop.Word.WdStoryType.wdEndnotesStory Then
+            Try
+                scope &= " (section " & source.Sections(1).Index.ToString() & ")"
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("Word section unavailable: " & ex.GetType().Name)
+            End Try
+        End If
+        Dim lines = ConvertSetBubblesToLines(raw)
+        If lines.Count = 0 Then Return
+        If Not notices.ContainsKey(scope) Then notices.Add(scope, New System.Collections.Generic.List(Of System.String)())
+        notices(scope).AddRange(lines)
+    End Sub
+
+    Private Sub PublishPromptNotices(doc As Microsoft.Office.Interop.Word.Document, prefix As System.String,
+                                     notices As System.Collections.Generic.Dictionary(Of System.String, System.Collections.Generic.List(Of System.String)))
+        Dim separate As New System.Text.StringBuilder()
+        For Each entry In notices
+            Dim notice = BuildNoticeText(entry.Key, entry.Value)
+            If Not LegacyAddNoticeBubbleAt(doc, 0, notice, prefix) Then separate.AppendLine(notice)
+        Next
+        If separate.Length > 0 Then
+            Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomWindow("Word could not insert these findings as comments:", separate.ToString(), "", AN, False)
+        Else
+            ShowCustomMessageBox("Analysis completed. See document comments for findings, including summaries at the end of the document.")
+        End If
+    End Sub
 
     ''' <summary>
     ''' Determines whether Word comments can be added to the specified story type.
@@ -360,7 +364,7 @@ Partial Public Class ThisAddIn
     End Function
 
     ''' <summary>
-    ''' Builds formatted notice text for footnote or endnote findings.
+    ''' Builds formatted notice text for findings outside the main story.
     ''' </summary>
     ''' <param name="scope">Story scope name ("Footnote" or "Endnote").</param>
     ''' <param name="lines">List of finding lines to include in notice.</param>

@@ -59,7 +59,7 @@ Partial Public Class ThisAddIn
         Return rule
     End Function
 
-    Private Async Function ConfigureIndexedRulesAsync(source As System.String, count As System.Int32, engine As LargePdfQpdf,
+    Private Async Function ConfigureIndexedRulesAsync(source As System.String, count As System.Int32, engine As LargePdfPages,
             work As System.String, plan As LargeSplitPlan, log As System.Action(Of System.String),
             token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of IndexRules)
         Dim prefix = plan.NumberedDividerPrefix
@@ -305,7 +305,7 @@ Partial Public Class ThisAddIn
         Return review.ToString()
     End Function
 
-    Private Async Function PreviewIndexAsync(engine As LargePdfQpdf, source As System.String, work As System.String, rules As IndexRules,
+    Private Async Function PreviewIndexAsync(engine As LargePdfPages, source As System.String, work As System.String, rules As IndexRules,
             plan As LargeSplitPlan, log As System.Action(Of System.String), token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
         Dim probe As New LargeSplitPlan With {.OcrTag = plan.OcrTag, .NumberedDividerPrefix = plan.NumberedDividerPrefix}
         Using progress As New SLib.OcrChunkStatusDialog(IndexedMethod)
@@ -372,7 +372,7 @@ Partial Public Class ThisAddIn
         Return If(value.Length <= 4000, value, value.Substring(0, 2000) & Microsoft.VisualBasic.vbLf & value.Substring(value.Length - 2000))
     End Function
 
-    Private Async Function CollectIndexBatch(engine As LargePdfQpdf, source As System.String, work As System.String, first As System.Int32, last As System.Int32,
+    Private Async Function CollectIndexBatch(engine As LargePdfPages, source As System.String, work As System.String, first As System.Int32, last As System.Int32,
             plan As LargeSplitPlan, rules As IndexRules, progress As SLib.OcrChunkStatusDialog, log As System.Action(Of System.String),
             token As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of PageEvidence())
         Dim rows As New System.Collections.Generic.List(Of PageEvidence)()
@@ -481,7 +481,7 @@ Partial Public Class ThisAddIn
         Return System.IO.Path.Combine(folder, first.ToString("D8") & ".json")
     End Function
 
-    Private Async Function ScanIndexedAsync(engine As LargePdfQpdf, source As System.String, count As System.Int32, work As System.String, fingerprint As System.String,
+    Private Async Function ScanIndexedAsync(engine As LargePdfPages, source As System.String, count As System.Int32, work As System.String, fingerprint As System.String,
             rules As IndexRules, plan As LargeSplitPlan, progress As SLib.OcrChunkStatusDialog, log As System.Action(Of System.String),
             token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
         Dim extraction = Json.JsonConvert.SerializeObject(New With {.version = If(rules.Stamp Is Nothing, 2, 1), .source = fingerprint, .pages = count, .region = rules.Box, .language = plan.OcrTag, .modelOcr = plan.ModelOcr, .prefix = plan.NumberedDividerPrefix})

@@ -71,6 +71,8 @@ Partial Class Ribbon1
         Me.RI_Translate = Me.Factory.CreateRibbonButton
         Me.RI_QuickTranslate = Me.Factory.CreateRibbonButton
         Me.RI_Correct = Me.Factory.CreateRibbonButton
+        Me.RI_InkyChat = Me.Factory.CreateRibbonButton
+        Me.RI_InkyAuto = Me.Factory.CreateRibbonButton
         Me.Menu2 = Me.Factory.CreateRibbonMenu
         Me.RI_Improve = Me.Factory.CreateRibbonButton
         Me.RI_ApplyMyStyle = Me.Factory.CreateRibbonButton
@@ -129,6 +131,8 @@ Partial Class Ribbon1
         Me.Menu1.Items.Add(Me.RI_Sumup)
         Me.Menu1.Items.Add(Me.RI_Answers)
         Me.Menu1.Items.Add(Me.RI_Freestyle)
+        Me.Menu1.Items.Add(Me.RI_InkyChat)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_CompareSelected)
         Me.Menu1.Items.Add(Me.RI_ResetSpacing)
         Me.Menu1.Items.Add(Me.RI_Clipboard)
@@ -175,6 +179,16 @@ Partial Class Ribbon1
         Me.RI_Correct.OfficeImageId = "SpellingAndGrammar"
         Me.RI_Correct.ScreenTip = "Will correct the selected text (clean and with a markup for visibility)"
         Me.RI_Correct.ShowImage = True
+        Me.RI_InkyChat.Name = "RI_InkyChat"
+        Me.RI_InkyAuto.Name = "RI_InkyAuto"
+        Me.RI_InkyChat.Label = "Inky Chat"
+        Me.RI_InkyAuto.Label = "Inky Auto"
+        Me.RI_InkyChat.OfficeImageId = "ContactUs"
+        Me.RI_InkyAuto.OfficeImageId = "SpellingAndGrammar"
+        Me.RI_InkyChat.ShowImage = True
+        Me.RI_InkyAuto.ShowImage = True
+        Me.RI_InkyChat.ScreenTip = "Chat about this mail, edit the draft or create a message"
+        Me.RI_InkyAuto.ScreenTip = "Review the draft or inline reply during writing pauses"
         '
         'Menu2
         '
@@ -418,6 +432,8 @@ Partial Class Ribbon1
     Friend WithEvents Tab1 As RibbonTab
     Friend WithEvents Group1 As RibbonGroup
     Friend WithEvents RI_Correct As RibbonButton
+    Friend WithEvents RI_InkyChat As RibbonButton
+    Friend WithEvents RI_InkyAuto As RibbonButton
     Friend WithEvents Menu1 As RibbonMenu
     Friend WithEvents RI_Answers As RibbonButton
     Friend WithEvents RI_Shorten As RibbonButton
@@ -485,6 +501,7 @@ Partial Class Ribbon2
     <System.Diagnostics.DebuggerNonUserCode()>
     Protected Overrides Sub Dispose(ByVal disposing As Boolean)
         Try
+            If disposing Then UnbindInlineReview()
             If disposing AndAlso startupRibbonBinding IsNot Nothing Then startupRibbonBinding.Dispose()
             If disposing AndAlso components IsNot Nothing Then
                 components.Dispose()
@@ -511,6 +528,8 @@ Partial Class Ribbon2
         Me.RI_Translate = Me.Factory.CreateRibbonButton
         Me.RI_QuickTranslate = Me.Factory.CreateRibbonButton
         Me.RI_Correct = Me.Factory.CreateRibbonButton
+        Me.RI_InkyChat = Me.Factory.CreateRibbonButton
+        Me.RI_InkyAuto = Me.Factory.CreateRibbonButton
         Me.Menu2 = Me.Factory.CreateRibbonMenu
         Me.RI_Improve = Me.Factory.CreateRibbonButton
         Me.RI_ApplyMyStyle = Me.Factory.CreateRibbonButton
@@ -583,6 +602,8 @@ Partial Class Ribbon2
         Me.Menu1.Items.Add(Me.RI_CalendarFromMail)
         Me.Menu1.Items.Add(Me.RI_Answers)
         Me.Menu1.Items.Add(Me.RI_Freestyle)
+        Me.Menu1.Items.Add(Me.RI_InkyChat)
+        Me.Menu1.Items.Add(Me.RI_InkyAuto)
         Me.Menu1.Items.Add(Me.RI_CompareSelected)
         Me.Menu1.Items.Add(Me.RI_Clipboard)
         Me.Menu1.Items.Add(Me.RI_M365)
@@ -635,6 +656,17 @@ Partial Class Ribbon2
         Me.RI_Correct.OfficeImageId = "SpellingAndGrammar"
         Me.RI_Correct.ScreenTip = "Will correct the selected text (clean and with a markup for visibility)"
         Me.RI_Correct.ShowImage = True
+        Me.RI_InkyChat.Name = "RI_InkyChat"
+        Me.RI_InkyAuto.Name = "RI_InkyAuto"
+        Me.RI_InkyAuto.Enabled = False
+        Me.RI_InkyChat.Label = "Inky Chat"
+        Me.RI_InkyAuto.Label = "Inky Auto"
+        Me.RI_InkyChat.OfficeImageId = "ContactUs"
+        Me.RI_InkyAuto.OfficeImageId = "SpellingAndGrammar"
+        Me.RI_InkyChat.ShowImage = True
+        Me.RI_InkyAuto.ShowImage = True
+        Me.RI_InkyChat.ScreenTip = "Chat about this mail, edit the draft or create a message"
+        Me.RI_InkyAuto.ScreenTip = "Review the draft or inline reply during writing pauses"
         '
         'Menu2
         '
@@ -977,18 +1009,7 @@ Partial Class Ribbon2
             SetRibbonControlVisibleByAvailability(Me.RI_MailMover, True)
         End If
 
-        If String.IsNullOrWhiteSpace(ThisAddIn.INI_KnowledgeStorePath) And String.IsNullOrWhiteSpace(ThisAddIn.INI_KnowledgeStorePathLocal) Then
-            Me.RI_KnowledgeStores.Enabled = False
-        Else
-            Me.RI_KnowledgeStores.Enabled = True
-        End If
-
-        If String.IsNullOrWhiteSpace(ThisAddIn.INI_M365TenantID) OrElse String.IsNullOrWhiteSpace(ThisAddIn.INI_M365ClientID) Then
-            Me.RI_KnowledgeStores.Enabled = False
-        Else
-            Me.RI_KnowledgeStores.Enabled = True
-        End If
-
+        Me.RI_KnowledgeStores.Enabled = Global.SharedLibrary.SharedLibrary.KnowledgeStoreManager.IsConfigured(ThisAddIn._context)
 
         ApplyThemeAwareMenuIcon()
         ApplyRibbonVisibilityConfiguration()
@@ -1000,6 +1021,8 @@ Partial Class Ribbon2
     Friend WithEvents Tab1 As RibbonTab
     Friend WithEvents Group1 As RibbonGroup
     Friend WithEvents RI_Correct As RibbonButton
+    Friend WithEvents RI_InkyChat As RibbonButton
+    Friend WithEvents RI_InkyAuto As RibbonButton
     Friend WithEvents Menu1 As RibbonMenu
     Friend WithEvents RI_Answers As RibbonButton
     Friend WithEvents RI_Shorten As RibbonButton

@@ -34,6 +34,28 @@ Imports SharedLibrary.SharedLibrary.SharedMethods
 
 Partial Public Class ThisAddIn
 
+    Private Sub WriteCommandFormula(cell As Microsoft.Office.Interop.Excel.Range, expression As System.String,
+                                    app As Microsoft.Office.Interop.Excel.Application, state As CellState)
+        For attempt As System.Int32 = 0 To 2
+            Dim value As System.String = If(attempt = 2, ConvertFormulaToLocale(expression, app).Trim(), expression)
+            If Not SameExcelObject(cell.Worksheet, state.ChatSheet) OrElse Not SameExcelObject(cell.Worksheet.Parent, state.CommandBook) OrElse
+               cell.Address <> state.CellAddress OrElse Not CBool(cell.HasFormula) OrElse
+               Not System.String.Equals(CStr(cell.Formula), state.OldFormula, System.StringComparison.Ordinal) Then
+                Throw New System.InvalidOperationException("The formula target changed. Check the original cell.")
+            End If
+            Try
+                If attempt = 0 Then
+                    cell.Formula = value
+                Else
+                    cell.FormulaLocal = value
+                End If
+                Return
+            Catch ex As System.Runtime.InteropServices.COMException When attempt < 2 AndAlso ex.ErrorCode = &H800A03EC
+                System.Diagnostics.Trace.WriteLine("Excel formula assignment rejected on attempt " & (attempt + 1).ToString())
+            End Try
+        Next
+    End Sub
+
     ''' <summary>
     ''' Processes the selected range of cells in Excel or operates on entire ranges/batches.
     ''' </summary>
@@ -54,7 +76,7 @@ Partial Public Class ThisAddIn
     Private Async Function ProcessSelectedRange(ByVal SysCommand As String, CheckMaxToken As Boolean, DoRange As Boolean, DoFormulas As Boolean, DoBubbles As Boolean, SelectionMandatory As Boolean, ByVal UseSecondAPI As Boolean, Optional ShortenPercentValue As Integer = 0, Optional Freestyle As Boolean = False, Optional DoColor As Boolean = False, Optional DoPane As Boolean = False, Optional FileObject As String = "", Optional InsertWS As String = "", Optional BatchFilePath As String = "", Optional SysCommandAlreadyInterpolated As System.Boolean = False) As System.Threading.Tasks.Task(Of Boolean)
         Await EnsureUIThread()
 
-        Dim excelApp As Excel.Application = CType(Runtime.InteropServices.Marshal.GetActiveObject("Excel.Application"), Excel.Application)
+        Dim excelApp As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
 
         Dim selectedRange As Excel.Range = TryCast(Globals.ThisAddIn.Application.Selection, Excel.Range)
         Dim NoSelectedCells As Boolean = False
@@ -91,7 +113,7 @@ Partial Public Class ThisAddIn
         End If
 
         ' Check if all selected cells are blocked
-        If AreAllCellsBlocked(selectedRange) And Not DoRange Then
+        If Not DoRange AndAlso AreAllCellsBlocked(selectedRange) Then
             ShowCustomMessageBox($"{AN} cannot do anything because the cells are blocked.")
             Return False
         End If
@@ -113,6 +135,8 @@ Partial Public Class ThisAddIn
 
         End If
 
+        Dim actionScope As System.Boolean = Freestyle AndAlso DoRange
+        Dim usePlan As System.Boolean = actionScope AndAlso (DoBubbles OrElse SysCommand = SP_RangeOfCells)
         If Not DoShorten And BatchFilePath = "" AndAlso Not SysCommandAlreadyInterpolated Then SysCommand = InterpolateAtRuntime(SysCommand)
 
         If DoBubbles Then SysCommand = InterpolateAtRuntime(SP_BubblesExcel)
@@ -194,40 +218,14 @@ Partial Public Class ThisAddIn
                                         End If
                                     End If
 
-                                    Dim state As New CellState With {
-                                                                    .WorksheetName = cell.Worksheet.Name,
-                                                                    .CellAddress = cell.Address,
-                                                                    .OldValue = cell.Value,
-                                                                    .HadFormula = CBool(cell.HasFormula),
-                                                                    .OldFormula = If(CBool(cell.HasFormula), CStr(cell.Formula), "")
-                                                                }
+                                    If Not ApproveFormula(cell, LLMResult) Then Continue For
+                                    Dim state As CellState = CommandCellState(cell)
                                     Try
-                                        cell.Formula = LLMResult
+                                        WriteCommandFormula(cell, LLMResult, excelApp, state)
                                         undoStates.Add(state)
-                                    Catch ex As Exception
-                                        If ex.Message.Contains("HRESULT: 0x800A03EC") Then
-                                            Try
-                                                cell.FormulaLocal = LLMResult
-                                                undoStates.Add(state)
-                                            Catch ex2 As Exception
-                                                If ex2.Message.Contains("HRESULT: 0x800A03EC") Then
-                                                    Try
-                                                        cell.FormulaLocal = Trim(ConvertFormulaToLocale(LLMResult, excelApp))
-                                                        undoStates.Add(state)
-                                                    Catch ex3 As Exception
-                                                        If ex.Message.Contains("HRESULT: 0x800A03EC") Then
-                                                            ShowCustomMessageBox($"Error: Excel rejected the formula '{LLMResult}' that {AN} tried to assign to the cell {cell.Address(False, False)}.")
-                                                        Else
-                                                            ShowCustomMessageBox($"An error occurred when trying to insert the formula '{LLMResult}' in cell {cell.Address(False, False)}: {ex.Message}")
-                                                        End If
-                                                    End Try
-                                                Else
-                                                    ShowCustomMessageBox($"An error occurred when trying to insert the formula '{LLMResult}' in cell {cell.Address(False, False)}: {ex.Message}")
-                                                End If
-                                            End Try
-                                        Else
-                                            ShowCustomMessageBox($"An error occurred when trying to insert the formula '{LLMResult}' in cell {cell.Address(False, False)}: {ex.Message}")
-                                        End If
+                                    Catch ex As System.Exception
+                                        System.Diagnostics.Trace.TraceWarning("Excel formula {0} failed. {1} {2}", state.CellAddress, ex.HResult.ToString("X8"), ex.Message)
+                                        ShowCustomMessageBox($"Excel could not set the formula in {state.CellAddress}. {ex.Message}")
                                     End Try
                                 End If
                             ElseIf Not CBool(cell.HasFormula) Then
@@ -278,21 +276,16 @@ Partial Public Class ThisAddIn
                                         End If
                                     End If
 
-                                    Dim state As New CellState With {
-                                                                    .WorksheetName = cell.Worksheet.Name,
-                                                                    .CellAddress = cell.Address,
-                                                                    .OldValue = cell.Value,
-                                                                    .HadFormula = CBool(cell.HasFormula),
-                                                                    .OldFormula = If(CBool(cell.HasFormula), CStr(cell.Formula), "")
-                                                                }
-                                    cell.Value = LLMResult
+                                    Dim state As CellState = CommandCellState(cell)
                                     undoStates.Add(state)
+                                    WriteLiteralCell(cell, LLMResult)
                                 End If
                             End If
                         End If
 
                     Catch ex As Exception
-                        Debug.WriteLine($"ProcessSelectedRange Error processing cell {cell.Address}: {ex.Message}")
+                        System.Diagnostics.Trace.TraceWarning("Excel could not process a cell. HRESULT {0}", ex.HResult)
+                        ShowCustomMessageBox("Excel could not apply the requested cell change. Check the text or formula and use Undo if needed.")
                     End Try
                 Next
             Finally
@@ -304,9 +297,12 @@ Partial Public Class ThisAddIn
         Else
             Try
 
-                If NoSelectedCells Then
-                    activeSheet.Application.ActiveCell.Select()
-                    selectedRange = TryCast(Globals.ThisAddIn.Application.Selection, Excel.Range)
+                Dim requestOwner As ChatTurn = If(actionScope, FreestyleOwner(activeSheet), Nothing)
+                Dim chartOnly = usePlan AndAlso NoSelectedCells AndAlso excelApp.ActiveChart IsNot Nothing
+                If chartOnly Then
+                    SelectedText = ""
+                ElseIf NoSelectedCells Then
+                    selectedRange = TryCast(activeSheet.Application.ActiveCell, Excel.Range)
                     If selectedRange Is Nothing Then
                         SelectedText = ""
                         Try
@@ -320,9 +316,14 @@ Partial Public Class ThisAddIn
                 End If
 
                 If Not NoSelectedCells Then
-                    SelectedText = ConvertRangeToString(selectedRange, DoFormulas, DoColor)
+                    SelectedText = ConvertRangeToString(selectedRange, DoFormulas, DoColor, IncludeChatLayout:=usePlan)
                 End If
 
+                If usePlan Then
+                    requestOwner.Objects = New SheetObjects(activeSheet, selectedRange, False)
+                    If chartOnly AndAlso Not requestOwner.Objects.ChartSelected Then Throw New System.InvalidOperationException("Select the embedded chart and retry.")
+                    If Not DoBubbles Then SelectedText &= System.Environment.NewLine & requestOwner.Objects.Inventory
+                End If
                 Dim RangeToInsert As String = ""
 
                 If InsertWS = "" Then
@@ -333,8 +334,28 @@ Partial Public Class ThisAddIn
 
                 If BatchFilePath = "" Then
 
-                    Dim LLMResult As String = Await LLM(SysCommand, If(NoSelectedCells, SelectedText, RangeToInsert), "", "", 0, UseSecondAPI, False, OtherPrompt, FileObject)
+                    If usePlan Then SysCommand &= System.Environment.NewLine & If(DoBubbles, ChatActions.OnlyCommentsGuide,
+                        ChatLayout.ReadGuide & System.Environment.NewLine & ChatLayout.Guide & System.Environment.NewLine & ChatActions.ObjectGuide)
+                    If usePlan AndAlso Not DoBubbles Then
+                        If My.Settings.ExcelChatPrograms Then requestOwner.Objects.ProgramAllowed = Function() My.Settings.ExcelChatPrograms AndAlso requestOwner.Current(True)
+                        SysCommand &= System.Environment.NewLine & requestOwner.Objects.ActionHints()
+                    End If
+                    Dim LLMResult As String = Await LLM(SysCommand, If(NoSelectedCells AndAlso Not chartOnly, SelectedText, RangeToInsert), "", "", 0, UseSecondAPI, False, OtherPrompt, FileObject)
                     Await EnsureUIThread()
+
+                    If actionScope AndAlso (ChatActions.LooksStructured(LLMResult) OrElse (DoBubbles AndAlso If(LLMResult, "").IndexOf("[Cell:", System.StringComparison.OrdinalIgnoreCase) >= 0)) Then
+                        OtherPrompt = ""
+                        Dim plan = ChatActions.Decode(Me, LLMResult, requestOwner.Objects)
+                        If Not plan.HasChanges Then Throw New System.FormatException("No valid Excel changes were received.")
+                        If Not System.String.IsNullOrWhiteSpace(LLMResult) Then
+                            LLMResult = Await PostCorrection(LLMResult, UseSecondAPI)
+                            Await EnsureUIThread()
+                        End If
+                        If ChatActions.LooksStructured(LLMResult) Then Throw New System.FormatException("The explanation contained an extra Excel plan.")
+                        If DoBubbles Then plan.RequireCommentsOnly()
+                        ReviewFreestyleActions(plan, LLMResult, requestOwner, DoPane, DoBubbles)
+                        Return True
+                    End If
 
                     If InsertWS = "" Then
                         LLMResult = LLMResult.Replace("<RANGEOFCELLS>", "").Replace("</RANGEOFCELLS>", "")
@@ -353,36 +374,46 @@ Partial Public Class ThisAddIn
                     instructions = ParseLLMResponse(LLMResult)
 
                     If instructions.Count > 0 Then
-
+                        If actionScope AndAlso DoBubbles Then
+                            Dim commentsPlan = ChatActions.FromLegacy(Me, instructions)
+                            commentsPlan.RequireCommentsOnly()
+                            ReviewFreestyleActions(commentsPlan, "", requestOwner, DoPane, True)
+                            Return True
+                        End If
+                        Dim legacyOwner As ChatTurn = requestOwner
+                        Dim legacyCallback As IntelligentMergeCallback = Nothing
+                        If legacyOwner IsNot Nothing Then legacyCallback = Sub(raw) ApplyFreestyleSelection(raw, legacyOwner)
                         If DoPane Then
                             SP_MergePrompt_Cached = ""
-                            ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, $"You can let {AN} insert the square brackets into your worksheet, where possible", AN, False, True, True)
+                            ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, $"You can let {AN} apply the selected cell instructions to your worksheet", AN, False, True, True, reviewCallback:=legacyCallback)
                         Else
-                            Dim FinalText = ShowCustomWindow("The LLM has provided the following result (you can edit it):", LLMResult, $"Shall {AN} insert the square brackets into your worksheet, where possible?", AN, False, False, False, True, Nothing, True, ReturnPlainText:=True)
+                            Dim FinalText = ShowCustomWindow("The LLM has provided the following result (you can edit it):", LLMResult, $"Shall {AN} apply these cell instructions to your worksheet?", AN, False, False, False, True, Nothing, True, ReturnPlainText:=True)
 
                             If FinalText = "Pane" Then
                                 SP_MergePrompt_Cached = ""
-                                ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, $"You can let {AN} insert the square brackets into your worksheet, where possible", AN, False, True, True)
+                                ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, $"You can let {AN} apply the selected cell instructions to your worksheet", AN, False, True, True, reviewCallback:=legacyCallback)
                             ElseIf Not String.IsNullOrWhiteSpace(FinalText) Then
                                 Dim InstructionsFinaltext As String = FinalText
                                 If InstructionsFinaltext.TrimStart().StartsWith("{\rtf", StringComparison.OrdinalIgnoreCase) Then
                                     InstructionsFinaltext = SharedMethods.RtfToPlainText(InstructionsFinaltext)
                                 End If
                                 instructions = ParseLLMResponse(InstructionsFinaltext)
-                                ApplyLLMInstructions(instructions, DoBubbles)
+                                If requestOwner IsNot Nothing Then requestOwner.ValidateInputs()
+                                ApplyLLMInstructions(instructions, DoBubbles, activeSheet, current:=Function() requestOwner Is Nothing OrElse requestOwner.Current(True))
                                 PutInClipboard(FinalText)
-                                ShowCustomMessageBox("Implementation of the instructions completed (to the extent possible). They are also in the clipboard.")
+                                ShowCustomMessageBox("Excel changes applied. The instructions are also in the clipboard.")
                             End If
                         End If
                     Else
+                        Dim resultTitle = If(usePlan, "Text only. No worksheet commands were returned.", "The LLM has provided the following result (you can edit it):")
                         If DoPane Then
                             SP_MergePrompt_Cached = ""
-                            ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, "Choose to copy your edited or original text to clipboard. You can also copy & paste from the pane.", AN, False, True)
+                            ShowPaneAsync(resultTitle, LLMResult, "Choose to copy your edited or original text to clipboard. You can also copy & paste from the pane.", AN, False, True)
                         Else
-                            Dim FinalText = ShowCustomWindow("The LLM has provided the following result (you can edit it):", LLMResult, "If you chose OK, it will be put in the clipboard.", AN)
+                            Dim FinalText = ShowCustomWindow(resultTitle, LLMResult, "If you chose OK, it will be put in the clipboard.", AN)
                             If FinalText = "Pane" Then
                                 SP_MergePrompt_Cached = ""
-                                ShowPaneAsync("The LLM has provided the following result (you can edit it):", LLMResult, "Choose to copy your edited or original text to clipboard. You can also copy & paste from the pane.", AN, False, True)
+                                ShowPaneAsync(resultTitle, LLMResult, "Choose to copy your edited or original text to clipboard. You can also copy & paste from the pane.", AN, False, True)
                             ElseIf Not String.IsNullOrWhiteSpace(FinalText) Then
                                 PutInClipboard(FinalText)
                             End If
@@ -468,11 +499,35 @@ Partial Public Class ThisAddIn
                         End Try
 
                         TempSysCommand = InterpolateAtRuntime(SysCommand & " " & SP_Add_Batch)
+                        If usePlan Then
+                            If Not requestOwner.Current(True) Then Throw New System.InvalidOperationException("The Excel batch window changed.")
+                            TempSysCommand &= System.Environment.NewLine & If(DoBubbles, ChatActions.OnlyCommentsGuide,
+                                ChatLayout.ReadGuide & System.Environment.NewLine & ChatLayout.Guide & System.Environment.NewLine & ChatActions.ObjectGuide)
+                            If requestOwner.Objects Is Nothing Then
+                                requestOwner.Objects = New SheetObjects(activeSheet, selectedRange, False)
+                                SelectedText = If(selectedRange Is Nothing, "", ConvertRangeToString(selectedRange, DoFormulas, DoColor, IncludeChatLayout:=True))
+                                If Not DoBubbles Then SelectedText &= System.Environment.NewLine & requestOwner.Objects.Inventory
+                                RangeToInsert = "<RANGEOFCELLS>" & SelectedText & "</RANGEOFCELLS>" & InsertWS
+                            End If
+                        End If
 
+                        If usePlan AndAlso Not DoBubbles AndAlso requestOwner.Objects.Charts.Count > 0 Then
+                            TempSysCommand &= System.Environment.NewLine & ChatActions.PartGuide
+                        End If
                         Debug.WriteLine(TempSysCommand)
 
-                        Dim LLMResult As String = Await LLM(TempSysCommand, $"File = '{System.IO.Path.GetFileName(filePath)}' <FILECONTENT>" & FileContentString & "</FILECONTENT>" & vbCrLf & "Other input to consider (if any): " & If(NoSelectedCells, SelectedText, RangeToInsert), "", "", 0, UseSecondAPI, False, OtherPrompt, FileObject)
+                        Dim LLMResult As String = Await LLM(TempSysCommand, $"File = '{System.IO.Path.GetFileName(filePath)}' <FILECONTENT>" & FileContentString & "</FILECONTENT>" & vbCrLf & "Other input to consider (if any): " & If(NoSelectedCells AndAlso Not chartOnly, SelectedText, RangeToInsert), "", "", 0, UseSecondAPI, False, OtherPrompt, FileObject)
                         Await EnsureUIThread()
+
+                        If actionScope AndAlso (ChatActions.LooksStructured(LLMResult) OrElse (DoBubbles AndAlso If(LLMResult, "").IndexOf("[Cell:", System.StringComparison.OrdinalIgnoreCase) >= 0)) Then
+                            requestOwner.ValidateInputs()
+                            Dim plan = ChatActions.Decode(Me, LLMResult)
+                            If DoBubbles Then plan.RequireCommentsOnly()
+                            plan.Execute(Me, activeSheet, Function() requestOwner.Current(True), scope:=requestOwner.Objects)
+                            requestOwner = FreestyleOwner(activeSheet)
+                            LineNumber += 1
+                            Continue For
+                        End If
 
                         If InsertWS = "" Then
                             LLMResult = LLMResult.Replace("<RANGEOFCELLS>", "").Replace("</RANGEOFCELLS>", "")
@@ -491,7 +546,20 @@ Partial Public Class ThisAddIn
                         instructions = ParseLLMResponse(LLMResult)
 
                         If instructions.Count > 0 Then
-                            ApplyLLMInstructions(instructions, DoBubbles)
+                            If actionScope Then
+                                requestOwner.ValidateInputs()
+                                If Not requestOwner.Current(True) Then Throw New System.InvalidOperationException("The Excel batch window changed.")
+                            End If
+                            If actionScope AndAlso DoBubbles Then
+                                Dim commentsPlan = ChatActions.FromLegacy(Me, instructions)
+                                commentsPlan.RequireCommentsOnly()
+                                commentsPlan.Execute(Me, activeSheet, Function() requestOwner.Current(True), scope:=requestOwner.Objects)
+                                requestOwner = FreestyleOwner(activeSheet)
+                                LineNumber += 1
+                                Continue For
+                            End If
+                            ApplyLLMInstructions(instructions, DoBubbles, activeSheet, current:=Function() requestOwner Is Nothing OrElse requestOwner.Current(True))
+                            If actionScope Then requestOwner = FreestyleOwner(activeSheet)
                         End If
 
                         LineNumber += 1
@@ -506,7 +574,9 @@ Partial Public Class ThisAddIn
                 End If
 
             Catch ex As Exception
+                If BatchFilePath <> "" Then ProgressBarModule.CancelOperation = True
                 Global.SharedLibrary.SharedLibrary.SharedMethods.ShowCustomMessageBox("Error in Range: " & ex.Message)
+                Return False
             End Try
 
         End If
@@ -523,7 +593,8 @@ Partial Public Class ThisAddIn
     ''' <param name="includeActiveWorksheet">Whether to include the currently active worksheet in the selection list.</param>
     ''' <returns>String containing the selected worksheets' content wrapped in <RANGEOFCELLS> tags, or "NONE"/"ERROR" on failure.</returns>
     Public Function GatherSelectedWorksheets(
-    Optional ByVal includeActiveWorksheet As System.Boolean = False
+    Optional ByVal includeActiveWorksheet As System.Boolean = False,
+    Optional ByVal includeChatLayout As System.Boolean = False
 ) As System.String
         Try
             Dim app As Microsoft.Office.Interop.Excel.Application =
@@ -531,44 +602,9 @@ Partial Public Class ThisAddIn
             Dim activeWs As Microsoft.Office.Interop.Excel.Worksheet =
             TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
 
-            ' build list of worksheets (optionally including the active one)
-            Dim sheetList As New System.Collections.Generic.List(
-            Of Microsoft.Office.Interop.Excel.Worksheet)()
-            Dim selItems As New System.Collections.Generic.List(Of SelectionItem)()
-
-            For Each wb As Microsoft.Office.Interop.Excel.Workbook In app.Workbooks
-                For Each ws As Microsoft.Office.Interop.Excel.Worksheet In wb.Worksheets
-                    If includeActiveWorksheet OrElse ws IsNot activeWs Then
-                        sheetList.Add(ws)
-                        selItems.Add(New SelectionItem(
-                        $"{ws.Name} ({wb.FullName})",
-                        sheetList.Count))
-                    End If
-                Next
-            Next
-
-            ' if no sheets matched the filter, bail
-            If sheetList.Count = 0 Then Return "NONE"
-
-            ' add “All worksheets …” option
-            Dim allOptionIndex As System.Int32 = selItems.Count + 1
-            Dim allOptionText As System.String = If(
-            includeActiveWorksheet,
-            "Add all worksheets",
-            "Add all other worksheets")
-            selItems.Add(New SelectionItem(allOptionText, allOptionIndex))
-
-            Dim itemsArray As SelectionItem() = selItems.ToArray()
-            Dim picked As System.Int32 = SelectValue(itemsArray, allOptionIndex, "Choose worksheet to add …")
-            If picked < 1 Then Return System.String.Empty
-
-            Dim targets As New System.Collections.Generic.List(
-            Of Microsoft.Office.Interop.Excel.Worksheet)()
-            If picked = allOptionIndex Then
-                targets.AddRange(sheetList)
-            Else
-                targets.Add(sheetList(picked - 1))
-            End If
+            Dim targets = PickChatSheets(activeWs, includeActiveWorksheet)
+            If targets Is Nothing Then Return System.String.Empty
+            If targets.Count = 0 Then Return "NONE"
 
             Dim InsertedWorksheet As System.String = System.String.Empty
             Dim tagIndex As System.Int32 = 2
@@ -579,7 +615,7 @@ Partial Public Class ThisAddIn
                 CellRange:=CType(ws.UsedRange, Microsoft.Office.Interop.Excel.Range),
                 IncludeFormulas:=True,
                 DoColor:=False,
-                TargetWorksheet:=ws) & vbCrLf
+                TargetWorksheet:=ws, IncludeChatLayout:=includeChatLayout) & vbCrLf
 
                 InsertedWorksheet &= $"</RANGEOFCELLS{tagIndex}>" & vbCrLf
                 tagIndex += 1
@@ -597,6 +633,122 @@ Partial Public Class ThisAddIn
         End Try
     End Function
 
+    Friend Function PickChatSheets(activeWs As Microsoft.Office.Interop.Excel.Worksheet,
+            Optional includeActiveWorksheet As System.Boolean = False) As System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)
+        Dim app As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
+        ' build list of worksheets (optionally including the active one)
+        Dim sheetList As New System.Collections.Generic.List(
+        Of Microsoft.Office.Interop.Excel.Worksheet)()
+        Dim selItems As New System.Collections.Generic.List(Of SelectionItem)()
+
+        For Each wb As Microsoft.Office.Interop.Excel.Workbook In app.Workbooks
+            For Each ws As Microsoft.Office.Interop.Excel.Worksheet In wb.Worksheets
+                If includeActiveWorksheet OrElse ws IsNot activeWs Then
+                    sheetList.Add(ws)
+                    selItems.Add(New SelectionItem(
+                    $"{ws.Name} ({wb.FullName})",
+                    sheetList.Count))
+                End If
+            Next
+        Next
+
+        ' if no sheets matched the filter, bail
+        If sheetList.Count = 0 Then Return sheetList
+
+        ' add “All worksheets …” option
+        Dim allOptionIndex As System.Int32 = selItems.Count + 1
+        Dim allOptionText As System.String = If(
+        includeActiveWorksheet,
+        "Add all worksheets",
+        "Add all other worksheets")
+        selItems.Add(New SelectionItem(allOptionText, allOptionIndex))
+
+        Dim itemsArray As SelectionItem() = selItems.ToArray()
+        Dim picked As System.Int32 = SelectValue(itemsArray, allOptionIndex, "Choose worksheet to add …")
+        If picked < 1 Then Return Nothing
+
+        Dim targets As New System.Collections.Generic.List(
+        Of Microsoft.Office.Interop.Excel.Worksheet)()
+        If picked = allOptionIndex Then
+            targets.AddRange(sheetList)
+        Else
+            targets.Add(sheetList(picked - 1))
+        End If
+        Return targets
+    End Function
+
+    Friend Function ReadChatCells(cells As Microsoft.Office.Interop.Excel.Range,
+            Optional allowList As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Boolean) = Nothing) As System.String
+        ' Value2 on a non-contiguous selection represents only its first rectangle.
+        Dim result As New System.Text.StringBuilder()
+        For Each area As Microsoft.Office.Interop.Excel.Range In cells.Areas
+            result.AppendLine(ConvertRangeToString(area, True, IncludeChatLayout:=True, allowList:=allowList))
+        Next
+        Return result.ToString()
+    End Function
+
+    ' Inspect validation sources without ever assigning a probe formula to a user's cell.
+    Private Shared Sub AppendDropdown(sb As System.Text.StringBuilder, cell As Microsoft.Office.Interop.Excel.Range,
+                                      includeLayout As System.Boolean, allowList As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Boolean))
+        Dim formula As System.String = cell.Validation.Formula1
+        If System.String.IsNullOrWhiteSpace(formula) Then Return
+        Dim options As New System.Collections.Generic.List(Of System.String)()
+        If includeLayout Then sb.AppendLine("- Dropdown source " & formula & ", arrow=" & cell.Validation.InCellDropdown.ToString())
+        If formula.StartsWith("="c) Then
+            Dim source As Microsoft.Office.Interop.Excel.Range = Nothing
+            Try
+                Dim wb As Microsoft.Office.Interop.Excel.Workbook = DirectCast(cell.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
+                If Not ChatLayout.LocalRange(formula.Substring(1)) Then
+                    Try
+                        source = DirectCast(wb.Names(formula.Substring(1)), Microsoft.Office.Interop.Excel.Name).RefersToRange
+                    Catch ex As System.Runtime.InteropServices.COMException
+                        ' A direct reference, including one to another sheet, need not be a defined name.
+                    End Try
+                End If
+                If source Is Nothing Then source = ChatLayout.ListRange(cell.Worksheet, formula)
+                If source Is Nothing Then
+                    If Not includeLayout Then sb.AppendLine("- Dropdown source " & formula)
+                    sb.AppendLine("- Dropdown options unavailable without evaluating the source.")
+                    System.Diagnostics.Trace.WriteLine("Excel unresolved list source at " & cell.Address)
+                    Return
+                End If
+                If allowList IsNot Nothing AndAlso Not allowList(source) Then
+                    sb.AppendLine("- Dropdown source outside the granted range or too large. Options not read.")
+                    Return
+                End If
+                Dim values As System.Object = source.Value2
+                If TypeOf values Is System.Object(,) Then
+                    For Each item As System.Object In DirectCast(values, System.Object(,))
+                        options.Add(If(item Is Nothing, System.String.Empty, item.ToString()))
+                    Next
+                ElseIf values IsNot Nothing Then
+                    options.Add(values.ToString())
+                End If
+            Finally
+                If source IsNot Nothing AndAlso System.Runtime.InteropServices.Marshal.IsComObject(source) Then
+                    System.Runtime.InteropServices.Marshal.ReleaseComObject(source)
+                End If
+            End Try
+        ElseIf includeLayout Then
+            options.AddRange(ChatLayout.InlineOptions(formula, ChatLayout.ExcelListSeparator(cell.Worksheet)))
+        Else
+            Dim separator As System.String = ","
+            Try
+                separator = CStr(cell.Application.International(Microsoft.Office.Interop.Excel.XlApplicationInternational.xlListSeparator))
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("Excel list separator unavailable. " & ex.HResult.ToString("X8"))
+            End Try
+            For Each item As System.String In formula.Split(New System.String() {separator}, System.StringSplitOptions.None)
+                options.Add(item.Trim())
+            Next
+        End If
+        If Not includeLayout Then
+            sb.AppendLine("- Dropdown options (separated by §) " & System.String.Join("§", options))
+        ElseIf options.Count > 0 Then
+            sb.AppendLine($"- Dropdown options ({options.Count}): " & Newtonsoft.Json.JsonConvert.SerializeObject(options))
+        End If
+    End Sub
+
     ''' <summary>
     ''' Converts an Excel range to a structured string representation.
     ''' </summary>
@@ -609,51 +761,53 @@ Partial Public Class ThisAddIn
                     ByVal CellRange As Excel.Range,
                     ByVal IncludeFormulas As Boolean,
                     Optional ByVal DoColor As Boolean = False,
-                     Optional ByVal TargetWorksheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+                    Optional ByVal TargetWorksheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing,
+                    Optional ByVal IncludeChatLayout As System.Boolean = False,
+                    Optional ByVal allowList As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Boolean) = Nothing
                     ) As String
 
-        Dim splash As New SplashScreen("Gathering the content from your worksheet...")
-        splash.Show()
-        splash.Refresh()
-
-        If CellRange Is Nothing AndAlso TargetWorksheet Is Nothing Then
-            splash.Close()
-            Return String.Empty
+        If IncludeChatLayout AndAlso CellRange IsNot Nothing AndAlso CellRange.Areas.Count > 1 Then
+            Dim sections As New System.Text.StringBuilder()
+            For Each part As Microsoft.Office.Interop.Excel.Range In CellRange.Areas
+                sections.AppendLine(ConvertRangeToString(part, IncludeFormulas, DoColor, TargetWorksheet, True, allowList))
+            Next
+            Return sections.ToString()
         End If
-
-        Dim app As Excel.Application = Globals.ThisAddIn.Application
-        Dim origWb As Microsoft.Office.Interop.Excel.Workbook = app.ActiveWorkbook
-        Dim origWs As Microsoft.Office.Interop.Excel.Worksheet = TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
-
-        If TargetWorksheet IsNot Nothing Then
-            Dim workbook As Microsoft.Office.Interop.Excel.Workbook = CType(TargetWorksheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
-            workbook.Activate()
-            TargetWorksheet.Activate()
-        End If
-
-        If CellRange Is Nothing AndAlso TargetWorksheet IsNot Nothing Then
-            CellRange = TargetWorksheet.UsedRange
-        End If
-
-        ' Determine the worksheet being read and lift protection if a Liftlock trigger exists
-        Dim readSheet As Microsoft.Office.Interop.Excel.Worksheet =
-            If(TargetWorksheet, CellRange.Worksheet)
-        Dim lockInfo As LiftlockInfo = TryLiftProtection(readSheet)
-
+        If CellRange Is Nothing AndAlso TargetWorksheet Is Nothing Then Return System.String.Empty
+        Dim app As Microsoft.Office.Interop.Excel.Application = Globals.ThisAddIn.Application
+        Dim splash As SplashScreen = Nothing
+        Dim origWb As Microsoft.Office.Interop.Excel.Workbook = Nothing
+        Dim origWs As Microsoft.Office.Interop.Excel.Worksheet = Nothing
+        Dim settings As CommandExcelState = Nothing
+        Dim lockInfo As LiftlockInfo = Nothing
+        Dim readSheet As Microsoft.Office.Interop.Excel.Worksheet = Nothing
         Dim sb As New System.Text.StringBuilder()
-        If TargetWorksheet IsNot Nothing Then
-            sb.AppendLine($"From Worksheet: {TargetWorksheet.Name}, File: {CType(TargetWorksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).FullName}")
-        Else
-            sb.AppendLine($"From Worksheet {CellRange.Worksheet.Name}, File {CType(CellRange.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).FullName}")
-        End If
-
-        With app
-            .ScreenUpdating = False
-            .EnableEvents = False
-            .Calculation = Excel.XlCalculation.xlCalculationManual
-        End With
-
+        Dim failure As System.Exception = Nothing
         Try
+            If Not IncludeChatLayout Then
+                splash = New SplashScreen("Gathering the content from your worksheet...")
+                splash.Show()
+                splash.Refresh()
+                settings = New CommandExcelState(app)
+                If TargetWorksheet IsNot Nothing Then
+                    origWb = app.ActiveWorkbook
+                    origWs = TryCast(app.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
+                    DirectCast(TargetWorksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).Activate()
+                    TargetWorksheet.Activate()
+                End If
+                settings.Pause()
+            End If
+            If CellRange Is Nothing Then CellRange = TargetWorksheet.UsedRange
+            readSheet = If(TargetWorksheet, CellRange.Worksheet)
+            If Not IncludeChatLayout Then lockInfo = TryLiftProtection(readSheet)
+            Dim formats As ChatLayout.FormatMap = If(IncludeChatLayout, New ChatLayout.FormatMap(), Nothing)
+            If TargetWorksheet IsNot Nothing Then
+                sb.AppendLine($"From Worksheet: {TargetWorksheet.Name}, File: {CType(TargetWorksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).FullName}")
+            Else
+                sb.AppendLine($"From Worksheet {CellRange.Worksheet.Name}, File {CType(CellRange.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook).FullName}")
+            End If
+            Dim firstRow As System.Int32 = If(IncludeChatLayout, CellRange.Row, 0)
+            Dim firstColumn As System.Int32 = If(IncludeChatLayout, CellRange.Column, 0)
             Dim rawVals As Object = CellRange.Value2
             Dim vals(,) As Object
 
@@ -677,6 +831,10 @@ Partial Public Class ThisAddIn
                     Dim relativeCol As Integer = c - colLB + 1
                     Dim cell As Excel.Range = CType(CellRange.Cells(relativeRow, relativeCol), Excel.Range)
                     Dim addr As String = cell.Address(False, False)
+                    If formats IsNot Nothing Then
+                        formats.Capture(cell, addr, firstRow + relativeRow - 1, firstColumn + relativeCol - 1,
+                                        relativeRow = 1, relativeCol = 1)
+                    End If
 
                     Dim shouldProcess As Boolean = False
                     Dim hasCustomFontColor As Boolean = False
@@ -692,7 +850,7 @@ Partial Public Class ThisAddIn
 
                     If Not shouldProcess Then
                         Try
-                            Dim tc = CType(cell, Object).CommentThreaded
+                            Dim tc = CommentView.OptionalMember(cell, "CommentThreaded")
                             If tc IsNot Nothing Then shouldProcess = True
                         Catch ex As COMException When ex.ErrorCode = &H800A03EC
                         End Try
@@ -728,6 +886,14 @@ Partial Public Class ThisAddIn
                         Try
                             sb.AppendLine($"Cell {addr} has")
                             sb.AppendLine($"- Value {raw}")
+                            If IncludeChatLayout AndAlso raw IsNot Nothing Then
+                                Try
+                                    Dim shown As System.String = System.Convert.ToString(cell.Text)
+                                    If shown <> System.Convert.ToString(raw) Then sb.AppendLine("- Displayed text " & shown)
+                                Catch ex As System.Runtime.InteropServices.COMException
+                                    System.Diagnostics.Debug.WriteLine("Excel chat displayed text " & addr & ": " & ex.Message)
+                                End Try
+                            End If
 
                             If IncludeFormulas AndAlso CBool(cell.HasFormula) Then
                                 Dim f As String = String.Empty
@@ -740,23 +906,12 @@ Partial Public Class ThisAddIn
                                 sb.AppendLine($"- Formula {If(String.IsNullOrEmpty(f), "none", f)}")
                             End If
 
-                            If cell.Comment IsNot Nothing Then
-                                sb.AppendLine($"- Comment {cell.Comment.Text()}")
-                            End If
-
-                            Dim cellObj As Object = cell
                             Try
-                                Dim topObj As Object = cellObj.CommentThreaded
-                                If topObj IsNot Nothing Then
-                                    Dim txt = topObj.Text
-                                    Dim authName = topObj.Author.Name
-                                    sb.AppendLine($"- Threaded comment {txt} (by {authName})")
-
-                                    For Each rep In topObj.Replies
-                                        sb.AppendLine($"- Reply comment {rep.Text} (by {rep.Author.Name})")
-                                    Next
-                                End If
-                            Catch ex As System.Runtime.InteropServices.COMException When ex.ErrorCode = &H800A03EC
+                                Dim annotations = CommentView.Read(cell)
+                                If annotations IsNot Nothing Then sb.AppendLine("- Annotations " & annotations.Describe())
+                            Catch ex As System.Runtime.InteropServices.COMException
+                                System.Diagnostics.Trace.WriteLine("ExcelChat.ReadAnnotation " & ex.HResult.ToString("X8"))
+                                sb.AppendLine("- Comment details unavailable.")
                             End Try
 
                             Try
@@ -767,327 +922,8 @@ Partial Public Class ThisAddIn
                                     hasList = False
                                 End Try
 
-                                If hasList Then
-                                    Dim formula1 As String = cell.Validation.Formula1
-                                    If Not String.IsNullOrWhiteSpace(formula1) Then
-                                        Dim options As New List(Of String)()
-                                        Dim wb As Microsoft.Office.Interop.Excel.Workbook = CType(cell.Worksheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
-                                        Dim refRange As Excel.Range = Nothing
-                                        Dim formulaResolved As Boolean = False
-
-                                        If formula1.StartsWith("="c) Then
-                                            ' Handle INDIRECT validations first, language-independently
-                                            Dim normalizedFormulaEnglish As String = formula1
-
-                                            Try
-                                                Dim detectionOriginalHasFormula As Boolean = CBool(cell.HasFormula)
-                                                Dim detectionOriginalFormulaLocal As String = If(detectionOriginalHasFormula, CStr(cell.FormulaLocal), "")
-                                                Dim detectionOriginalValue As Object = If(Not detectionOriginalHasFormula, cell.Value2, Nothing)
-
-                                                Try
-                                                    cell.NumberFormat = "General"
-                                                    cell.ClearContents()
-                                                    cell.FormulaLocal = formula1
-                                                    normalizedFormulaEnglish = CStr(cell.Formula)
-                                                Catch
-                                                    normalizedFormulaEnglish = formula1
-                                                Finally
-                                                    Try
-                                                        If detectionOriginalHasFormula Then
-                                                            cell.FormulaLocal = detectionOriginalFormulaLocal
-                                                        ElseIf detectionOriginalValue IsNot Nothing Then
-                                                            cell.ClearContents()
-                                                            cell.Value2 = detectionOriginalValue
-                                                        Else
-                                                            cell.ClearContents()
-                                                        End If
-                                                    Catch
-                                                    End Try
-                                                End Try
-                                            Catch
-                                            End Try
-
-                                            If Regex.IsMatch(
-                                                normalizedFormulaEnglish,
-                                                "^\s*=\s*INDIRECT\s*\(.+\)\s*$",
-                                                RegexOptions.IgnoreCase) Then
-                                                Try
-                                                    Dim oldCalc As Excel.XlCalculation = app.Calculation
-                                                    app.Calculation = Excel.XlCalculation.xlCalculationAutomatic
-
-                                                    Try
-                                                        ' Extract the argument from the original local formula so nested localized functions stay intact
-                                                        Dim openParenIndex As Integer = formula1.IndexOf("("c)
-                                                        Dim closeParenIndex As Integer = formula1.LastIndexOf(")"c)
-
-                                                        If openParenIndex > 0 AndAlso closeParenIndex > openParenIndex Then
-                                                            Dim innerFormula As String =
-                                                                "=" & formula1.Substring(
-                                                                    openParenIndex + 1,
-                                                                    closeParenIndex - openParenIndex - 1)
-
-                                                            ' Store original cell state
-                                                            Dim originalHasFormula As Boolean = CBool(cell.HasFormula)
-                                                            Dim originalFormulaLocal As String = If(originalHasFormula, CStr(cell.FormulaLocal), "")
-                                                            Dim originalValue As Object = If(Not originalHasFormula, cell.Value2, Nothing)
-
-                                                            ' Store and temporarily remove data validation
-                                                            Dim hadValidation As Boolean = False
-                                                            Dim validationType As Integer = 0
-                                                            Dim validationFormula1 As String = ""
-                                                            Dim validationFormula2 As String = ""
-                                                            Dim validationOperator As Integer = 0
-                                                            Dim validationAlertStyle As Integer = 0
-                                                            Dim validationIgnoreBlank As Boolean = True
-                                                            Dim validationInCellDropdown As Boolean = True
-                                                            Try
-                                                                validationType = cell.Validation.Type
-                                                                hadValidation = True
-                                                                ' Keep the formula exactly as Excel returns it (in local format)
-                                                                validationFormula1 = cell.Validation.Formula1
-                                                                Try : validationFormula2 = cell.Validation.Formula2 : Catch : End Try
-                                                                validationOperator = cell.Validation.Operator
-                                                                validationAlertStyle = cell.Validation.AlertStyle
-                                                                validationIgnoreBlank = cell.Validation.IgnoreBlank
-                                                                validationInCellDropdown = cell.Validation.InCellDropdown
-
-                                                                Debug.WriteLine($"Captured validation: Type={validationType}, Formula1={validationFormula1}")
-
-                                                                cell.Validation.Delete()
-                                                            Catch
-                                                            End Try
-
-                                                            Try
-                                                                ' Try FormulaLocal first (for localized function names)
-                                                                ' But ensure cell is in a state that accepts formulas
-                                                                cell.NumberFormat = "General"
-
-                                                                ' Clear any existing content first
-                                                                cell.ClearContents()
-
-                                                                ' Set formula - try Formula property first, fall back to FormulaLocal
-                                                                Try
-                                                                    cell.FormulaLocal = innerFormula
-                                                                Catch
-                                                                    ' If FormulaLocal fails, the formula might need conversion
-                                                                End Try
-
-                                                                ' Force recalculation of the entire worksheet
-                                                                cell.Worksheet.Calculate()
-
-                                                                ' Check if it was actually parsed as a formula
-                                                                If CBool(cell.HasFormula) Then
-                                                                    Dim addressResult As Object = cell.Value2
-
-                                                                    If addressResult IsNot Nothing AndAlso Not IsError(addressResult) Then
-                                                                        Dim rangeAddrStr As String = addressResult.ToString().Trim()
-
-                                                                        If Not String.IsNullOrWhiteSpace(rangeAddrStr) AndAlso Not rangeAddrStr.StartsWith("="c) Then
-                                                                            If rangeAddrStr.Contains("!") Then
-                                                                                Dim parts = rangeAddrStr.Split("!"c)
-                                                                                Dim sheetName = parts(0).Trim("'"c)
-                                                                                Dim rangeRef = parts(1)
-
-                                                                                Dim targetSheet As Microsoft.Office.Interop.Excel.Worksheet =
-                                                                                    CType(wb.Sheets(sheetName), Microsoft.Office.Interop.Excel.Worksheet)
-
-                                                                                refRange = targetSheet.Range(rangeRef)
-                                                                            Else
-                                                                                refRange = cell.Worksheet.Range(rangeAddrStr)
-                                                                            End If
-
-                                                                            formulaResolved = (refRange IsNot Nothing)
-                                                                        End If
-                                                                    End If
-                                                                Else
-                                                                    Debug.WriteLine($"Formula not parsed - cell.HasFormula = False, cell.Text = {cell.Text}")
-                                                                End If
-                                                            Finally
-                                                                ' Restore original cell content
-                                                                Try
-                                                                    If originalHasFormula Then
-                                                                        cell.FormulaLocal = originalFormulaLocal
-                                                                    ElseIf originalValue IsNot Nothing Then
-                                                                        cell.ClearContents()
-                                                                        cell.Value2 = originalValue
-                                                                    Else
-                                                                        cell.ClearContents()
-                                                                    End If
-                                                                Catch
-                                                                End Try
-
-                                                                ' Restore data validation
-                                                                If hadValidation Then
-                                                                    Dim valFormulaEnglish As String = validationFormula1
-                                                                    Dim valFormulaLocal As String = validationFormula1
-
-                                                                    ' CRITICAL: Disable alerts. 
-                                                                    ' INDIRECT/VLOOKUP validations often evaluate to #N/A during setup. 
-                                                                    ' Without this, Excel throws a COM exception instead of accepting the "invalid" state.
-                                                                    Dim oldAlerts As Boolean = app.DisplayAlerts
-                                                                    app.DisplayAlerts = False
-
-                                                                    Try
-                                                                        ' 1. Robust normalization using the cell engine
-                                                                        ' Ensure we have both confirmed Local and English versions.
-                                                                        If Not String.IsNullOrEmpty(validationFormula1) AndAlso validationFormula1.StartsWith("=") Then
-                                                                            Try
-                                                                                cell.ClearContents()
-                                                                                cell.FormulaLocal = validationFormula1
-                                                                                valFormulaEnglish = cell.Formula
-                                                                                valFormulaLocal = cell.FormulaLocal
-                                                                            Catch
-                                                                                ' If translation fails, assume capture was correct as-is
-                                                                            End Try
-                                                                        End If
-
-                                                                        ' 2. Restore Cell Content
-                                                                        Try
-                                                                            If originalHasFormula Then
-                                                                                cell.FormulaLocal = originalFormulaLocal
-                                                                            ElseIf originalValue IsNot Nothing Then
-                                                                                cell.ClearContents()
-                                                                                cell.Value2 = originalValue
-                                                                            Else
-                                                                                cell.ClearContents()
-                                                                            End If
-                                                                        Catch
-                                                                        End Try
-
-                                                                        ' 3. Restore Validation
-                                                                        Try
-                                                                            cell.Validation.Delete()
-                                                                        Catch
-                                                                        End Try
-
-                                                                        If validationType = Excel.XlDVType.xlValidateList Then
-                                                                            Try
-                                                                                cell.Validation.Add(
-                                                                                    Type:=Excel.XlDVType.xlValidateList,
-                                                                                    AlertStyle:=CType(validationAlertStyle, Excel.XlDVAlertStyle),
-                                                                                    Operator:=Excel.XlFormatConditionOperator.xlBetween,
-                                                                                    Formula1:="placeholder")
-
-                                                                                Try
-                                                                                    cell.Validation.Modify(
-                                                                                        Type:=Excel.XlDVType.xlValidateList,
-                                                                                        AlertStyle:=CType(validationAlertStyle, Excel.XlDVAlertStyle),
-                                                                                        Operator:=Excel.XlFormatConditionOperator.xlBetween,
-                                                                                        Formula1:=valFormulaLocal)
-                                                                                Catch exLocal As Exception
-                                                                                    Debug.WriteLine($"Modify Local failed ({exLocal.Message}), retrying English: {valFormulaEnglish}")
-                                                                                    cell.Validation.Modify(
-                                                                                        Type:=Excel.XlDVType.xlValidateList,
-                                                                                        AlertStyle:=CType(validationAlertStyle, Excel.XlDVAlertStyle),
-                                                                                        Operator:=Excel.XlFormatConditionOperator.xlBetween,
-                                                                                        Formula1:=valFormulaEnglish)
-                                                                                End Try
-
-                                                                                cell.Validation.IgnoreBlank = validationIgnoreBlank
-                                                                                cell.Validation.InCellDropdown = validationInCellDropdown
-                                                                            Catch ex As Exception
-                                                                                Debug.WriteLine($"List Validation failed completely: {ex.Message}")
-                                                                            End Try
-                                                                        Else
-                                                                            Try
-                                                                                cell.Validation.Add(
-                                                                                    Type:=CType(validationType, Excel.XlDVType),
-                                                                                    AlertStyle:=CType(validationAlertStyle, Excel.XlDVAlertStyle),
-                                                                                    Operator:=CType(validationOperator, Excel.XlFormatConditionOperator),
-                                                                                    Formula1:=valFormulaLocal,
-                                                                                    Formula2:=If(String.IsNullOrEmpty(validationFormula2), Type.Missing, validationFormula2))
-
-                                                                                cell.Validation.IgnoreBlank = validationIgnoreBlank
-                                                                                cell.Validation.InCellDropdown = validationInCellDropdown
-                                                                            Catch
-                                                                            End Try
-                                                                        End If
-                                                                    Catch restoreEx As Exception
-                                                                        Debug.WriteLine($"Validation restore failed: {restoreEx.Message}")
-                                                                    Finally
-                                                                        app.DisplayAlerts = oldAlerts
-                                                                    End Try
-                                                                End If
-                                                            End Try
-                                                        End If
-                                                    Finally
-                                                        app.Calculation = oldCalc
-                                                    End Try
-                                                Catch ex As Exception
-                                                    Debug.WriteLine($"INDIRECT eval failed: {ex.Message}")
-                                                End Try
-                                            End If
-
-                                            ' ORIGINAL: Try named range lookup
-                                            If Not formulaResolved AndAlso refRange Is Nothing Then
-                                                Dim nameKey As String = formula1.Substring(1)
-                                                Try
-                                                    Dim nm As Excel.Name = CType(wb.Names(nameKey), Excel.Name)
-                                                    refRange = nm.RefersToRange
-                                                Catch ex As Exception
-                                                End Try
-                                            End If
-                                        End If
-
-                                        ' ORIGINAL: Try static range reference
-                                        If refRange Is Nothing AndAlso formula1.StartsWith("="c) AndAlso Not formulaResolved Then
-                                            Dim addrx As String = formula1.Substring(1)
-                                            Try
-                                                refRange = cell.Worksheet.Range(addrx)
-                                            Catch ex1 As COMException
-                                                ' ORIGINAL: Try cross-sheet reference
-                                                Dim parts = addrx.Split("!"c)
-                                                If parts.Length >= 2 Then
-                                                    Dim sheetName = parts(0).Trim("'"c)
-                                                    If Not sheetName.StartsWith("[") Then
-                                                        Dim rangeAddr = parts(1)
-                                                        Try
-                                                            Dim otherSheet As Microsoft.Office.Interop.Excel.Worksheet = CType(wb.Sheets(sheetName), Microsoft.Office.Interop.Excel.Worksheet)
-                                                            refRange = otherSheet.Range(rangeAddr)
-                                                        Catch
-                                                        End Try
-                                                    End If
-                                                End If
-                                            End Try
-                                        End If
-
-                                        ' ORIGINAL: Extract values from resolved range
-                                        If refRange IsNot Nothing Then
-                                            Dim tmp = refRange.Value2
-                                            If TypeOf tmp Is Object(,) Then
-                                                Dim arr = CType(tmp, Object(,))
-                                                Dim rCount = arr.GetLength(0)
-                                                Dim cCount = arr.GetLength(1)
-                                                For rx As Integer = 1 To rCount
-                                                    For cx As Integer = 1 To cCount
-                                                        Dim v = arr(rx, cx)
-                                                        options.Add(If(v Is Nothing, String.Empty, v.ToString()))
-                                                    Next
-                                                Next
-                                            ElseIf tmp IsNot Nothing Then
-                                                options.Add(tmp.ToString())
-                                            End If
-                                            Marshal.ReleaseComObject(refRange)
-                                        ElseIf Not formulaResolved Then
-                                            ' ORIGINAL: Fallback - split by comma
-                                            Dim listSeparator As String = ","
-                                            Try
-                                                listSeparator = CStr(app.International(Excel.XlApplicationInternational.xlListSeparator))
-                                            Catch
-                                            End Try
-
-                                            Dim listText As String = If(formula1.StartsWith("="c), formula1.Substring(1), formula1)
-
-                                            options.AddRange(listText.Split(
-                                                        New String() {listSeparator},
-                                                        StringSplitOptions.None).Select(Function(s) s.Trim()))
-                                        End If
-
-                                        sb.AppendLine($"- Dropdown options (separated by §) {String.Join("§", options)}")
-                                    End If
-                                End If
-
-                            Catch ex As Exception
+                                If hasList Then AppendDropdown(sb, cell, IncludeChatLayout, allowList)
+                            Catch ex As System.Exception
                                 sb.AppendLine($"- Error reading dropdown {ex.Message}")
                             End Try
 
@@ -1121,24 +957,31 @@ Partial Public Class ThisAddIn
                         Finally
                             Marshal.ReleaseComObject(cell)
                         End Try
+                    ElseIf IncludeChatLayout Then
+                        System.Runtime.InteropServices.Marshal.ReleaseComObject(cell)
                     End If
                 Next
             Next
+            If formats IsNot Nothing Then formats.AppendTo(sb)
 
+        Catch ex As System.Exception
+            failure = ex
+            Throw
         Finally
-            With app
-                .ScreenUpdating = True
-                .EnableEvents = True
-                .Calculation = Excel.XlCalculation.xlCalculationAutomatic
-            End With
-
-            ' Re-protect worksheet if it was lifted for data gathering
-            ReprotectWorksheet(readSheet, lockInfo)
-
-            If origWb IsNot Nothing Then origWb.Activate()
-            If origWs IsNot Nothing Then origWs.Activate()
-
-            splash.Close()
+            If Not IncludeChatLayout Then
+                Dim errors As New System.Collections.Generic.List(Of System.String)()
+                If lockInfo.WasUnprotected Then
+                    CommandExcelState.Cleanup(errors, "worksheet protection", Sub() ReprotectWorksheet(readSheet, lockInfo, True))
+                End If
+                If origWb IsNot Nothing Then CommandExcelState.Cleanup(errors, "workbook", Sub() origWb.Activate())
+                If origWs IsNot Nothing Then CommandExcelState.Cleanup(errors, "worksheet", Sub() origWs.Activate())
+                If settings IsNot Nothing Then settings.Restore(errors, False)
+                If splash IsNot Nothing Then CommandExcelState.Cleanup(errors, "progress window", Sub() splash.Close())
+                If errors.Count > 0 Then
+                    Throw New System.InvalidOperationException("Excel could not restore " & System.String.Join(", ", errors) &
+                        ". Check the original worksheet." & If(failure Is Nothing, "", " " & failure.Message), failure)
+                End If
+            End If
         End Try
 
         Return sb.ToString()

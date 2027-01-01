@@ -13,7 +13,7 @@ Friend NotInheritable Class WindowPlacement
         Return System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position)
     End Function
 
-    Private Shared Function ClampToArea(desired As System.Drawing.Point,
+    Friend Shared Function ClampToArea(desired As System.Drawing.Point,
                                          size As System.Drawing.Size,
                                          area As System.Drawing.Rectangle) As System.Drawing.Point
         Dim maximumX As Integer = System.Math.Max(area.Left, area.Right - size.Width)
@@ -63,6 +63,50 @@ Friend NotInheritable Class WindowPlacement
                                                area.Top + (area.Height - window.Height) \ 2)
         window.StartPosition = System.Windows.Forms.FormStartPosition.Manual
         window.Location = ClampToArea(target, window.Size, area)
+    End Sub
+
+    ' ---------------------------------------------------------------- 2.1.18 W925 (DARO UID 2258, BUG-14480)
+    ' The windows set their sizes in logical pixels (96 DPI) and WinForms did not scale them (no AutoScaleDimensions):
+    ' at 200-250 % display scaling the welcome window was a narrow strip with wrapped text and a scroll bar. Every
+    ' window now scales its client and minimum size once by the DPI of its monitor (at most 90 % of the work area);
+    ' a later monitor change is handled by Windows/WinForms (PerMonitorV2, suggested rectangle).
+    Friend Shared Function DpiFactor(dpi As Integer) As Double
+        If dpi <= 0 Then Return 1.0
+        Return System.Math.Min(4.0, System.Math.Max(1.0, dpi / 96.0))
+    End Function
+
+    ' Pure size rule (SelfTest): logical client size -> device client size, capped to 90 % of the work area.
+    Friend Shared Function ScaledClientSize(logical As System.Drawing.Size, factor As Double, workArea As System.Drawing.Rectangle,
+                                           nonClient As System.Drawing.Size) As System.Drawing.Size
+        Dim f As Double = If(Double.IsNaN(factor), 1.0, System.Math.Min(4.0, System.Math.Max(1.0, factor)))
+        Dim maxW As Integer = CInt(System.Math.Floor(workArea.Width * 0.9)) - nonClient.Width
+        Dim maxH As Integer = CInt(System.Math.Floor(workArea.Height * 0.9)) - nonClient.Height
+        Dim w As Integer = System.Math.Min(maxW, CInt(System.Math.Round(logical.Width * f)))
+        Dim h As Integer = System.Math.Min(maxH, CInt(System.Math.Round(logical.Height * f)))
+        Return New System.Drawing.Size(System.Math.Max(100, w), System.Math.Max(100, h))
+    End Function
+
+    ' Call once in OnLoad, before the base OnLoad centres the window. alreadyScaled = the factor WinForms applied
+    ' itself (ContainerControl.AutoScaleFactor; 1 when it did not scale): never scale twice.
+    Friend Shared Sub ScaleForDpi(window As System.Windows.Forms.Form, alreadyScaled As Double)
+        Dim factor As Double = DpiFactor(window.DeviceDpi) / System.Math.Max(1.0, alreadyScaled)
+        If factor <= 1.01 Then Return
+        Dim area As System.Drawing.Rectangle = System.Windows.Forms.Screen.FromControl(window).WorkingArea
+        Dim nonClient As New System.Drawing.Size(window.Width - window.ClientSize.Width, window.Height - window.ClientSize.Height)
+        Dim target As System.Drawing.Size = ScaledClientSize(window.ClientSize, factor, area, nonClient)
+        Dim minimum As System.Drawing.Size = window.MinimumSize
+        Dim maximum As System.Drawing.Size = window.MaximumSize
+        window.MinimumSize = System.Drawing.Size.Empty
+        If Not maximum.IsEmpty Then window.MaximumSize = System.Drawing.Size.Empty
+        window.ClientSize = target
+        If Not minimum.IsEmpty Then
+            window.MinimumSize = New System.Drawing.Size(System.Math.Min(CInt(System.Math.Round(minimum.Width * factor)), target.Width + nonClient.Width),
+                                                         System.Math.Min(CInt(System.Math.Round(minimum.Height * factor)), target.Height + nonClient.Height))
+        End If
+        If Not maximum.IsEmpty Then window.MaximumSize = New System.Drawing.Size(target.Width + nonClient.Width, target.Height + nonClient.Height)
+        If window.StartPosition = System.Windows.Forms.FormStartPosition.Manual Then EnsureVisible(window)
+        ClientLog.Write("dialog.dpi." & window.DeviceDpi.ToString(System.Globalization.CultureInfo.InvariantCulture) & ".px" &
+                        target.Width.ToString(System.Globalization.CultureInfo.InvariantCulture) & "x" & target.Height.ToString(System.Globalization.CultureInfo.InvariantCulture))
     End Sub
 
     Friend Shared Sub CenterOverOwner(window As System.Windows.Forms.Form, owner As System.Windows.Forms.Form)

@@ -171,9 +171,12 @@ Partial Public Class ThisAddIn
                 Not GetArgBool(toolCall.Arguments, "include_protection_details", False) AndAlso
                 Not GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
             Dim inputVersion = If(dataOnly, Global.SharedLibrary.Agents.WorkbookReadEvidence.Version(att.TempFilePath), Nothing)
-            response = Await SwitchToUi(Function()
-                                            Return APExcelReadLiveRangeCore(toolCall, att)
-                                        End Function)
+            response = Await ReadExcelRangeWithRecoveryAsync(
+                Function(attempt) SwitchToUi(Function()
+                                                 ct.ThrowIfCancellationRequested()
+                                                 Return APExcelReadLiveRangeCore(toolCall, att, attempt)
+                                             End Function),
+                Sub(message) context.Log(message, "diag"), ct)
 
             If response.Success Then
                 If inputVersion IsNot Nothing AndAlso System.String.Equals(inputVersion,
@@ -185,20 +188,79 @@ Partial Public Class ThisAddIn
             Else
                 response.InputRead = Global.SharedLibrary.Agents.WorkbookReadEvidence.Capture(att.TempFilePath, inputVersion,
                     GetArgString(toolCall.Arguments, "worksheet_name"), If(GetArgString(toolCall.Arguments, "range_address"), System.String.Empty))
+                Dim coverage = If(Not dataOnly, "extended_properties", If(inputVersion Is Nothing, "version_unavailable",
+                    If(response.InputRead Is Nothing, "unsupported_selection", "captured")))
+                TraceExcelRead(Sub(message) context.Log(message, "diag"),
+                    "Office read evidence; phase=excel_read_evidence; readProof=" & coverage &
+                    "; explicitRange=" & (Not System.String.IsNullOrWhiteSpace(GetArgString(toolCall.Arguments, "range_address"))).ToString() &
+                    "; colorRequested=" & GetArgBool(toolCall.Arguments, "include_color", True).ToString())
                 ApDashboardLog($"⚠ Could not read live Excel range: {fileName}", "warn")
             End If
         Catch ex As OperationCanceledException
             response.Success = False
+            response.ErrorCode = "excel_range_read_cancelled"
             response.ErrorMessage = "Operation was cancelled."
             response.Response = response.ErrorMessage
         Catch ex As Exception
             response.Success = False
+            response.ErrorCode = "excel_range_dispatch_failed"
             response.ErrorMessage = ex.Message
             response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         End Try
 
         Return response
+    End Function
+
+    Private Const ExcelReadRpcUnavailable As System.String = "excel_range_rpc_unavailable"
+    Private Const ExcelReadRpcFailed As System.String = "excel_range_rpc_call_failed"
+
+    Private NotInheritable Class ExcelReadAttempt
+        Friend ProcessIdentity As System.UInt32
+        Friend WatchdogStopped As System.Boolean
+    End Class
+
+    Private Shared Sub TraceExcelRead(trace As System.Action(Of System.String), message As System.String)
+        Try
+            trace(message)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("[AutoPilot Excel] Read diagnostic unavailable " & ex.GetType().Name)
+        End Try
+    End Sub
+
+    ' The read core closes its private read-only workbook before the next dispatch.
+    Private Shared Async Function ReadExcelRangeWithRecoveryAsync(
+            readRange As System.Func(Of ExcelReadAttempt, System.Threading.Tasks.Task(Of ToolResponse)),
+            trace As System.Action(Of System.String), ct As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of ToolResponse)
+        Dim previous As System.UInt32 = 0UI
+        For attemptNumber As System.Int32 = 1 To 2
+            ct.ThrowIfCancellationRequested()
+            Dim attempt As New ExcelReadAttempt()
+            Dim timer = System.Diagnostics.Stopwatch.StartNew()
+            Dim result = Await readRange(attempt)
+            If attemptNumber = 1 AndAlso result.Success Then Return result
+            Dim retry = attemptNumber = 1 AndAlso Not result.Success AndAlso Not attempt.WatchdogStopped AndAlso
+                (result.ErrorCode = ExcelReadRpcUnavailable OrElse result.ErrorCode = ExcelReadRpcFailed)
+            Dim workerChange = If(previous = 0UI OrElse attempt.ProcessIdentity = 0UI, "unknown",
+                If(previous = attempt.ProcessIdentity, "same", "different"))
+            TraceExcelRead(trace, "Office range read; phase=" & If(result.DiagnosticCode, "excel_read") &
+                "; attempt=" & attemptNumber.ToString() & "; elapsedMs=" & timer.ElapsedMilliseconds.ToString() &
+                "; success=" & result.Success.ToString() & "; errorCode=" & If(result.ErrorCode, "none") &
+                "; workerChange=" & workerChange & "; watchdogStopped=" & attempt.WatchdogStopped.ToString() &
+                "; retryable=" & retry.ToString() & If(result.DiagnosticException, System.String.Empty))
+            If Not retry Then Return result
+            previous = attempt.ProcessIdentity
+            Await System.Threading.Tasks.Task.Delay(250, ct)
+        Next
+        Throw New System.InvalidOperationException("Unexpected Excel read attempt count.")
+    End Function
+
+    Private Shared Function ExcelReadErrorCode(failure As System.Exception) As System.String
+        If TypeOf failure Is System.Runtime.InteropServices.COMException Then
+            If failure.HResult = &H800706BAI Then Return ExcelReadRpcUnavailable
+            If failure.HResult = &H800706BEI Then Return ExcelReadRpcFailed
+        End If
+        Return "excel_range_read_failed"
     End Function
 
     Private Async Function ExecuteExcelCompleteLiveWorkbookTool(
@@ -359,7 +421,8 @@ Partial Public Class ThisAddIn
 
     Private Function APExcelReadLiveRangeCore(
             toolCall As ToolCall,
-            att As AutoPilotAttachmentInfo) As ToolResponse
+            att As AutoPilotAttachmentInfo,
+            attempt As ExcelReadAttempt) As ToolResponse
 
         Dim response As New ToolResponse() With {
             .CallId = toolCall.CallId,
@@ -373,6 +436,7 @@ Partial Public Class ThisAddIn
         Dim ws As Microsoft.Office.Interop.Excel.Worksheet = Nothing
         Dim targetRange As Microsoft.Office.Interop.Excel.Range = Nothing
 
+        Dim phase As System.String = "excel_read_arguments"
         Try
             Dim worksheetName As String = GetArgString(toolCall.Arguments, "worksheet_name")
             Dim rangeAddress As String = GetArgString(toolCall.Arguments, "range_address")
@@ -384,10 +448,14 @@ Partial Public Class ThisAddIn
             Dim includeProtectionDetails As Boolean = GetArgBool(toolCall.Arguments, "include_protection_details", False)
             Dim includeConditionalFormatting As Boolean = GetArgBool(toolCall.Arguments, "include_conditional_formatting", False)
 
+            phase = "excel_read_worker"
             session = New UnattendedExcel(useAutomaticCalculation:=True)
+            attempt.ProcessIdentity = session.ProcessIdentity
             excelApp = session.App
+            phase = "excel_read_open"
             wb = session.OpenWorkbook(att.TempFilePath, True)
 
+            phase = "excel_read_sheet"
             ws = APExcelFindWorksheet(wb, worksheetName)
             If ws Is Nothing Then
                 response.Success = False
@@ -398,6 +466,7 @@ Partial Public Class ThisAddIn
                 Return response
             End If
 
+            phase = "excel_read_range"
             targetRange = APExcelResolveTargetRange(ws, rangeAddress)
             If targetRange Is Nothing Then
                 response.Success = False
@@ -414,9 +483,11 @@ Partial Public Class ThisAddIn
             Catch
             End Try
 
+            phase = "excel_read_protection"
             Dim lockInfo As APExcelLiftlockInfo = APExcelTryLiftProtection(ws)
 
             Try
+                phase = "excel_read_writability"
                 Dim nonWritableCells As JArray = APExcelGetNonWritableCells(targetRange, worksheetProtectedBeforeLift)
                 Dim nonWritableCellAddresses As New JArray()
 
@@ -430,6 +501,7 @@ Partial Public Class ThisAddIn
                     End If
                 Next
 
+                phase = "excel_read_range_metadata"
                 Dim payload As New JObject()
                 payload("attachment_name") = att.OriginalFileName
                 payload("workbook_path") = att.TempFilePath
@@ -449,6 +521,7 @@ Partial Public Class ThisAddIn
                 payload("non_writable_cell_count") = nonWritableCells.Count
                 payload("non_writable_cells") = nonWritableCells
                 payload("non_writable_cell_addresses") = nonWritableCellAddresses
+                phase = "excel_read_cells"
                 payload("content") = APExcelConvertRangeToString(
                     targetRange, ws, wb,
                     includeFormulas,
@@ -458,7 +531,7 @@ Partial Public Class ThisAddIn
                     includeStructure,
                     includeProtectionDetails,
                     includeConditionalFormatting,
-                    worksheetProtectedBeforeLift)
+                    worksheetProtectedBeforeLift, phase)
 
                 response.Success = True
                 response.Response = payload.ToString(Formatting.None)
@@ -467,13 +540,18 @@ Partial Public Class ThisAddIn
             End Try
         Catch ex As Exception
             response.Success = False
+            response.ErrorCode = ExcelReadErrorCode(ex)
+            response.DiagnosticCode = phase
             response.ErrorMessage = ex.Message
             response.DiagnosticException = Global.SharedLibrary.Agents.ToolCallSequencing.ToolingRunState.ExceptionDiagnostic(ex)
             response.Response = $"Error reading live Excel range: {ex.Message}"
         Finally
             APExcelReleaseComObject(targetRange)
             APExcelReleaseComObject(ws)
-            If session IsNot Nothing Then APExcelCloseWithDiagnostics(session, wb, response)
+            If session IsNot Nothing Then
+                APExcelCloseWithDiagnostics(session, wb, response)
+                attempt.WatchdogStopped = session.WatchdogStoppedWorker
+            End If
         End Try
 
         Return response
@@ -859,6 +937,7 @@ Partial Public Class ThisAddIn
                 Dim fillToken As JToken = updateObj("fill")
                 Dim bordersToken As JToken = updateObj("borders")
                 Dim protectionToken As JToken = updateObj("protection")
+                Dim hasValidation As System.Boolean = updateObj.Property("data_validation") IsNot Nothing
                 Dim hasFontUpdate As Boolean = (updateObj.Property("font") IsNot Nothing)
                 Dim hasFillUpdate As Boolean = (updateObj.Property("fill") IsNot Nothing)
                 Dim hasBordersUpdate As Boolean = (updateObj.Property("borders") IsNot Nothing)
@@ -883,7 +962,7 @@ Partial Public Class ThisAddIn
                    Not hasCellFormattingUpdate AndAlso
                    Not hasBordersUpdate AndAlso
                    Not hasStructureUpdate AndAlso
-                   Not hasProtectionUpdate Then
+                   Not hasValidation AndAlso Not hasProtectionUpdate Then
                     Throw New InvalidOperationException(
                         $"Update for cell '{cellAddress}' on worksheet '{worksheetName}' does not contain value, formula, comment, font, fill, formatting, borders, structure, or protection.")
                 End If
@@ -1080,6 +1159,13 @@ Partial Public Class ThisAddIn
                         End If
                     End If
 
+                    If hasValidation Then
+                        Dim rule = TryCast(updateObj("data_validation"), Newtonsoft.Json.Linq.JObject)
+                        If rule Is Nothing Then Throw New System.ArgumentException("data_validation must be an object.")
+                        rule = CType(rule.DeepClone(), Newtonsoft.Json.Linq.JObject)
+                        rule("range") = APExcelGetRangeAddress(anchorRange)
+                        ApplyDataValidation(wb, ws, rule)
+                    End If
                 Catch ex As System.Exception When APExcelIsProtectionWriteFailure(ex, ws)
                     issue("status") = "skipped_non_writable"
                     issue("message") =
@@ -1101,9 +1187,9 @@ Partial Public Class ThisAddIn
                    cellFormattingApplied OrElse
                    bordersApplied OrElse
                    structureApplied OrElse
-                   protectionApplied Then
+                   protectionApplied OrElse hasValidation Then
                     result.AppliedCount += 1
-                    If valueOrFormulaApplied Then APExcelRecordContentMutation(result, worksheetName)
+                    If valueOrFormulaApplied OrElse hasValidation Then APExcelRecordContentMutation(result, worksheetName)
                     ' Successful per-cell echoes are intentionally not appended to Issues.
                     ' Counts/mutated worksheets carry the success information; Issues is
                     ' reserved for failed/partial/skipped updates so writer responses stay
@@ -1115,7 +1201,9 @@ Partial Public Class ThisAddIn
                     result.FailedCount += 1
                     result.Issues.Add(issue)
                 End If
-            Catch ex As Exception
+            Catch ex As System.Exception
+                ' Discard the unsaved workbook if a compound validation edit fails after deleting a rule.
+                If updateObj.Property("data_validation") IsNot Nothing Then Throw
                 issue("status") = "failed"
                 issue("message") = ex.Message
                 result.FailedCount += 1
@@ -1203,7 +1291,8 @@ Partial Public Class ThisAddIn
             includeStructure As Boolean,
             includeProtectionDetails As Boolean,
             includeConditionalFormatting As Boolean,
-            sheetProtectedBeforeLift As Boolean) As String
+            sheetProtectedBeforeLift As Boolean,
+            ByRef readPhase As System.String) As String
 
         If cellRange Is Nothing Then
             Return String.Empty
@@ -1243,6 +1332,7 @@ Partial Public Class ThisAddIn
                 sb.AppendLine()
             End If
 
+            readPhase = "excel_read_value_block"
             Dim rawVals As Object = cellRange.Value2
             Dim vals(,) As Object
 
@@ -1258,6 +1348,7 @@ Partial Public Class ThisAddIn
             Dim colLB As Integer = vals.GetLowerBound(1)
             Dim colUB As Integer = vals.GetUpperBound(1)
 
+            readPhase = "excel_read_cell_details"
             For r As Integer = rowLB To rowUB
                 For c As Integer = colLB To colUB
                     Dim raw As Object = vals(r, c)

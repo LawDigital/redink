@@ -6,7 +6,7 @@
 ' Purpose: Select a PDF and run the complete exhibit splitter in the active Office host.
 ' Architecture: Both host projects compile this adapter with their own ThisAddIn,
 '   picker and configuration. Standard mode uses PdfPig, shared OCR and PDFsharp.
-'   Large mode delegates to the same reviewed-plan and qpdf exporter in both hosts.
+'   Large mode delegates to the same reviewed-plan and streaming PdfPig exporter in both hosts.
 ' =============================================================================
 
 Option Explicit On

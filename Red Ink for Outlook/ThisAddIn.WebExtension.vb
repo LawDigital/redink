@@ -93,10 +93,6 @@ Partial Public Class ThisAddIn
             addCors:=addCors)
     End Sub
 
-    Private Const AllToolUse As String = "Advanced tools"
-    Private Const AllToolUseDescription As String =
-        "Turns selected advanced tools on or off. Configure which advanced tools are callable through the Agents button."
-
     Private Const LocalChatCount As System.Int32 = 4
     Private activeChatId As System.Int32 = 1
 
@@ -1728,6 +1724,12 @@ Partial Public Class ThisAddIn
         Return PersistAssistantTurnForJob(job, cancellationText, MarkdownToHtml(cancellationText))
     End Function
 
+    Private Shared Function BrowserFailureDetail(detail As System.String) As System.String
+        Dim visible = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(detail)
+        If System.Text.RegularExpressions.Regex.IsMatch(visible, "(?i)task[_ ]status") Then Return System.String.Empty
+        Return visible
+    End Function
+
     Private Function BuildLocalChatTerminalFailureText(existingAssistantText As System.String,
                                                        failureMessage As System.String) As System.String
         Dim preservedText As System.String = If(existingAssistantText, System.String.Empty)
@@ -1745,7 +1747,7 @@ Partial Public Class ThisAddIn
             End Try
         End If
 
-        Dim detail As System.String = If(failureMessage, System.String.Empty).Trim()
+        Dim detail As System.String = BrowserFailureDetail(failureMessage)
         If preservedText.Length > 0 Then
             Dim suffix As System.String = "Error: The response was generated, but the job did not complete successfully."
             If detail.Length > 0 Then suffix &= " " & detail
@@ -1835,11 +1837,15 @@ Partial Public Class ThisAddIn
     ''' <summary>
     ''' Ensures tooling selections are loaded and the tooling-enabled flag is consistent with model support.
     ''' </summary>
-    Private Function SyncToolingState(ByVal st As InkyState, ByRef supportsTooling As Boolean) As Boolean
-        _selectedToolsForChat = GetLocalChatEffectiveSelection(st, includeInteractiveM365Tools:=True)
-
+    Private Function SyncToolingState(ByVal st As InkyState, ByRef supportsTooling As Boolean,
+                                      Optional includeInteractiveM365Tools As System.Boolean = True) As System.Boolean
         Dim modelSupportsTooling As System.Boolean = CurrentModelSupportsTooling(st)
         supportsTooling = modelSupportsTooling
+        ' Resolve both sets together, including advanced-only selections in older saved chats.
+        ' Keep all individual exclusions and the existing runtime block during AutoPilot.
+        Dim previousAgentMode As System.Boolean = st.AgentModeEnabled
+        st.AgentModeEnabled = modelSupportsTooling
+        _selectedToolsForChat = GetLocalChatEffectiveSelection(st, includeInteractiveM365Tools)
 
         Dim hasTools As System.Boolean =
             (_selectedToolsForChat IsNot Nothing AndAlso _selectedToolsForChat.Count > 0) OrElse
@@ -1847,8 +1853,9 @@ Partial Public Class ThisAddIn
 
         ' Persist only durable validity changes. AutoPilot is a temporary runtime
         ' condition and must not destroy the user's Local Chat tooling preference.
-        Dim preferenceEnabled As System.Boolean = st.ToolingEnabled AndAlso hasTools AndAlso modelSupportsTooling
-        If st.ToolingEnabled <> preferenceEnabled Then
+        Dim preferenceEnabled As System.Boolean = hasTools AndAlso modelSupportsTooling
+        st.AgentModeEnabled = preferenceEnabled
+        If st.ToolingEnabled <> preferenceEnabled OrElse previousAgentMode <> preferenceEnabled Then
             st.ToolingEnabled = preferenceEnabled
             SaveInkyState(st)
         End If
@@ -2104,7 +2111,6 @@ Partial Public Class ThisAddIn
         html.AppendLine("@media (max-width:640px){.actions{flex-direction:column;}.actions .stack{flex-direction:row;}.actions .stack button{flex:1;}#cancelBtn{align-self:auto;height:auto;}} ")
 
         ' stack "Use sources" + "Tooling log" under the sources button without growing the overall topbar height
-        html.AppendLine(".toolingSlot{display:none;flex-direction:column;justify-content:center;gap:2px;line-height:1;flex-shrink:0;min-width:max-content;} ")
         html.AppendLine(".toolingRow{display:flex;align-items:center;gap:6px;white-space:nowrap;} ")
         html.AppendLine(".toolingRow label{font-size:.8rem;color:var(--muted);cursor:pointer;user-select:none;} ")
         html.AppendLine(".toolingRow input{margin:0;} ")
@@ -2182,16 +2188,6 @@ Partial Public Class ThisAddIn
         Next
         html.AppendLine("    <button id=""toolsBtn"" title=""Select " & System.Net.WebUtility.HtmlEncode(ToolFriendlyName) & """ style=""display:none;"">" & System.Net.WebUtility.HtmlEncode(ToolFriendlyName) & "</button>")
 
-        html.AppendLine("    <div id=""toolingSlot"" class=""toolingSlot"">")
-        html.AppendLine("      <div class=""toolingRow"">")
-        html.AppendLine("        <input type=""checkbox"" id=""toolingChk"" title=""Enable the selected " & System.Net.WebUtility.HtmlEncode(ToolFriendlyName.ToLower()) & """>")
-        html.AppendLine("        <label for=""toolingChk"" id=""toolingLbl"">Use " & System.Net.WebUtility.HtmlEncode(ToolFriendlyName.ToLower()) & "</label>")
-        html.AppendLine("      </div>")
-        html.AppendLine("      <div class=""toolingRow"">")
-        html.AppendLine("        <input type=""checkbox"" id=""advancedToolsChk""title=""" & System.Net.WebUtility.HtmlEncode(AllToolUseDescription) & """>")
-        html.AppendLine("        <label for=""advancedToolsChk"" id=""advancedToolsLbl"">" & System.Net.WebUtility.HtmlEncode(AllToolUse) & "</label>")
-        html.AppendLine("      </div>")
-        html.AppendLine("    </div>")
         html.AppendLine("    <button id=""toolLogBtn"" title=""Toggle tooling log window"" style=""display:none;line-height:1;align-items:center;justify-content:center;padding:.45rem .5rem;""><svg viewBox=""0 0 24 24"" width=""16"" height=""16"" fill=""none"" stroke=""currentColor"" stroke-width=""2"" stroke-linecap=""round"" stroke-linejoin=""round""><path d=""M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z""/><polyline points=""14 2 14 8 20 8""/><line x1=""16"" y1=""13"" x2=""8"" y2=""13""/><line x1=""16"" y1=""17"" x2=""8"" y2=""17""/><polyline points=""10 9 9 9 8 9""/></svg></button>")
 
         html.AppendLine("    <div class=""toolingRow"" id=""memorySlot"" style=""display:inline-flex;align-items:center;gap:6px;flex-shrink:0;"">")
@@ -2491,11 +2487,7 @@ Partial Public Class ThisAddIn
         html.AppendLine("const pureBtn=document.getElementById('pureBtn');")
         html.AppendLine("const topbar=document.querySelector('.topbar');")
         html.AppendLine("const toolsBtn=document.getElementById('toolsBtn');")
-        html.AppendLine("const toolingSlot=document.getElementById('toolingSlot');")
-        html.AppendLine("const toolingChk=document.getElementById('toolingChk');")
-        html.AppendLine("const toolingLbl=document.getElementById('toolingLbl');")
         html.AppendLine("const runtimeStatusEl=document.getElementById('runtimeStatus');")
-        html.AppendLine("const advancedToolsChk=document.getElementById('advancedToolsChk');")
         html.AppendLine("const agentLbl=document.getElementById('agentLbl');")
         html.AppendLine("const toolLogBtn=document.getElementById('toolLogBtn');")
         html.AppendLine("const agentFilesEl=document.getElementById('agentFiles');")
@@ -2517,9 +2509,9 @@ Partial Public Class ThisAddIn
         html.AppendLine("let __autoPilotActive=false;")
         html.AppendLine("let __agentRuntimeBusy=false;")
         html.AppendLine("let __workspaceDialogMode='';")
-        html.AppendLine("function syncRuntimeStatus(state){state=state||{};if(typeof state.autoPilotActive==='boolean'){__autoPilotActive=!!state.autoPilotActive;}if(typeof state.agentRuntimeBusy==='boolean'){__agentRuntimeBusy=!!state.agentRuntimeBusy;}if(typeof state.modelSupportsTooling==='boolean'){__modelCanTool=!!state.modelSupportsTooling;}else if(typeof state.supportsTooling==='boolean'&&!__autoPilotActive){__modelCanTool=!!state.supportsTooling;}if(typeof state.supportsTooling==='boolean'){__modelSupportsTooling=!!state.supportsTooling;}else{__modelSupportsTooling=__modelCanTool&&!__autoPilotActive;}if(typeof state.toolingEnabled==='boolean'){__toolingEnabled=!!state.toolingEnabled;toolingChk.checked=__toolingEnabled;}if(typeof state.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!state.advancedToolsEnabled;advancedToolsChk.checked=__advancedToolsEnabled;}updateToolingVisibility();let text='';if(__agentRuntimeBusy){text=__autoPilotActive&&__modelCanTool?'AutoPilot is active and another Red Ink run is using the shared run slot. Local Chat tools are temporarily unavailable; this request may wait.':'Another Red Ink run is using the shared run slot; this request may wait.';}else if(__autoPilotActive){text=__modelCanTool?'AutoPilot is active. Local Chat tools are temporarily unavailable; requests may wait for the shared run slot.':'AutoPilot is active. Local Chat requests may wait for the shared run slot.';}else if(__modelCanTool&&!__toolingEnabled){text='Tool calling is supported by this model; Local Chat tools are currently off.';}runtimeStatusEl.textContent=text;runtimeStatusEl.style.display=text?'block':'none';}")
-        html.AppendLine("async function refreshRuntimeState(){try{const r=await api('inky_getruntimestate');if(r&&r.ok){syncRuntimeStatus(r);return r;}}catch{}return null;}")
-        html.AppendLine("function syncAdvancedToolsUi(state){state=state||{};if(typeof state.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!state.advancedToolsEnabled;advancedToolsChk.checked=__advancedToolsEnabled;}if(typeof state.agentModelAvailable==='boolean'){__agentModelAvailable=!!state.agentModelAvailable;}if(typeof state.agentModelActive==='boolean'){__agentModelActive=!!state.agentModelActive;}updateToolingVisibility();updateAgentModelBtn();const hasWorkspace=Object.prototype.hasOwnProperty.call(state,'agentWorkspace');updateAgentWorkspaceDisplay(hasWorkspace?state.agentWorkspace:null);updateAgentFilesDisplay(Array.isArray(state.agentFiles)?state.agentFiles:[]);applyCoupling();}")
+        html.AppendLine("function syncRuntimeStatus(state){state=state||{};if(typeof state.autoPilotActive==='boolean'){__autoPilotActive=!!state.autoPilotActive;}if(typeof state.agentRuntimeBusy==='boolean'){__agentRuntimeBusy=!!state.agentRuntimeBusy;}if(typeof state.modelSupportsTooling==='boolean'){__modelCanTool=!!state.modelSupportsTooling;}else if(typeof state.supportsTooling==='boolean'&&!__autoPilotActive){__modelCanTool=!!state.supportsTooling;}if(typeof state.supportsTooling==='boolean'){__modelSupportsTooling=!!state.supportsTooling;}else{__modelSupportsTooling=__modelCanTool&&!__autoPilotActive;}if(typeof state.toolingEnabled==='boolean'){__toolingEnabled=!!state.toolingEnabled;}if(typeof state.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!state.advancedToolsEnabled;}updateToolingVisibility();let text='';if(__agentRuntimeBusy){text=__autoPilotActive&&__modelCanTool?'AutoPilot is active and another Red Ink run is using the shared run slot. Local Chat tools are temporarily unavailable; this request may wait.':'Another Red Ink run is using the shared run slot; this request may wait.';}else if(__autoPilotActive){text=__modelCanTool?'AutoPilot is active. Local Chat tools are temporarily unavailable; requests may wait for the shared run slot.':'AutoPilot is active. Local Chat requests may wait for the shared run slot.';}else if(__modelCanTool&&!__toolingEnabled){text='Tool calling is supported by this model; Local Chat tools are currently off.';}runtimeStatusEl.textContent=text;runtimeStatusEl.style.display=text?'block':'none';}")
+        html.AppendLine("async function refreshRuntimeState(){try{const r=await api('inky_getruntimestate');/*mail-collision*/if(r?.mailChatBusy)return r;/*end-mail-collision*/if(r&&r.ok){syncRuntimeStatus(r);return r;}}catch{}return null;}")
+        html.AppendLine("function syncAdvancedToolsUi(state){state=state||{};if(typeof state.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!state.advancedToolsEnabled;}if(typeof state.agentModelAvailable==='boolean'){__agentModelAvailable=!!state.agentModelAvailable;}if(typeof state.agentModelActive==='boolean'){__agentModelActive=!!state.agentModelActive;}updateToolingVisibility();updateAgentModelBtn();const hasWorkspace=Object.prototype.hasOwnProperty.call(state,'agentWorkspace');updateAgentWorkspaceDisplay(hasWorkspace?state.agentWorkspace:null);updateAgentFilesDisplay(Array.isArray(state.agentFiles)?state.agentFiles:[]);}")
 
         html.AppendLine("function setTheme(isDark){dark=!!isDark;document.documentElement.classList.toggle('light',!dark);var icon=document.getElementById('themeIcon');if(icon){if(dark){icon.innerHTML='<path d=""M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z""/>';}else{icon.innerHTML='<circle cx=""12"" cy=""12"" r=""5""/><line x1=""12"" y1=""1"" x2=""12"" y2=""3""/><line x1=""12"" y1=""21"" x2=""12"" y2=""23""/><line x1=""4.22"" y1=""4.22"" x2=""5.64"" y2=""5.64""/><line x1=""18.36"" y1=""18.36"" x2=""19.78"" y2=""19.78""/><line x1=""1"" y1=""12"" x2=""3"" y2=""12""/><line x1=""21"" y1=""12"" x2=""23"" y2=""12""/><line x1=""4.22"" y1=""19.78"" x2=""5.64"" y2=""18.36""/><line x1=""18.36"" y1=""5.64"" x2=""19.78"" y2=""4.22""/>';}}} ")
         html.AppendLine("function forceExternalLinks(scope){try{(scope||document).querySelectorAll('a[href]').forEach(a=>{a.target='_blank';a.rel='noopener noreferrer';});}catch{}}")
@@ -2546,18 +2538,21 @@ Partial Public Class ThisAddIn
 
         ' Boot        
         html.AppendLine("async function claimScheduledTask(){const r=await api('inky_claimscheduledtask');if(!r||!r.ok)return null;return r.task||null;}")
-        html.AppendLine("async function boot(){const st=await api('inky_getstate');if(!st.ok){alert(st.error||'Init failed');return;}__supportsFiles=(st.supportsFiles===true);setTheme(st.darkMode!==false);render(st.history||[]);modelSel.innerHTML='';for(const m of (st.models||[])){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}updateModelTooltip();if(st.greeting&&(!Array.isArray(st.history)||st.history.length===0)){msgEl.placeholder=st.greeting;}setActiveChatBtn(st.activeChat||1);__modelSupportsTooling=(st.supportsTooling===true);__modelCanTool=(typeof st.modelSupportsTooling==='boolean'?!!st.modelSupportsTooling:__modelSupportsTooling);__autoPilotActive=(st.autoPilotActive===true);__toolingEnabled=(st.toolingEnabled===true);toolingChk.checked=__toolingEnabled;__toolLogEnabled=(st.toolingLogEnabled!==false);toolLogBtn.classList.toggle('active',__toolLogEnabled);__memoryEnabled=(st.inkyMemoryEnabled===true);memoryChk.checked=__memoryEnabled;memoryEditLnk.style.display=__memoryEnabled?'inline':'none';syncAdvancedToolsUi({advancedToolsEnabled:st.advancedToolsEnabled===true,agentWorkspace:st.agentWorkspace,agentFiles:st.agentFiles||[],agentModelAvailable:st.agentModelAvailable===true,agentModelActive:st.agentModelActive===true});syncRuntimeStatus(st);adjustModelSel();const scheduledTask=await claimScheduledTask();if(scheduledTask&&scheduledTask.prompt&&!__currentJobId){__pendingScheduledTaskId=scheduledTask.taskId||'';msgEl.value=scheduledTask.prompt;await send();}}")
+        html.AppendLine("async function boot(){const st=await api('inky_getstate');if(!st.ok){alert(st.error||'Init failed');return;}__supportsFiles=(st.supportsFiles===true);setTheme(st.darkMode!==false);render(st.history||[]);modelSel.innerHTML='';for(const m of (st.models||[])){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}updateModelTooltip();if(st.greeting&&(!Array.isArray(st.history)||st.history.length===0)){msgEl.placeholder=st.greeting;}setActiveChatBtn(st.activeChat||1);__modelSupportsTooling=(st.supportsTooling===true);__modelCanTool=(typeof st.modelSupportsTooling==='boolean'?!!st.modelSupportsTooling:__modelSupportsTooling);__autoPilotActive=(st.autoPilotActive===true);__toolingEnabled=(st.toolingEnabled===true);__toolLogEnabled=(st.toolingLogEnabled!==false);toolLogBtn.classList.toggle('active',__toolLogEnabled);__memoryEnabled=(st.inkyMemoryEnabled===true);memoryChk.checked=__memoryEnabled;memoryEditLnk.style.display=__memoryEnabled?'inline':'none';syncAdvancedToolsUi({advancedToolsEnabled:st.advancedToolsEnabled===true,agentWorkspace:st.agentWorkspace,agentFiles:st.agentFiles||[],agentModelAvailable:st.agentModelAvailable===true,agentModelActive:st.agentModelActive===true});syncRuntimeStatus(st);adjustModelSel();const scheduledTask=await claimScheduledTask();if(scheduledTask&&scheduledTask.prompt&&!__currentJobId){__pendingScheduledTaskId=scheduledTask.taskId||'';msgEl.value=scheduledTask.prompt;await send();}}")
 
         ' Poll job
         html.AppendLine("function buildAssistantTurnFromJobResult(r){const md=String((r&&r.result)||'').trim();if(!md)return null;const html=String((r&&r.resultHtml)||'').trim()||md.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br>');return {role:'assistant',markdown:md,html:html,utc:new Date().toISOString()};}")
         html.AppendLine("function ensureJobResultVisible(st,r){const hist=(st&&Array.isArray(st.history))?st.history.slice():[];const turn=buildAssistantTurnFromJobResult(r);if(!turn)return hist;const activeChat=Number((st&&st.activeChat)||1);const resultChat=Number((r&&r.chat)||activeChat);if(activeChat!==resultChat)return hist;const last=hist.length?hist[hist.length-1]:null;const lastMd=String((last&&last.markdown)||'').trim();if(last&&last.role==='assistant'&&lastMd===turn.markdown)return hist;hist.push(turn);return hist;}")
         html.AppendLine("async function pollJob(jobId){if(!jobId)return;__currentJobId=jobId;__jobCanceled=false;cancelBtn.disabled=false;ensureTypingBubble();startElapsedTimer();cancelBtn.style.display='inline-block';disableChatSwitch(true);let pollFailures=0;try{for(;;){await new Promise(r=>setTimeout(r,2000));let s=null;try{s=await api('inky_jobstatus',{Job:jobId});}catch(e){pollFailures++;console.warn('job status exception',e);if(pollFailures<5){setTypingStatus('Reconnecting…');continue;}const stErr=await api('inky_getstate').catch(()=>null);if(stErr&&stErr.ok){render(stErr.history||[]);}else{render(ensureJobResultVisible({history:[],activeChat:1},{result:'The job finished, but the final response could not be retrieved from the host.',chat:1}));}break;}if(!s||!s.ok){pollFailures++;console.warn('job status error',s&&s.error);if(pollFailures<5){setTypingStatus('Reconnecting…');continue;}const stErr=await api('inky_getstate').catch(()=>null);if(stErr&&stErr.ok){render(stErr.history||[]);}else{const chatId=Number((s&&s.chat)||1);render(ensureJobResultVisible({history:[],activeChat:chatId},{result:String((s&&s.error)||'The final response could not be retrieved from the host.'),chat:chatId}));}break;}pollFailures=0;if(s.status==='running'){if(s.statusText){setTypingStatus(s.statusText);}else if(__jobCanceled){setTypingStatus('Cancelling…');}continue;}if(s.status==='done'){const stDone={history:Array.isArray(s.history)?s.history:[],activeChat:s.chat};render(ensureJobResultVisible(stDone,s));const stSync=await api('inky_getstate').catch(()=>null);if(stSync&&stSync.ok){const synced=ensureJobResultVisible({history:stSync.history||[],activeChat:s.chat},s);render(synced);if(stSync.agentFiles)updateAgentFilesDisplay(stSync.agentFiles);syncAdvancedToolsUi({advancedToolsEnabled:stSync.advancedToolsEnabled===true,agentWorkspace:stSync.agentWorkspace,agentFiles:stSync.agentFiles||[],agentModelAvailable:stSync.agentModelAvailable===true,agentModelActive:stSync.agentModelActive===true});syncRuntimeStatus(stSync);}break;}if(s.status==='canceled'){const st=await api('inky_getstate').catch(()=>null);if(st&&st.ok){render(st.history||[]);if(st.agentFiles)updateAgentFilesDisplay(st.agentFiles);syncRuntimeStatus(st);}break;}if(s.status==='error'){const chatId=Number(s.chat||1);const st=await api('inky_getstate').catch(()=>null);const baseHist=Array.isArray(s.history)?s.history:((st&&st.ok&&Array.isArray(st.history))?st.history:[]);const terminalResult={result:String(s.result||s.error||'The job failed.'),resultHtml:String(s.resultHtml||''),chat:chatId};render(ensureJobResultVisible({history:baseHist,activeChat:chatId},terminalResult));if(st&&st.ok){if(st.agentFiles)updateAgentFilesDisplay(st.agentFiles);syncRuntimeStatus(st);}console.warn('job failed',s.error);break;}const st=await api('inky_getstate').catch(()=>null);if(st&&st.ok){const hist=ensureJobResultVisible({history:st.history||[],activeChat:s.chat},s);render(hist);if(st.agentFiles)updateAgentFilesDisplay(st.agentFiles);}break;}}finally{cancelBtn.disabled=false;cancelBtn.style.display='none';removeTypingBubble();sendBtn.disabled=false;pureBtn.disabled=false;disableChatSwitch(false);__currentJobId=null;adjustModelSel();}}")
 
+            ' Mail collision only (begin)
+        html.AppendLine("function restoreMailCollision(r,d,id){d.row?.remove();removeTempBubble(id);sendBtn.disabled=false;pureBtn.disabled=false;let notice=r.error;if(!msgEl.value){msgEl.value=d.text;msgEl.setSelectionRange(d.start,d.end);__lastPrompt=d.previous;}else{__lastPrompt=d.text;notice='A mail chat is still working. Your new draft is unchanged. Press Ctrl+P to recall the previous request.';}if(d.task&&!__pendingScheduledTaskId)__pendingScheduledTaskId=d.task;adjustModelSel();alert(notice);msgEl.focus();}")
+            ' Mail collision only (end)
         ' Send (normal)
-        html.AppendLine("async function send(){if(__currentJobId){return;}const t=msgEl.value.trim();if(!t)return;await refreshRuntimeState();const scheduledTaskId=__pendingScheduledTaskId||'';__pendingScheduledTaskId='';__lastPrompt=t;msgEl.value='';sendBtn.disabled=true;pureBtn.disabled=true;chatEl.insertAdjacentHTML('beforeend',`<div class=""row user""><div class=""bubble""><div class=""role"">You</div><div>${t.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br>')}</div></div></div>`);let typingId=addTempAssistantBubble('<span class=""typing-dots""><span></span><span></span><span></span></span>');const payload={Text:t};if(scheduledTaskId)payload.ScheduledTaskId=scheduledTaskId;if(__pendingFilePath)payload.FileObject=__pendingFilePath;let r;try{r=await api('inky_send',payload);}catch(e){r={ok:false,error:e.message||'Network error'};}if(!r||!r.ok){removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;alert(r&&r.error||'Error');__pendingFilePath='';adjustModelSel();return;}__pendingFilePath='';if(r.job){if(r.history){render(r.history||[]);}removeTempBubble(typingId);__typingBubbleId=null;ensureTypingBubble();startElapsedTimer();cancelBtn.style.display='inline-block';disableChatSwitch(true);pollJob(r.job);}else{removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;if(r.history){render(r.history||[]);}adjustModelSel();}}")
+        html.AppendLine("async function send(){if(__currentJobId){return;}const t=msgEl.value.trim();if(!t)return;/*mail-collision*/const mailState=/*end-mail-collision*/await refreshRuntimeState();/*mail-collision*/if(mailState?.mailChatBusy){alert(mailState.error);msgEl.focus();return;}const retainedDraft={text:msgEl.value,start:msgEl.selectionStart,end:msgEl.selectionEnd,previous:__lastPrompt,task:__pendingScheduledTaskId};/*end-mail-collision*/const scheduledTaskId=__pendingScheduledTaskId||'';__pendingScheduledTaskId='';__lastPrompt=t;msgEl.value='';sendBtn.disabled=true;pureBtn.disabled=true;chatEl.insertAdjacentHTML('beforeend',`<div class=""row user""><div class=""bubble""><div class=""role"">You</div><div>${t.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br>')}</div></div></div>`);/*mail-collision*/retainedDraft.row=chatEl.lastElementChild;/*end-mail-collision*/let typingId=addTempAssistantBubble('<span class=""typing-dots""><span></span><span></span><span></span></span>');const payload={Text:t};if(scheduledTaskId)payload.ScheduledTaskId=scheduledTaskId;if(__pendingFilePath)payload.FileObject=__pendingFilePath;let r;try{r=await api('inky_send',payload);}catch(e){r={ok:false,error:e.message||'Network error'};}/*mail-collision*/if(r?.mailChatBusy){restoreMailCollision(r,retainedDraft,typingId);return;}/*end-mail-collision*/if(!r||!r.ok){removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;alert(r&&r.error||'Error');__pendingFilePath='';adjustModelSel();return;}__pendingFilePath='';if(r.job){if(r.history){render(r.history||[]);}removeTempBubble(typingId);__typingBubbleId=null;ensureTypingBubble();startElapsedTimer();cancelBtn.style.display='inline-block';disableChatSwitch(true);pollJob(r.job);}else{removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;if(r.history){render(r.history||[]);}adjustModelSel();}}")
 
         ' PureSend
-        html.AppendLine("async function pureSend(){if(__currentJobId){return;}const t=msgEl.value.trim();if(!t)return;await refreshRuntimeState();__lastPrompt=t;msgEl.value='';sendBtn.disabled=true;pureBtn.disabled=true;chatEl.insertAdjacentHTML('beforeend',`<div class=""row user""><div class=""bubble""><div class=""role"">You</div><div>${('Pure: '+t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br>')}</div></div></div>`);let typingId=addTempAssistantBubble('<span class=""typing-dots""><span></span><span></span><span></span></span>');const payload={Text:t};if(__pendingFilePath)payload.FileObject=__pendingFilePath;let r;try{r=await api('inky_pure',payload);}catch(e){r={ok:false,error:e.message||'Network error'};}if(!r||!r.ok){removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;alert(r&&r.error||'Error');__pendingFilePath='';adjustModelSel();return;}__pendingFilePath='';if(r.job){if(r.history){render(r.history||[]);}removeTempBubble(typingId);__typingBubbleId=null;ensureTypingBubble();startElapsedTimer();cancelBtn.style.display='inline-block';disableChatSwitch(true);pollJob(r.job);}else{removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;if(r.history){render(r.history||[]);}adjustModelSel();}}")
+        html.AppendLine("async function pureSend(){if(__currentJobId){return;}const t=msgEl.value.trim();if(!t)return;/*mail-collision*/const mailState=/*end-mail-collision*/await refreshRuntimeState();/*mail-collision*/if(mailState?.mailChatBusy){alert(mailState.error);msgEl.focus();return;}const retainedDraft={text:msgEl.value,start:msgEl.selectionStart,end:msgEl.selectionEnd,previous:__lastPrompt,task:__pendingScheduledTaskId};/*end-mail-collision*/__lastPrompt=t;msgEl.value='';sendBtn.disabled=true;pureBtn.disabled=true;chatEl.insertAdjacentHTML('beforeend',`<div class=""row user""><div class=""bubble""><div class=""role"">You</div><div>${('Pure: '+t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br>')}</div></div></div>`);/*mail-collision*/retainedDraft.row=chatEl.lastElementChild;/*end-mail-collision*/let typingId=addTempAssistantBubble('<span class=""typing-dots""><span></span><span></span><span></span></span>');const payload={Text:t};if(__pendingFilePath)payload.FileObject=__pendingFilePath;let r;try{r=await api('inky_pure',payload);}catch(e){r={ok:false,error:e.message||'Network error'};}/*mail-collision*/if(r?.mailChatBusy){restoreMailCollision(r,retainedDraft,typingId);return;}/*end-mail-collision*/if(!r||!r.ok){removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;alert(r&&r.error||'Error');__pendingFilePath='';adjustModelSel();return;}__pendingFilePath='';if(r.job){if(r.history){render(r.history||[]);}removeTempBubble(typingId);__typingBubbleId=null;ensureTypingBubble();startElapsedTimer();cancelBtn.style.display='inline-block';disableChatSwitch(true);pollJob(r.job);}else{removeTempBubble(typingId);sendBtn.disabled=false;pureBtn.disabled=false;if(r.history){render(r.history||[]);}adjustModelSel();}}")
 
         ' drag/drop
         html.AppendLine("(function(){const stop=e=>{e.preventDefault();e.stopPropagation();};['dragenter','dragover','dragleave','drop'].forEach(ev=>document.addEventListener(ev,stop,false));document.addEventListener('drop',async e=>{const files=[...(e.dataTransfer&&e.dataTransfer.files)||[]];if(!files.length)return;")
@@ -2567,8 +2562,8 @@ Partial Public Class ThisAddIn
         html.AppendLine("const f=files[0];if(!__supportsFiles){addTempAssistantBubble('File uploads are not supported for the current model.');return;}const tempId=addTempAssistantBubble(`Uploading <b>${f.name.replaceAll('&','&amp;')}</b> (${(f.size/1024).toFixed(1)} KB)…`);try{const fr=new FileReader();const dataUrl=await new Promise((res,rej)=>{fr.onerror=()=>rej(new Error('read error'));fr.onload=()=>res(fr.result);fr.readAsDataURL(f);});const r=await api('inky_upload',{Name:f.name,DataUrl:String(dataUrl||'')});if(!r.ok){replaceAssistantBubble(tempId,'Upload failed: '+(r.error||'unknown'));return;}if(r.supported===false){replaceAssistantBubble(tempId,'File uploads are not supported for this model.');return;}__pendingFilePath=r.path||'';replaceAssistantBubble(tempId,`Added file: <b>${(r.name||f.name).replaceAll('&','&amp;')}</b>`);}catch(err){replaceAssistantBubble(tempId,'Upload failed: '+(err&&err.message?err.message:'unknown'));}} ,false);})();")
 
         ' events
-        html.AppendLine("modelSel.addEventListener('change',async()=>{if(__currentJobId)return;const opt=modelSel.options[modelSel.selectedIndex];if(!opt||opt.disabled||!opt.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}const r=await api('inky_setmodel',{Key:opt.value});updateModelTooltip();adjustModelSel();if(!r.ok){alert(r.error||'Failed to set model');return;}if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}toolingChk.checked=__toolingEnabled;syncAdvancedToolsUi({advancedToolsEnabled:typeof r.advancedToolsEnabled==='boolean'?r.advancedToolsEnabled:false,agentWorkspace:Object.prototype.hasOwnProperty.call(r,'agentWorkspace')?r.agentWorkspace:null,agentFiles:Array.isArray(r.agentFiles)?r.agentFiles:[],agentModelAvailable:typeof r.agentModelAvailable==='boolean'?r.agentModelAvailable:__agentModelAvailable,agentModelActive:typeof r.agentModelActive==='boolean'?r.agentModelActive:false});syncRuntimeStatus(r);});")
-        html.AppendLine("clearBtn.addEventListener('click',async()=>{if(__currentJobId)return;const r=await api('inky_clear');if(r.ok){render([]);__pendingFilePath='';if(r.greeting)msgEl.placeholder=r.greeting;if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;toolingChk.checked=__toolingEnabled;}if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;updateToolingVisibility();}const st=await api('inky_getstate');if(st&&st.ok){syncAdvancedToolsUi({advancedToolsEnabled:st.advancedToolsEnabled===true,agentWorkspace:st.agentWorkspace,agentFiles:st.agentFiles||[],agentModelAvailable:st.agentModelAvailable===true,agentModelActive:st.agentModelActive===true});syncRuntimeStatus(st);if(st.greeting)msgEl.placeholder=st.greeting;}else{updateAgentFilesDisplay([]);}applyCoupling();}else{alert(r.error||'Failed to clear');}adjustModelSel();});")
+        html.AppendLine("modelSel.addEventListener('change',async()=>{if(__currentJobId)return;const opt=modelSel.options[modelSel.selectedIndex];if(!opt||opt.disabled||!opt.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}const r=await api('inky_setmodel',{Key:opt.value});updateModelTooltip();adjustModelSel();if(!r.ok){alert(r.error||'Failed to set model');return;}if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}syncAdvancedToolsUi({advancedToolsEnabled:typeof r.advancedToolsEnabled==='boolean'?r.advancedToolsEnabled:false,agentWorkspace:Object.prototype.hasOwnProperty.call(r,'agentWorkspace')?r.agentWorkspace:null,agentFiles:Array.isArray(r.agentFiles)?r.agentFiles:[],agentModelAvailable:typeof r.agentModelAvailable==='boolean'?r.agentModelAvailable:__agentModelAvailable,agentModelActive:typeof r.agentModelActive==='boolean'?r.agentModelActive:false});syncRuntimeStatus(r);});")
+        html.AppendLine("clearBtn.addEventListener('click',async()=>{if(__currentJobId)return;const r=await api('inky_clear');if(r.ok){render([]);__pendingFilePath='';if(r.greeting)msgEl.placeholder=r.greeting;if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;updateToolingVisibility();}const st=await api('inky_getstate');if(st&&st.ok){syncAdvancedToolsUi({advancedToolsEnabled:st.advancedToolsEnabled===true,agentWorkspace:st.agentWorkspace,agentFiles:st.agentFiles||[],agentModelAvailable:st.agentModelAvailable===true,agentModelActive:st.agentModelActive===true});syncRuntimeStatus(st);if(st.greeting)msgEl.placeholder=st.greeting;}else{updateAgentFilesDisplay([]);}}else{alert(r.error||'Failed to clear');}adjustModelSel();});")
         html.AppendLine("copyBtn.addEventListener('click',async()=>{const r=await api('inky_copylast');if(!r.ok){alert(r.error||'Nothing to copy')}});")
         html.AppendLine("toWordBtn.addEventListener('click',async()=>{if(__currentJobId)return;const r=await api('inky_toword');if(!r.ok){alert(r.error||'Failed to create Word document')}});")
         html.AppendLine("playBtn.addEventListener('click',()=>{if(__currentJobId)return;const w=window.open('/inky/play','_blank');if(w){w.opener=null;}});")
@@ -2578,15 +2573,12 @@ Partial Public Class ThisAddIn
         html.AppendLine("pureBtn.addEventListener('click',pureSend);")
         html.AppendLine("cancelBtn.addEventListener('click',async()=>{if(!__currentJobId||__jobCanceled)return;__jobCanceled=true;cancelBtn.disabled=true;setTypingStatus('Cancelling…');await api('inky_cancel',{Job:__currentJobId});});")
         html.AppendLine("chatEl.addEventListener('click',async e=>{const a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;const href=String(a.getAttribute('href')||'').trim();if(!href)return;if(/^file:\/\//i.test(href)||/^[A-Za-z]:[\\/]/.test(href)){e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();const r=await api('inky_openpath',{Path:href});if(!r||!r.ok)alert((r&&r.error)||'Could not open file link');return;}if(a.target!=='_blank'){a.target='_blank';a.rel='noopener noreferrer';}},true);")
-        html.AppendLine("async function switchChat(n){if(__currentJobId)return;const r=await api('inky_switch',{Chat:String(n)});if(!r.ok){alert(r.error||'Switch failed');return;}setActiveChatBtn(r.activeChat||n);render(r.history||[]);if(r.greeting){msgEl.placeholder=r.greeting;}if(r.models&&r.models.length){modelSel.innerHTML='';for(const m of r.models){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}}if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;toolingChk.checked=__toolingEnabled;}if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}syncAdvancedToolsUi({advancedToolsEnabled:r.advancedToolsEnabled===true,agentWorkspace:r.agentWorkspace,agentFiles:r.agentFiles||[],agentModelAvailable:r.agentModelAvailable===true,agentModelActive:r.agentModelActive===true});syncRuntimeStatus(r);updateModelTooltip();adjustModelSel();}")
+        html.AppendLine("async function switchChat(n){if(__currentJobId)return;const r=await api('inky_switch',{Chat:String(n)});if(!r.ok){alert(r.error||'Switch failed');return;}setActiveChatBtn(r.activeChat||n);render(r.history||[]);if(r.greeting){msgEl.placeholder=r.greeting;}if(r.models&&r.models.length){modelSel.innerHTML='';for(const m of r.models){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}}if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}syncAdvancedToolsUi({advancedToolsEnabled:r.advancedToolsEnabled===true,agentWorkspace:r.agentWorkspace,agentFiles:r.agentFiles||[],agentModelAvailable:r.agentModelAvailable===true,agentModelActive:r.agentModelActive===true});syncRuntimeStatus(r);updateModelTooltip();adjustModelSel();}")
         html.AppendLine("chatButtons.forEach(b=>b.addEventListener('click',()=>switchChat(Number(b.dataset.chat))));")
 
         ' Tooling UI visibility + coupling logic
-        html.AppendLine("function updateToolingVisibility(){const show=__modelSupportsTooling===true;toolsBtn.style.display=show?'inline-block':'none';toolingSlot.style.display=show?'flex':'none';toolLogBtn.style.display=show?'flex':'none';if(!show){__toolingEnabled=false;toolingChk.checked=false;__advancedToolsEnabled=false;advancedToolsChk.checked=false;__agentModelActive=false;updateAgentWorkspaceDisplay(null);updateAgentFilesDisplay([]);}updateAgentModelBtn();applyCoupling();}")
-        html.AppendLine("function applyCoupling(){advancedToolsChk.disabled=!__toolingEnabled;}")
-        html.AppendLine("toolsBtn.addEventListener('click',async()=>{if(__currentJobId)return;const r=await api('inky_selecttools',{IncludeInteractiveM365Tools:true});if(!r.ok){alert(r.error||'Failed to select tools');return;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;toolingChk.checked=__toolingEnabled;}if(typeof r.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!r.advancedToolsEnabled;advancedToolsChk.checked=__advancedToolsEnabled;}applyCoupling();syncRuntimeStatus(r);});")
-        html.AppendLine("toolingChk.addEventListener('change',async()=>{if(toolingChk.checked){const r=await api('inky_settooling',{Enabled:true});if(!r.ok){toolingChk.checked=false;if(r.openSources){await api('inky_selecttools',{IncludeInteractiveM365Tools:true});}else{alert(r.error||'Failed to toggle tooling');}applyCoupling();return;}__toolingEnabled=!!r.enabled;if(typeof r.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!r.advancedToolsEnabled;advancedToolsChk.checked=__advancedToolsEnabled;}syncAdvancedToolsUi({advancedToolsEnabled:__advancedToolsEnabled,agentWorkspace:r.agentWorkspace,agentFiles:r.agentFiles||[],agentModelAvailable:__agentModelAvailable,agentModelActive:__agentModelActive});syncRuntimeStatus(r);}else{const r=await api('inky_settooling',{Enabled:false});if(!r.ok){toolingChk.checked=true;alert(r.error||'Failed to toggle tooling');applyCoupling();return;}__toolingEnabled=!!r.enabled;syncAdvancedToolsUi({advancedToolsEnabled:__advancedToolsEnabled,agentWorkspace:r.agentWorkspace,agentFiles:r.agentFiles||[],agentModelAvailable:__agentModelAvailable,agentModelActive:__agentModelActive});syncRuntimeStatus(r);}});")
-        html.AppendLine("advancedToolsChk.addEventListener('change',async()=>{const desired=advancedToolsChk.checked;const r=await api('inky_setagent',{Enabled:desired});if(!r||!r.ok){advancedToolsChk.checked=!desired;alert(r&&r.error||'Failed to toggle advanced tools');applyCoupling();return;}syncAdvancedToolsUi({advancedToolsEnabled:r.advancedToolsEnabled===true,agentWorkspace:r.agentWorkspace,agentFiles:r.files||[],agentModelAvailable:__agentModelAvailable,agentModelActive:__agentModelActive});});")
+        html.AppendLine("function updateToolingVisibility(){const show=__modelSupportsTooling===true;toolsBtn.style.display=show?'inline-block':'none';toolLogBtn.style.display=show?'flex':'none';if(!show){__toolingEnabled=false;__advancedToolsEnabled=false;__agentModelActive=false;updateAgentWorkspaceDisplay(null);updateAgentFilesDisplay([]);}updateAgentModelBtn();}")
+        html.AppendLine("toolsBtn.addEventListener('click',async()=>{if(__currentJobId)return;const r=await api('inky_selecttools',{IncludeInteractiveM365Tools:true});if(!r.ok){alert(r.error||'Failed to select tools');return;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}if(typeof r.advancedToolsEnabled==='boolean'){__advancedToolsEnabled=!!r.advancedToolsEnabled;}syncRuntimeStatus(r);});")
 
         ' Tooling log button (toggle)
         html.AppendLine("toolLogBtn.addEventListener('click',async()=>{__toolLogEnabled=!__toolLogEnabled;toolLogBtn.classList.toggle('active',__toolLogEnabled);const r=await api('inky_settoolinglog',{Enabled:__toolLogEnabled});if(!r.ok){__toolLogEnabled=!__toolLogEnabled;toolLogBtn.classList.toggle('active',__toolLogEnabled);}});")
@@ -2599,7 +2591,7 @@ Partial Public Class ThisAddIn
         html.AppendLine("function updateAgentFilesDisplay(files){if(!agentFilesEl)return;if(!files||files.length===0||!__advancedToolsEnabled){agentFilesEl.style.display='none';agentFilesEl.innerHTML='';return;}agentFilesEl.style.display='block';let h='📎 Agent files: ';for(const f of files){const size=Number(f&&f.size||0);const kb=(size/1024).toFixed(1);const name=String(f&&f.name||'');h+=`<span class=""file-tag""><span class=""file-tag-name"" data-open-file=""${esc(name)}"" title=""Open this file"" style=""cursor:pointer"">${esc(name)} (${kb} KB)</span><button type=""button"" class=""file-tag-download"" data-download-file=""${esc(name)}"" title=""Save a copy to the Desktop Inky folder"">⤓</button><button type=""button"" class=""file-tag-remove"" data-remove-file=""${esc(name)}"" title=""Remove this file"">×</button></span> `;}agentFilesEl.innerHTML=h;}")
         html.AppendLine("agentFilesEl.addEventListener('click',async e=>{const openEl=e.target&&e.target.closest&&e.target.closest('[data-open-file]');if(openEl){e.preventDefault();const fileName=openEl.getAttribute('data-open-file')||'';if(!fileName)return;const r=await api('inky_agentopenfile',{Name:fileName});if(!r||!r.ok)alert(r&&r.error||'Failed to open file');return;}const dl=e.target&&e.target.closest&&e.target.closest('[data-download-file]');if(dl){e.preventDefault();const fileName=dl.getAttribute('data-download-file')||'';if(!fileName)return;dl.disabled=true;try{const r=await api('inky_agentdownloadfile',{Name:fileName});if(!r||!r.ok){alert(r&&r.error||'Failed to download file');return;}addTempAssistantBubble('Saved a copy to: '+esc(r.savedPath||''));}finally{dl.disabled=false;}return;}const btn=e.target&&e.target.closest&&e.target.closest('[data-remove-file]');if(!btn)return;e.preventDefault();if(__currentJobId)return;const fileName=btn.getAttribute('data-remove-file')||'';if(!fileName)return;btn.disabled=true;const r=await api('inky_agentremovefile',{Name:fileName});if(!r||!r.ok){btn.disabled=false;alert(r&&r.error||'Failed to remove file');return;}updateAgentFilesDisplay(r.files||[]);});")
         html.AppendLine("function updateAgentModelBtn(){if(!agentModelBtn)return;agentModelBtn.style.display=__agentModelAvailable?'flex':'none';agentModelBtn.classList.toggle('active',__agentModelActive);}")
-        html.AppendLine("agentModelBtn.addEventListener('click',async()=>{if(__currentJobId)return;agentModelBtn.disabled=true;try{const r=await api('inky_toggleagentmodel');if(!r.ok){alert(r.error||'Failed to toggle agent model');return;}if(r.models&&r.models.length){modelSel.innerHTML='';for(const m of r.models){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}}updateModelTooltip();if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;toolingChk.checked=__toolingEnabled;}syncAdvancedToolsUi({advancedToolsEnabled:r.advancedToolsEnabled===true,agentWorkspace:Object.prototype.hasOwnProperty.call(r,'agentWorkspace')?r.agentWorkspace:null,agentFiles:r.agentFiles||[],agentModelAvailable:__agentModelAvailable,agentModelActive:r.active===true});syncRuntimeStatus(r);adjustModelSel();}finally{agentModelBtn.disabled=false;}});")
+        html.AppendLine("agentModelBtn.addEventListener('click',async()=>{if(__currentJobId)return;agentModelBtn.disabled=true;try{const r=await api('inky_toggleagentmodel');if(!r.ok){alert(r.error||'Failed to toggle agent model');return;}if(r.models&&r.models.length){modelSel.innerHTML='';for(const m of r.models){const o=document.createElement('option');o.value=m.key||'';o.textContent=m.label||'';o.disabled=!!m.disabled;o.title=o.textContent;if(m.selected&&!o.disabled)o.selected=true;modelSel.appendChild(o);}if(!modelSel.value){const fe=[...modelSel.options].find(o=>!o.disabled&&o.value);if(fe)fe.selected=true;}}updateModelTooltip();if(typeof r.supportsFiles==='boolean')__supportsFiles=r.supportsFiles;if(typeof r.supportsTooling==='boolean'){__modelSupportsTooling=!!r.supportsTooling;}if(typeof r.toolingEnabled==='boolean'){__toolingEnabled=!!r.toolingEnabled;}syncAdvancedToolsUi({advancedToolsEnabled:r.advancedToolsEnabled===true,agentWorkspace:Object.prototype.hasOwnProperty.call(r,'agentWorkspace')?r.agentWorkspace:null,agentFiles:r.agentFiles||[],agentModelAvailable:__agentModelAvailable,agentModelActive:r.active===true});syncRuntimeStatus(r);adjustModelSel();}finally{agentModelBtn.disabled=false;}});")
         html.AppendLine("function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('""','&quot;');}")
         html.AppendLine("function buildWorkspacePresetChipsHtml(ws){const presets=Array.isArray(ws&&ws.presets)?ws.presets:[];const bySlot=new Map();for(const p of presets){const slot=Number(p&&p.slot||0);if(slot>=1&&slot<=5)bySlot.set(slot,p);}let h='<div class=""ws-presets""><span class=""ws-presets-label"">Memories:</span>';for(let slot=1;slot<=5;slot++){const p=bySlot.get(slot)||{slot:slot,assigned:false,exists:false,label:'',path:''};const assigned=!!p.assigned;const exists=(p.exists!==false);const active=!!p.active;const label=assigned?String(p.label||'').trim():'';const text=(assigned&&label)?`${slot} ${esc(label)}`:String(slot);const cls=['ws-chip'];if(active)cls.push('active');if(!assigned)cls.push('empty');if(assigned&&!exists)cls.push('missing');const title=assigned?(exists?String(p.path||''):('Missing: '+String(p.path||''))):('Empty memory '+slot);h+='<span class=""ws-preset-group"">';h+=`<button type=""button"" class=""${cls.join(' ')}"" data-ws-preset-slot=""${slot}"" ${!assigned||!exists?'disabled':''} title=""${esc(title)}"">${text}</button>`;if(assigned){h+=`<button type=""button"" class=""ws-chip-clear"" data-ws-preset-clear=""${slot}"" title=""Clear memory ${slot}"" aria-label=""Clear memory ${slot}"">×</button>`;}h+='</span>';}h+='</div>';return h;}")
         html.AppendLine("function updateAgentWorkspaceDisplay(ws){if(!agentWorkspaceEl)return;if(!__advancedToolsEnabled){agentWorkspaceEl.style.display='none';agentWorkspaceEl.innerHTML='';return;}agentWorkspaceEl.style.display='block';const presetHtml=buildWorkspacePresetChipsHtml(ws||{});if(!ws||!ws.connected){agentWorkspaceEl.innerHTML='<div class=""ws-main""><span class=""ws-title"">📁 Workspace:</span> Not connected <button id=""wsConnectBtn"">Connect folder</button></div>'+presetHtml;bindWorkspaceButtons();return;}agentWorkspaceEl.innerHTML='<div class=""ws-main""><span class=""ws-title"">📁 Workspace:</span> '+esc(ws.name||'Workspace')+' <span class=""ws-path"">'+esc(ws.rootPath||'')+'</span> <button id=""wsOpenBtn"">Open</button><button id=""wsChangeBtn"">Change</button><button id=""wsPermBtn"">Permissions</button><button id=""wsRevokeBtn"">Revoke</button></div>'+presetHtml;bindWorkspaceButtons();}")
@@ -2646,7 +2638,8 @@ Partial Public Class ThisAddIn
     ''' Wraps error message into JSON response with ok=False.
     ''' </summary>
     Private Function JsonErr(msg As System.String) As System.String
-        Return JsonOk(New With {.ok = False, .error = msg})
+        Dim detail = BrowserFailureDetail(msg)
+        Return JsonOk(New With {.ok = False, .error = If(detail.Length > 0, detail, "The request could not be completed.")})
     End Function
 
     Private Function TryGetJsonCommandForInkyServerLog(ByVal body As System.String) As System.String
@@ -2831,6 +2824,9 @@ Partial Public Class ThisAddIn
 
         ' If this is a browser POST to our Inky API, j may be JSON; otherwise keep your existing flow
         If rawUrl IsNot Nothing AndAlso rawUrl.StartsWith(InkyApiRoute, System.StringComparison.OrdinalIgnoreCase) Then
+            ' Mail collision only (begin)
+            Dim browserSubmission As System.Boolean = False
+            ' Mail collision only (end)
             Dim requestRunIsolationOwned As System.Boolean = False
             Try
                 Dim j As Newtonsoft.Json.Linq.JObject = If(
@@ -2839,6 +2835,16 @@ Partial Public Class ThisAddIn
                     New Newtonsoft.Json.Linq.JObject())
                 Dim cmd As System.String = j("Command")?.ToString()
 
+            ' Mail collision only (begin)
+                If System.String.Equals(cmd, "inky_send", System.StringComparison.OrdinalIgnoreCase) OrElse
+                   System.String.Equals(cmd, "inky_pure", System.StringComparison.OrdinalIgnoreCase) Then
+                    browserSubmission = TryEnterBrowserTurn()
+                    If Not browserSubmission Then Return JsonOk(New With {.ok = False, .mailChatBusy = True, .error = MailBusyNotice})
+                ElseIf System.String.Equals(cmd, "inky_getruntimestate", System.StringComparison.OrdinalIgnoreCase) AndAlso MailTurnOpen() Then
+                    ' Do not resolve the local workspace or model in the middle of a mail run.
+                    Return JsonOk(New With {.ok = True, .mailChatBusy = True, .agentRuntimeBusy = True, .error = MailBusyNotice})
+                End If
+            ' Mail collision only (end)
                 ' Local Chat command preparation can mutate the same model, workspace
                 ' and file fields as a batch before it enters AgentGate. Protect that
                 ' boundary too; status and cancellation of an existing browser job stay
@@ -3000,7 +3006,7 @@ Partial Public Class ThisAddIn
                                     .supportsFiles = st.SupportsFileUploads,
                                     .supportsTooling = supTooling,
                                     .toolingEnabled = effTooling,
-                                    .advancedToolsEnabled = False,
+                                    .advancedToolsEnabled = st.AgentModeEnabled AndAlso effTooling,
                                     .agentFiles = GetAgentFileListForBrowser(),
                                     .agentWorkspace = GetAgentWorkspaceForBrowser()
                                 })
@@ -3458,12 +3464,8 @@ Partial Public Class ThisAddIn
                                 ComputeLocalChatDeselectedMainToolNames(selectedMainToolNames, includeInteractiveM365Tools)
                             st.DeselectedAdvancedToolNames =
                                 ComputeLocalChatDeselectedAdvancedToolNames(If(selectedAdvancedToolNames, New List(Of String)()), includeInteractiveM365Tools)
-                            _selectedToolsForChat = GetLocalChatEffectiveSelection(st, includeInteractiveM365Tools)
-
-                            If HasLocalChatAnyCallableTools(st, includeInteractiveM365Tools) Then
-                                st.ToolingEnabled = True
-                                _chatToolingEnabled = True
-                            End If
+                            Dim selectedModelSupportsTools As System.Boolean
+                            SyncToolingState(st, selectedModelSupportsTools, includeInteractiveM365Tools)
 
                             SaveInkyState(st)
 
@@ -4304,6 +4306,8 @@ Partial Public Class ThisAddIn
                         SaveInkyState(st)
                         ' ------------------ (D) Prepare system prompt (same logic) ------------------
                         Dim sysPromptBase As System.String = BuildLocalChatSystemPrompt(advancedToolsForRequest)
+                        Dim swissDrafting As System.Boolean = _context.INI_DoubleS
+                        If swissDrafting Then sysPromptBase &= Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance
 
                         Dim useSecondApiLocal As Boolean = If(isLocalChatRetry, st.PendingContinuationUseSecondApi, st.UseSecondApi)
                         Dim selectedModelKeyLocal As String = If(isLocalChatRetry, If(st.PendingContinuationSelectedModelKey, System.String.Empty), st.SelectedModelKey)
@@ -4514,6 +4518,8 @@ Partial Public Class ThisAddIn
                                     End If
 
                                     If useAgentMode Then
+                                        ' Apply Local Chat definitions before the lazy tool index is built, including explicit tool triggers.
+                                        If selectedToolsForJob IsNot Nothing Then selectedToolsForJob = selectedToolsForJob.Select(AddressOf LocalChatFileTool).ToList()
                                         agentToolsForJob = ChatAgentSetupToolContext(selectedToolsForJob)
                                     End If
 
@@ -4588,6 +4594,7 @@ Partial Public Class ThisAddIn
                                                 snapshotTaken = False
                                             End If
 
+                                            localOutput = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(localOutput)
                                             agentAbortDetected = ShouldBuildChatAgentAbortReport(localOutput, jobCts.IsCancellationRequested)
 
                                             ' Snapshot before teardown clears the AutoPilot shared state
@@ -4682,7 +4689,7 @@ Partial Public Class ThisAddIn
                                     ' The model footer is an internal workflow protocol. Strip it before
                                     ' adding host retry notices; once a notice follows it, the footer
                                     ' is no longer trailing and cannot be recognized by the strict parser.
-                                    localOutput = SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(localOutput)
+                                    localOutput = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(localOutput)
 
                                     If continuationEligibleForJob Then
                                         Dim completedBlocked As System.Boolean =
@@ -4757,6 +4764,7 @@ Partial Public Class ThisAddIn
                                         localOutput = ProcessInkyMemoryResponse(localOutput, _context.INI_InkyMemoryCap)
                                     End If
 
+                                    If swissDrafting Then localOutput = Global.SharedLibrary.SharedLibrary.SharedMethods.SwissDraft(localOutput, rich:=True)
                                     ' (3) Build assistant turn or error turn
                                     Dim assistantText As String = localOutput
                                     Dim wasCanceled As Boolean = jobCts.IsCancellationRequested
@@ -5109,7 +5117,7 @@ Partial Public Class ThisAddIn
                                 .ok = True,
                                 .job = jobId,
                                 .status = "error",
-                                .error = t.Exception.GetBaseException().Message,
+                                .error = BuildLocalChatTerminalFailureText(System.String.Empty, t.Exception.GetBaseException().Message),
                                 .result = If(job.TerminalResultText, System.String.Empty),
                                 .resultHtml = If(job.TerminalResultHtml, System.String.Empty),
                                 .chat = job.ChatId,
@@ -5397,6 +5405,9 @@ Partial Public Class ThisAddIn
 
                 Return JsonErr("Bad request: " & ex.Message)
             Finally
+            ' Mail collision only (begin)
+                If browserSubmission Then ExitBrowserTurn()
+            ' Mail collision only (end)
                 If requestRunIsolationOwned Then
                     SharedLibrary.Agents.AgentGate.EndOwnedScope()
                     requestRunIsolationOwned = False
@@ -5535,21 +5546,13 @@ Partial Public Class ThisAddIn
                 ' ---------------------------------------------------------------
                 Dim noText As Boolean = String.IsNullOrWhiteSpace(textBody0)
                 Dim promptCaption As String = AN & " Freestyle (for Browser)"
-                Dim wordInstalled As Boolean = False
+                ' Offer Word output when Office registers the server. Only start Word
+                ' when the user requests a document. Keep the existing result fallback.
+                Dim wordInstalled As System.Boolean = False
                 Try
-                    wordInstalled = Await SLib.PostToHostUiAsync(Of Boolean)(
-                        Function() As Boolean
-                            Try
-                                Dim wordApp As Object = CreateObject("Word.Application")
-                                wordApp.Quit()
-                                System.Runtime.InteropServices.Marshal.ReleaseComObject(wordApp)
-                                Return True
-                            Catch ex As System.Exception
-                                Return False
-                            End Try
-                        End Function).ConfigureAwait(False)
+                    wordInstalled = System.Type.GetTypeFromProgID("Word.Application", False) IsNot Nothing
                 Catch ex As System.Exception
-                    wordInstalled = False
+                    System.Diagnostics.Trace.TraceWarning("Browser Freestyle could not check the Word registration (0x{0:X8}).", ex.HResult)
                 End Try
                 Dim sb As New System.Text.StringBuilder()
                 If noText Then
@@ -5693,7 +5696,8 @@ Partial Public Class ThisAddIn
                     wordApp.Visible = True
                     Dim newDoc As Microsoft.Office.Interop.Word.Document = wordApp.Documents.Add()
                     Dim docSelection As Microsoft.Office.Interop.Word.Selection = wordApp.Selection
-                    InsertTextWithMarkdown(docSelection, markdown, True)
+                    Dim quotes = Global.SharedLibrary.SharedLibrary.SharedMethods.TypingQuotes.ForRange(docSelection.Range, mail:=False)
+                    InsertTextWithMarkdown(docSelection, quotes.FormatProse(markdown, rich:=True), True)
                     ShowCustomMessageBox("Your Word document has been created. It may be hidden behind the other windows.")
                     Return True
                 End Function).ConfigureAwait(False)
@@ -5867,7 +5871,13 @@ Partial Public Class ThisAddIn
         ' Browser chat is an end-user boundary, not a tool-to-model payload.
         ' Preserve quoted examples, but remove a real trailing protocol footer.
         Dim s As System.String =
-            SharedLibrary.Agents.ToolCallSequencing.StripTaskStatusBlocksFromUserFacingText(raw)
+            SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(raw)
+
+        If s.StartsWith("Error during tool execution:", System.StringComparison.OrdinalIgnoreCase) OrElse
+           s.StartsWith("Tool execution failed:", System.StringComparison.OrdinalIgnoreCase) Then
+            Dim detail = BrowserFailureDetail(s)
+            If detail.Length = 0 Then Return "The tool could not finish this step."
+        End If
 
         ' 1) Remove full role-only lines (e.g. "[ASSISTANT]" or "[USER]:")
         s = System.Text.RegularExpressions.Regex.Replace(
@@ -5908,10 +5918,20 @@ Partial Public Class ThisAddIn
 
         Dim out As New System.Collections.Generic.List(Of Object)()
         For Each t In list
+            Dim markdown = t.Markdown
+            Dim html = t.Html
+            If System.String.Equals(t.Role, "assistant", System.StringComparison.OrdinalIgnoreCase) AndAlso
+               System.Text.RegularExpressions.Regex.IsMatch(If(markdown, ""), "(?i)(?:<|&lt;)TASK[_ ]STATUS") Then
+                Dim visible = SharedLibrary.Agents.TaskStatusFooterParser.StripBrowserFooter(markdown)
+                If visible <> markdown.Trim() Then
+                    markdown = visible
+                    html = MarkdownToHtml(visible)
+                End If
+            End If
             out.Add(New With {
                 .role = t.Role,
-                .markdown = t.Markdown,
-                .html = t.Html,
+                .markdown = markdown,
+                .html = html,
                 .utc = t.Utc
             })
         Next
