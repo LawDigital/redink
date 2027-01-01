@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.InkyAuto.vb
+' Purpose: Coordinate live Excel reviews and apply verified spelling corrections.
+' Architecture: Snapshot worksheet grants on the UI thread and track each correction independently.
+' =============================================================================
+
 ' Each Excel window owns its review. No COM references cross the worker boundary.
 Option Strict On
 Option Explicit On
@@ -69,6 +76,7 @@ Partial Public Class ThisAddIn
     ' Passive notifications only. Do not select cells, handle keystrokes, change
     ' EnableEvents or run a review inside another subscriber's Excel event.
     Private Sub AutoCellsChanged(sheet As System.Object, target As Microsoft.Office.Interop.Excel.Range) Handles Application.SheetChange
+        ForgetCellGlow(sheet)
         chatForm?.ObserveExcelChange(sheet)
         ObserveFreestyleChange(sheet)
         For Each panel In _sheetReviews.ToArray()
@@ -113,43 +121,65 @@ Partial Public Class ThisAddIn
     ' All changes go through the existing literal-cell writer and the same
     ' verified Excel undo stack as chat. Never write numeric or formula cells.
     Private Sub CorrectCells(sheet As Microsoft.Office.Interop.Excel.Worksheet, window As Microsoft.Office.Interop.Excel.Window,
-                             changes As System.Collections.Generic.List(Of ExcelFinding),
-                             scope As Microsoft.Office.Interop.Excel.Range)
-        Dim stepInfo As New ChatUndoStep(sheet)
+                             changes As System.Collections.Generic.List(Of ExcelFinding), scope As Microsoft.Office.Interop.Excel.Range,
+                             applied As System.Collections.Generic.HashSet(Of System.String), issues As CellWriteIssues)
+        Dim stepInfo As New ChatUndoStep(sheet, checkCells:=True)
         Try
             For Each hint In changes
-                If Not SameExcelWindow(Application.ActiveWindow, window) OrElse Application.ActiveSheet IsNot sheet OrElse
-                   window.SelectedSheets.Count <> 1 OrElse sheet.ProtectContents OrElse Not Application.Ready OrElse
-                   hint.Kind <> "spelling" OrElse hint.Replacement.Length = 0 OrElse Not hint.Cell.IsText Then
-                    Throw New System.InvalidOperationException()
-                End If
-                Dim cell As Microsoft.Office.Interop.Excel.Range = sheet.Range(hint.Cell.Address)
-                ' Excel can shift a pinned range when rows/columns move. The
-                ' same literal at the old address no longer authorises the edit.
-                If scope IsNot Nothing AndAlso (Not SameExcelObject(scope.Worksheet, sheet) OrElse
-                   Application.Intersect(scope, cell) Is Nothing) Then Throw New System.InvalidOperationException("Outside the reviewed selection.")
-                If CBool(cell.HasFormula) OrElse CBool(cell.MergeCells) OrElse CBool(cell.HasArray) OrElse cell.Hyperlinks.Count > 0 OrElse
-                   Not System.String.Equals(TryCast(cell.Value2, System.String), hint.Cell.Content, System.StringComparison.Ordinal) Then
-                    Throw New System.InvalidOperationException()
-                End If
-                ' A whole-cell rewrite must never discard mixed character formatting.
-                Dim style = cell.Font
-                For Each part As System.Object In New System.Object() {style.Name, style.Size, style.Bold, style.Italic, style.Color,
-                        style.Underline, style.Strikethrough, style.Subscript, style.Superscript}
-                    If part Is Nothing OrElse System.Convert.IsDBNull(part) Then Throw New System.InvalidOperationException()
-                Next
-                Dim before As New ChatCellImage(cell)
+                Dim source = hint.Cell
                 Try
-                    WriteLiteralCell(cell, hint.Proposed())
-                Finally
+                    If Not SameExcelWindow(Application.ActiveWindow, window) OrElse Application.ActiveSheet IsNot sheet OrElse
+                       window.SelectedSheets.Count <> 1 OrElse Not Application.Ready OrElse sheet.Name <> source.SheetName Then
+                        Throw New System.InvalidOperationException("Return to the reviewed worksheet, select one tab and retry.")
+                    End If
+                    If hint.Kind <> "spelling" OrElse hint.Replacement.Length = 0 OrElse Not source.IsText Then
+                        Throw New System.InvalidOperationException("Review this suggestion again.")
+                    End If
+                    Dim cell As Microsoft.Office.Interop.Excel.Range = sheet.Range(source.Address)
+                    ' A pinned selection can shift when the user inserts rows or columns.
+                    If scope IsNot Nothing AndAlso (Not SameExcelObject(scope.Worksheet, sheet) OrElse
+                       Application.Intersect(scope, cell) Is Nothing) Then Throw New System.InvalidOperationException("Select the original range and review it again.")
+                    Dim protectedSheet = sheet.ProtectContents
+                    If protectedSheet Then
+                        Dim reason = CellWriteBlock(cell)
+                        If reason.Length > 0 Then
+                            issues.Add(source.Row, source.Column, reason)
+                            Continue For
+                        End If
+                    End If
+                    If CBool(cell.HasFormula) OrElse CBool(cell.MergeCells) OrElse CBool(cell.HasArray) OrElse cell.Hyperlinks.Count > 0 OrElse
+                       Not System.String.Equals(TryCast(cell.Value2, System.String), source.Content, System.StringComparison.Ordinal) Then
+                        issues.Add(source.Row, source.Column, "Check the original text. Auto can only correct unchanged plain text outside merges, links and formulas")
+                        Continue For
+                    End If
+                    ' A whole-cell rewrite must never discard mixed character formatting.
+                    Dim style = cell.Font
+                    Dim formats As System.Object() = {style.Name, style.Size, style.Bold, style.Italic, style.Color,
+                        style.Underline, style.Strikethrough, style.Subscript, style.Superscript}
+                    If formats.Any(Function(part) part Is Nothing OrElse System.Convert.IsDBNull(part)) Then
+                        issues.Add(source.Row, source.Column, "Edit this cell manually to preserve mixed character formatting")
+                        Continue For
+                    End If
+                    Dim before As New ChatCellImage(cell)
+                    Dim proposed = hint.Proposed()
+                    Dim previousCount = stepInfo.Actions.Count
                     Try
-                        cell.NumberFormat = before.FormatCode
+                        before.WriteText(cell, proposed, protectedSheet)
+                    Catch denied As System.Runtime.InteropServices.COMException When protectedSheet AndAlso denied.ErrorCode = &H800A03EC
+                        If Not before.Unchanged(cell) Then Throw
+                        System.Diagnostics.Trace.WriteLine("ExcelAuto.Write " & source.Address & " " & denied.ErrorCode.ToString("X8"))
+                        issues.Add(source.Row, source.Column, "Excel refused the correction. Check the cell and its permissions")
+                        Continue For
                     Finally
-                        before.Record(cell, stepInfo)
+                        before.Record(cell, stepInfo, markCell:=False)
                     End Try
+                    If CBool(cell.HasFormula) OrElse Not System.String.Equals(TryCast(cell.Value2, System.String),
+                        proposed, System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Check the text in Excel.")
+                    applied.Add(source.Id)
+                    If stepInfo.Actions.Count > previousCount Then stepInfo.Glow?.AddCell(cell, source.Content, proposed)
+                Catch ex As System.Exception
+                    Throw New System.InvalidOperationException("Stopped at " & source.Id & ". " & ex.Message, ex)
                 End Try
-                If CBool(cell.HasFormula) OrElse Not System.String.Equals(TryCast(cell.Value2, System.String),
-                    hint.Proposed(), System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException()
             Next
         Finally
             If stepInfo.Actions.Count > 0 Then SaveChatStep(stepInfo)
@@ -179,8 +209,10 @@ Partial Public Class ThisAddIn
         Private ReadOnly _list As New System.Windows.Forms.FlowLayoutPanel With {.AutoScroll = True, .Dock = System.Windows.Forms.DockStyle.Fill, .FlowDirection = System.Windows.Forms.FlowDirection.TopDown, .WrapContents = False}
         Private ReadOnly _pauseButton As System.Windows.Forms.Button = ActionButton("Pause")
         Private ReadOnly _allButton As System.Windows.Forms.Button = ActionButton("Accept all spelling")
+        Private ReadOnly _glowButtons As New GlowButtons(Sub(key) Command(key, Nothing))
         Private ReadOnly _moreButton As System.Windows.Forms.Button = ActionButton("Show more")
         Private _started, _closing, _paused, _settings, _applying, _ticking, _refresh, _forced, _dirty, _recalculated As System.Boolean
+        Private _recalcDuringRead As System.Boolean
         Private _due As System.DateTime
         Private _scope As Microsoft.Office.Interop.Excel.Range
         Private _firstRow, _firstColumn, _lastRow, _lastColumn, _chunkRows, _chunkCols As System.Int32
@@ -199,6 +231,8 @@ Partial Public Class ThisAddIn
         Private _proofDone, _proofCount, _deepDone, _problemCount As System.Int32
         Private _summary As System.String = ""
         Private _notice As System.String = ""
+        Private _actionIssue As System.String = ""
+        Private _inputPermissions As System.String = ""
         Private _limited As System.Boolean
         Private _hints As New System.Collections.Generic.List(Of ExcelFinding)()
         Private ReadOnly _ignored As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
@@ -244,6 +278,7 @@ Partial Public Class ThisAddIn
             AddAction("Clear hints", "clearHints")
             _buttons.Controls.Add(_allButton)
             _buttons.Controls.Add(_moreButton)
+            _buttons.Controls.Add(_glowButtons)
             _options.Controls.AddRange(New System.Windows.Forms.Control() {_language, _content, _compare,
                 New System.Windows.Forms.Label With {.Text = "Typing pause (s)", .AutoSize = True}, _idle,
                 New System.Windows.Forms.Label With {.Text = "Review priorities", .AutoSize = True}, _guidance})
@@ -389,6 +424,7 @@ Partial Public Class ThisAddIn
             ElseIf _dirty AndAlso _on.Checked AndAlso Not _paused Then
                 _timer.Start()
             End If
+            RefreshGlow()
             PublishCards()
         End Sub
 
@@ -502,10 +538,12 @@ Partial Public Class ThisAddIn
         Private Sub ChangeSheet(sheet As Microsoft.Office.Interop.Excel.Worksheet)
             StopWork()
             Target = sheet
+            ReportCorrection("")
             _name = sheet.Name
             ' Changing worksheets alone never authorises a new selection.
             _scope = Nothing
             _sheets.Clear()
+            _sourceNames.Clear()
             _bounds.Clear()
             _layout = ""
             _previous.Clear()
@@ -549,7 +587,10 @@ Partial Public Class ThisAddIn
                     ChangeSheet(Target)
                     CaptureSelection()
                 End If
-                If sender Is _on Then _paused = False
+                If sender Is _on Then
+                    _paused = False
+                    ReportCorrection("")
+                End If
                 Schedule(False, True)
                 PublishCards()
             Catch ex As System.Exception
@@ -587,7 +628,11 @@ Partial Public Class ThisAddIn
                 If otherSheet Then
                     _refresh = True
                 ElseIf area Is Nothing Then
-                    If _formulaChunks.Count = 0 OrElse _recalculated OrElse _nextRow > 0 Then Return
+                    If _nextRow > 0 Then
+                        _recalcDuringRead = True
+                        Return
+                    End If
+                    If _formulaChunks.Count = 0 OrElse _recalculated Then Return
                     If _work IsNot Nothing Then
                         _recalculated = True
                         Return
@@ -615,6 +660,7 @@ Partial Public Class ThisAddIn
             End Try
         End Sub
 
+        Private ReadOnly _sourceNames As New System.Collections.Generic.List(Of System.String)()
         Private ReadOnly _compare As System.Windows.Forms.CheckBox = Flag("Compare visible worksheets", False)
         Private ReadOnly _sheets As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)()
         Private ReadOnly _bounds As New System.Collections.Generic.List(Of System.Drawing.Rectangle)()
@@ -649,7 +695,8 @@ Partial Public Class ThisAddIn
         End Sub
 
         Private Function BeginRead() As System.Boolean
-            If Not _whole.Checked AndAlso _scope Is Nothing Then
+            If Not _whole.Checked AndAlso (_scope Is Nothing OrElse _scope.Areas.Count <> 1 OrElse Not SameExcelObject(_scope.Worksheet, Target)) Then
+                _scope = Nothing
                 _hints.Clear()
                 _previous.Clear()
                 PublishCards()
@@ -657,6 +704,7 @@ Partial Public Class ThisAddIn
                 Return False
             End If
             _sheets.Clear()
+            _sourceNames.Clear()
             _bounds.Clear()
             _sheets.Add(Target)
             If _whole.Checked AndAlso _compare.Checked Then
@@ -667,6 +715,7 @@ Partial Public Class ThisAddIn
             Dim layout As New System.Text.StringBuilder()
             Dim total As System.Int64 = 0
             For Each sheet In _sheets
+                _sourceNames.Add(sheet.Name)
                 Dim data As Microsoft.Office.Interop.Excel.Range = sheet.UsedRange
                 If Not _whole.Checked Then data = _host.Application.Intersect(data, _scope)
                 If data Is Nothing Then
@@ -693,6 +742,7 @@ Partial Public Class ThisAddIn
                 _refresh = True
             End If
             _reading = 0
+            _recalcDuringRead = False
             StartSheet()
             Return True
         End Function
@@ -807,6 +857,15 @@ Partial Public Class ThisAddIn
             _refresh = False
             _recalculated = False
             _touched.Clear()
+            If _recalcDuringRead AndAlso _formulaChunks.Count > 0 Then
+                ' Never publish or submit a mixture of pre- and post-calculation values.
+                ' Keep the text chunks. The next pass reads only the formula chunks.
+                _dirty = True
+                _recalculated = True
+                _due = System.DateTime.UtcNow.AddSeconds(CInt(_idle.Value))
+                Status("Refreshing recalculated cells…")
+                Return
+            End If
             _current = New System.Collections.Generic.Dictionary(Of System.String, ExcelReviewCell)(System.StringComparer.Ordinal)
             Dim proof As New System.Collections.Generic.List(Of ExcelReviewCell)()
             Dim all As New System.Collections.Generic.List(Of ExcelReviewCell)()
@@ -842,6 +901,7 @@ Partial Public Class ThisAddIn
             _problemCount = 0
             _limited = False
             _notice = ""
+            _inputPermissions = InputPermissions()
             _dueLanguage = proof.ToArray()
             _dueContent = all.ToArray()
             PublishCards()
@@ -852,7 +912,38 @@ Partial Public Class ThisAddIn
             Return h.Kind = "spelling" OrElse h.Kind = "grammar" OrElse h.Kind = "punctuation"
         End Function
 
+        Private Function InputPermissions() As System.String
+            Try
+                If _bounds.Count = 0 OrElse Not Target.ProtectContents Then Return ""
+                Dim bounds = _bounds(0)
+                Dim probes As System.Int32 = 32
+                Dim accessInfo = ChatTurn.ProtectionMap(Target, bounds.Top, bounds.Left, bounds.Height, bounds.Width, probes, 192)
+                Dim address = ExcelReviewCell.A1(bounds.Top, bounds.Left) & ":" & ExcelReviewCell.A1(bounds.Bottom - 1, bounds.Right - 1)
+                Dim data = New With {.sheet = Target.Name, .area = address, .inputs = If(accessInfo = "", "protected, individual permissions unknown", accessInfo)}
+                Return """inputPermissions"":" & Newtonsoft.Json.JsonConvert.SerializeObject(data) & ","
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("ExcelAuto.Permissions " & ex.HResult.ToString("X8"))
+                Return ""
+            End Try
+        End Function
+
+        Private Function ReviewSourcesCurrent() As System.Boolean
+            If Not SameExcelObject(ReviewSheet(), Target) OrElse _sheets.Count <> _sourceNames.Count Then Return False
+            For i As System.Int32 = 0 To _sheets.Count - 1
+                Dim sheet = _sheets(i)
+                If sheet.Name <> _sourceNames(i) OrElse Not SameExcelObject(sheet.Parent, Book) OrElse
+                    sheet.Visible <> Microsoft.Office.Interop.Excel.XlSheetVisibility.xlSheetVisible Then Return False
+            Next
+            Return True
+        End Function
+
         Private Sub NextReview()
+            If Not ReviewSourcesCurrent() Then
+                _hints.Clear()
+                Schedule(False, True)
+                PublishCards()
+                Return
+            End If
             Dim batch As ExcelReviewCell()
             If _dueLanguage IsNot Nothing AndAlso _dueLanguage.Length > 0 Then
                 _proofing = True
@@ -877,6 +968,7 @@ Partial Public Class ThisAddIn
             Dim runtime = ThisAddIn._context
             Dim proofing = _proofing
             Dim priority = _guidance.Text
+            Dim permissions = _inputPermissions
             Dim restricted = Not _whole.Checked OrElse (proofing AndAlso batch.Length <> _proofCount)
             _cancel = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(_host.HostWindowLifetimeToken)
             Dim cancellation = _cancel.Token
@@ -885,11 +977,17 @@ Partial Public Class ThisAddIn
             _batchStart = If(proofing, _proofDone, 0)
             _lastCompleted = 0
             _work = System.Threading.Tasks.Task.Run(Of ExcelAutoReview.Result)(
-                Function() ExcelAutoReview.RunAsync(runtime, batch, proofing, priority, restricted, cancellation, progressInfo), cancellation)
+                Function() ExcelAutoReview.RunAsync(runtime, batch, proofing, priority, restricted, cancellation, progressInfo, permissions), cancellation)
             Progress()
         End Sub
 
         Private Sub Receive()
+            If Not ReviewSourcesCurrent() OrElse _recalculated Then
+                _hints.Clear()
+                Schedule(False, True)
+                PublishCards()
+                Return
+            End If
             Dim result = _work.GetAwaiter().GetResult()
             _work = Nothing
             _cancel.Dispose()
@@ -1052,7 +1150,7 @@ Partial Public Class ThisAddIn
             _summary = text
             _detail = If(detail.Length = 0, text, detail)
             _attention = attention
-            _state.Text = CountCaption() & " · " & _summary & If(_detail <> text, System.Environment.NewLine & _detail, "")
+            RefreshNativeStatus()
             _view?.RefreshView()
         End Sub
 
@@ -1060,8 +1158,15 @@ Partial Public Class ThisAddIn
             Return If(_page < _hints.Count, _page.ToString() & " of ", "") & _hints.Count.ToString() & If(_hints.Count = 1, " hint", " hints")
         End Function
 
+        Friend Sub RefreshGlow()
+            If _closing OrElse IsDisposed Then Return
+            _glowButtons.Display(_host.GlowFor(OwnerWindow), Not _applying)
+            _view?.RefreshView()
+        End Sub
+
         Private Function Presentation() As System.Object
             Return New With {.mode = "review", .host = "Excel", .sheetReview = True, .name = _name, .floating = Floating(),
+                .glow = _host.GlowFor(OwnerWindow),
                 .onLabel = "On", .settings = _settings, .status = _summary, .canConfigure = True, .canClear = _hints.Count > 0,
                 .progress = New With {.first = _summary, .second = "", .detail = _detail, .attention = _attention},
                 .cardRevision = _revision, .spellingRevision = _revision, .count = CountCaption(), .moreHints = _hints.Count > _page,
@@ -1075,7 +1180,7 @@ Partial Public Class ThisAddIn
         Private Sub PublishCards()
             If _closing OrElse IsDisposed Then Return
             _revision += 1
-            _state.Text = CountCaption() & " · " & _summary & If(_detail <> _summary, System.Environment.NewLine & _detail, "")
+            RefreshNativeStatus()
             _allButton.Enabled = _on.Checked AndAlso _hints.Exists(Function(h) h.Replacement.Length > 0)
             _allButton.Visible = _allButton.Enabled
             _moreButton.Visible = _page < _hints.Count
@@ -1152,7 +1257,7 @@ Partial Public Class ThisAddIn
         ' Choose the closest legal scroll origin in worksheet points. Searching
         ' cell boundaries handles uneven sizes and hidden rows without walking
         ' the worksheet or reading any additional cell contents.
-        Private Shared Function CenteredStart(sheet As Microsoft.Office.Interop.Excel.Worksheet,
+        Friend Shared Function CenteredStart(sheet As Microsoft.Office.Interop.Excel.Worksheet,
                                               vertical As System.Boolean, first As System.Int32, index As System.Int32,
                                               position As System.Double, space As System.Double) As System.Int32
             If index < first Then Return 0 ' This axis is frozen.
@@ -1244,25 +1349,40 @@ Partial Public Class ThisAddIn
             Return Nothing
         End Function
 
-        Private Shared Function CellEvidence(source As ExcelReviewCell) As System.Object
-            If source Is Nothing Then Return Nothing
-            Return New With {.address = source.Id, .value = source.Content, .literalText = source.IsText,
+        Private Function CellEvidence(source As ExcelReviewCell, cell As Microsoft.Office.Interop.Excel.Range) As System.Object
+            If source Is Nothing OrElse cell Is Nothing Then Return Nothing
+            Dim accessInfo As System.String = "read-only reference"
+            If SameExcelObject(cell.Worksheet, Target) Then
+                Try
+                    accessInfo = If(Not Target.ProtectContents, "no worksheet protection",
+                        If(CellWriteBlock(cell) = "", "editable input", "blocked or unverified input"))
+                Catch ex As System.Runtime.InteropServices.COMException
+                    System.Diagnostics.Trace.WriteLine("ExcelAuto.DiscussPermission " & ex.HResult.ToString("X8"))
+                    accessInfo = "unknown"
+                End Try
+            End If
+            Return New With {.address = source.Id, .inputAccess = accessInfo, .value = source.Content, .literalText = source.IsText,
                              .formula = source.Formula, .r1c1 = source.RelativeFormula, .run = source.Pattern,
                              .represented = source.Represented}
         End Function
 
-        Private Function DiscussionFor(hint As ExcelFinding) As Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion
+        Private Function DiscussionFor(hint As ExcelFinding, owner As ChatTurn) As Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion
             If _closing OrElse IsDisposed OrElse Not ReviewOpen() OrElse Not SameExcelObject(ActiveSheet(), Target) OrElse
                 Not _hints.Contains(hint) Then Return Nothing
-            If CurrentCell(hint.Cell) Is Nothing OrElse (hint.Related IsNot Nothing AndAlso CurrentCell(hint.Related) Is Nothing) Then
+            Dim primaryCell = CurrentCell(hint.Cell)
+            Dim relatedCell As Microsoft.Office.Interop.Excel.Range = Nothing
+            If primaryCell IsNot Nothing AndAlso hint.Related IsNot Nothing Then relatedCell = CurrentCell(hint.Related)
+            If primaryCell Is Nothing OrElse (hint.Related IsNot Nothing AndAlso relatedCell Is Nothing) Then
                 Schedule(False, True)
                 Status("The source changed. Refreshing the review.")
                 Return Nothing
             End If
             If Not SameExcelObject(ActiveSheet(), Target) OrElse Not _hints.Contains(hint) Then Return Nothing
+            owner.WatchFinding(primaryCell, hint.Cell)
+            If relatedCell IsNot Nothing Then owner.WatchFinding(relatedCell, hint.Related)
             Dim title = hint.Cell.Id & If(hint.Related Is Nothing, "", " ↔ " & hint.Related.Id)
             Return New Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion(hint.Kind, title,
-                New With {.host = "Excel", .worksheet = Target.Name, .source = CellEvidence(hint.Cell), .related = CellEvidence(hint.Related),
+                New With {.host = "Excel", .worksheet = Target.Name, .source = CellEvidence(hint.Cell, primaryCell), .related = CellEvidence(hint.Related, relatedCell),
                           .note = hint.Note, .quote = hint.Quote, .replacement = hint.Replacement})
         End Function
 
@@ -1304,11 +1424,23 @@ Partial Public Class ThisAddIn
                             Status("Return to this worksheet to discuss the finding.")
                             Return
                         End If
-                        _host.ShowChatInWindow(OwnerWindow, Function() DiscussionFor(hint))
+                        _host.ShowChatInWindow(OwnerWindow, Function(owner) DiscussionFor(hint, owner))
                 End Select
             Catch ex As System.Exception
                 Problem(ex, "The source is unavailable. Return to the original worksheet and choose Review all.")
             End Try
+        End Sub
+
+        Private Sub RefreshNativeStatus()
+            _state.Text = If(_actionIssue <> "", _actionIssue & System.Environment.NewLine, "") &
+                CountCaption() & " · " & _summary & If(_detail <> _summary, System.Environment.NewLine & _detail, "")
+        End Sub
+
+        Private Sub ReportCorrection(message As System.String)
+            If _closing OrElse IsDisposed Then Return
+            _actionIssue = message
+            RefreshNativeStatus()
+            _view?.Post(New With {.reviewActionIssue = message})
         End Sub
 
         Private Sub ApplyCorrections(items As System.Collections.Generic.List(Of ExcelFinding))
@@ -1317,41 +1449,60 @@ Partial Public Class ThisAddIn
                 Status("Return to this worksheet to apply corrections.")
                 Return
             End If
-            If Not _whole.Checked AndAlso _scope Is Nothing Then Return
+            If Not ReviewSourcesCurrent() OrElse (Not _whole.Checked AndAlso
+                (_scope Is Nothing OrElse _scope.Areas.Count <> 1 OrElse Not SameExcelObject(_scope.Worksheet, Target))) Then
+                Schedule(False, True)
+                ReportCorrection("The review scope changed. Check the selected cells and choose Review all.")
+                Return
+            End If
             Dim changes As New System.Collections.Generic.List(Of ExcelFinding)()
+            Dim applied As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.Ordinal)
+            Dim issues As New CellWriteIssues()
             Dim sheetName = Target.Name
             For Each group In items.Where(Function(h) h.Replacement <> "" AndAlso h.Cell.SheetName = sheetName).GroupBy(Function(h) h.Cell.Id)
                 Dim first = group.First()
                 Dim text = first.Cell.Content
                 Dim edits = group.OrderByDescending(Function(h) h.Cell.Content.IndexOf(h.Quote, System.StringComparison.Ordinal))
                 Dim bound = text.Length
+                Dim overlap As System.Boolean = False
                 For Each edit In edits
                     Dim start = first.Cell.Content.IndexOf(edit.Quote, System.StringComparison.Ordinal)
                     If start < 0 OrElse start + edit.Quote.Length > bound Then
-                        Status("Overlapping suggestions. Apply these individually.")
-                        Return
+                        overlap = True
+                        Exit For
                     End If
                     text = text.Remove(start, edit.Quote.Length).Insert(start, edit.Replacement)
                     bound = start
                 Next
-                If text.Length > 32767 Then Return
+                If overlap Then
+                    issues.Add(first.Cell.Row, first.Cell.Column, "Apply overlapping suggestions individually")
+                    Continue For
+                End If
+                If text.Length > 32767 OrElse text.IndexOf(Microsoft.VisualBasic.ChrW(0)) >= 0 Then
+                    issues.Add(first.Cell.Row, first.Cell.Column, "Shorten the result to 32,767 characters and remove invalid characters")
+                    Continue For
+                End If
                 changes.Add(New ExcelFinding With {.Cell = first.Cell, .Kind = "spelling", .Quote = first.Cell.Content, .Replacement = text})
             Next
-            If changes.Count = 0 Then Return
+            If changes.Count = 0 AndAlso issues.Count = 0 Then Return
             _applying = True
-            Dim failed As System.Boolean = False
+            Dim failure As System.String = ""
             Try
-                _host.CorrectCells(Target, OwnerWindow, changes, If(_whole.Checked, Nothing, _scope))
+                _host.CorrectCells(Target, OwnerWindow, changes, If(_whole.Checked, Nothing, _scope), applied, issues)
             Catch ex As System.Exception
-                failed = True
-                System.Diagnostics.Trace.WriteLine("ExcelAuto.Apply " & ex.GetType().Name)
+                failure = ex.Message & " Check the sheet before retrying."
+                System.Diagnostics.Trace.WriteLine("ExcelAuto.Apply " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
             Finally
                 _applying = False
             End Try
-            If Not failed Then _hints.RemoveAll(Function(h) changes.Exists(Function(edit) edit.Cell Is h.Cell))
-            Schedule(False)
+            _hints.RemoveAll(Function(h) applied.Contains(h.Cell.Id))
+            If applied.Count > 0 OrElse failure <> "" Then Schedule(False)
             PublishCards()
-            If failed Then Status("Check the cells. Some changes may already be visible.", "The target changed, is protected or needs manual editing. Use Red Ink Undo for applied changes.", True)
+            Dim message = (issues.Describe(sheetName) & " " & failure).Trim()
+            If message <> "" AndAlso applied.Count > 0 Then
+                message = "Updated " & applied.Count.ToString() & If(applied.Count = 1, " cell. ", " cells. ") & message
+            End If
+            ReportCorrection(message)
         End Sub
 
         Private Sub Command(key As System.String, data As Newtonsoft.Json.Linq.JObject)
@@ -1384,12 +1535,17 @@ Partial Public Class ThisAddIn
                         _ignored.Clear()
                         Schedule(False, True)
                     Case "clearHints"
+                        ReportCorrection("")
                         For Each item In _hints
                             _ignored.Add(item.Key())
                         Next
                         _hints.Clear()
+                    Case "replayGlow", "nextGlow", "previousGlowValue", "nextGlowValue"
+                        If ReviewOpen() AndAlso SameExcelObject(ActiveSheet(), Target) Then _host.ShowCellGlow(OwnerWindow, key)
+                        Return
                     Case "reviewAll"
                         If Not _on.Checked OrElse _paused Then Return
+                        ReportCorrection("")
                         If _settings Then Command("settings", Nothing)
                         If Not _whole.Checked Then
                             ' Invalidate all outstanding card actions before
@@ -1402,7 +1558,11 @@ Partial Public Class ThisAddIn
                     Case "moreHints"
                         _page += 24
                     Case "apply"
-                        If data Is Nothing OrElse CInt(data("revision")) = _revision Then ApplyCorrections(_hints)
+                        If data Is Nothing OrElse CInt(data("revision")) = _revision Then
+                            ApplyCorrections(_hints)
+                        Else
+                            ReportCorrection("The suggestions changed. Check the current cards before accepting them.")
+                        End If
                         Return
                     Case "card"
                         CardAction(CInt(data("id")))

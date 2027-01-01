@@ -172,7 +172,7 @@ Namespace SharedLibrary
                     )
 
                 Try
-                    System.IO.Compression.ZipFile.ExtractToDirectory(docxPath, tempDirectory)
+                    ExtractSavedPackage(docxPath, tempDirectory)
 
                     Dim wordDirectory As System.String = System.IO.Path.Combine(tempDirectory, "word")
                     Dim documentXmlPath As System.String = System.IO.Path.Combine(wordDirectory, "document.xml")
@@ -304,7 +304,7 @@ Namespace SharedLibrary
                     Return result
 
                 Catch ex As System.Exception
-                    Return ReportLegacyTextReaderError("Error reading .docx: " & ex.Message, readError)
+                    Return ReportLegacyTextReaderError("Error reading .docx: " & ImportError(ex), readError)
 
                 Finally
                     Try

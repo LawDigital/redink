@@ -376,6 +376,7 @@
     <Compile Include="ThisAddIn.ChatChartParts.vb" />
     <Compile Include="ThisAddIn.ChatMove.vb" />
     <Compile Include="ThisAddIn.ChatUndo.vb" />
+    <Compile Include="ThisAddIn.CellGlow.vb" />
     <Compile Include="ThisAddIn.ChatContext.vb" />
     <Compile Include="ThisAddIn.InkyAuto.vb" />
     <Compile Include="ExcelAutoReview.vb" />

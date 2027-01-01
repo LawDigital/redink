@@ -18,7 +18,7 @@
 ' - Stores bounded transcripts per workbook and sheet, window geometry and user options.
 ' - Restores conversation roles for subsequent turns. Drafts remain in this session.
 ' - Prompt Construction: Builds a system prompt from SharedContext plus optional worksheet
-'   (entire UsedRange) or selection data. Additional worksheets may be injected via a trigger.
+'   (entire UsedRange) or selection data. Reference sheets persist per open source tab or apply once via (addws).
 ' - Worksheet Access: Uses Microsoft.Office.Interop.Excel to read ActiveWorkbook / ActiveSheet,
 '   UsedRange, and current Selection; verifies availability before including content.
 ' - Command Execution: Parses embedded command blocks in LLM responses and applies resulting
@@ -150,7 +150,7 @@ Public Class frmAIChat
     Private Const PersistedContextFileName As String = "redink-excelchatcontext.txt"
 
     Private Shared ReadOnly SupportedContextExtensions As String() = {
-        ".txt", ".rtf", ".doc", ".docx", ".pdf", ".pptx", ".ini", ".csv", ".log",
+        ".txt", ".rtf", ".doc", ".docx", ".xlsx", ".pdf", ".pptx", ".ini", ".csv", ".log",
         ".json", ".xml", ".html", ".htm", ".md", ".vb", ".cs", ".js", ".ts",
         ".py", ".java", ".cpp", ".c", ".h", ".sql", ".yaml", ".yml"
     }
@@ -356,6 +356,11 @@ Public Class frmAIChat
 
         pnlCheckboxes.Controls.Add(chkIncludeselection)
         pnlCheckboxes.Controls.Add(chkIncludeDocText)
+        pnlCheckboxes.Controls.Add(_moreSheets)
+        AddHandler _moreSheets.Click, Sub() ChooseChatSheets()
+        AddHandler btnSend.EnabledChanged, Sub() RefreshSheetButton()
+        AddHandler chkIncludeDocText.CheckedChanged, Sub() RefreshSheetButton()
+        AddHandler chkIncludeselection.CheckedChanged, Sub() RefreshSheetButton()
         pnlCheckboxes.Controls.Add(chkPermitCommands)
         pnlCheckboxes.Controls.Add(chkStayOnTop)
         pnlCheckboxes.Controls.Add(chkInkyMemory)
@@ -435,7 +440,7 @@ Public Class frmAIChat
 
     ' A card may be the first operation that opens Chat. The callback reads
     ' the original window only after docking and context restoration are done.
-    Private _pendingFinding As System.Func(Of Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion)
+    Private _pendingFinding As System.Func(Of ThisAddIn.ChatTurn, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion)
     Private _restoringChat As System.Boolean = True
     Private _finding As Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion
     Private _findingOwner As ThisAddIn.ChatTurn
@@ -464,7 +469,7 @@ Public Class frmAIChat
         Try
             _conversation.SetBusy(True)
             Dim owner As New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow(), captureCells:=False)
-            Dim finding = prepare.Invoke()
+            Dim finding = prepare.Invoke(owner)
             If finding Is Nothing OrElse Not owner.Current(False) Then
                 AppendSystemError("The worksheet or finding changed. Return to Inky Auto and review it again.")
                 Return
@@ -481,6 +486,12 @@ Public Class frmAIChat
             Dim raw = Await SharedMethods.LLM(_context, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion.Guidance,
                 finding.Request(), "", "", 0, _useSecondApi, True, cancellationToken:=_chatLifetimeCts.Token)
             If ChatLifetimeEnded Then Return
+            If Not owner.FindingCurrent() Then
+                _finding = Nothing
+                _findingOwner = Nothing
+                AppendSystemError("The worksheet or cells changed. Review the current finding in Inky Auto.")
+                Return
+            End If
             Dim answer = finding.Answer(raw)
             Await UpdateUIAsync(Sub()
                                     AppendToChatHistory(Environment.NewLine & AN5 & ": " & answer & Environment.NewLine, "assistant", Environment.NewLine.Length)
@@ -524,6 +535,10 @@ Public Class frmAIChat
             Dim writeAllowed As System.Boolean = My.Settings.DoCommands AndAlso chkPermitCommands.Checked
             Dim vbaSession As System.Object = _vbaGrant
             Dim turn As ThisAddIn.ChatTurn = Nothing
+            If writeAllowed AndAlso Not Globals.ThisAddIn.Application.EnableEvents Then
+                writeAllowed = False
+                AppendSystemMessage("Excel change notifications are off. Chat cannot monitor edits, so this request is read-only.")
+            End If
             If includeData OrElse (writeAllowed AndAlso Globals.ThisAddIn.Application.ActiveWorkbook IsNot Nothing) Then
                 turn = New ThisAddIn.ChatTurn(Globals.ThisAddIn.Application, ExcelRequestWindow(), captureCells:=includeData)
                 _pendingExcelTurn = turn
@@ -563,20 +578,32 @@ Public Class frmAIChat
             Dim conversationSoFar As String = BuildConversationString(_chatHistory)
 
             Dim extras As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)()
+            If includeData Then
+                Dim missing As System.Boolean
+                extras = Globals.ThisAddIn.ChatReferences(turn.Target, missing)
+                If missing Then Throw New System.InvalidOperationException("An additional worksheet was closed, hidden or deleted. Review the selection with + beside Worksheet and retry.")
+            End If
             If userPrompt.IndexOf(ExtWSTrigger, System.StringComparison.OrdinalIgnoreCase) >= 0 Then
                 If Not includeData Then
                     ExcelChatMessage("Enable Worksheet or Selection before choosing additional sheets.")
                     Return
                 End If
-                extras = Globals.ThisAddIn.PickChatSheets(turn.Target)
-                If extras Is Nothing Then Return
-                If extras.Count = 0 Then
+                Dim oneTime = Globals.ThisAddIn.PickChatSheets(turn.Target)
+                If oneTime Is Nothing Then Return
+                If oneTime.Count = 0 Then
                     ExcelChatMessage("No other worksheets are open in this Excel instance.")
                     Return
                 End If
+                For Each candidate In oneTime
+                    If Not extras.Exists(Function(item) ThisAddIn.SameExcelObject(item, candidate)) Then extras.Add(candidate)
+                Next
                 userPrompt = System.Text.RegularExpressions.Regex.Replace(userPrompt, System.Text.RegularExpressions.Regex.Escape(ExtWSTrigger), "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim()
             End If
 
+            If userPrompt.Length = 0 Then
+                ExcelChatMessage("Include your question with (addws), or choose + beside Worksheet to remember the sheets.")
+                Return
+            End If
             Dim fullPrompt As New System.Text.StringBuilder()
             If Not System.String.IsNullOrWhiteSpace(_loadedContextContent) Then
                 fullPrompt.AppendLine("External context supplied as data:")
@@ -587,16 +614,24 @@ Public Class frmAIChat
             Dim discussion As Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion = Nothing
             If _finding IsNot Nothing AndAlso _findingOwner IsNot Nothing AndAlso _findingOwner.Current(False) AndAlso
                 ThisAddIn.SameExcelObject(_findingOwner.Target, Globals.ThisAddIn.Application.ActiveSheet) Then
+                If Not _findingOwner.FindingCurrent() Then
+                    _finding = Nothing
+                    _findingOwner = Nothing
+                    Throw New System.InvalidOperationException("The cells behind the Inky Auto finding changed. The old finding was removed. Review it again or resend your question with the current data.")
+                End If
                 discussion = _finding
+                If turn IsNot Nothing Then turn.DiscussionOwner = _findingOwner
                 SystemPrompt &= System.Environment.NewLine & Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion.FollowUp
                 fullPrompt.AppendLine(Newtonsoft.Json.JsonConvert.SerializeObject(New With {.inkyAuto = discussion.ModelData()}))
             End If
             fullPrompt.AppendLine("User: " & userPrompt)
             If includeData Then
                 turn.Include(wholeSheet, extras)
+                SystemPrompt &= System.Environment.NewLine & ThisAddIn.ChatTurn.ReferenceGuide
                 If vbaSession IsNot Nothing AndAlso writeAllowed Then
                     turn.Objects.VbaAllowed = Function() Not ChatLifetimeEnded AndAlso _vbaGrant Is vbaSession AndAlso _vbaSwitch.Checked AndAlso
                         chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso SameExcelGrant(wholeSheet) AndAlso turn.Current(True) AndAlso
+                        Globals.ThisAddIn.Application.EnableEvents AndAlso
                         modelName = If(secondApi, _context.INI_Model_2, _context.INI_Model)
                 End If
                 If My.Settings.ExcelChatPrograms Then
@@ -691,7 +726,13 @@ Public Class frmAIChat
                     Throw New System.InvalidOperationException("The worksheet, scope or model changed. No edits were applied.")
                 End If
                 If Not ThisAddIn.ChatTurn.IsRequest(aiResponseOriginal) Then
-                    If includeData Then turn.RequireComplete()
+                    If includeData Then
+                        turn.RequireComplete()
+                        If round < ThisAddIn.ChatTurn.MaxReads AndAlso turn.RequestReferenceEvidence() Then
+                            _conversation.ShowProgress("Checking large worksheet ranges…")
+                            Continue For
+                        End If
+                    End If
                     Exit For
                 End If
                 If Not includeData Then Throw New System.InvalidOperationException("Enable Worksheet or Selection for range reads.")
@@ -723,6 +764,11 @@ Public Class frmAIChat
                 Return
             End If
 
+            If discussion IsNot Nothing AndAlso (_findingOwner Is Nothing OrElse Not _findingOwner.FindingCurrent()) Then
+                Throw New System.InvalidOperationException("The cells behind the finding changed. Review them before retrying.")
+            End If
+            If turn IsNot Nothing Then turn.ValidateInputs()
+
             ' Decode machine data before touching whitespace, bullets or Markdown.
             Dim richReply As System.String = ""
             Dim plan As ThisAddIn.ChatActions = Nothing
@@ -735,6 +781,9 @@ Public Class frmAIChat
                         Throw New System.FormatException("Incomplete or duplicate memory block.")
                     End If
                     plan = ThisAddIn.ChatActions.Decode(Globals.ThisAddIn, richReply, If(turn Is Nothing, Nothing, turn.Objects))
+                    If plan.HasChanges AndAlso includeData AndAlso turn.UnreadPrimaryIndex() Then
+                        Throw New System.InvalidOperationException("Inky only saw an overview of the primary range. Select the cells to change or specify a smaller range and retry. No changes were applied.")
+                    End If
                     If attempt > 0 AndAlso plan.HasChanges AndAlso plan.VbaBody Is Nothing Then
                         Throw New System.InvalidOperationException("The second proposal did not contain a standalone VBA program. No changes were made.")
                     End If
@@ -767,6 +816,7 @@ Public Class frmAIChat
                     Throw New System.InvalidOperationException("No complete VBA proposal was received. No edits were applied.")
                 End If
             Next
+            Dim coverage = If(includeData, turn.ReferenceNotice(), "")
             Dim hasActions As System.Boolean = plan IsNot Nothing AndAlso plan.HasChanges
             Dim aiResponse As System.String = richReply.TrimEnd()
             If aiResponse.Length > 0 Then
@@ -785,6 +835,7 @@ Public Class frmAIChat
                                         AppendToChatHistory(Environment.NewLine & $"{AN5}: " & aiResponse.TrimEnd().Replace(vbCrLf, Environment.NewLine).Replace(vbLf, Environment.NewLine) & Environment.NewLine, "assistant", Environment.NewLine.Length)
                                         _conversation.AppendMessage("assistant", aiResponse, richReply)
                                     End If
+                                    If coverage.Length > 0 Then AppendSystemMessage(coverage)
                                     If actionFailure.Length > 0 Then
                                         AppendSystemError(actionFailure)
                                     ElseIf writeAllowed AndAlso chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso
@@ -801,8 +852,15 @@ Public Class frmAIChat
                                                 ApplyChatVba(turn, plan.VbaBody, richReply)
                                                 Return
                                             End If
-                                            ' Our own writes also raise SheetChange.
-                                            _pendingExcelTurn = Nothing
+                                            ' The formula and object approvals can pump Office events.
+                                            ' Keep observing through preflight. Only our own edits may echo.
+                                            plan.BeforeChatWrite =
+                                                Sub()
+                                                    If _pendingExcelTurn IsNot turn Then Throw New System.InvalidOperationException("The active Excel request changed. Please retry.")
+                                                    If Not Globals.ThisAddIn.Application.EnableEvents Then Throw New System.InvalidOperationException("Excel change notifications are off. No edits were applied.")
+                                                    turn.ValidateInputs()
+                                                    _pendingExcelTurn = Nothing
+                                                End Sub
                                             ApplyChatResponse(plan, turn.Target, Function() turn.Current(True) AndAlso
                                                 chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso (Not includeData OrElse SameExcelGrant(wholeSheet)), turn.Objects)
                                         Else
@@ -1356,7 +1414,8 @@ Public Class frmAIChat
             Dim allowed As System.Func(Of System.Boolean) =
                 Function() Not ChatLifetimeEnded AndAlso chkPermitCommands.Checked AndAlso My.Settings.DoCommands AndAlso
                     (current Is Nothing OrElse current.Invoke())
-            AppendSystemMessage(plan.Execute(Globals.ThisAddIn, sheet, allowed, scope:=scope))
+            Dim receipt = plan.Execute(Globals.ThisAddIn, sheet, allowed, scope:=scope, useCellPermissions:=True)
+            AppendSystemMessage(receipt, isFailure:=plan.SkippedCells > 0)
         Catch ex As System.OperationCanceledException
             AppendSystemMessage(ex.Message)
         Catch ex As System.Exception
@@ -1566,22 +1625,15 @@ Public Class frmAIChat
         Dim restoredDocuments As New System.Collections.Generic.List(Of ContextDocument)
 
         For Each sourcePath As String In documentPaths
-            If String.IsNullOrWhiteSpace(sourcePath) OrElse
-               Not System.IO.File.Exists(sourcePath) Then
+            If System.String.IsNullOrWhiteSpace(sourcePath) Then Continue For
+            Dim result = Await LoadSingleContextFileAsync(sourcePath, False)
+            If ChatLifetimeEnded Then Return 0
+            Dim failure = result.ContextFailure()
+            If failure IsNot Nothing Then
+                AppendSystemError(System.IO.Path.GetFileName(sourcePath) & " — " & failure)
                 Continue For
             End If
-
-            Dim result =
-                Await LoadSingleContextFileAsync(
-                    sourcePath,
-                    False)
-
-            If String.IsNullOrWhiteSpace(result.Content) OrElse
-               result.Content.StartsWith(
-                   "Error:",
-                   System.StringComparison.OrdinalIgnoreCase) Then
-                Continue For
-            End If
+            If result.ImportWarning().Length > 0 Then AppendSystemError(System.IO.Path.GetFileName(sourcePath) & " — " & result.ImportWarning())
 
             restoredDocuments.Add(
                 New ContextDocument(
@@ -1690,10 +1742,10 @@ Public Class frmAIChat
 
     Private Function GetContextDragDropFilter() As String
         If ThisAddIn.INI_AllowLegacyDocFiles Then
-            Return "Supported Context Files|*.txt;*.rtf;*.doc;*.docx;*.pdf;*.pptx;*.ini;*.csv;*.log;*.json;*.xml;*.html;*.htm;*.md;*.vb;*.cs;*.js;*.ts;*.py;*.java;*.cpp;*.c;*.h;*.sql;*.yaml;*.yml|All Files (*.*)|*.*"
+            Return "Supported Context Files|*.txt;*.rtf;*.doc;*.docx;*.xlsx;*.pdf;*.pptx;*.ini;*.csv;*.log;*.json;*.xml;*.html;*.htm;*.md;*.vb;*.cs;*.js;*.ts;*.py;*.java;*.cpp;*.c;*.h;*.sql;*.yaml;*.yml|All Files (*.*)|*.*"
         End If
 
-        Return "Supported Context Files|*.txt;*.rtf;*.docx;*.pdf;*.pptx;*.ini;*.csv;*.log;*.json;*.xml;*.html;*.htm;*.md;*.vb;*.cs;*.js;*.ts;*.py;*.java;*.cpp;*.c;*.h;*.sql;*.yaml;*.yml|All Files (*.*)|*.*"
+        Return "Supported Context Files|*.txt;*.rtf;*.docx;*.xlsx;*.pdf;*.pptx;*.ini;*.csv;*.log;*.json;*.xml;*.html;*.htm;*.md;*.vb;*.cs;*.js;*.ts;*.py;*.java;*.cpp;*.c;*.h;*.sql;*.yaml;*.yml|All Files (*.*)|*.*"
     End Function
 
     Private Sub UpdatePersistContextTooltip()
@@ -1733,17 +1785,23 @@ Public Class frmAIChat
             System.Text.Encoding.UTF8)
     End Sub
 
-    Private Async Function LoadSingleContextFileAsync(
-        filePath As String,
-        askUser As Boolean
-    ) As System.Threading.Tasks.Task(Of (Content As String, PdfMayBeIncomplete As Boolean))
+    Private Function LoadedTextLength() As System.Int64
+        Dim total As System.Int64 = 0
+        For Each document As ContextDocument In _loadedContextDocuments
+            total += If(document.Content, System.String.Empty).Length
+        Next
+        Return total
+    End Function
 
-        If String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
-            Return ("", False)
+    Private Async Function LoadSingleContextFileAsync(filePath As System.String, askUser As System.Boolean) As System.Threading.Tasks.Task(Of Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult)
+        If System.String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
+            Return New Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult With {.ReadError = "The source file is unavailable."}
         End If
-
-        Dim result = Await Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser)
-        Return (result.Content, result.PdfMayBeIncomplete)
+        Dim reading As System.Threading.Tasks.Task(Of Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult)
+        Using ownerScope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(_conversation.DialogOwner)
+            reading = Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser)
+        End Using
+        Return Await reading
     End Function
 
     Private Async Function LoadContextFromPathAsync(
@@ -1761,7 +1819,7 @@ Public Class frmAIChat
         Dim filesToProcess As New List(Of String)
         Dim failedFiles As New List(Of String)
         Dim loadedFiles As New List(Of Tuple(Of String, Integer))
-        Dim pdfsWithPossibleImages As New List(Of String)
+        Dim importWarnings As New System.Collections.Generic.List(Of System.String)()
         Dim ignoredCount As Integer = 0
 
         If isFile Then
@@ -1819,54 +1877,45 @@ Public Class frmAIChat
 
         For Each filePath As String In filesToProcess
             Dim result = Await LoadSingleContextFileAsync(filePath, interactive)
-            Dim content As String = result.Content
-
-            If result.PdfMayBeIncomplete Then
-                pdfsWithPossibleImages.Add(filePath)
-            End If
-
-            If String.IsNullOrWhiteSpace(content) OrElse content.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) Then
-                failedFiles.Add(filePath)
+            If ChatLifetimeEnded Then Return (New System.Collections.Generic.List(Of ContextDocument)(), "", 0, "")
+            Dim failure = result.ContextFailure()
+            If failure IsNot Nothing Then
+                failedFiles.Add(System.IO.Path.GetFileName(filePath) & " — " & failure)
                 Continue For
             End If
-
+            Dim warning = result.ImportWarning()
+            If warning <> "" Then importWarnings.Add(System.IO.Path.GetFileName(filePath) & " — " & warning)
+            Dim content As System.String = result.Content
             loadedFiles.Add(Tuple.Create(filePath, content.Length))
             documents.Add(New ContextDocument(System.IO.Path.GetFileName(filePath), content, filePath))
         Next
 
         Dim summary As New System.Text.StringBuilder()
 
+        If failedFiles.Count > 0 Then
+            summary.AppendLine($"Could not import {failedFiles.Count} file(s)")
+            For Each failure As System.String In failedFiles
+                summary.AppendLine("  • " & failure)
+                If Not interactive Then AppendSystemError(failure)
+            Next
+            summary.AppendLine()
+        End If
+        If importWarnings.Count > 0 Then
+            summary.AppendLine("Check incomplete text")
+            For Each warning As System.String In importWarnings
+                summary.AppendLine("  • " & warning)
+                If Not interactive Then AppendSystemError(warning)
+            Next
+            summary.AppendLine()
+        End If
         If loadedFiles.Count > 0 Then
-            summary.AppendLine($"Successfully loaded ({loadedFiles.Count} file(s)):")
-            Dim totalChars As Integer = 0
-
-            For Each item As Tuple(Of String, Integer) In loadedFiles
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item.Item1)} ({item.Item2:N0} chars)")
+            summary.AppendLine($"Read {loadedFiles.Count} file(s) from disk. Save any pending edits before importing.")
+            Dim totalChars As System.Int64 = 0
+            For Each item As System.Tuple(Of System.String, System.Int32) In loadedFiles
+                summary.AppendLine($"  • {System.IO.Path.GetFileName(item.Item1)} ({item.Item2:N0} characters)")
                 totalChars += item.Item2
             Next
-
             summary.AppendLine($"  Total: {totalChars:N0} characters")
-            summary.AppendLine()
-        End If
-
-        If failedFiles.Count > 0 Then
-            summary.AppendLine($"Failed to load ({failedFiles.Count} item(s)):")
-
-            For Each item As String In failedFiles
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item)}")
-            Next
-
-            summary.AppendLine()
-        End If
-
-        If pdfsWithPossibleImages.Count > 0 Then
-            summary.AppendLine($"PDFs that may contain images/scans ({pdfsWithPossibleImages.Count} file(s)):")
-
-            For Each item As String In pdfsWithPossibleImages
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item)}")
-            Next
-
-            summary.AppendLine("  (Text extraction may be incomplete because OCR was not performed)")
             summary.AppendLine()
         End If
 
@@ -1930,7 +1979,7 @@ Public Class frmAIChat
                     SaveContextSourceManifest()
 
                     AppendSystemMessage(
-                        $"Context restored from persisted storage ({_loadedContextContent.Length:N0} characters).")
+                        $"Context restored from persisted storage ({LoadedTextLength():N0} characters).")
                     Return
                 Catch ex As System.Exception
                     AppendSystemError(
@@ -1946,11 +1995,12 @@ Public Class frmAIChat
             Dim restoredCount As Integer =
                 Await RestoreLoadedDocumentsFromSourcePathsAsync(
                     savedDocumentPaths)
+            If ChatLifetimeEnded Then Return
 
             If restoredCount > 0 Then
-                SaveContextSourceManifest()
+                If restoredCount = savedDocumentPaths.Count Then SaveContextSourceManifest()
 
-                If chkPersistContext.Checked Then
+                If chkPersistContext.Checked AndAlso restoredCount = savedDocumentPaths.Count Then
                     Try
                         PersistLoadedContextToTempFile()
                     Catch
@@ -1969,7 +2019,7 @@ Public Class frmAIChat
         If Not System.IO.File.Exists(legacyPath) AndAlso
            Not System.IO.Directory.Exists(legacyPath) Then
 
-            ClearContextSourceManifest()
+            AppendSystemError("Cannot restore context. Check access to " & System.IO.Path.GetFileName(legacyPath) & ".")
             Return
         End If
 
@@ -2003,11 +2053,23 @@ Public Class frmAIChat
     End Function
 
     Private Async Sub btnLoadContext_Click(sender As Object, e As EventArgs)
-        If _loadedContextDocuments IsNot Nothing AndAlso _loadedContextDocuments.Count > 0 Then
-            Await ManageLoadedContextAsync()
-        Else
-            Await PromptForLoadedContextAsync()
-        End If
+        If ChatLifetimeEnded OrElse Not btnLoadContext.Enabled OrElse Not btnSend.Enabled Then Return
+        Try
+            btnLoadContext.Enabled = False
+            _conversation.SetBusy(True)
+            If _loadedContextDocuments IsNot Nothing AndAlso _loadedContextDocuments.Count > 0 Then
+                Await ManageLoadedContextAsync()
+            Else
+                Await PromptForLoadedContextAsync()
+            End If
+        Catch ex As System.Exception
+            If Not ChatLifetimeEnded Then AppendSystemError("Could not load context. " & ex.Message)
+        Finally
+            If Not ChatLifetimeEnded Then
+                btnLoadContext.Enabled = True
+                _conversation.SetBusy(False)
+            End If
+        End Try
     End Sub
 
     ''' <summary>
@@ -2139,7 +2201,13 @@ Public Class frmAIChat
             If ChatLifetimeEnded Then Return
             Dim hasLoadedDocuments As Boolean = loaded.Documents IsNot Nothing AndAlso loaded.Documents.Count > 0
 
-            If String.IsNullOrWhiteSpace(loaded.Summary) AndAlso Not hasLoadedDocuments Then Return
+            If Not hasLoadedDocuments Then
+                If Not System.String.IsNullOrWhiteSpace(loaded.Summary) Then
+                    AppendSystemError(loaded.Summary)
+                    ExcelChatMessage(loaded.Summary)
+                End If
+                Return
+            End If
 
             If Not String.IsNullOrWhiteSpace(loaded.Summary) Then
                 Dim proceedAnswer As Integer = ExcelChatConfirmation(
@@ -2151,11 +2219,6 @@ Public Class frmAIChat
                     Await PromptForLoadedContextAsync(appendMode)
                     Return
                 End If
-            End If
-
-            If Not hasLoadedDocuments Then
-                AppendSystemError("Failed to load context or all files are empty.")
-                Return
             End If
 
             If Not appendMode Then
@@ -2170,12 +2233,12 @@ Public Class frmAIChat
             If chkPersistContext.Checked Then
                 Try
                     PersistLoadedContextToTempFile()
-                    AppendSystemMessage($"Context loaded and persisted ({_loadedContextContent.Length:N0} characters from {loaded.LoadedCount} file(s)).")
+                    AppendSystemMessage($"Context loaded and persisted ({LoadedTextLength():N0} characters from {_loadedContextDocuments.Count} file(s)).")
                 Catch ex As System.Exception
-                    AppendSystemError($"Context loaded ({_loadedContextContent.Length:N0} characters) but failed to persist: {ex.Message}")
+                    AppendSystemError($"Context loaded ({LoadedTextLength():N0} characters) but failed to persist: {ex.Message}")
                 End Try
             Else
-                AppendSystemMessage($"Context loaded: {loaded.LoadedCount} file(s), {_loadedContextContent.Length:N0} characters total.")
+                AppendSystemMessage($"Context loaded: {_loadedContextDocuments.Count} file(s), {LoadedTextLength():N0} characters total.")
             End If
 
             SaveContextSourceManifest()
@@ -2204,7 +2267,7 @@ Public Class frmAIChat
                         _cachedLoadedContextContent,
                         System.Text.Encoding.UTF8)
 
-                    AppendSystemMessage($"Context persisted to temporary storage ({_cachedLoadedContextContent.Length:N0} characters).")
+                    AppendSystemMessage($"Context persisted to temporary storage ({LoadedTextLength():N0} characters).")
                 Else
                     AppendSystemError("No context loaded to persist. Load context first, then check this box.")
                 End If

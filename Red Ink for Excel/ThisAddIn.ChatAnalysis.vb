@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatAnalysis.vb
+' Purpose: Verify Excel filters and PivotTables and track new output ranges.
+' Architecture: Validate the target and retain inverse actions before publishing highlights.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -441,6 +448,7 @@ Partial Public Class ThisAddIn
                 PivotPresentation(table, Nothing)
                 address = table.TableRange2.Address
                 expected = SheetObjects.PivotState(table)
+                batch.Glow?.AddAddress(address)
             End Sub
 
             Friend Sub ApplyAnalysis(batch As ChatUndoStep)

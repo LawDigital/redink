@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink" (Red Ink for Excel)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatLayout.vb
+' Purpose: Read and apply Excel formats, dimensions, rules, dropdowns and merges.
+' Architecture: Typed entries validate ranges, report targets and retain inverse actions.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -7,6 +14,7 @@ Option Infer On
 Partial Public Class ThisAddIn
     ' Shared layout reader and executor for Excel chat and range-based Freestyle.
     Friend NotInheritable Class ChatLayout
+        Friend Glow As CellGlow
         Friend Const ReadGuide As System.String =
             "Excel format maps are current observations, not commands. Each F identifier belongs only to its own map and applies to every address listed, including empty cells. " &
             "They show stored formats. A separate display override describes conditional or table formatting and may still take precedence after a direct edit. " &
@@ -464,6 +472,7 @@ Partial Public Class ThisAddIn
             If System.String.IsNullOrEmpty(formula) OrElse Not spec.Matches(rule, area, formula) Then
                 Throw New System.InvalidOperationException("Excel did not retain the requested conditional format.")
             End If
+            Glow?.AddArea(area)
         End Sub
 
         Private Shared Function ParseEntry(item As Newtonsoft.Json.Linq.JObject) As Entry
@@ -600,6 +609,7 @@ Partial Public Class ThisAddIn
                               End If
                           End Sub)
             If Not CBool(Corner(area).MergeCells) OrElse Corner(area).MergeArea.Address <> area.Address Then Throw New System.InvalidOperationException("Excel could not verify the merged range.")
+            Glow?.AddArea(area)
         End Sub
 
         Private Sub SeparateRange(area As Microsoft.Office.Interop.Excel.Range)
@@ -608,6 +618,7 @@ Partial Public Class ThisAddIn
                               If CheckMerge(area) Then area.Merge()
                           End Sub)
             If CBool(Corner(area).MergeCells) Then Throw New System.InvalidOperationException("Excel could not separate the range.")
+            Glow?.AddArea(area)
         End Sub
 
         ' Use the locale of the Excel instance that owns the cells. The UI language,
@@ -792,6 +803,7 @@ Partial Public Class ThisAddIn
                 System.Diagnostics.Debug.WriteLine("Excel chat dropdown verification failed at " & target.Address)
                 Throw New System.InvalidOperationException("Excel did not confirm the requested dropdown options in order. Use a worksheet range as the source.")
             End If
+            Glow?.AddArea(target)
         End Sub
 
         Private Sub DropDown(area As Microsoft.Office.Interop.Excel.Range, spec As DropdownSpec)
@@ -840,6 +852,8 @@ Partial Public Class ThisAddIn
         Private Sub SaveProperty(area As Microsoft.Office.Interop.Excel.Range, old As System.Object, desired As System.Object,
                                  read As System.Func(Of Microsoft.Office.Interop.Excel.Range, System.Object),
                                  write As System.Action(Of Microsoft.Office.Interop.Excel.Range, System.Object))
+            ' The transaction discards these coordinates if the following bulk write fails.
+            If Glow IsNot Nothing AndAlso Not SameSetting(old, desired) Then Glow.AddArea(area)
             _restore.Push(Sub()
                               If _userUndo Then
                                   Dim current = read(area)
@@ -924,9 +938,11 @@ Partial Public Class ThisAddIn
             If TypeOf desired Is System.String AndAlso (Missing(appliedIndex) OrElse CInt(appliedIndex) <> reset) Then
                 Throw New System.InvalidOperationException("Excel did not confirm the automatic color or empty fill.")
             End If
+            If Glow IsNot Nothing AndAlso (Not SameSetting(old, appliedColor) OrElse Not SameSetting(index, appliedIndex)) Then Glow.AddArea(area)
         End Sub
 
-        Private Sub Dimension(axis As Microsoft.Office.Interop.Excel.Range, width As System.Boolean, desired As System.Object)
+        Private Sub Dimension(axis As Microsoft.Office.Interop.Excel.Range, width As System.Boolean, desired As System.Object,
+                              requested As Microsoft.Office.Interop.Excel.Range)
             Dim hidden As System.Boolean = CBool(axis.Hidden)
             Dim old As System.Double = CDbl(If(width, axis.ColumnWidth, axis.RowHeight))
             If hidden Then Throw New System.InvalidOperationException("Unhide the target row or column before resizing.")
@@ -952,6 +968,7 @@ Partial Public Class ThisAddIn
             If appliedSize <= 0 OrElse (Not TypeOf desired Is System.String AndAlso System.Math.Abs(appliedSize - CDbl(desired)) > 1.0R) Then
                 Throw New System.InvalidOperationException("Excel did not confirm the new dimension.")
             End If
+            If appliedSize <> old Then Glow?.AddArea(requested)
         End Sub
 
         Private Sub FormatRange(area As Microsoft.Office.Interop.Excel.Range, key As System.String, value As System.Object)
@@ -991,20 +1008,24 @@ Partial Public Class ThisAddIn
                     End If
                 Case "columnwidth"
                     For Each column As Microsoft.Office.Interop.Excel.Range In area.Columns
-                        Dimension(column.EntireColumn, True, value)
+                        Dimension(column.EntireColumn, True, value, column)
                     Next
                 Case "rowheight"
                     For Each row As Microsoft.Office.Interop.Excel.Range In area.Rows
-                        Dimension(row.EntireRow, False, value)
+                        Dimension(row.EntireRow, False, value, row)
                     Next
                 Case Else
                     Throw New System.FormatException("Unknown Excel format.")
             End Select
         End Sub
 
+        Friend Function Targets() As System.String
+            Return System.String.Join(", ", _items.Select(Function(item) item.Address & " (" & System.String.Join(", ", item.Changes.Keys) & ")"))
+        End Function
+
         Private Sub Guard()
             RequireSingleChatSheet(_sheet)
-            If _sheet.ProtectContents Then Throw New System.InvalidOperationException("The worksheet is protected.")
+            If _sheet.ProtectContents Then Throw New System.InvalidOperationException("Unprotect " & _sheet.Name & " to change the layout at " & Targets() & ".")
         End Sub
 
         Friend Sub Check(sheet As Microsoft.Office.Interop.Excel.Worksheet, Optional afterMove As System.Boolean = False)

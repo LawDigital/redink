@@ -8,12 +8,12 @@
 '          text or an error string (depending on caller preference).
 '
 ' Architecture:
-'  - Text files: Normalizes the input path, validates existence, then reads UTF-8
-'    (with BOM detection) via `StreamReader`.
+'  - Read saved text and Office packages through shared, read-only handles.
+'    Verify input length and modification time before accepting the extracted data.
+'    Stage a temporary PDF only when a viewer prevents the normal file open.
 '  - RTF: Loads the file contents and uses a hidden `RichTextBox` to convert RTF
 '    markup to plain text.
-'  - Word: Uses Office interop; attempts to attach to an existing Word instance,
-'    otherwise creates an invisible instance; opens the document read-only and
+'  - Legacy Word: opens the file read-only in a private Word instance and
 '    returns `doc.Content.Text`.
 '  - PDF: Uses UglyToad.PdfPig to iterate pages and extract text with multiple
 '    fallback strategies. Selective OCR accepts a Windows recognizer and language
@@ -58,6 +58,22 @@ Namespace SharedLibrary
             Public Property PdfPageCoverage As System.String = System.String.Empty
             Public Property UsedWindowsOcr As System.Boolean
             Public Property ReadError As System.String
+            Public Property ContentWarning As System.String = System.String.Empty
+
+            ' Readers return failures separately so genuine text can begin with "Error:".
+            Public Function ImportWarning() As System.String
+                If Not System.String.IsNullOrWhiteSpace(ContentWarning) Then Return ContentWarning
+                If Not System.String.IsNullOrWhiteSpace(PdfPageCoverage) Then Return PdfPageCoverage
+                If PdfMayBeIncomplete Then Return "The PDF may contain unreadable or scanned pages. Check the text and retry with OCR if needed."
+                Return System.String.Empty
+            End Function
+
+            Public Function ContextFailure() As System.String
+                If UserCancelled Then Return "Import cancelled."
+                If Not System.String.IsNullOrWhiteSpace(ReadError) Then Return ReadError
+                If System.String.IsNullOrWhiteSpace(Content) Then Return "Red Ink found no readable text in this file."
+                Return Nothing
+            End Function
             ' Populated only after an explicitly requested OCR cleanup. Never used by default.
             Public Property OcrCleanupRawContent As System.String = System.String.Empty
             Public Property OcrCleanupReport As System.String = System.String.Empty
@@ -437,6 +453,104 @@ Namespace SharedLibrary
             Return System.String.Empty
         End Function
 
+        ' Read the saved file only. Sharing a handle with the editor never gives
+        ' the importer write access or permission to read an exclusive file.
+        Private Shared Function OpenSavedInput(source As System.String) As System.IO.FileStream
+            Return New System.IO.FileStream(source, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite Or System.IO.FileShare.Delete)
+        End Function
+
+        Private Shared Sub VerifySavedInput(source As System.String, input As System.IO.FileStream,
+                                           length As System.Int64, stamp As System.DateTime)
+            Dim current As New System.IO.FileInfo(source)
+            If Not current.Exists OrElse current.Length <> length OrElse input.Length <> length OrElse current.LastWriteTimeUtc <> stamp Then
+                Throw New System.IO.IOException("The file changed while Red Ink was reading it. Finish saving it and retry.")
+            End If
+        End Sub
+
+        Private Shared Function ReadSavedText(source As System.String) As System.String
+            Dim stamp = System.IO.File.GetLastWriteTimeUtc(source)
+            Using input As System.IO.FileStream = OpenSavedInput(source)
+                Dim length = input.Length
+                Using reader As New System.IO.StreamReader(input, System.Text.Encoding.UTF8, True)
+                    Dim text = reader.ReadToEnd()
+                    VerifySavedInput(source, input, length, stamp)
+                    Return text
+                End Using
+            End Using
+        End Function
+
+        Private Shared Sub ExtractSavedPackage(source As System.String, destination As System.String)
+            Dim stamp = System.IO.File.GetLastWriteTimeUtc(source)
+            Using input As System.IO.FileStream = OpenSavedInput(source)
+                Dim length = input.Length
+                Using archive As New System.IO.Compression.ZipArchive(input, System.IO.Compression.ZipArchiveMode.Read, True)
+                    System.IO.Compression.ZipFileExtensions.ExtractToDirectory(archive, destination)
+                End Using
+                VerifySavedInput(source, input, length, stamp)
+            End Using
+        End Sub
+
+        Private Shared Function SharingConflict(ex As System.IO.IOException) As System.Boolean
+            Return ex.HResult = &H80070020 OrElse ex.HResult = &H80070021
+        End Function
+
+        ' PDF parsing, image rendering and OCR can each reopen the same path.
+        ' Keep the normal path when possible. Only snapshot a sharing conflict.
+        Private Shared Function SharedPdfCopy(path As System.String, token As System.Threading.CancellationToken) As System.String
+            Try
+                Using probe As System.IO.FileStream = System.IO.File.OpenRead(path)
+                    Return Nothing
+                End Using
+            Catch ex As System.IO.IOException When SharingConflict(ex)
+                System.Diagnostics.Trace.WriteLine("PDF import: reading the saved version through a shared handle.")
+            End Try
+
+            Dim temporary = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ri_read_" & System.Guid.NewGuid().ToString("N") & ".pdf")
+            Dim created As System.Boolean = False
+            Try
+                Dim stamp = System.IO.File.GetLastWriteTimeUtc(path)
+                Using input As System.IO.FileStream = OpenSavedInput(path)
+                    Dim length = input.Length
+                    Using output As New System.IO.FileStream(temporary, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None)
+                        created = True
+                        Dim buffer(81919) As System.Byte
+                        Dim remaining As System.Int64 = length
+                        While remaining > 0
+                            token.ThrowIfCancellationRequested()
+                            Dim bytes = input.Read(buffer, 0, CInt(System.Math.Min(remaining, CLng(buffer.Length))))
+                            If bytes = 0 Then Throw New System.IO.EndOfStreamException("The PDF changed during import. Finish saving it and retry.")
+                            output.Write(buffer, 0, bytes)
+                            remaining -= bytes
+                        End While
+                    End Using
+                    VerifySavedInput(path, input, length, stamp)
+                End Using
+                token.ThrowIfCancellationRequested()
+                Return temporary
+            Catch
+                If created Then DeleteSharedPdfCopy(temporary)
+                Throw
+            End Try
+        End Function
+
+        Private Shared Sub DeleteSharedPdfCopy(temporary As System.String)
+            If temporary Is Nothing Then Return
+            Try
+                System.IO.File.Delete(temporary)
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.TraceWarning("PDF import cleanup failed, HRESULT {0}.", ex.HResult)
+            End Try
+        End Sub
+
+        Private Shared Function ImportError(ex As System.Exception) As System.String
+            If TypeOf ex Is System.IO.IOException AndAlso SharingConflict(DirectCast(ex, System.IO.IOException)) Then
+                Return "Another application blocks read access. Finish saving or close the file and try again."
+            End If
+            If TypeOf ex Is System.UnauthorizedAccessException Then Return "Access denied. Check whether you can read this file."
+            Return ex.Message
+        End Function
+
         Public Shared Function ReadTextFile(filePath As String, Optional ReturnErrorInsteadOfEmpty As Boolean = True, Optional ByRef readError As System.String = Nothing) As String
             readError = System.String.Empty
             Try
@@ -446,13 +560,9 @@ Namespace SharedLibrary
                     Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError("Error: File not found.", readError), SuppressLegacyTextReaderError("Error: File not found.", readError))
                 End If
 
-                ' Use StreamReader for reading
-                Using reader As New StreamReader(filePath, System.Text.Encoding.UTF8, True)
-                    Dim content As String = reader.ReadToEnd()
-                    Return content
-                End Using
+                Return ReadSavedText(filePath)
             Catch ex As System.Exception
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading file: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading file: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading file: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading file: {ImportError(ex)}", readError))
             End Try
         End Function
 
@@ -467,10 +577,10 @@ Namespace SharedLibrary
         Public Shared Function ReadRtfAsText(ByVal rtfPath As String, Optional ReturnErrorInsteadOfEmpty As Boolean = True, Optional ByRef readError As System.String = Nothing) As String
             readError = System.String.Empty
             Try
-                Dim rtfContent As String = File.ReadAllText(rtfPath)
+                Dim rtfContent As System.String = ReadSavedText(rtfPath)
                 Return RtfToPlainText(rtfContent)
             Catch ex As System.Exception
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading RTF: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading RTF: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading RTF: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading RTF: {ImportError(ex)}", readError))
             End Try
         End Function
 
@@ -706,7 +816,7 @@ Namespace SharedLibrary
                 End If
 
                 ' Return the error message (or empty string if ReturnErrorInsteadOfEmpty=False)
-                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError), SuppressLegacyTextReaderError($"Error reading Word document: {ex.Message}", readError))
+                Return If(ReturnErrorInsteadOfEmpty, ReportLegacyTextReaderError($"Error reading Word document: {ImportError(ex)}", readError), SuppressLegacyTextReaderError($"Error reading Word document: {ImportError(ex)}", readError))
 
             Finally
                 ClosePrivateWord(app)
@@ -763,6 +873,37 @@ Namespace SharedLibrary
                                                      Optional ByVal selectedRoute As System.Nullable(Of OcrRoute) = Nothing,
                                                      Optional ByVal agentPolicy As AgentPdfOcrPolicy = Nothing,
                                                      Optional windowsOcrLanguageTag As System.String = Nothing) As System.Threading.Tasks.Task(Of PdfReadResult)
+
+            CancellationToken.ThrowIfCancellationRequested()
+            Dim temporary As System.String = Nothing
+            Try
+                If Not System.String.IsNullOrWhiteSpace(pdfPath) AndAlso System.IO.File.Exists(pdfPath) Then
+                    temporary = SharedPdfCopy(pdfPath, CancellationToken)
+                End If
+            Catch ex As System.OperationCanceledException
+                Throw
+            Catch ex As System.Exception
+                Dim reason = ImportError(ex)
+                Return New PdfReadResult With {.ErrorCode = "pdf_read_failed", .ErrorMessage = reason,
+                    .Content = If(ReturnErrorInsteadOfEmpty, "Error reading PDF: " & reason, ""),
+                    .ExtractionComplete = False, .ExtractionCoverageBasis = "reader_failed"}
+            End Try
+            Try
+                Return Await ReadSavedPdfAsync(If(temporary, pdfPath), forceOcr, ReturnErrorInsteadOfEmpty, DoOCR, AskUser,
+                    context, ocrAdditionalInstruction, ShowOcrProgressWindow, ReturnMarkdown, OcrBatchPages, CancellationToken,
+                    OcrCleanupMode, MarkdownPreparation, AllowOcrEngineChoice, selectedRoute, agentPolicy, windowsOcrLanguageTag).ConfigureAwait(False)
+            Finally
+                DeleteSharedPdfCopy(temporary)
+            End Try
+        End Function
+
+        Private Shared Async Function ReadSavedPdfAsync(pdfPath As System.String, forceOcr As System.Boolean,
+                ReturnErrorInsteadOfEmpty As System.Boolean, DoOCR As System.Boolean, AskUser As System.Boolean,
+                context As ISharedContext, ocrAdditionalInstruction As System.String, ShowOcrProgressWindow As System.Boolean,
+                ReturnMarkdown As System.Boolean, OcrBatchPages As System.Int32, CancellationToken As System.Threading.CancellationToken,
+                OcrCleanupMode As OcrMarkdownCleanupMode, MarkdownPreparation As PdfMarkdownPreparationOptions,
+                AllowOcrEngineChoice As System.Boolean, selectedRoute As System.Nullable(Of OcrRoute),
+                agentPolicy As AgentPdfOcrPolicy, windowsOcrLanguageTag As System.String) As System.Threading.Tasks.Task(Of PdfReadResult)
 
             If agentPolicy IsNot Nothing Then windowsOcrLanguageTag = agentPolicy.LanguageTag
             If IsHeadlessExecution Then

@@ -19,6 +19,8 @@
 '   Application:
 '     - ApplyLLMInstructions translates the editable legacy directives into the
 '       same typed ChatActions and undo transaction used by Excel JSON plans.
+'     - Chat honours live destination permissions and writes literal text without
+'       reformatting protected inputs. Legacy imports retain explicit Liftlock.
 '     - Temporarily disables Excel autocorrect/list expansion/autocomplete features and
 '       restores them afterward. Escape key aborts processing.
 '     - Uses external helpers: DecodeTextLiterals, CleanExcelFormulaStrings, ShowCustomMessageBox,
@@ -182,12 +184,22 @@ Partial Public Class ThisAddIn
         Return approved
     End Function
 
-    Private Shared Sub WriteLiteralCell(cell As Microsoft.Office.Interop.Excel.Range, text As System.String)
+    Private Shared Sub WriteLiteralCell(cell As Microsoft.Office.Interop.Excel.Range, text As System.String,
+                                        Optional preserveFormat As System.Boolean = False)
         Dim literal As System.String = If(text, System.String.Empty).Replace(vbCrLf, vbLf).Replace(vbCr, vbLf)
         If literal.Length > 32767 OrElse literal.IndexOf(ChrW(0)) >= 0 Then Throw New System.FormatException("Excel cannot preserve the cell text. Shorten it or remove invalid characters.")
-        cell.NumberFormat = "@"
-        If Not System.String.Equals(CStr(cell.NumberFormat), "@", System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Excel did not accept text format.")
-        cell.Value2 = If(literal.StartsWith("'", System.StringComparison.Ordinal), "'" & literal, literal)
+        If preserveFormat Then
+            ' Excel consumes one prefix character. Never retry formula-like input as raw data.
+            If literal.Length = 0 Then
+                cell.ClearContents()
+            Else
+                cell.Value2 = "'" & literal
+            End If
+        Else
+            cell.NumberFormat = "@"
+            If Not System.String.Equals(CStr(cell.NumberFormat), "@", System.StringComparison.Ordinal) Then Throw New System.InvalidOperationException("Excel did not accept text format.")
+            cell.Value2 = If(literal.StartsWith("'", System.StringComparison.Ordinal), "'" & literal, literal)
+        End If
         Dim stored As System.Object = cell.Value2
         If CBool(cell.HasFormula) OrElse (stored IsNot Nothing AndAlso Not TypeOf stored Is System.String) OrElse
             Not System.String.Equals(If(TryCast(stored, System.String), ""), literal, System.StringComparison.Ordinal) Then
@@ -353,8 +365,10 @@ Partial Public Class ThisAddIn
             excelApp.AutoCorrect.AutoExpandListRange = False
             excelApp.EnableAutoComplete = False
             excelApp.ExtendList = False
-            lockInfo = TryLiftProtection(activeSheet)
-            If activeSheet.ProtectContents Then Throw New System.InvalidOperationException("The worksheet is protected.")
+            If Not chatUndo.UseCellPermissions Then
+                lockInfo = TryLiftProtection(activeSheet)
+                If activeSheet.ProtectContents Then Throw New System.InvalidOperationException("The worksheet is protected.")
+            End If
             actions.Apply(Me, chatUndo, current)
         Finally
             ' A failing COM setter must not skip re-protection or other cleanup.
