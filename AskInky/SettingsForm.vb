@@ -19,6 +19,8 @@ Friend NotInheritable Class SettingsForm
     Private ReadOnly initialFeedback As String
     ' 2.0.4 (DARO UID 577): guided first-run sign-in (only the sign-in steps, then straight to the question window).
     Private ReadOnly welcomeMode As Boolean
+    ' 2.1.44 (BUG-19507): "Mit Windows starten"; the first-run sign-in does not show it, so it saves and changes nothing there.
+    Private ReadOnly startSwitch As AutostartSwitch
     Private Shared ReadOnly UsedInvites As New System.Collections.Generic.HashSet(Of String)(System.StringComparer.Ordinal)
     <System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)>
     Public Property IsRecordingHotkey As Boolean
@@ -38,6 +40,7 @@ Friend NotInheritable Class SettingsForm
         ' protected credentials that could not yet be saved to config.json.
         pendingCredentialSave = mustSaveCredentials
         welcomeMode = welcome
+        startSwitch = New AutostartSwitch(Autostart.Current, Not welcome)
         MinimizeBox = False
         AddHandler LesedienstHost.StateChanged, AddressOf LesedienstChanged
     End Sub
@@ -99,14 +102,21 @@ Friend NotInheritable Class SettingsForm
                            .values = New With {.helperUrl = draft.HelperUrl, .apiKey = key, .apiKeyReadable = keyReadable,
                                .licenseUser = draft.LicenseUser, .language = previewLanguage, .darkMode = draft.DarkMode,
                                .fontSize = draft.FontSize, .temperature = draft.Temperature, .model = draft.Model, .systemPrompt = draft.SystemPrompt, .defaultSystemPrompt = RedInk.AskInky.ModelTexts.DefaultInstruction,
-                               .showLlmDebug = draft.ShowLlmDebug, .enableReplace = draft.EnableReplace, .startWithWindows = If(draft.StartWithWindows.HasValue, draft.StartWithWindows.Value, Autostart.IsEnabled()), .ignoreRegistryHelperLink = draft.IgnoreRegistryHelperLink,
+                               .showLlmDebug = draft.ShowLlmDebug, .enableReplace = draft.EnableReplace, .startWithWindows = startSwitch.View(draft.StartWithWindows), .ignoreRegistryHelperLink = draft.IgnoreRegistryHelperLink,
                                .registryManaged = registryManaged, .hotkeyModifiers = draft.HotkeyModifiers, .hotkeyKey = draft.HotkeyKey,
                                .ocrHotkeyModifiers = draft.OcrHotkeyModifiers, .ocrHotkeyKey = draft.OcrHotkeyKey,
                                .registered = Not String.IsNullOrEmpty(draft.UserId) AndAlso Not String.IsNullOrEmpty(draft.DeviceTokenProtected), .userId = draft.UserId},
                            .debugSent = HelperClient.LastRequest, .debugReceived = HelperClient.LastResponse, .feedback = feedback, .failure = failure,
+                           .version = HelperModern.ClientVersion, .lastUpdateCheck = LastCheckMilliseconds(context.Settings().LastUpdateCheckUtc),
                            .needsRegistration = showRegistrationHelp AndAlso Not welcomeMode, .welcome = welcomeMode,
                            .lesedienst = LesedienstHost.View(context.Settings(), previewLanguage)})
     End Sub
+
+    ' 0 = never; the page shows it as local time in the language of the page.
+    Friend Shared Function LastCheckMilliseconds(utc As System.DateTime) As Long
+        If utc.Year < 2000 Then Return 0
+        Return New System.DateTimeOffset(System.DateTime.SpecifyKind(utc, System.DateTimeKind.Utc)).ToUnixTimeMilliseconds()
+    End Function
 
     Private Function ReadCandidate(message As System.Text.Json.JsonElement) As ClientConfig
         Dim values As System.Text.Json.JsonElement
@@ -158,7 +168,7 @@ Friend NotInheritable Class SettingsForm
         result.SystemPrompt = input.SystemPrompt
         result.ShowLlmDebug = input.ShowLlmDebug
         result.EnableReplace = input.EnableReplace
-        result.StartWithWindows = input.StartWithWindows
+        result.StartWithWindows = startSwitch.Read(input.StartWithWindows, draft.StartWithWindows)
         result.HotkeyModifiers = input.HotkeyModifiers
         result.HotkeyKey = input.HotkeyKey
         result.OcrHotkeyModifiers = input.OcrHotkeyModifiers
@@ -318,7 +328,7 @@ Friend NotInheritable Class SettingsForm
             Select Case action
                 Case "save"
                     If Not context.TryCommit(candidate) Then Throw New HelperFailure("desktop.hotkeyConflict")
-                    If candidate.StartWithWindows.HasValue AndAlso Not Autostart.Apply(candidate.StartWithWindows.Value) Then ClientLog.Write("settings.autostart.apply.failed")
+                    If Not startSwitch.Apply(candidate.StartWithWindows) Then ClientLog.Write("settings.autostart.apply.failed")
                     pendingCredentialSave = False
                     draft = candidate
                     working = False
@@ -386,7 +396,7 @@ Friend NotInheritable Class SettingsForm
         Dim saved As Boolean = False
         Try
             saved = context.TryCommit(signedIn)
-            If saved AndAlso signedIn.StartWithWindows.HasValue Then Autostart.Apply(signedIn.StartWithWindows.Value)
+            If saved AndAlso Not startSwitch.Apply(signedIn.StartWithWindows) Then ClientLog.Write("settings.autostart.apply.failed")
         Catch ex As System.Exception
             ClientLog.Write("settings.signin.autosave.failed", ex)
         End Try

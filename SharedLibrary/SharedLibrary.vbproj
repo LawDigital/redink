@@ -692,7 +692,9 @@
     <Compile Include="Code\CommonFeatures\Embeddings\OnnxAnonymizer.vb" />
     <Compile Include="Code\Core\UI\InkyDisplay.vb" />
     <Compile Include="Code\Core\UI\InkyConversationHost.vb" />
-    <Compile Include="Code\CommonFeatures\HelpMeInky.Surface.vb" />
+    <Compile Include="Code\CommonFeatures\HelpMeInky.Surface.vb">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="..\Red Ink for Word\WordInkySurface.vb">
       <Link>Code\Core\UI\WordInkySurface.vb</Link>
     </Compile>

@@ -236,6 +236,9 @@ public sealed class Updater
 
     static DateTimeOffset? Time(string s) => DateTimeOffset.TryParse(s, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var t) ? t : null;
 
+    /// <summary>Last time the Helper was asked for a new version; null = never.</summary>
+    public DateTimeOffset? LastCheck => Time(LoadState().LastCheckUtc);
+
     // ------------------------------------------------------------------ update-check
 
     /// <summary>Asks the Helper when due (20 h) or forced. Answer: available, version, current, ask (show the dialog now).</summary>

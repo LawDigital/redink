@@ -121,17 +121,24 @@ Friend Module DictationOps
         "uppercaseLastWord", "selectLastWord", "selectLastSentence"}
 
     ' Reads the "steps" array of one segment. Unknown op, a count out of range or a bad entry: that single step is left
-    ' out (logged by name only). Limits (contract 5.6, W978 round 2 S3-3/S4-5): at most MaxSteps steps after splitting,
-    ' MaxOps ops INCLUDING the newLine ops made from line breaks inside text, and MaxCodePoints characters of text in
-    ' the whole segment; what goes beyond is left out. A text step with a line break becomes text / newLine / text (a
-    ' line break never travels as a character). Text is NFC-normalised (S3-1). skipped = number of steps left out.
-    Friend Function ParseSteps(steps As System.Text.Json.JsonElement, ByRef skipped As Integer) As System.Collections.Generic.List(Of DictationStep)
+    ' out (logged by name only). A text step with a line break becomes text / newLine / text (a line break never travels
+    ' as a character). Text is NFC-normalised (S3-1). skipped = number of steps left out.
+    ' 2.1.28 (P44-P031, contract W1052 section 4): the limits hold for the whole segment and are checked before the first
+    ' step: MaxSteps steps after splitting, MaxOps ops including the newLine ops made from line breaks inside text, and
+    ' MaxCodePoints code points (NFC, without line breaks) over all text steps. beyond = True: carry out no step at all.
+    Friend Function ParseSteps(steps As System.Text.Json.JsonElement, ByRef skipped As Integer, ByRef beyond As Boolean) As System.Collections.Generic.List(Of DictationStep)
         Dim list As New System.Collections.Generic.List(Of DictationStep)()
         skipped = 0
+        beyond = False
         If steps.ValueKind <> System.Text.Json.JsonValueKind.Array Then Return list
         Dim ops As Integer = 0, chars As Integer = 0
+        If steps.GetArrayLength() > MaxSteps Then
+            beyond = True
+            ClientLog.Write("dictation.steps.limit")
+            Return list
+        End If
         For Each item As System.Text.Json.JsonElement In steps.EnumerateArray()
-            If list.Count >= MaxSteps OrElse item.ValueKind <> System.Text.Json.JsonValueKind.Object Then
+            If item.ValueKind <> System.Text.Json.JsonValueKind.Object Then
                 skipped += 1
                 Continue For
             End If
@@ -145,38 +152,24 @@ Friend Module DictationOps
                     skipped += 1                                 ' not normalisable (should not happen after Sanitize)
                     Continue For
                 End Try
-                Dim cp As Integer = DictationTyper.CodePoints(clean)
-                If chars + cp > DictationTyper.MaxCodePoints Then
-                    skipped += 1
-                    ClientLog.Write("dictation.steps.textLimit")
-                    Continue For
-                End If
-                chars += cp
                 Dim parts As String() = clean.Split(vbLf(0))
                 For i As Integer = 0 To parts.Length - 1
                     If i > 0 Then
-                        If ops >= MaxOps OrElse list.Count >= MaxSteps Then
-                            skipped += 1
-                            ClientLog.Write("dictation.steps.limit")
-                            Exit For                             ' the rest of this text after the limit is not typed
-                        End If
                         ops += 1
                         list.Add(New DictationStep With {.Kind = "op", .Op = "newLine", .N = 1})
                     End If
                     If parts(i).Length > 0 Then
-                        If list.Count >= MaxSteps Then
-                            skipped += 1
-                            Exit For
-                        End If
+                        chars += DictationTyper.CodePoints(parts(i))
                         list.Add(New DictationStep With {.Kind = "text", .Text = parts(i)})
                     End If
                 Next
             ElseIf kind = "op" Then
                 Dim name As String = HelperClient.TextValue(item, "op")
                 Dim maxN As Integer
-                If ops >= MaxOps OrElse Not OpMaxN.TryGetValue(name, maxN) Then
+                ops += 1
+                If Not OpMaxN.TryGetValue(name, maxN) Then
                     skipped += 1
-                    ClientLog.Write("dictation.op." & If(OpMaxN.ContainsKey(name), name & ".limit", "unknown"))
+                    ClientLog.Write("dictation.op.unknown")
                     Continue For
                 End If
                 Dim n As Integer = 1
@@ -189,14 +182,41 @@ Friend Module DictationOps
                     ClientLog.Write("dictation.op." & name & ".badCount")
                     Continue For
                 End If
-                ops += 1
                 list.Add(New DictationStep With {.Kind = "op", .Op = name, .N = n})
             Else
                 skipped += 1
             End If
         Next
+        beyond = list.Count > MaxSteps OrElse ops > MaxOps OrElse chars > DictationTyper.MaxCodePoints
+        If beyond Then
+            ClientLog.Write("dictation.steps.limit")
+            list.Clear()
+        End If
         Return list
     End Function
+
+    ' 2.1.28 (P44-P040): what is left of a plan of which only the first part went out (backspaces, then chords, then text).
+    Friend Function RestOf(p As DictationPlan, result As DictationSendResult) As DictationPlan
+        Dim backs As Integer = System.Math.Min(result.BackspacesDone, p.Backspaces)
+        Dim rest As New DictationPlan With {.Session = p.Session, .Seg = p.Seg, .Enter = p.Enter, .NextFocus = p.NextFocus,
+                                            .Backspaces = p.Backspaces - backs, .Text = p.Text.Substring(System.Math.Min(result.UnitsDone, p.Text.Length))}
+        Dim chordsDone As Integer = System.Math.Min(result.BackspacesDone - backs, p.Chords.Count)
+        rest.Chords.AddRange(p.Chords.GetRange(chordsDone, p.Chords.Count - chordsDone))
+        Return rest
+    End Function
+
+    ' The same rest after the person typed or clicked in that field: nothing may be deleted and no cursor moved any more.
+    ' Text and line breaks go on. A case change that had already taken characters back types exactly those again.
+    ' Nothing = this step cannot be finished.
+    Friend Function RestAfterInput(rest As DictationPlan, takenBack As Integer, s As DictationStep) As DictationPlan
+        Dim breaks As Boolean = s.Op = "newLine" OrElse s.Op = "paragraph"
+        If rest.Chords.Count > 0 AndAlso Not breaks Then Return Nothing
+        Dim plan As New DictationPlan With {.Session = rest.Session, .Seg = rest.Seg, .Enter = rest.Enter, .Text = rest.Text}
+        plan.Chords.AddRange(rest.Chords)
+        If rest.Backspaces > 0 Then plan.Text = rest.Text.Substring(DictationTyper.DropCodePoints(rest.Text, takenBack).Length)
+        Return If(plan.IsEmpty, Nothing, plan)
+    End Function
+
     Private Function IsSentenceEnd(ch As Char) As Boolean
         Return ".!?…".IndexOf(ch) >= 0
     End Function
@@ -333,7 +353,8 @@ Friend Module DictationOps
     ' then start a new bookkeeping; nothing typed before can be deleted, undone, changed or selected any more.
     Friend Function PlanStep(s As DictationStep, seg As Integer, ledger As DictationLedger, focusNow As String, lineBreak As String,
                              previousNeedsSpace As Boolean, plan As DictationPlan, ByRef after As DictationLedger,
-                             Optional ByRef baseReset As Boolean = False) As String
+                             Optional ByRef baseReset As Boolean = False, Optional goesOn As Boolean = False) As String
+        ' goesOn (2.1.28): the segment waited and continues in the same field; its next text keeps its separator space.
         Dim base As DictationLedger = ledger
         baseReset = False
         If ledger.FieldKey.Length > 0 AndAlso focusNow <> ledger.FieldKey Then
@@ -343,7 +364,7 @@ Friend Module DictationOps
         after = base.Clone()
         Dim t As String = base.Text()
         If s.Kind = "text" Then
-            Dim sep As String = If(baseReset, "", SeparatorFor(base, s.Text, previousNeedsSpace))
+            Dim sep As String = If(baseReset, If(goesOn, SeparatorFor(ledger, s.Text, previousNeedsSpace), ""), SeparatorFor(base, s.Text, previousNeedsSpace))
             plan.Text = sep & s.Text
             If base.Moved Then
                 after.TypedWhileMoved = True                 ' inserted inside: the end bookkeeping stays as it was
@@ -376,7 +397,8 @@ Friend Module DictationOps
                     Case Else
                         ' W978 round 2 (S2-1): where a line break could send or execute: ONE space, as before ops-v1
                         ' (none at the start or after white space).
-                        Dim needs As Boolean = If(t.Length > 0, Not System.Char.IsWhiteSpace(t(t.Length - 1)), previousNeedsSpace AndAlso Not baseReset)
+                        Dim before As String = If(baseReset AndAlso goesOn AndAlso Not ledger.Moved, ledger.Text(), t)
+                        Dim needs As Boolean = If(before.Length > 0, Not System.Char.IsWhiteSpace(before(before.Length - 1)), previousNeedsSpace AndAlso (goesOn OrElse Not baseReset))
                         If base.Moved OrElse Not needs Then Return "nothing"
                         plan.Text = " "
                         inserted = " "

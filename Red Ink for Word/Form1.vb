@@ -10370,20 +10370,15 @@ Partial Public Class frmAIChat
         Dim restoredDocuments As New System.Collections.Generic.List(Of ContextDocument)
 
         For Each sourcePath As String In documentPaths
-            If String.IsNullOrWhiteSpace(sourcePath) Then
-                Continue For
-            End If
-
-            Dim result =
-                Await LoadSingleContextFileAsync(
-                    sourcePath,
-                    False)
+            If System.String.IsNullOrWhiteSpace(sourcePath) Then Continue For
+            Dim result = Await LoadSingleContextFileAsync(sourcePath, False)
             If ChatLifetimeEnded Then Return 0
-
-            If result.FailureMessage IsNot Nothing Then
-                AppendSystemError(System.IO.Path.GetFileName(sourcePath) & ": " & result.FailureMessage)
+            Dim failure = result.ContextFailure()
+            If failure IsNot Nothing Then
+                AppendSystemError(System.IO.Path.GetFileName(sourcePath) & " — " & failure)
                 Continue For
             End If
+            If result.ImportWarning().Length > 0 Then AppendSystemError(System.IO.Path.GetFileName(sourcePath) & " — " & result.ImportWarning())
 
             restoredDocuments.Add(
                 New ContextDocument(
@@ -10779,28 +10774,23 @@ Partial Public Class frmAIChat
         End Try
     End Function
 
-    Private Async Function LoadSingleContextFileAsync(filePath As String, askUser As Boolean) As System.Threading.Tasks.Task(Of (Content As String, PdfMayBeIncomplete As Boolean, FailureMessage As String))
-        If String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
-            Return ("", False, "The source file is unavailable.")
-        End If
+    Private Function LoadedTextLength() As System.Int64
+        Dim total As System.Int64 = 0
+        For Each document As ContextDocument In _loadedContextDocuments
+            total += If(document.Content, System.String.Empty).Length
+        Next
+        Return total
+    End Function
 
-        ' Silent suppresses per-file error boxes; AskUser lets GetFileContentEx handle the OCR prompt itself.
+    Private Async Function LoadSingleContextFileAsync(filePath As System.String, askUser As System.Boolean) As System.Threading.Tasks.Task(Of Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult)
+        If System.String.IsNullOrWhiteSpace(filePath) OrElse Not System.IO.File.Exists(filePath) Then
+            Return New Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult With {.ReadError = "The source file is unavailable."}
+        End If
         Dim reading As System.Threading.Tasks.Task(Of Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult)
         Using ownerScope As System.IDisposable = ChatDialogScope()
             reading = Globals.ThisAddIn.GetFileContentEx(filePath, True, False, askUser, LegacyWordRangeReader:=AddressOf ReadOnlyChatSource)
         End Using
-        Dim result = Await reading
-        Select Case System.IO.Path.GetExtension(filePath).ToLowerInvariant()
-            Case ".doc", ".docx", ".xlsx", ".pptx"
-                If Not System.String.IsNullOrWhiteSpace(result.ReadError) OrElse System.String.IsNullOrWhiteSpace(result.Content) Then
-                    Return ("", False, "Word Chat could not read text from this document. If it is open, save and close it, then add it again.")
-                End If
-            Case Else
-                If System.String.IsNullOrWhiteSpace(result.Content) OrElse result.Content.StartsWith("Error:", System.StringComparison.OrdinalIgnoreCase) Then
-                    Return ("", result.PdfMayBeIncomplete, "Word Chat could not load text from this file.")
-                End If
-        End Select
-        Return (result.Content, result.PdfMayBeIncomplete, Nothing)
+        Return Await reading
     End Function
 
     Private Async Function LoadContextFromPathAsync(selectedPath As String, interactive As Boolean) As Task(Of (Documents As List(Of ContextDocument), DisplayPath As String, LoadedCount As Integer, Summary As String))
@@ -10814,7 +10804,7 @@ Partial Public Class frmAIChat
         Dim filesToProcess As New List(Of String)
         Dim failedFiles As New List(Of String)
         Dim loadedFiles As New List(Of Tuple(Of String, Integer))
-        Dim pdfsWithPossibleImages As New List(Of String)
+        Dim importWarnings As New System.Collections.Generic.List(Of System.String)()
         Dim ignoredCount As Integer = 0
 
         If isFile Then
@@ -10871,49 +10861,44 @@ Partial Public Class frmAIChat
         For Each filePath In filesToProcess
             Dim result = Await LoadSingleContextFileAsync(filePath, interactive)
             If ChatLifetimeEnded Then Return (New System.Collections.Generic.List(Of ContextDocument)(), "", 0, "")
-            Dim content = result.Content
-
-            If result.PdfMayBeIncomplete Then
-                pdfsWithPossibleImages.Add(filePath)
-            End If
-
-            If result.FailureMessage IsNot Nothing Then
-                failedFiles.Add(System.IO.Path.GetFileName(filePath) & ": " & result.FailureMessage)
+            Dim failure = result.ContextFailure()
+            If failure IsNot Nothing Then
+                failedFiles.Add(System.IO.Path.GetFileName(filePath) & " — " & failure)
                 Continue For
             End If
-
+            Dim warning = result.ImportWarning()
+            If warning <> "" Then importWarnings.Add(System.IO.Path.GetFileName(filePath) & " — " & warning)
+            Dim content As System.String = result.Content
             loadedFiles.Add(Tuple.Create(filePath, content.Length))
             documents.Add(New ContextDocument(System.IO.Path.GetFileName(filePath), content, filePath))
         Next
 
         Dim summary As New System.Text.StringBuilder()
 
+        If failedFiles.Count > 0 Then
+            summary.AppendLine($"Could not import {failedFiles.Count} file(s)")
+            For Each failure As System.String In failedFiles
+                summary.AppendLine("  • " & failure)
+                If Not interactive Then AppendSystemError(failure)
+            Next
+            summary.AppendLine()
+        End If
+        If importWarnings.Count > 0 Then
+            summary.AppendLine("Check incomplete text")
+            For Each warning As System.String In importWarnings
+                summary.AppendLine("  • " & warning)
+                If Not interactive Then AppendSystemError(warning)
+            Next
+            summary.AppendLine()
+        End If
         If loadedFiles.Count > 0 Then
-            summary.AppendLine($"Successfully loaded ({loadedFiles.Count} file(s)):")
-            Dim totalChars As Integer = 0
-            For Each item In loadedFiles
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item.Item1)} ({item.Item2:N0} chars)")
+            summary.AppendLine($"Read {loadedFiles.Count} file(s) from disk. Save any pending edits before importing.")
+            Dim totalChars As System.Int64 = 0
+            For Each item As System.Tuple(Of System.String, System.Int32) In loadedFiles
+                summary.AppendLine($"  • {System.IO.Path.GetFileName(item.Item1)} ({item.Item2:N0} characters)")
                 totalChars += item.Item2
             Next
             summary.AppendLine($"  Total: {totalChars:N0} characters")
-            summary.AppendLine()
-        End If
-
-        If failedFiles.Count > 0 Then
-            summary.AppendLine($"Failed to load ({failedFiles.Count} item(s)):")
-            For Each item In failedFiles
-                summary.AppendLine("  • " & item)
-                If Not interactive Then AppendSystemError(item)
-            Next
-            summary.AppendLine()
-        End If
-
-        If pdfsWithPossibleImages.Count > 0 Then
-            summary.AppendLine($"PDFs that may contain images/scans ({pdfsWithPossibleImages.Count} file(s)):")
-            For Each item In pdfsWithPossibleImages
-                summary.AppendLine($"  • {System.IO.Path.GetFileName(item)}")
-            Next
-            summary.AppendLine("  (Text extraction may be incomplete because OCR was not performed)")
             summary.AppendLine()
         End If
 
@@ -11049,7 +11034,7 @@ Partial Public Class frmAIChat
                     SaveContextSourceManifest()
 
                     AppendSystemMessage(
-                        $"Context restored from persisted storage ({_loadedContextContent.Length:N0} characters).")
+                        $"Context restored from persisted storage ({LoadedTextLength():N0} characters).")
                     Return
                 Catch ex As System.Exception
                     AppendSystemError(
@@ -11068,9 +11053,9 @@ Partial Public Class frmAIChat
             If ChatLifetimeEnded Then Return
 
             If restoredCount > 0 Then
-                SaveContextSourceManifest()
+                If restoredCount = savedDocumentPaths.Count Then SaveContextSourceManifest()
 
-                If chkPersistContext.Checked Then
+                If chkPersistContext.Checked AndAlso restoredCount = savedDocumentPaths.Count Then
                     Try
                         PersistLoadedContextToTempFile()
                     Catch
@@ -11089,7 +11074,7 @@ Partial Public Class frmAIChat
         If Not System.IO.File.Exists(legacyPath) AndAlso
            Not System.IO.Directory.Exists(legacyPath) Then
 
-            ClearContextSourceManifest()
+            AppendSystemError("Cannot restore context. Check access to " & System.IO.Path.GetFileName(legacyPath) & ".")
             Return
         End If
 
@@ -11355,12 +11340,12 @@ Partial Public Class frmAIChat
             If chkPersistContext.Checked Then
                 Try
                     PersistLoadedContextToTempFile()
-                    AppendSystemMessage($"Context loaded and persisted ({_loadedContextContent.Length:N0} characters from {loaded.LoadedCount} file(s)).")
+                    AppendSystemMessage($"Context loaded and persisted ({LoadedTextLength():N0} characters from {_loadedContextDocuments.Count} file(s)).")
                 Catch ex As System.Exception
-                    AppendSystemError($"Context loaded ({_loadedContextContent.Length:N0} characters) but failed to persist: {ex.Message}")
+                    AppendSystemError($"Context loaded ({LoadedTextLength():N0} characters) but failed to persist: {ex.Message}")
                 End Try
             Else
-                AppendSystemMessage($"Context loaded: {loaded.LoadedCount} file(s), {_loadedContextContent.Length:N0} characters total.")
+                AppendSystemMessage($"Context loaded: {_loadedContextDocuments.Count} file(s), {LoadedTextLength():N0} characters total.")
             End If
 
             SaveContextSourceManifest()
@@ -11391,7 +11376,7 @@ Partial Public Class frmAIChat
             If chkPersistContext.Checked Then
                 If Not String.IsNullOrWhiteSpace(_cachedLoadedContextContent) Then
                     System.IO.File.WriteAllText(persistPath, _cachedLoadedContextContent, System.Text.Encoding.UTF8)
-                    AppendSystemMessage($"Context persisted to durable storage ({_cachedLoadedContextContent.Length:N0} characters).")
+                    AppendSystemMessage($"Context persisted to durable storage ({LoadedTextLength():N0} characters).")
                 Else
                     AppendSystemError("No context loaded to persist. Load context first, then check this box.")
                 End If

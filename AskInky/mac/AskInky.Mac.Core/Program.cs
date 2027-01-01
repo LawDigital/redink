@@ -28,6 +28,8 @@ public static class Program
         // W911 (BUG-13918): long-running dictation receiver, one JSON line per event (see Dictation.cs).
         if (command == "--dictation") return await Dictation.RunAsync(store, new HelperApi(), cts.Token);
         var app = new CoreCommands(store, new HelperApi(), MacSystem.OpenUrl);
+        // stdout carries the one answer at the end; what the window shows meanwhile goes to stderr, one line per change.
+        app.Notify = state => { Console.Error.Write("askinky:" + state + "\n"); Console.Error.Flush(); };
         JsonObject answer;
         try
         {
@@ -38,6 +40,7 @@ public static class Program
         {
             answer = CoreCommands.Failure(e, app.Language);
         }
+        await app.FinishStoppedAsync();
         Console.Out.Write(answer.ToJsonString());
         Console.Out.Flush();
         return 0;
@@ -58,6 +61,17 @@ public sealed class CoreCommands
     readonly Action<string> openBrowser;
     readonly Updater updater;
     public string Language { get; private set; }
+    /// <summary>2.2.33: "interrupted" and "connected" while a question waits for its answer. 2.2.34: "stopped", see below.</summary>
+    public Action<string>? Notify { get; set; }
+
+    /// <summary>2.2.34 (BUG-19412): a question was stopped before the Helper told the number of its run. The window is told that it is
+    /// free; this program lives on until the run is cancelled, or until the number does not come any more.</summary>
+    public async Task FinishStoppedAsync()
+    {
+        if (!RunStart.Stopping) return;
+        Notify?.Invoke("stopped");
+        await RunStart.FinishAsync(RunStart.Grace + TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+    }
 
     public CoreCommands(ConfigStore store, HelperApi api, Action<string> openBrowser, Updater? updater = null)
     {
@@ -86,7 +100,7 @@ public sealed class CoreCommands
             _ => "error.generic",
         };
         var message = e is JailException j ? j.Message : Texts.Get(key, lang);
-        if (e is HelperFailure hf && hf.Status > 0 && hf.Key is "httpError" or "update.download" or "pairingFailed" or "registrationFailed" or "microsoftFailed")
+        if (e is HelperFailure hf && hf.Status > 0 && hf.Key is "httpError" or "serverError" or "serverErrorQuestion" or "update.download" or "pairingFailed" or "registrationFailed" or "microsoftFailed")
             message += " (HTTP " + hf.Status + ")";
         return new JsonObject { ["ok"] = false, ["code"] = key.Length > 0 ? key : "folder", ["message"] = message };
     }
@@ -136,6 +150,17 @@ public sealed class CoreCommands
 
     // ------------------------------------------------------------------ status, capabilities, questions
 
+    /// <summary>Tells the shell whether the account is still the same one. With a user id the server and the id decide (a new
+    /// sign-in of the same person keeps the conversation); without one (key only) the licence user and the key do. The key itself
+    /// never leaves this program: only a shortened SHA-256 of it.</summary>
+    public static string AccountMark(AskInkyConfig c)
+    {
+        if (!c.SignedIn) return "";
+        if (c.UserId.Length > 0) return c.HelperUrl + "|" + c.UserId;
+        var key = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(c.LicenseUser + "\n" + c.ApiKey));
+        return c.HelperUrl + "|key:" + Convert.ToHexString(key, 0, 16);
+    }
+
     public JsonObject Status()
     {
         var c = store.Load();
@@ -147,6 +172,7 @@ public sealed class CoreCommands
             ["version"] = HelperApi.ClientVersion,
             ["signedIn"] = c.SignedIn,
             ["helperUrl"] = c.HelperUrl,
+            ["account"] = AccountMark(c),   // W1040 round 6: another account = another conversation
             ["language"] = Language,
             ["translateTarget"] = c.TranslateTarget,
             ["startAtLogin"] = c.StartAtLogin,
@@ -195,7 +221,6 @@ public sealed class CoreCommands
         if (question.Length == 0) throw new HelperFailure("emptyText");
         var model = S(input, "model");
         if (input.ContainsKey("model")) c.Model = model;
-        var caps = await api.GetCapabilitiesAsync(c, ct);
         var options = new AskOptions
         {
             ThinkingLevel = input.ContainsKey("thinking") ? S(input, "thinking") : c.ThinkingLevel,
@@ -203,12 +228,48 @@ public sealed class CoreCommands
             ConversationId = S(input, "conversationId") is { Length: > 0 } conv ? conv : HelperApi.NewConversationId(),
             ThreadId = S(input, "threadId"),
         };
-        var outcome = await api.AskAsync(c, caps, question, S(input, "text"), options, null, ct);
-        return new JsonObject
+        var interrupted = false;
+        void Progress(int seconds, bool now)
         {
-            ["ok"] = true, ["text"] = outcome.Text, ["plain"] = PlainText.FromMarkdown(outcome.Text), ["threadId"] = outcome.ThreadId, ["status"] = outcome.Status,
-            ["conversationId"] = options.ConversationId,
-        };
+            if (now == interrupted) return;
+            interrupted = now;
+            Notify?.Invoke(now ? "interrupted" : "connected");
+        }
+        // BUG-19211: the same question was accepted before and its answer did not arrive: fetch it, do not ask (and pay) twice.
+        var earlier = new AskOptions { RunId = S(input, "runId"), RunThreadId = S(input, "runThreadId"), ConversationId = S(input, "runConversationId") };
+        var current = earlier;
+        try
+        {
+            AskOutcome? outcome = null;
+            if (HelperApi.IsRunId(earlier.RunId))
+            {
+                outcome = await api.WaitForRunAsync(c, earlier.RunId, earlier, Progress, ct);
+                if (outcome?.Status == "CANCELLED") outcome = null;          // there is no answer to fetch
+                if (outcome != null) outcome.ThreadId = earlier.RunThreadId;
+            }
+            if (outcome == null)
+            {
+                current = options;
+                outcome = await api.AskAsync(c, await api.GetCapabilitiesAsync(c, ct), question, S(input, "text"), options, Progress, ct);
+            }
+            return new JsonObject
+            {
+                ["ok"] = true, ["text"] = outcome.Text, ["plain"] = PlainText.FromMarkdown(outcome.Text), ["threadId"] = outcome.ThreadId, ["status"] = outcome.Status,
+                ["conversationId"] = current.ConversationId,
+            };
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            var failure = e is OperationCanceledException ? new HelperFailure("timeout") : e;          // nobody stopped it
+            var answer = Failure(failure, Language);
+            if (HelperApi.IsRunId(current.RunId) && failure is not HelperFailure { Key: "runGone" })
+            {
+                answer["runId"] = current.RunId;                 // the window keeps it with the question
+                answer["runThreadId"] = current.RunThreadId;
+                answer["runConversationId"] = current.ConversationId;
+            }
+            return answer;
+        }
     }
 
     public async Task<JsonObject> TransformAsync(JsonObject input, CancellationToken ct)
@@ -226,6 +287,8 @@ public sealed class CoreCommands
             ConversationId = HelperApi.NewConversationId(), Web = false, ThinkingLevel = "",
             SystemPromptOverride = Transforms.EditorInstruction,
             TemperatureOverride = 0.2,
+            // The other app waits for a text service (170 seconds at most), so the person gets the reason before that.
+            FaultLimit = TimeSpan.FromSeconds(120),
         };
         var outcome = await api.AskAsync(c, caps, instruction, text, options, null, ct);
         if (outcome.Status is not ("" or "COMPLETED") || outcome.Text.Trim().Length == 0)
@@ -507,6 +570,15 @@ public sealed class CoreCommands
 
     // ------------------------------------------------------------------ settings (system dialogs)
 
+    /// <summary>2.2.22 (DARO UID 2546, BUG-18933): two lines for the settings: installed version, last search for updates.</summary>
+    public static string VersionText(Updater updater, string lang)
+    {
+        var last = updater.LastCheck;
+        return Texts.Get("settings.version", lang, HelperApi.ClientVersion) + "\n" + (last is { } at
+            ? Texts.Get("settings.lastCheck", lang, at.ToLocalTime().ToString("dd.MM.yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture))
+            : Texts.Get("settings.neverChecked", lang));
+    }
+
     JsonObject SettingsDialog()
     {
         var c = store.Load();
@@ -515,7 +587,7 @@ public sealed class CoreCommands
         var auto = Texts.Get("settings.translateAuto", Language);
         var options = new List<string> { auto };
         options.AddRange(Transforms.Languages.Select(code => Texts.Get("lang." + code, Language) + " (" + code + ")"));
-        var pick = Dialog.Choose(title, Texts.Get("settings.translate", Language), options.ToArray());
+        var pick = Dialog.Choose(title, VersionText(updater, Language) + "\n\n" + Texts.Get("settings.translate", Language), options.ToArray());
         if (pick.Length > 0) c.TranslateTarget = pick == auto ? "" : pick[(pick.LastIndexOf('(') + 1)..^1];
         // 2. Language of Ask Inky
         var system = Texts.Get("settings.languageSystem", Language);

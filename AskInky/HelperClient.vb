@@ -191,8 +191,16 @@ Public NotInheritable Class HelperClient
             Case 401, 403 : key = ConfigRefusalKey(CInt(status), config, sourceBlocked)
             Case 402 : key = "desktop.licenseRequired"
             Case 429 : key = "desktop.rateLimited"
+            Case Is >= 500 : key = "desktop.serverError"        ' BUG-19210: a fault of the server is not a refusal
         End Select
         Return New HelperFailure(key, CInt(status))
+    End Function
+
+    ' The same for a question that was not accepted: it is still in the window and is never sent again by itself (the Helper would make
+    ' a second run, also for the same client_request_id).
+    Friend Shared Function QuestionFailure(res As System.Net.Http.HttpResponseMessage, config As ClientConfig) As HelperFailure
+        If CInt(res.StatusCode) >= 500 Then Return New HelperFailure("desktop.serverErrorQuestion", CInt(res.StatusCode))
+        Return StatusFailure(res, config)
     End Function
 
     ' Office Web-compatible connection link: host, api_key, uid and lang are independent
@@ -397,9 +405,14 @@ Public NotInheritable Class HelperClient
         End Using
     End Function
 
+    ' 401 and 403 have their own sentence (sign in again); 408, 429 and 5xx pass.
+    Friend Shared Function RefusesKept(known As HelperFailure) As Boolean
+        Return known IsNot Nothing AndAlso known.HttpStatus >= 400 AndAlso known.HttpStatus < 500 AndAlso {401, 403, 408, 429}.Contains(known.HttpStatus) = False
+    End Function
+
     Friend Shared Function Describe(failure As System.Exception, language As String) As String
         Dim known As HelperFailure = TryCast(failure, HelperFailure)
-        If known IsNot Nothing Then Return known.Text(language) & If(known.HttpStatus > 0," (HTTP " & known.HttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")", "")
+        If known IsNot Nothing Then Return known.Text(language) & If(known.HttpStatus > 0, " (HTTP" & ChrW(160) & known.HttpStatus.ToString(System.Globalization.CultureInfo.InvariantCulture) & ")", "")
         If TypeOf failure Is System.OperationCanceledException Then Return UiStrings.GetText("desktop.timeout", language)
         If TypeOf failure Is System.Net.Http.HttpRequestException Then Return UiStrings.GetText("desktop.networkError", language)
         If TypeOf failure Is System.Security.Cryptography.CryptographicException Then Return UiStrings.GetText("desktop.decryptFailed", language)

@@ -7,6 +7,7 @@
 '          loading utilities for supported document types with optional OCR.
 '
 ' Architecture:
+'  - Report reader failures through FileReadResult and never use diagnostics as document content.
 ' - This file contributes to the partial class ThisAddIn.
 ' - Relies on external helper methods (e.g., RemoveCR, ShowCustomMessageBox,
 '   ExpandEnvironmentVariables, ReadTextFile, ReadRtfAsText, ReadWordDocument,
@@ -132,31 +133,36 @@ Partial Public Class ThisAddIn
             If Not String.IsNullOrWhiteSpace(filePath) AndAlso IO.File.Exists(filePath) Then
                 Dim ext As String = IO.Path.GetExtension(filePath).ToLowerInvariant()
                 Dim FromFile As String = ""
+                Dim readerFailure As System.String = Nothing
 
                 Select Case ext
                     Case ".txt", ".ini", ".csv", ".log", ".json", ".xml", ".html", ".htm",
                          ".md", ".yaml", ".yml",
                          ".vb", ".cs", ".js", ".ts", ".py", ".java", ".cpp", ".c", ".h", ".sql"
-                        FromFile = ReadTextFile(filePath)
+                        FromFile = ReadTextFile(filePath, ReturnErrorInsteadOfEmpty:=False, readError:=readerFailure)
                     Case ".rtf"
-                        FromFile = ReadRtfAsText(filePath)
+                        FromFile = ReadRtfAsText(filePath, ReturnErrorInsteadOfEmpty:=False, readError:=readerFailure)
                     Case ".doc"
                         If INI_AllowLegacyDocFiles Then
-                            FromFile = ReadWordDocument(filePath)
+                            FromFile = ReadWordDocument(filePath, ReturnErrorInsteadOfEmpty:=False, readError:=readerFailure)
                         Else
-                            FromFile = "Error: File type not supported (disabled for security)."
+                            readerFailure = "Legacy Word import is disabled. Save a .docx copy and add it instead."
                         End If
                     Case ".docx"
-                        FromFile = ReadDocxSandboxed(filePath, ReturnMarkdown)
+                        Dim coverage As System.Nullable(Of System.Boolean) = Nothing
+                        FromFile = ReadDocxSandboxed(filePath, ReturnMarkdown, readerFailure, coverage)
+                        If coverage.HasValue AndAlso Not coverage.Value Then
+                            result.ContentWarning = "Red Ink could not read every header, footer or note. Check the document before relying on this text."
+                        End If
                     Case ".xlsx"
-                        FromFile = ReadXlsxSandboxed(filePath, Silent, AskWorksheetSelection)
+                        FromFile = ReadXlsxSandboxed(filePath, Silent, AskWorksheetSelection, readerFailure)
                         If String.Equals(FromFile, XlsxSelectionCancelledMarker, StringComparison.Ordinal) Then
                             result.UserCancelled = True
                             result.Content = ""
                             Return result
                         End If
                     Case ".pptx"
-                        FromFile = ReadPptxSandboxed(filePath)
+                        FromFile = ReadPptxSandboxed(filePath, readerFailure)
                     Case ".pdf"
                         Dim pdfResult = Await ReadPdfAsTextEx(filePath, True, DoOCR, AskUser, _context,
                             OcrAdditionalInstruction, ShowOCRProgress, ReturnMarkdown,
@@ -171,11 +177,12 @@ Partial Public Class ThisAddIn
                         If Not System.String.IsNullOrEmpty(pdfResult.UnverifiedOcrPages) Then result.PdfPageCoverage = "Unverified OCR pages: " & pdfResult.UnverifiedOcrPages & "."
                         FromFile = pdfResult.Content
                         result.PdfMayBeIncomplete = pdfResult.OcrWasSkippedDueToHeuristics OrElse
-                            (pdfResult.OcrAttempted AndAlso Not pdfResult.ExtractionComplete.GetValueOrDefault())
+                            (pdfResult.OcrAttempted AndAlso Not pdfResult.ExtractionComplete.GetValueOrDefault()) OrElse
+                            (pdfResult.ExtractionComplete.HasValue AndAlso Not pdfResult.ExtractionComplete.Value)
                     Case ".eml"
-                        FromFile = ReadEmlSandboxed(filePath)
+                        FromFile = ReadEmlSandboxed(filePath, readError:=readerFailure)
                     Case ".msg"
-                        FromFile = ReadMsgSandboxed(filePath)
+                        FromFile = ReadMsgSandboxed(filePath, readError:=readerFailure)
                     Case Else
                         ' Check if this is a binary/media file the model can handle directly
                         If IsBinaryMediaExtension(ext) Then
@@ -195,18 +202,19 @@ Partial Public Class ThisAddIn
                                     Debug.WriteLine("Binary media extraction failed for '" & filePath & "': " & ex.Message)
                                 End Try
                             Else
-                                FromFile = "Error: The file type '" & ext & "' is not supported by your current model configuration."
+                                readerFailure = "The file type '" & ext & "' is not supported by your current model configuration."
                             End If
                         Else
-                            FromFile = "Error: File type not supported."
+                            readerFailure = "Red Ink does not support this file type."
                         End If
                 End Select
 
-                If FromFile.StartsWith("Error") AndAlso Len(FromFile) < 100 AndAlso Not Silent Then
-                    ShowCustomMessageBox(FromFile)
-                    result.Content = ""
+                If Not System.String.IsNullOrWhiteSpace(readerFailure) Then result.ReadError = readerFailure
+                If Not System.String.IsNullOrWhiteSpace(result.ReadError) Then
+                    result.Content = System.String.Empty
+                    If Not Silent Then ShowCustomMessageBox(System.IO.Path.GetFileName(filePath) & " — " & result.ReadError)
                 Else
-                    result.Content = FromFile
+                    result.Content = If(FromFile, System.String.Empty)
                 End If
             End If
 

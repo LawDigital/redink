@@ -41,8 +41,8 @@
 ' Output compatibility and conventions:
 '  - Keep output strings stable (headers, separators, cell formatting) to match
 '    `ExtractWordText`, `ExtractExcelText`, and `ExtractPowerPointText`.
-'  - Error messages are returned as plain text beginning with "Error:" to allow
-'    callers to detect failures without throwing exceptions in common flows.
+'  - Use the structured readError for failures. Preserve legacy string results.
+'    Read saved OpenXML packages without requesting exclusive access.
 ' =============================================================================
 
 Option Strict On
@@ -99,7 +99,7 @@ Namespace SharedLibrary
         )
 
             Try
-                System.IO.Compression.ZipFile.ExtractToDirectory(docxPath, tempDir)
+                ExtractSavedPackage(docxPath, tempDir)
 
                 Dim wordDir As String = System.IO.Path.Combine(tempDir, "word")
                 Dim documentXmlPath As String = System.IO.Path.Combine(wordDir, "document.xml")
@@ -641,14 +641,17 @@ Namespace SharedLibrary
                 Return ReportLegacyTextReaderError("Error: File not found.", readError)
             End If
 
-            If Not EnsureClosedWorkbookForSandboxedRead(xlsxPath, silent) Then
-                Return ReportLegacyTextReaderError("Error: The workbook is open in Excel.", readError)
-            End If
-
             Dim tempDir As String = Path.Combine(Path.GetTempPath(), "ri_xlsx_" & Guid.NewGuid().ToString("N"))
 
             Try
-                ZipFile.ExtractToDirectory(xlsxPath, tempDir)
+                Do
+                    Try
+                        ExtractSavedPackage(xlsxPath, tempDir)
+                        Exit Do
+                    Catch ex As System.IO.IOException When Not silent AndAlso SharingConflict(ex) AndAlso Not System.IO.Directory.Exists(tempDir)
+                        If Not RetryWorkbookRead(xlsxPath) Then Return XlsxSelectionCancelledMarker
+                    End Try
+                Loop
 
                 ' ── Load shared strings ──
                 Dim sharedStrings As New List(Of String)()
@@ -698,7 +701,15 @@ Namespace SharedLibrary
                             Dim id = relNode.Attributes("Id")
                             Dim target = relNode.Attributes("Target")
                             If id IsNot Nothing AndAlso target IsNot Nothing Then
-                                ridMap(id.Value) = target.Value
+                                Dim kind = If(relNode.Attributes("Type")?.Value, "")
+                                If kind.EndsWith("/chartsheet", System.StringComparison.OrdinalIgnoreCase) OrElse
+                                   kind.EndsWith("/dialogsheet", System.StringComparison.OrdinalIgnoreCase) Then
+                                    ridMap(id.Value) = Nothing
+                                ElseIf System.String.Equals(relNode.Attributes("TargetMode")?.Value, "External", System.StringComparison.OrdinalIgnoreCase) Then
+                                    ridMap(id.Value) = ""
+                                Else
+                                    ridMap(id.Value) = target.Value
+                                End If
                             End If
                         Next
                     End If
@@ -711,8 +722,10 @@ Namespace SharedLibrary
                 For Each sheetNode As XmlNode In sheetNodes
                     sheetIdx += 1
                     Dim sheetName = If(sheetNode.Attributes("name")?.Value, "Sheet")
-                    Dim rId = If(sheetNode.Attributes("r:id")?.Value, "")
+                    Dim rId = If(sheetNode.Attributes("id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")?.Value,
+                                 If(sheetNode.Attributes("r:id")?.Value, ""))
 
+                    If ridMap.ContainsKey(rId) AndAlso ridMap(rId) Is Nothing Then Continue For
                     Dim sheetXmlPath = ResolveSheetPath(tempDir, rId, ridMap, sheetIdx)
 
                     declaredSheets.Add(New XlsxDeclaredSheetEntry With {
@@ -732,6 +745,7 @@ Namespace SharedLibrary
                     Return ReportLegacyTextReaderError("Error: No readable sheets found in workbook.", readError)
                 End If
 
+                Dim singleSheet As System.Boolean = False
                 Dim sheetsToRead As New List(Of XlsxSheetEntry)()
                 For Each s In availableSheets
                     sheetsToRead.Add(s)
@@ -766,6 +780,7 @@ Namespace SharedLibrary
                             Return ReportLegacyTextReaderError("Error: The selected worksheet could not be read.", readError)
                         End If
 
+                        singleSheet = True
                         sheetsToRead.Clear()
                         sheetsToRead.Add(New XlsxSheetEntry With {
                             .Name = selectedSheet.Name,
@@ -774,7 +789,15 @@ Namespace SharedLibrary
                     End If
                 End If
 
+                If Not singleSheet AndAlso availableSheets.Count <> declaredSheets.Count Then
+                    For Each declared In declaredSheets
+                        If String.IsNullOrWhiteSpace(declared.SheetXmlPath) OrElse Not File.Exists(declared.SheetXmlPath) Then
+                            Return ReportLegacyTextReaderError("Could not read worksheet '" & declared.Name & "'. Check the workbook or choose another sheet.", readError)
+                        End If
+                    Next
+                End If
                 Dim sb As New StringBuilder(4096)
+                Dim hasCellData As System.Boolean = False
 
                 For Each sheet In sheetsToRead
                     sb.AppendLine("=== Sheet: " & sheet.Name & " ===")
@@ -801,13 +824,12 @@ Namespace SharedLibrary
                                 formulaStr = fNode.InnerText
                                 displayValue = If(vNode?.InnerText, "")
                             ElseIf cellType = "s" Then
-                                If vNode IsNot Nothing Then
-                                    Dim ssIndex As Integer
-                                    If Integer.TryParse(vNode.InnerText, ssIndex) AndAlso
-                                       ssIndex >= 0 AndAlso ssIndex < sharedStrings.Count Then
-                                        displayValue = sharedStrings(ssIndex)
-                                    End If
+                                Dim ssIndex As System.Int32
+                                If vNode Is Nothing OrElse Not Integer.TryParse(vNode.InnerText, ssIndex) OrElse
+                                   ssIndex < 0 OrElse ssIndex >= sharedStrings.Count Then
+                                    Return ReportLegacyTextReaderError("Unreadable text in " & sheet.Name & "!" & cellRef & ".", readError)
                                 End If
+                                displayValue = sharedStrings(ssIndex)
                             ElseIf cellType = "inlineStr" Then
                                 Dim inlineText As New System.Text.StringBuilder()
                                 ' Plain inline strings and rich-text runs; exclude phonetic annotations.
@@ -826,6 +848,7 @@ Namespace SharedLibrary
 
                             If String.IsNullOrEmpty(formulaStr) AndAlso String.IsNullOrEmpty(displayValue) Then Continue For
 
+                            If Not System.String.IsNullOrWhiteSpace(formulaStr) OrElse Not System.String.IsNullOrWhiteSpace(displayValue) Then hasCellData = True
                             sb.Append(cellRef)
                             sb.Append(vbTab)
                             sb.Append("FORMULA:")
@@ -843,21 +866,10 @@ Namespace SharedLibrary
                 Next
 
                 Dim result = sb.ToString().Trim()
-                Return If(String.IsNullOrWhiteSpace(result), ReportLegacyTextReaderError("Error: No data found in .xlsx.", readError), result)
+                Return If(Not hasCellData, ReportLegacyTextReaderError("Error: No data found in .xlsx.", readError), result)
 
-            Catch ex As IOException
-                If Not silent AndAlso IsWorkbookOpenInExcel(xlsxPath) Then
-                    If EnsureClosedWorkbookForSandboxedRead(xlsxPath, silent) Then
-                        Return ReadXlsxSandboxed(xlsxPath, silent, askWorksheetSelection, readError)
-                    End If
-
-                    Return ReportLegacyTextReaderError("Error: The workbook is open in Excel.", readError)
-                End If
-
-                Return ReportLegacyTextReaderError($"Error reading .xlsx: {ex.Message}", readError)
-
-            Catch ex As Exception
-                Return ReportLegacyTextReaderError($"Error reading .xlsx: {ex.Message}", readError)
+            Catch ex As System.Exception
+                Return ReportLegacyTextReaderError("Error reading .xlsx: " & ImportError(ex), readError)
 
             Finally
                 Try : If Directory.Exists(tempDir) Then Directory.Delete(tempDir, True)
@@ -867,49 +879,14 @@ Namespace SharedLibrary
 
 
         ''' <summary>
-        ''' Returns <c>True</c> when the workbook cannot currently be opened with exclusive read access,
-        ''' which usually means that Excel still has the file open.
+        ''' Offer retry only when Excel or another application actually denies a shared read.
         ''' </summary>
-        Private Shared Function IsWorkbookOpenInExcel(xlsxPath As String) As Boolean
-            Try
-                Using fs As New FileStream(xlsxPath, FileMode.Open, FileAccess.Read, FileShare.None)
-                End Using
-
-                Return False
-
-            Catch ex As IOException
-                Return True
-            End Try
+        Private Shared Function RetryWorkbookRead(xlsxPath As System.String) As System.Boolean
+            Return ShowCustomYesNoBox(
+                "Another application blocks read access to '" & System.IO.Path.GetFileName(xlsxPath) &
+                "'. Finish saving or close the file and try again.",
+                "Retry", "Cancel", AN & " - Workbook access", nonModal:=True) = 1
         End Function
-
-        ''' <summary>
-        ''' In interactive mode, prompts the user to close an open workbook and retry.
-        ''' </summary>
-        Private Shared Function EnsureClosedWorkbookForSandboxedRead(xlsxPath As String,
-                                                                     silent As Boolean) As Boolean
-            If silent Then
-                Return True
-            End If
-
-            Do While IsWorkbookOpenInExcel(xlsxPath)
-                Dim answer As Integer = ShowCustomYesNoBox(
-                    "The Excel workbook '" & Path.GetFileName(xlsxPath) & "' appears to be open. " &
-                    "Please close it, then click Retry to try reading it again.",
-                    "Retry",
-                    "Cancel",
-                    AN & " - Workbook Open",
-                    nonModal:=True)
-
-                If answer <> 1 Then
-                    Return False
-                End If
-
-                System.Threading.Thread.Sleep(250)
-            Loop
-
-            Return True
-        End Function
-
 
         ''' <summary>
         ''' Resolves the full path to a sheet XML file from a relationship ID or positional fallback.
@@ -919,10 +896,18 @@ Namespace SharedLibrary
                                                   positionalIndex As Integer) As String
             If Not String.IsNullOrWhiteSpace(rId) AndAlso ridMap.ContainsKey(rId) Then
                 Dim rel = ridMap(rId)
-                Dim resolved = Path.Combine(tempDir, "xl", rel.Replace("/"c, Path.DirectorySeparatorChar))
-                If File.Exists(resolved) Then Return resolved
+                If System.String.IsNullOrWhiteSpace(rel) Then Return Nothing
+                ' Package-absolute targets start at the ZIP root, never the drive root.
+                Dim fragment = System.Uri.UnescapeDataString(rel).Replace("\"c, "/"c)
+                Dim root = System.IO.Path.GetFullPath(tempDir) & System.IO.Path.DirectorySeparatorChar
+                If fragment.StartsWith("//", System.StringComparison.Ordinal) OrElse fragment.Contains(":") Then Return Nothing
+                Dim target = If(fragment.StartsWith("/", System.StringComparison.Ordinal), fragment.Substring(1), "xl/" & fragment)
+                Dim resolved = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, target.Replace("/"c, System.IO.Path.DirectorySeparatorChar)))
+                If Not resolved.StartsWith(root, System.StringComparison.OrdinalIgnoreCase) Then Return Nothing
+                Return If(System.IO.File.Exists(resolved), resolved, Nothing)
             End If
-            ' Positional fallback
+            ' Positional fallback only for a package without relationship information.
+            If ridMap.Count > 0 Then Return Nothing
             Dim fallback = Path.Combine(tempDir, "xl", "worksheets", $"sheet{positionalIndex}.xml")
             Return If(File.Exists(fallback), fallback, Nothing)
         End Function
@@ -952,7 +937,7 @@ Namespace SharedLibrary
 
             Dim tempDir As String = Path.Combine(Path.GetTempPath(), "ri_pptx_" & Guid.NewGuid().ToString("N"))
             Try
-                ZipFile.ExtractToDirectory(pptxPath, tempDir)
+                ExtractSavedPackage(pptxPath, tempDir)
 
                 Dim presPath = Path.Combine(tempDir, "ppt", "presentation.xml")
                 If Not File.Exists(presPath) Then Return ReportLegacyTextReaderError("Error: Not a valid .pptx file (missing ppt/presentation.xml).", readError)
@@ -1009,7 +994,7 @@ Namespace SharedLibrary
                 Return If(String.IsNullOrWhiteSpace(result), ReportLegacyTextReaderError("Error: No text content found in .pptx.", readError), result)
 
             Catch ex As Exception
-                Return ReportLegacyTextReaderError($"Error reading .pptx: {ex.Message}", readError)
+                Return ReportLegacyTextReaderError($"Error reading .pptx: {ImportError(ex)}", readError)
             Finally
                 Try : If Directory.Exists(tempDir) Then Directory.Delete(tempDir, True)
                 Catch : End Try

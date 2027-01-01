@@ -1,10 +1,119 @@
 ﻿' Part of "Red Ink"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+' =============================================================================
+' File: Form1.Surface.vb
+' Purpose: Connect Excel Chat to the active Office window and worksheet.
+' Architecture: Session-scoped sheet identities, shared dialog and two chat views.
+' =============================================================================
 Option Strict On
 Option Explicit On
 Option Infer On
 
 Partial Public Class ThisAddIn
+    ' Session only. Keep worksheet identities across pane recreation, tab renames
+    ' and Save As. A name is a display label, never an access grant.
+    Private NotInheritable Class ChatSheetSet
+        Friend ReadOnly Origin As Microsoft.Office.Interop.Excel.Worksheet
+        Friend ReadOnly Book As Microsoft.Office.Interop.Excel.Workbook
+        Friend ReadOnly References As New System.Collections.Generic.List(Of System.Tuple(Of Microsoft.Office.Interop.Excel.Workbook, Microsoft.Office.Interop.Excel.Worksheet))()
+        Friend Missing As System.Boolean
+
+        Friend Sub New(sheet As Microsoft.Office.Interop.Excel.Worksheet)
+            Origin = sheet
+            Book = DirectCast(sheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
+        End Sub
+    End Class
+
+    Private ReadOnly _chatSheets As New System.Collections.Generic.List(Of ChatSheetSet)()
+    Private _pruneChatBooks As System.Windows.Forms.Timer
+
+    Friend Shared Function LiveChatReference(sheet As Microsoft.Office.Interop.Excel.Worksheet,
+                                            Optional fromBook As Microsoft.Office.Interop.Excel.Workbook = Nothing) As System.Boolean
+        Try
+            If sheet Is Nothing OrElse sheet.Visible <> Microsoft.Office.Interop.Excel.XlSheetVisibility.xlSheetVisible Then Return False
+            Dim book = DirectCast(sheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
+            Return (fromBook Is Nothing OrElse SameExcelObject(book, fromBook)) AndAlso
+                SameExcelObject(book.Worksheets.Item(sheet.Name), sheet) AndAlso
+                SameExcelObject(book.Application.Workbooks.Item(book.Name), book)
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("ExcelChat.Reference " & ex.HResult.ToString("X8"))
+            Return False
+        End Try
+    End Function
+
+    ' BeforeClose may be cancelled by the subsequent Save prompt. Drop only
+    ' identities that have actually left the Workbooks collection.
+    Private Sub ChatBookClosing(book As Microsoft.Office.Interop.Excel.Workbook, ByRef cancel As System.Boolean) Handles Application.WorkbookBeforeClose
+        If cancel OrElse _chatSheets.Count = 0 OrElse _pruneChatBooks IsNot Nothing Then Return
+        _pruneChatBooks = New System.Windows.Forms.Timer With {.Interval = 500}
+        AddHandler _pruneChatBooks.Tick, AddressOf PruneChatBooks
+        _pruneChatBooks.Start()
+    End Sub
+
+    Private Sub StopChatBookTimer()
+        If _pruneChatBooks Is Nothing Then Return
+        _pruneChatBooks.Stop()
+        RemoveHandler _pruneChatBooks.Tick, AddressOf PruneChatBooks
+        _pruneChatBooks.Dispose()
+        _pruneChatBooks = Nothing
+    End Sub
+
+    Private Sub ReleaseChatBooks() Handles Me.Shutdown
+        StopChatBookTimer()
+        _chatSheets.Clear()
+    End Sub
+
+    Private Sub PruneChatBooks(sender As System.Object, args As System.EventArgs)
+        StopChatBookTimer()
+        Try
+            Dim books As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Workbook)()
+            For Each book As Microsoft.Office.Interop.Excel.Workbook In Me.Application.Workbooks
+                books.Add(book)
+            Next
+            _chatSheets.RemoveAll(Function(item) Not books.Exists(Function(openBook) SameExcelObject(item.Book, openBook)))
+            For Each group In _chatSheets
+                If group.References.RemoveAll(Function(pair) Not books.Exists(Function(openBook) SameExcelObject(pair.Item1, openBook))) > 0 Then group.Missing = True
+            Next
+            If chatForm IsNot Nothing AndAlso Not chatForm.IsDisposed Then chatForm.RefreshExcelIdentity()
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("ExcelChat.Cleanup " & ex.HResult.ToString("X8"))
+        End Try
+    End Sub
+
+    Friend Function ChatReferences(origin As Microsoft.Office.Interop.Excel.Worksheet, ByRef missing As System.Boolean) As System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)
+        Dim result As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)()
+        If origin Is Nothing OrElse _chatSheets.Count = 0 Then
+            missing = False
+            Return result
+        End If
+        Dim sourceBook = DirectCast(origin.Parent, Microsoft.Office.Interop.Excel.Workbook)
+        Dim group = _chatSheets.Find(Function(item) SameExcelObject(item.Origin, origin) AndAlso SameExcelObject(item.Book, sourceBook))
+        missing = group IsNot Nothing AndAlso group.Missing
+        If group IsNot Nothing Then
+            For Each pair In group.References
+                If LiveChatReference(pair.Item2, pair.Item1) Then
+                    result.Add(pair.Item2)
+                Else
+                    missing = True
+                End If
+            Next
+        End If
+        Return result
+    End Function
+
+    Friend Sub SetChatReferences(origin As Microsoft.Office.Interop.Excel.Worksheet,
+                                 selected As System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet))
+        Dim group As New ChatSheetSet(origin)
+        For Each sheet In selected
+            If SameExcelObject(sheet, origin) OrElse Not LiveChatReference(sheet) Then
+                Throw New System.InvalidOperationException("A selected worksheet is no longer available. Choose the sheets again.")
+            End If
+            group.References.Add(System.Tuple.Create(DirectCast(sheet.Parent, Microsoft.Office.Interop.Excel.Workbook), sheet))
+        Next
+        _chatSheets.RemoveAll(Function(item) SameExcelObject(item.Origin, origin))
+        If selected.Count > 0 Then _chatSheets.Add(group)
+    End Sub
+
     ' Expire a dated copy even when this Excel session never opens Chat.
     ' No worksheet or window access is needed for this per-user setting.
     Private Sub CleanSavedExcelChat() Handles Me.Startup
@@ -56,6 +165,42 @@ Partial Public Class frmAIChat
     End Sub
     Private _thinkingOffset As System.Int32 = -1
     Private _previousChatPrompt As System.String = ""
+
+    Private ReadOnly _glowButtons As New ThisAddIn.GlowButtons(AddressOf ExcelAction)
+    Private Const CellGlowTip As System.String = "Excel Chat and Inky Auto centre the first change and highlight changes for four seconds. Show again returns to the first change. Use the arrows or click a changed cell to compare values."
+
+    Private Sub ChangeGlow(box As System.Windows.Forms.CheckBox)
+        If ChatLifetimeEnded OrElse My.Settings.ExcelCellGlow = box.Checked Then Return
+        Dim previous = My.Settings.ExcelCellGlow
+        Try
+            My.Settings.ExcelCellGlow = box.Checked
+            My.Settings.Save()
+        Catch ex As System.Exception
+            My.Settings.ExcelCellGlow = previous
+            box.Checked = previous
+            System.Diagnostics.Trace.WriteLine("Excel.GlowSetting " & ex.HResult.ToString("X8"))
+            ExcelChatMessage("Excel could not save the highlight setting. The previous setting still applies.")
+            Return
+        End Try
+        If Not box.Checked Then Globals.ThisAddIn.ForgetCellGlow()
+    End Sub
+
+    Private Function CurrentGlow() As ThisAddIn.GlowNotice
+        Try
+            If _conversation IsNot Nothing AndAlso Not ChatLifetimeEnded AndAlso Not ThisAddIn.ChatVba.Running Then
+                Return Globals.ThisAddIn.GlowFor(ExcelRequestWindow())
+            End If
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("Excel.GlowStatus " & ex.HResult.ToString("X8"))
+        End Try
+        Return Nothing
+    End Function
+
+    Friend Sub RefreshGlow()
+        If ChatLifetimeEnded OrElse _conversation Is Nothing Then Return
+        _glowButtons.Display(CurrentGlow(), btnSend.Enabled)
+        _conversation.Refresh()
+    End Sub
 
     Private ReadOnly _programStatus As New System.Windows.Forms.Label With {
         .AutoSize = True, .MaximumSize = New System.Drawing.Size(310, 0), .Visible = False, .UseMnemonic = False}
@@ -115,6 +260,15 @@ Partial Public Class frmAIChat
         _conversation.Bind("document", chkIncludeDocText, AddressOf chkIncludeDocText_Click)
         _conversation.Bind("write", chkPermitCommands, AddressOf chkPermitCommands_Click)
         _conversation.Bind("memory", chkInkyMemory, AddressOf chkInkyMemory_Click)
+        Dim highlight As New System.Windows.Forms.CheckBox With {
+            .Text = "Highlight changed cells", .AccessibleDescription = CellGlowTip, .UseMnemonic = False,
+            .AutoSize = True, .Checked = My.Settings.ExcelCellGlow}
+        _toolTip.SetToolTip(highlight, CellGlowTip)
+        AddHandler highlight.CheckedChanged, Sub() ChangeGlow(highlight)
+        AddHandler btnSend.EnabledChanged, Sub() _glowButtons.Enabled = btnSend.Enabled
+        pnlButtons.Controls.Add(highlight)
+        pnlButtons.Controls.Add(_glowButtons)
+        _conversation.Bind("cellGlow", highlight)
         Dim programs As New System.Windows.Forms.CheckBox With {
             .Text = ThisAddIn.ChatActions.RepeatActionsCaption, .AccessibleDescription = RepeatActionsTip,
             .UseMnemonic = False, .AutoSize = True, .Checked = My.Settings.ExcelChatPrograms}
@@ -199,7 +353,7 @@ Partial Public Class frmAIChat
     End Sub
 
     Friend Sub ShowExcelChat(owner As System.Windows.Forms.IWin32Window, requested As Microsoft.Office.Interop.Excel.Window,
-                             Optional finding As System.Func(Of Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
+                             Optional finding As System.Func(Of ThisAddIn.ChatTurn, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
         If finding IsNot Nothing Then
             If _pendingFinding IsNot Nothing OrElse (Not _restoringChat AndAlso Not btnSend.Enabled) Then
                 ExcelChatMessage("Chat is busy. Reopen the suggestion when the current request finishes.")
@@ -236,7 +390,8 @@ Partial Public Class frmAIChat
         If ThisAddIn.ChatVba.Running Then Return
         ScheduleSheetChat()
         UpdateExcelUndoButton()
-        If _conversation IsNot Nothing Then _conversation.Refresh()
+        RefreshSheetButton()
+        RefreshGlow()
     End Sub
 
     Private Sub ExcelOwnerChanged(sender As System.Object, e As System.EventArgs)
@@ -263,6 +418,103 @@ Partial Public Class frmAIChat
         End Using
     End Function
 
+    Private ReadOnly _moreSheets As New System.Windows.Forms.Button With {.Text = "+ Sheets", .AutoSize = True}
+    Private _choosingSheets As System.Boolean
+    Private _sheetWarning As System.Boolean
+
+    ' Share one native, filterable selector between the web and classic views.
+    Private Sub ChooseChatSheets()
+        If _choosingSheets OrElse Not ExcelHistoryReady() OrElse Not EnsureSheetChat(True, True) Then Return
+        _choosingSheets = True
+        Try
+            Dim host = Globals.ThisAddIn
+            Dim turn As New ThisAddIn.ChatTurn(host.Application, ExcelRequestWindow(), False)
+            Dim missing As System.Boolean
+            Dim previous = host.ChatReferences(turn.Target, missing)
+            Dim sheets As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)()
+            Dim rows As New System.Collections.Generic.List(Of Global.SharedLibrary.SharedLibrary.ModelConfig)()
+            Dim selected As New System.Collections.Generic.List(Of System.String)()
+            For Each book As Microsoft.Office.Interop.Excel.Workbook In host.Application.Workbooks
+                If book.IsAddin Then Continue For
+                For Each sheet As Microsoft.Office.Interop.Excel.Worksheet In book.Worksheets
+                    If ThisAddIn.SameExcelObject(sheet, turn.Target) OrElse
+                        sheet.Visible <> Microsoft.Office.Interop.Excel.XlSheetVisibility.xlSheetVisible Then Continue For
+                    Dim key = "sheet/" & sheets.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    sheets.Add(sheet)
+                    rows.Add(New Global.SharedLibrary.SharedLibrary.ModelConfig With {
+                        .Model = key, .ModelDescription = sheet.Name & "   [" & book.Name & "]"})
+                    If previous.Exists(Function(item) ThisAddIn.SameExcelObject(item, sheet)) Then selected.Add(key)
+                Next
+            Next
+            If sheets.Count = 0 Then
+                If Not missing Then
+                    ExcelChatMessage("No other visible worksheets are open in this Excel instance.")
+                ElseIf ExcelChatConfirmation("The additional sheets are unavailable. Remove them from this chat?", "Remove", "Cancel") = 1 AndAlso
+                    turn.Current(False) AndAlso ExcelHistoryReady() Then
+                    host.SetChatReferences(turn.Target, sheets)
+                End If
+                Return
+            End If
+            Dim instruction = If(missing, "A previous source is unavailable. Confirm the remaining sheets. ", "") &
+                "Read these sheets with every Selection or Worksheet request from " & turn.Target.Name &
+                " while its workbook is open. Clear all checks to stop including them."
+            Using scope As System.IDisposable = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(_conversation.DialogOwner),
+                  picker As New Global.SharedLibrary.SharedLibrary.MultiModelSelectorForm(rows, "", "Red Ink — Additional worksheets",
+                      resetChecked:=False, preselectMany:=selected, instruction:=instruction)
+                Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
+                If owner Is Nothing Then AddHandler picker.Shown, Sub() Global.SharedLibrary.SharedLibrary.SharedMethods.ForceDialogToForeground(picker)
+                If picker.ShowDialog(owner) <> System.Windows.Forms.DialogResult.OK OrElse ChatLifetimeEnded Then Return
+                If Not turn.Current(False) OrElse Not ExcelHistoryReady() Then Throw New System.InvalidOperationException("The active worksheet changed. Please choose again.")
+                Dim chosen = picker.SelectedModels
+                Dim result As New System.Collections.Generic.List(Of Microsoft.Office.Interop.Excel.Worksheet)()
+                For index As System.Int32 = 0 To rows.Count - 1
+                    If chosen.Contains(rows(index)) Then result.Add(sheets(index))
+                Next
+                host.SetChatReferences(turn.Target, result)
+            End Using
+        Catch ex As System.Exception
+            If Not ChatLifetimeEnded Then AppendSystemError("Could not choose additional worksheets. " & ex.Message)
+        Finally
+            _choosingSheets = False
+            If Not ChatLifetimeEnded Then
+                RefreshSheetButton()
+                _conversation.Refresh()
+            End If
+        End Try
+    End Sub
+
+    Private Function RefreshSheetButton() As System.Int32
+        If ChatLifetimeEnded OrElse _conversation Is Nothing Then Return 0
+        Dim count As System.Int32 = 0
+        Dim tip As System.String = "Choose additional worksheets as read-only sources for this sheet"
+        Dim missing As System.Boolean
+        Dim enabled As System.Boolean = False
+        Try
+            Dim window = ExcelRequestWindow()
+            If window IsNot Nothing AndAlso Not ThisAddIn.ChatVba.Running Then
+                Dim sheet = TryCast(window.ActiveSheet, Microsoft.Office.Interop.Excel.Worksheet)
+                If sheet IsNot Nothing Then
+                    enabled = ThisAddIn.SameExcelWindow(window, Globals.ThisAddIn.Application.ActiveWindow)
+                    Dim sources = Globals.ThisAddIn.ChatReferences(sheet, missing)
+                    count = sources.Count
+                    If missing Then tip = "A source is unavailable. Review the additional worksheets."
+                    For Each item In sources
+                        tip &= System.Environment.NewLine & item.Name & " [" & DirectCast(item.Parent, Microsoft.Office.Interop.Excel.Workbook).Name & "]"
+                    Next
+                    If Not (chkIncludeDocText.Checked OrElse chkIncludeselection.Checked) Then tip = "Paused. Enable Worksheet or Selection. " & tip
+                End If
+            End If
+        Catch ex As System.Exception
+            System.Diagnostics.Trace.WriteLine("ExcelChat.SheetButton " & ex.HResult.ToString("X8"))
+            enabled = False
+        End Try
+        _sheetWarning = missing
+        _moreSheets.Enabled = enabled AndAlso btnSend.Enabled AndAlso Not _choosingSheets
+        _moreSheets.Text = If(missing, "+ !", If(count = 0, "+ Sheets", "+ " & count.ToString()))
+        _toolTip.SetToolTip(_moreSheets, tip)
+        Return count
+    End Function
+
     Private Function ExcelPresentation() As System.Object
         Dim title As System.String = ""
         If Not _conversation.Docked Then
@@ -277,13 +529,17 @@ Partial Public Class frmAIChat
             End Try
         End If
         Return New With {
+            .sheetCount = RefreshSheetButton(), .sheetTip = _toolTip.GetToolTip(_moreSheets),
+            .sheetEnabled = _moreSheets.Enabled, .sheetWarning = _sheetWarning,
+            .sheetActive = chkIncludeDocText.Checked OrElse chkIncludeselection.Checked,
             .name = title, .excelReviewAvailable = True, .library = _context.INI_PromptLib, .help = lblInstructions.Text,
+            .glow = CurrentGlow(), .glowTip = CellGlowTip,
             .programTip = RepeatActionsTip, .programStatus = _programStatus.Text, .programFailed = _programFailed,
             .vbaStatus = _vbaStatus.Text, .vbaFailed = _vbaFailed,
             .undoCount = WindowUndoCount(), .excelHistoryDays = ExcelHistoryDays(),
             .model = If(_useSecondApi, _context.INI_Model_2, _context.INI_Model), .modelAction = btnSwitchModel.Text,
             .switchable = btnSwitchModel.Parent IsNot Nothing AndAlso btnSwitchModel.Enabled,
-            .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled,
+            .context = btnLoadContext.Text, .canLoad = btnLoadContext.Enabled AndAlso btnSend.Enabled,
             .contextTip = _toolTip.GetToolTip(chkPersistContext),
             .loaded = Not System.String.IsNullOrWhiteSpace(_loadedContextContent)}
     End Function
@@ -303,6 +559,10 @@ Partial Public Class frmAIChat
                 EditExcelHistoryPeriod()
             Case "deleteSavedExcel"
                 DeleteSavedExcelChat()
+            Case "moreSheets"
+                ChooseChatSheets()
+            Case "replayGlow", "nextGlow", "previousGlowValue", "nextGlowValue"
+                If btnSend.Enabled AndAlso CurrentGlow() IsNot Nothing Then Globals.ThisAddIn.ShowCellGlow(ExcelRequestWindow(), key)
             Case "undoExcel"
                 If btnSend.Enabled AndAlso WindowUndoCount() > 0 Then Globals.ThisAddIn.UndoChatEdit()
             Case "hide"
@@ -442,6 +702,16 @@ End Class
 
 Namespace My
     Partial Friend NotInheritable Class MySettings
+        <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("True")>
+        Public Property ExcelCellGlow As System.Boolean
+            Get
+                Return CBool(Me(NameOf(ExcelCellGlow)))
+            End Get
+            Set(value As System.Boolean)
+                Me(NameOf(ExcelCellGlow)) = value
+            End Set
+        End Property
+
         <Global.System.Configuration.UserScopedSettingAttribute(), Global.System.Configuration.DefaultSettingValueAttribute("True")>
         Public Property ExcelChatPrograms As System.Boolean
             Get

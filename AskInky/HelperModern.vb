@@ -35,7 +35,17 @@ Public NotInheritable Class AskOptions
     Public Property Web As Boolean
     Public Property ConversationId As String = ""
     Public Property ThreadId As String = ""
+    ' 2.1.40 (BUG-19211): run id and thread id, as soon as the Helper has accepted the question.
+    Public Property Started As System.Action(Of String, String)
+    ' What happens to the run on the Helper when the waiting is stopped.
+    Public Property StopRun As System.Func(Of RunStop)
 End Class
+
+Public Enum RunStop
+    Cancel                  ' the person stopped: at once, without holding up the window
+    CancelAndWait           ' Ask Inky ends: up to five seconds
+    Keep                    ' the question goes on after an installation
+End Enum
 
 Public NotInheritable Class AskOutcome
     Public Property Text As String = ""
@@ -110,7 +120,7 @@ Public NotInheritable Class HelperModern
         End Try
         Return "0.0.0"
     End Function
-    Private Shared ReadOnly TerminalStates As New System.Collections.Generic.HashSet(Of String)({"COMPLETED", "FAILED", "BLOCKED", "CANCELLED"}, System.StringComparer.Ordinal)
+    ' The final states of a run: see RunWait (shared with macOS).
     ' Organisations whose Authenticode signature Ask Inky accepts for a self-update.
     Private Shared ReadOnly AllowedSigners As String() = {"VISCHER AG", "LawDigital AG"}
 
@@ -185,7 +195,7 @@ Public NotInheritable Class HelperModern
     End Function
 
     Public Shared Async Function AskAsync(config As ClientConfig, caps As HelperCapabilities, prompt As String, text As String, options As AskOptions,
-                                          progress As System.Action(Of String), cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
+                                          progress As System.Action(Of Integer, Boolean), cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
         Dim userContent As String = RedInk.AskInky.ModelTexts.UserContent(prompt, text, True)
         Dim body As New System.Collections.Generic.Dictionary(Of String, Object) From {
             {"channel", "office_web"},
@@ -208,51 +218,85 @@ Public NotInheritable Class HelperModern
         HelperClient.LastResponse = ""
         Dim runId As String
         Dim outcome As New AskOutcome()
-        Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Post, "runtime/v1/interactive/runs")
-            AddDesktopHeaders(req, options.ConversationId)
-            req.Content = New System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json")
-            Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, cancellation)
-                Dim answer As String = Await res.Content.ReadAsStringAsync(cancellation)
-                If Not res.IsSuccessStatusCode Then
-                    If CInt(res.StatusCode) = 413 Then Throw New HelperFailure("desktop.historyTooLong", 413)
-                    Throw HelperClient.StatusFailure(res, config)
-                End If
-                Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(answer)
-                    runId = HelperClient.TextValue(doc.RootElement, "run_id")
-                    outcome.ThreadId = HelperClient.TextValue(doc.RootElement, "thread_id")
-                End Using
+        ' 2.1.42 (BUG-19412): stopped before the Helper has told the number of the run: the run is cancelled as soon as the number is
+        ' known. That holds for every kind of stop: without its number a run cannot be kept for later either.
+        Using res As System.Net.Http.HttpResponseMessage = Await RedInk.AskInky.RunStart.SendAsync(HelperClient.Http,
+            Function() As System.Net.Http.HttpRequestMessage
+                Dim req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Post, "runtime/v1/interactive/runs")
+                AddDesktopHeaders(req, options.ConversationId)
+                req.Content = New System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json")
+                Return req
+            End Function,
+            Sub(started As String) CancelQuietly(config, started, options.ConversationId), cancellation)
+            Dim answer As String = Await res.Content.ReadAsStringAsync()
+            If Not res.IsSuccessStatusCode Then
+                If CInt(res.StatusCode) = 413 Then Throw New HelperFailure("desktop.historyTooLong", 413)
+                Throw HelperClient.QuestionFailure(res, config)
+            End If
+            Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(answer)
+                runId = HelperClient.TextValue(doc.RootElement, "run_id")
+                outcome.ThreadId = HelperClient.TextValue(doc.RootElement, "thread_id")
             End Using
         End Using
         If Not System.Text.RegularExpressions.Regex.IsMatch(runId, "^[0-9a-fA-F-]{36}$") Then Throw New HelperFailure("desktop.invalidResponse")
-        Dim started As System.DateTime = System.DateTime.UtcNow
-        Dim delay As Integer = 700
+        If options.Started IsNot Nothing Then options.Started.Invoke(runId, outcome.ThreadId)
+        Dim finished As AskOutcome = Await WaitForRunAsync(config, runId, options, progress, cancellation)
+        If finished Is Nothing Then Throw New HelperFailure("desktop.runGone", 404)
+        finished.ThreadId = outcome.ThreadId
+        Return finished
+    End Function
+
+    ' Replaced in the self-test only (shorter pauses).
+    Friend Shared NewRunWait As System.Func(Of RedInk.AskInky.RunWait) = Function() New RedInk.AskInky.RunWait()
+
+    ' Waits for a run the Helper has accepted, also for one of an earlier try. Nothing = the Helper does not know it (any more).
+    ' progress: seconds, and whether the connection is interrupted at the moment.
+    Public Shared Async Function WaitForRunAsync(config As ClientConfig, runId As String, options As AskOptions, progress As System.Action(Of Integer, Boolean),
+                                                 cancellation As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of AskOutcome)
+        Dim reply As RedInk.AskInky.RunReply
+        Dim ending As RunStop = RunStop.Keep
+        Dim cancelling As System.Threading.Tasks.Task = System.Threading.Tasks.Task.CompletedTask
+        Dim noted As Boolean = False
+        ' 2.1.42: decided and noted within the stop itself. The code after the waiting may come too late when Ask Inky ends.
+        Dim note As System.Action =
+            Sub()
+                If noted Then Return
+                noted = True
+                ending = If(options.StopRun Is Nothing, RunStop.CancelAndWait, options.StopRun.Invoke())
+                If ending = RunStop.Keep Then Return
+                cancelling = RedInk.AskInky.RunStart.InBackground(
+                    Function() As System.Threading.Tasks.Task
+                        CancelQuietly(config, runId, options.ConversationId)
+                        Return System.Threading.Tasks.Task.CompletedTask
+                    End Function)
+            End Sub
+        Dim watch As System.Threading.CancellationTokenRegistration = cancellation.Register(note)
         Try
-            Do
-                Await System.Threading.Tasks.Task.Delay(delay, cancellation)
-                delay = System.Math.Min(2000, delay + 200)
-                Using req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/runs/" & runId)
+            reply = Await NewRunWait().WaitAsync(HelperClient.Http,
+                Function() As System.Net.Http.HttpRequestMessage
+                    Dim req As System.Net.Http.HttpRequestMessage = HelperClient.CreateRequest(config, System.Net.Http.HttpMethod.Get, "runtime/v1/interactive/runs/" & runId)
                     AddDesktopHeaders(req, options.ConversationId)
-                    Using res As System.Net.Http.HttpResponseMessage = Await HelperClient.Http.SendAsync(req, cancellation)
-                        If Not res.IsSuccessStatusCode Then Throw HelperClient.StatusFailure(res, config)
-                        Dim content As String = Await res.Content.ReadAsStringAsync(cancellation)
-                        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(content)
-                            Dim status As String = HelperClient.TextValue(doc.RootElement, "status")
-                            If TerminalStates.Contains(status) Then
-                                If config.ShowLlmDebug Then HelperClient.LastResponse = content
-                                outcome.Status = status
-                                outcome.Text = TerminalText(doc.RootElement, status, config.UiLanguage)
-                                Return outcome
-                            End If
-                        End Using
-                    End Using
-                End Using
-                If progress IsNot Nothing Then progress((System.DateTime.UtcNow - started).TotalSeconds.ToString("0", System.Globalization.CultureInfo.InvariantCulture))
-            Loop While (System.DateTime.UtcNow - started).TotalMinutes < 30
-        Catch ex As System.OperationCanceledException
-            CancelQuietly(config, runId, options.ConversationId)
+                    Return req
+                End Function,
+                Function(res As System.Net.Http.HttpResponseMessage) System.Threading.Tasks.Task.FromResult(Of System.Exception)(HelperClient.StatusFailure(res, config)),
+                progress, cancellation)
+        Catch ex As System.OperationCanceledException          ' only when the person or the end of Ask Inky stopped the waiting
+            watch.Dispose()                                      ' from here on the stop has been noted, or it never will be
+            note()
+            If ending = RunStop.CancelAndWait Then cancelling.Wait()
             Throw
+        Finally
+            watch.Dispose()
         End Try
-        Throw New System.TimeoutException("run did not finish")
+        Select Case reply.Outcome
+            Case RedInk.AskInky.RunEnd.Gone : Return Nothing
+            Case RedInk.AskInky.RunEnd.Interrupted : Throw New HelperFailure("desktop.interruptedKept")
+            Case RedInk.AskInky.RunEnd.Unfinished : Throw New HelperFailure("desktop.stillRunning")
+        End Select
+        If config.ShowLlmDebug Then HelperClient.LastResponse = reply.Body
+        Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(reply.Body)
+            Return New AskOutcome With {.Status = reply.Status, .Text = TerminalText(doc.RootElement, reply.Status, config.UiLanguage)}
+        End Using
     End Function
 
     Private Shared Sub CancelQuietly(config As ClientConfig, runId As String, conversationId As String)
@@ -896,7 +940,7 @@ Public NotInheritable Class HelperModern
 
     ' P18 W430: removes downloaded installers of versions that are not newer than the running one (they are no longer
     ' needed once the update is installed). Never throws.
-    Public Shared Sub CleanupUpdates()
+    Public Shared Sub CleanupUpdates(Optional helperToo As Boolean = False)
         Try
             Dim folder As String = System.IO.Path.Combine(StoragePaths.Root, "updates")
             If Not System.IO.Directory.Exists(folder) Then Return
@@ -906,7 +950,8 @@ Public NotInheritable Class HelperModern
                 Dim age As System.TimeSpan = System.DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(file)
                 Dim stale As Boolean = (name.EndsWith(".part", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
                     (m.Success AndAlso Not IsNewer(m.Groups(1).Value, ClientVersion) AndAlso age > System.TimeSpan.FromMinutes(10)) OrElse
-                    (name.EndsWith(".install.log", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromDays(30))
+                    (name.EndsWith(".install.log", System.StringComparison.OrdinalIgnoreCase) AndAlso age > System.TimeSpan.FromDays(30)) OrElse
+                    (helperToo AndAlso String.Equals(name, UpdateWatch.ProgramName, System.StringComparison.OrdinalIgnoreCase))
                 If stale Then
                     Try
                         System.IO.File.Delete(file)
@@ -918,17 +963,6 @@ Public NotInheritable Class HelperModern
         Catch ex As System.Exception
             ClientLog.Write("update.cleanup.failed", ex)
         End Try
-    End Sub
-
-    Public Shared Sub StartInstaller(msiPath As String)
-        ' MajorUpgrade in the MSI replaces the running version; Ask Inky exits right after.
-        ' P18 W430: no question (/passive = progress only), Ask Inky restarts itself after the install, and the
-        ' installer writes a log next to the package for support (no secrets in it).
-        Dim info As New System.Diagnostics.ProcessStartInfo("msiexec.exe") With {.UseShellExecute = False}
-        For Each argument As String In {"/i", msiPath, "/passive", "/norestart", "/l*", msiPath & ".install.log", "AUTOSTARTAFTERINSTALL=1"}
-            info.ArgumentList.Add(argument)
-        Next
-        System.Diagnostics.Process.Start(info)
     End Sub
 End Class
 

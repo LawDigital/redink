@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink" (Red Ink for Excel)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatActions.vb
+' Purpose: Validate Excel plans and execute cell, layout and object edits.
+' Architecture: Check the complete plan, then preserve coordinates and record actual writes.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -16,6 +23,14 @@ Partial Public Class ThisAddIn
         Private ReadOnly _formats As New Newtonsoft.Json.Linq.JArray()
         Private _layout As ChatLayout
         Private _count As System.Int64
+        Private _issues As CellWriteIssues
+        Private _keepLayout As System.Boolean
+
+        Friend ReadOnly Property SkippedCells As System.Int32
+            Get
+                Return _issues.Count
+            End Get
+        End Property
         Private Const MaxWrites As System.Int32 = 50000
 
         Friend ReadOnly Property HasChanges As System.Boolean
@@ -234,6 +249,8 @@ Partial Public Class ThisAddIn
 
         Private NotInheritable Class WriteRequest
             Friend Address, Operation As System.String
+            Friend ReadOnly Blocked As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
+            Friend HasTarget As System.Boolean
             Friend Data As System.Object
             Friend Rows As New System.Collections.Generic.List(Of System.Object())()
 
@@ -302,23 +319,34 @@ Partial Public Class ThisAddIn
             If (GetAsyncKeyState(CInt(System.Windows.Forms.Keys.Escape)) And &H8000) <> 0 Then Throw New System.OperationCanceledException("Cancelled.")
         End Sub
 
-        Private Shared Sub ValidateWrite(cell As Microsoft.Office.Interop.Excel.Range, annotation As System.Boolean)
+        Private Shared Function WriteRestriction(cell As Microsoft.Office.Interop.Excel.Range, annotation As System.Boolean) As System.String
             If CBool(cell.MergeCells) AndAlso cell.Address <> DirectCast(cell.MergeArea.Cells.Item(1, 1), Microsoft.Office.Interop.Excel.Range).Address Then
-                Throw New System.InvalidOperationException("Write only to the top left of " & cell.MergeArea.Address & ".")
+                Return "Write only to the top left of " & cell.MergeArea.Address
             End If
-            If Not annotation AndAlso CBool(cell.HasArray) Then Throw New System.InvalidOperationException("Cannot overwrite part of an array formula in " & cell.Address)
+            If Not annotation AndAlso CBool(cell.HasArray) Then Return "Excel cannot overwrite part of an array formula"
+            Return ""
+        End Function
+
+        Private Shared Sub ValidateWrite(cell As Microsoft.Office.Interop.Excel.Range, annotation As System.Boolean)
+            Dim reason = WriteRestriction(cell, annotation)
+            If reason.Length > 0 Then Throw New System.InvalidOperationException(cell.Address & " — " & reason & ".")
         End Sub
 
-        Private Sub Check(sheet As Microsoft.Office.Interop.Excel.Worksheet, current As System.Func(Of System.Boolean), scope As SheetObjects)
+        Private Sub Check(sheet As Microsoft.Office.Interop.Excel.Worksheet, current As System.Func(Of System.Boolean),
+                          scope As SheetObjects, useCellPermissions As System.Boolean)
             Guard(sheet, current)
             _count = 0
+            _issues = New CellWriteIssues()
+            Dim protectedInputs = useCellPermissions AndAlso sheet.ProtectContents
+            ' On a protected form, keep its layout and report any omitted formatting separately.
+            _keepLayout = protectedInputs AndAlso _layout IsNot Nothing AndAlso _writes.Any(Function(edit) edit.Operation <> "comment")
             Dim occupied As New System.Collections.Generic.HashSet(Of System.String)(System.StringComparer.OrdinalIgnoreCase)
             Dim checkedMoves As New System.Collections.Generic.List(Of ChatMove)()
             For Each item As ChatMove In _moves
                 item.Check(sheet, checkedMoves)
                 checkedMoves.Add(item)
             Next
-            If _layout IsNot Nothing Then _layout.Check(sheet, _moves.Count > 0)
+            If _layout IsNot Nothing AndAlso Not _keepLayout Then _layout.Check(sheet, _moves.Count > 0)
             For Each request As WriteRequest In _writes
                 Dim area = sheet.Range(request.Address)
                 Dim nr As System.Int32 = area.Rows.Count
@@ -335,23 +363,37 @@ Partial Public Class ThisAddIn
                 If request.Operation = "values" AndAlso (request.Rows.Count <> nr OrElse request.Rows.Any(Function(row) row.Length <> nc)) Then
                     Throw New System.FormatException("The number of values does not match " & request.Address & ".")
                 End If
+                request.Blocked.Clear()
+                request.HasTarget = False
                 For Each cell As Microsoft.Office.Interop.Excel.Range In area.Cells
-                    If _layout IsNot Nothing Then _layout.CheckWrite(cell)
+                    If request.Operation <> "comment" AndAlso Not occupied.Add(cell.Address) Then Throw New System.InvalidOperationException("Multiple writes to " & cell.Address & ".")
+                    If protectedInputs Then
+                        Dim reason = CellWriteBlock(cell)
+                        If reason = "" Then reason = WriteRestriction(cell, request.Operation = "comment")
+                        If reason = "" AndAlso request.Operation = "comment" AndAlso sheet.ProtectDrawingObjects Then
+                            reason = "Excel protects comments and objects on this sheet"
+                        End If
+                        If reason.Length > 0 Then
+                            request.Blocked.Add(cell.Address)
+                            _issues.Add(cell.Row, cell.Column, reason)
+                            Continue For
+                        End If
+                    End If
+                    request.HasTarget = True
+                    If _layout IsNot Nothing AndAlso Not _keepLayout Then _layout.CheckWrite(cell)
                     Dim projected = cell
                     For Each movement As ChatMove In _moves
                         projected = movement.Project(cell)
                         If projected IsNot cell Then Exit For
                     Next
-                    If projected IsNot Nothing Then ValidateWrite(projected, request.Operation = "comment")
-                    If request.Operation = "comment" Then Continue For
-                    If Not occupied.Add(cell.Address) Then Throw New System.InvalidOperationException("Multiple writes to " & cell.Address & ".")
+                    If projected IsNot Nothing AndAlso Not protectedInputs Then ValidateWrite(projected, request.Operation = "comment")
                 Next
             Next
             CheckObjects(sheet, scope, current, occupied)
             ' Approval belongs to the exact formula and its complete destination.
             ' A declined formula must never leave a move or a partial table behind.
             For Each request As WriteRequest In _writes
-                If request.Operation <> "formula" Then Continue For
+                If request.Operation <> "formula" OrElse Not request.HasTarget Then Continue For
                 Guard(sheet, current)
                 If Not ApproveFormula(sheet.Range(request.Address), DirectCast(request.Data, System.String), True) Then
                     Throw New System.OperationCanceledException("A formula was declined. No changes were made.")
@@ -361,17 +403,19 @@ Partial Public Class ThisAddIn
 
         Friend Function Execute(host As ThisAddIn, sheet As Microsoft.Office.Interop.Excel.Worksheet,
                                 current As System.Func(Of System.Boolean), Optional batchOwner As ChatUndoStep = Nothing,
-                                Optional scope As SheetObjects = Nothing) As System.String
+                                Optional scope As SheetObjects = Nothing, Optional useCellPermissions As System.Boolean = False) As System.String
             If VbaBody IsNot Nothing Then Throw New System.InvalidOperationException("VBA requires interactive review in Excel Chat.")
             If Not HasChanges Then Throw New System.InvalidOperationException("No Excel actions to apply.")
             If _programGrant IsNot Nothing Then
                 Dim stillCurrent = current
                 current = Function() SameExcelObject(sheet, _programSheet) AndAlso _programGrant() AndAlso (stillCurrent Is Nothing OrElse stillCurrent.Invoke())
             End If
-            Check(sheet, current, scope)
+            Check(sheet, current, scope, useCellPermissions)
             Guard(sheet, current)
             ValidateObjects()
-            Dim batch As New ChatUndoStep(sheet)
+            If _count > 0 AndAlso _count = SkippedCells Then Return "Excel · No changes. " & _issues.Describe(sheet.Name)
+            Dim batch As New ChatUndoStep(sheet, useCellPermissions)
+            If _moves.Count > 0 OrElse _objects.Count > 0 OrElse (_layout IsNot Nothing AndAlso Not _keepLayout) Then batch.CellContentsOnly = False
             If batchOwner IsNot Nothing AndAlso batchOwner.Sheet IsNot sheet Then Throw New System.InvalidOperationException("Undo belongs to another sheet.")
             Try
                 If _writes.Count = 0 Then
@@ -380,6 +424,8 @@ Partial Public Class ThisAddIn
                     host.RunWorksheetInstructions(batch, current, Me)
                 End If
             Catch ex As System.Exception
+                ' An incomplete rollback has no reliable final footprint.
+                batch.Glow = Nothing
                 System.Diagnostics.Trace.WriteLine("Excel actions: " & ex.GetType().Name & " " & ex.HResult.ToString("X8"))
                 If batch.Actions.Count = 0 Then Throw
                 Try
@@ -400,8 +446,13 @@ Partial Public Class ThisAddIn
             End Try
             Dim receipt As New System.Collections.Generic.List(Of System.String)()
             If _moves.Count > 0 Then receipt.Add("ranges moved " & _moves.Count.ToString(Invariant))
-            If _count > 0 Then receipt.Add("cell actions " & _count.ToString(Invariant))
-            If _layout IsNot Nothing Then receipt.Add("layout applied")
+            If _count > 0 Then receipt.Add("cell actions " & (_count - SkippedCells).ToString(Invariant))
+            If SkippedCells > 0 Then receipt.Add("Skipped " & SkippedCells.ToString(Invariant) & " · " & _issues.Describe(sheet.Name))
+            If _keepLayout Then
+                receipt.Add("Kept the protected layout at " & _layout.Targets() & ".")
+            ElseIf _layout IsNot Nothing Then
+                receipt.Add("layout applied")
+            End If
             For Each family In _objects.GroupBy(Function(edit) edit.Tag)
                 receipt.Add(family.Key & " changes " & family.Count().ToString(Invariant))
             Next
@@ -412,8 +463,16 @@ Partial Public Class ThisAddIn
             Return "Excel · " & System.String.Join(" · ", receipt)
         End Function
 
+        ' Chat keeps its change observer attached through all modal preflight steps.
+        Friend Property BeforeChatWrite As System.Action
+
         Friend Sub Apply(host As ThisAddIn, batch As ChatUndoStep, current As System.Func(Of System.Boolean))
             Dim sheet = batch.Sheet
+            If BeforeChatWrite IsNot Nothing Then
+                Guard(sheet, current)
+                BeforeChatWrite.Invoke()
+                BeforeChatWrite = Nothing
+            End If
             For Each item As ChatMove In _moves
                 Guard(sheet, current)
                 item.Apply(batch)
@@ -421,29 +480,59 @@ Partial Public Class ThisAddIn
             If _moves.Count > 0 AndAlso _layout IsNot Nothing Then _layout.Check(sheet)
             ' Snapshot every source before the first write, including overlaps.
             For Each request As WriteRequest In _writes
-                If request.IsCopy Then
+                If request.IsCopy AndAlso request.HasTarget Then
                     Guard(sheet, current)
                     request.Snapshot(sheet)
                 End If
             Next
             For Each request As WriteRequest In _writes
+                If Not request.HasTarget Then Continue For
                 Dim area = sheet.Range(request.Address)
                 Dim relative As System.String = Nothing
+                Dim triedConversion As System.Boolean = False
                 Dim row As System.Int32 = area.Row
                 Dim col As System.Int32 = area.Column
                 For Each cell As Microsoft.Office.Interop.Excel.Range In area.Cells
                     Guard(sheet, current)
+                    If request.Blocked.Count > 0 AndAlso request.Blocked.Contains(cell.Address) Then Continue For
                     Try
+                        Dim protectedSheet = sheet.ProtectContents
+                        If protectedSheet Then
+                            Dim reason = CellWriteBlock(cell)
+                            If reason.Length > 0 Then
+                                If Not batch.UseCellPermissions Then Throw New System.InvalidOperationException(reason & ".")
+                                _issues.Add(cell.Row, cell.Column, reason)
+                                Continue For
+                            End If
+                        End If
                         If _moves.Count > 0 Then ValidateWrite(cell, request.Operation = "comment")
                         If request.Operation = "comment" Then
                             host.AddExcelComment(cell, DirectCast(request.Data, System.String), batch)
+                            batch.Glow?.AddCell(cell)
+                            batch.CellContentsOnly = False
                             Continue For
                         End If
                         Dim value As System.Object = request.Data
                         If request.Operation = "values" OrElse request.IsCopy Then value = request.Rows(cell.Row - row)(cell.Column - col)
                         Dim before As New ChatCellImage(cell)
+                        Dim oldText As System.String = If(batch.Glow Is Nothing, Nothing, before.DisplayValue(cell))
                         Try
                             If request.Operation = "formula" Then
+                                If before.FormatCode = "@" AndAlso protectedSheet AndAlso Not sheet.Protection.AllowFormattingCells Then
+                                    _issues.Add(cell.Row, cell.Column, "Change the Text format to General before inserting a formula")
+                                    Continue For
+                                End If
+                                ' A locked first destination must not silently rebase the remaining formulas.
+                                If relative Is Nothing AndAlso (cell.Row <> row OrElse cell.Column <> col) Then
+                                    If Not triedConversion Then
+                                        triedConversion = True
+                                        relative = RelativeFormulaAt(sheet, row, col, DirectCast(value, System.String))
+                                    End If
+                                    If relative Is Nothing Then
+                                        _issues.Add(cell.Row, cell.Column, "Excel could not translate the formula from " & ExcelReviewCell.A1(row, col) & ". Supply a formula for this cell")
+                                        Continue For
+                                    End If
+                                End If
                                 If before.FormatCode = "@" Then cell.NumberFormat = "General"
                                 If relative Is Nothing Then
                                     host.AssignApprovedFormula(cell, DirectCast(value, System.String), sheet.Application, True)
@@ -456,28 +545,48 @@ Partial Public Class ThisAddIn
                                 cell.ClearContents()
                                 If CBool(cell.HasFormula) OrElse cell.Value2 IsNot Nothing Then Throw New System.InvalidOperationException("Excel did not clear the contents.")
                             ElseIf TypeOf value Is System.String Then
-                                WriteLiteralCell(cell, DirectCast(value, System.String))
-                                cell.NumberFormat = before.FormatCode
+                                before.WriteText(cell, DirectCast(value, System.String), protectedSheet)
                             Else
                                 cell.Value2 = value
                                 If CBool(cell.HasFormula) OrElse Not System.Object.Equals(value, cell.Value2) Then Throw New System.InvalidOperationException("Excel changed the supplied value.")
                             End If
-                            If value IsNot Nothing Then before.ApplyDefaults(cell)
+                            If value IsNot Nothing AndAlso Not protectedSheet Then before.ApplyDefaults(cell)
+                        Catch denied As System.Runtime.InteropServices.COMException When protectedSheet AndAlso batch.UseCellPermissions AndAlso denied.ErrorCode = &H800A03EC
+                            ' Continue only if Excel left this destination completely untouched.
+                            If Not before.Unchanged(cell) Then Throw
+                            System.Diagnostics.Trace.WriteLine("Excel chat write " & cell.Address & " " & denied.ErrorCode.ToString("X8"))
+                            _issues.Add(cell.Row, cell.Column, "Excel refused the " & request.Operation & " edit. Check the cell and its permissions")
                         Finally
-                            before.Record(cell, batch)
+                            before.Record(cell, batch, oldText:=oldText)
                         End Try
                     Catch ex As System.Exception
-                        Throw New System.InvalidOperationException("Excel stopped at " & cell.Address & ". " & ex.Message, ex)
+                        Throw New System.InvalidOperationException("Excel stopped at " & sheet.Name & "!" & cell.Address(False, False) & " (" & request.Operation & "). " & ex.Message, ex)
                     End Try
                 Next
             Next
-            If _layout IsNot Nothing Then ApplyLayout(batch, current)
+            If _layout IsNot Nothing AndAlso Not _keepLayout Then ApplyLayout(batch, current)
             ApplyObjects(batch, current)
         End Sub
+
+        Private Shared Function RelativeFormulaAt(sheet As Microsoft.Office.Interop.Excel.Worksheet, row As System.Int32,
+                                                  column As System.Int32, formula As System.String) As System.String
+            Try
+                If formula.Length > 255 Then Return Nothing
+                ' Omit ToAbsolute so Excel keeps absolute and mixed references.
+                Dim origin = sheet.Range(ExcelReviewCell.A1(row, column))
+                Dim result = TryCast(sheet.Application.ConvertFormula(formula, Microsoft.Office.Interop.Excel.XlReferenceStyle.xlA1,
+                    Microsoft.Office.Interop.Excel.XlReferenceStyle.xlR1C1, RelativeTo:=origin), System.String)
+                If result IsNot Nothing AndAlso result.StartsWith("=", System.StringComparison.Ordinal) Then Return result
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("Excel formula translation " & ex.HResult.ToString("X8"))
+            End Try
+            Return Nothing
+        End Function
 
         Private Sub ApplyLayout(batch As ChatUndoStep, current As System.Func(Of System.Boolean))
             Guard(batch.Sheet, current)
             Try
+                _layout.Glow = batch.Glow
                 _layout.Apply(current)
             Catch
                 Try
@@ -486,6 +595,8 @@ Partial Public Class ThisAddIn
                     If _layout.CanUndo Then batch.Actions.Push(AddressOf _layout.UndoEdit)
                 End Try
                 Throw
+            Finally
+                _layout.Glow = Nothing
             End Try
             If _layout.CanUndo Then batch.Actions.Push(AddressOf _layout.UndoEdit)
         End Sub

@@ -1347,18 +1347,6 @@
         }
         "Entry"
         {
-        "MsmKey" = "8:_EB7A28472DE714EB645062C867B26325"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
-        "MsmKey" = "8:_75826D570CED59EA5148F9C27DA1A959"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
         "MsmKey" = "8:_B95E2E1934275C498A6FDDE694DE3519"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
@@ -1696,12 +1684,6 @@
         "Entry"
         {
         "MsmKey" = "8:_E9FEFA1F342DE465D30758552218A8DA"
-        "OwnerKey" = "8:_UNDEFINED"
-        "MsmSig" = "8:_UNDEFINED"
-        }
-        "Entry"
-        {
-        "MsmKey" = "8:_688FC0F3923F2F3D463E591806A92DCC"
         "OwnerKey" = "8:_UNDEFINED"
         "MsmSig" = "8:_UNDEFINED"
         }
@@ -7418,46 +7400,6 @@
             "IsDependency" = "11:FALSE"
             "IsolateTo" = "8:"
             }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_EB7A28472DE714EB645062C867B26325"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\libmp3lame.32.dll"
-            "TargetName" = "8:libmp3lame.32.dll"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_CDAB0004F4AD4F9596F98E59198B4A13"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_75826D570CED59EA5148F9C27DA1A959"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\libmp3lame.64.dll"
-            "TargetName" = "8:libmp3lame.64.dll"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_CDAB0004F4AD4F9596F98E59198B4A13"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
             "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_B95E2E1934275C498A6FDDE694DE3519"
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\libstdc++-6.dll"
@@ -8582,26 +8524,6 @@
             {
             "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\NAudio.dll"
             "TargetName" = "8:NAudio.dll"
-            "Tag" = "8:REDINK_AUTOPAYLOAD"
-            "Folder" = "8:_CDAB0004F4AD4F9596F98E59198B4A13"
-            "Condition" = "8:"
-            "Transitive" = "11:FALSE"
-            "Vital" = "11:TRUE"
-            "ReadOnly" = "11:FALSE"
-            "Hidden" = "11:FALSE"
-            "System" = "11:FALSE"
-            "Permanent" = "11:FALSE"
-            "SharedLegacy" = "11:FALSE"
-            "PackageAs" = "3:1"
-            "Register" = "3:1"
-            "Exclude" = "11:FALSE"
-            "IsDependency" = "11:FALSE"
-            "IsolateTo" = "8:"
-            }
-            "{1FB2D0AE-D3B9-43D4-B9DD-F88EC61E35DE}:_688FC0F3923F2F3D463E591806A92DCC"
-            {
-            "SourcePath" = "8:..\\..\\..\\..\\Red Ink for Word\\bin\\x64\\Release\\NAudio.Lame.dll"
-            "TargetName" = "8:NAudio.Lame.dll"
             "Tag" = "8:REDINK_AUTOPAYLOAD"
             "Folder" = "8:_CDAB0004F4AD4F9596F98E59198B4A13"
             "Condition" = "8:"
@@ -13303,15 +13225,15 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:Red Ink for Word (Preview)"
-        "ProductCode" = "8:{3D372B37-8433-4345-A722-7EDB56809EAF}"
-        "PackageCode" = "8:{A892578B-18B2-4C69-ACEF-22746B83B179}"
+        "ProductCode" = "8:{71A81BE4-F1B2-4587-927C-8C258C2E6DB7}"
+        "PackageCode" = "8:{0519375D-B0A0-4905-94FE-50029A9E1172}"
         "UpgradeCode" = "8:{81F25B89-B8B0-4F54-8650-05EC11F20C89}"
         "AspNetVersion" = "8:4.0.30319.0"
         "RestartWWWService" = "11:FALSE"
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:TRUE"
-        "ProductVersion" = "8:1.9.9"
+        "ProductVersion" = "8:2.0.0"
         "Manufacturer" = "8:LawDigital Ltd."
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

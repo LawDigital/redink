@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatContext.vb
+' Purpose: Prepare scoped Excel chat context and answer bounded follow-up reads.
+' Architecture: Use authorised rectangles, byte budgets and bounded permission probes.
+' =============================================================================
+
 Option Explicit On
 Option Strict On
 Option Infer On
@@ -78,7 +85,7 @@ Partial Public Class ThisAddIn
             "For missing evidence or formatting, before answering return ONLY <excel_read>[{""id"":1,""range"":""A1:D50"",""mode"":""detail""}]</excel_read>. No other text or commands on a read turn. " &
             "Use 1-4 requests per round within the listed source bounds. For a granted chart read up to 32 more series/categories via {""mode"":""chart"",""name"":""Chart 1"",""first"":33}. Never guess unknown indexes. Range modes: cells (compact values/formulas), detail (up to 512 cells including formats, notes, dropdowns), " &
             "find (literal case-insensitive text in values/formulas, supply text), stats (numeric count, sum, min, max, nonempty and formula counts, raw numeric values including date serials). " &
-            "Use find or stats for broad questions, up to 1048576 cells per request. Use smaller rectangles to page. Correct a NOT READ or PARTIAL request before answering. After complete reads, answer normally. " &
+            "Use find or stats for broad questions. Up to 1048576 cells per request except stats which also accepts larger rectangles without formula counts. Use smaller rectangles to page. Correct a NOT READ or PARTIAL request before answering. After complete reads, answer normally. " &
             "If coverage is insufficient explain what remains unknown. Do not infer missing facts from condensed notes. Do not omit later columns. Do not change unobserved cells unless the user explicitly requested that target."
 
         Private NotInheritable Class Source
@@ -88,9 +95,13 @@ Partial Public Class ThisAddIn
             Friend ReadOnly Caption As System.String
             Friend ReadOnly Book As Microsoft.Office.Interop.Excel.Workbook
             Friend ReadOnly SheetName, BookName As System.String
+            Friend ReadOnly ReferenceOnly As System.Boolean
+            Private ReadOnly _visibleReference As System.Boolean
             Friend Sub New(index As System.Int32, region As Microsoft.Office.Interop.Excel.Range, purpose As System.String)
                 Area = region
                 Sheet = region.Worksheet
+                ReferenceOnly = (purpose = "reference only")
+                _visibleReference = ReferenceOnly AndAlso Sheet.Visible = Microsoft.Office.Interop.Excel.XlSheetVisibility.xlSheetVisible
                 Book = DirectCast(Sheet.Parent, Microsoft.Office.Interop.Excel.Workbook)
                 SheetName = Sheet.Name
                 BookName = Book.Name
@@ -102,7 +113,8 @@ Partial Public Class ThisAddIn
                     " " & Address(Top, Left) & ":" & Address(LastRow, LastColumn)
             End Sub
             Friend Sub Validate()
-                If Sheet.Parent IsNot Book OrElse Book.Name <> BookName OrElse Sheet.Name <> SheetName OrElse
+                If (_visibleReference AndAlso Not LiveChatReference(Sheet)) OrElse
+                    Sheet.Parent IsNot Book OrElse Book.Name <> BookName OrElse Sheet.Name <> SheetName OrElse
                     Area.Row <> Top OrElse Area.Column <> Left OrElse Area.Rows.Count <> LastRow - Top + 1 OrElse
                     Area.Columns.Count <> LastColumn - Left + 1 Then
                     Throw New System.InvalidOperationException("The source sheet or its range changed. Please retry.")
@@ -155,7 +167,39 @@ Partial Public Class ThisAddIn
                 _sources.Exists(Function(item) SameExcelObject(item.Sheet, sheet))
         End Sub
 
+        ' Inky Auto can cite a second sheet. Keep the two original cell anchors
+        ' separate from range grants. Revalidate values and formulas even when
+        ' Excel recalculated without raising a SheetChange event.
+        Private ReadOnly _anchors As New System.Collections.Generic.List(Of System.Tuple(Of Microsoft.Office.Interop.Excel.Range, ExcelReviewCell))()
+        Friend Property DiscussionOwner As ChatTurn
+
+        Friend Sub WatchFinding(cell As Microsoft.Office.Interop.Excel.Range, snapshot As ExcelReviewCell)
+            _anchors.Add(System.Tuple.Create(cell, snapshot))
+        End Sub
+
+        Friend Function FindingCurrent() As System.Boolean
+            If _anchors.Count = 0 OrElse Not Current(False) Then Return False
+            Try
+                For Each anchor In _anchors
+                    Dim cell = anchor.Item1
+                    Dim saved = anchor.Item2
+                    Dim sheet = cell.Worksheet
+                    If Not SameExcelObject(sheet.Parent, _book) OrElse sheet.Visible <> Microsoft.Office.Interop.Excel.XlSheetVisibility.xlSheetVisible OrElse
+                        cell.Row <> saved.Row OrElse cell.Column <> saved.Column OrElse CDbl(cell.CountLarge) <> 1 Then Return False
+                    Dim live As New ExcelReviewCell(cell.Row, cell.Column, cell.Value2, cell.Formula, sheet.Name, cell.FormulaR1C1) With {.Pattern = saved.Pattern}
+                    If Not saved.Matches(live) Then Return False
+                Next
+                Return True
+            Catch ex As System.Exception
+                System.Diagnostics.Trace.WriteLine("ExcelChat.Finding " & ex.HResult.ToString("X8"))
+                Return False
+            End Try
+        End Function
+
         Friend Sub ValidateInputs()
+            If DiscussionOwner IsNot Nothing AndAlso Not DiscussionOwner.FindingCurrent() Then
+                Throw New System.InvalidOperationException("The cells behind the Inky Auto finding changed. Review the finding again. No changes were made.")
+            End If
             For Each item In _sources
                 item.Validate()
             Next
@@ -189,7 +233,9 @@ Partial Public Class ThisAddIn
                 Grant(selected, "primary selection")
             End If
             For Each sheet As Microsoft.Office.Interop.Excel.Worksheet In extras
-                If sheet IsNot Target Then Grant(sheet.UsedRange, "reference only")
+                If Not SameExcelObject(sheet, Target) AndAlso Not _sources.Exists(Function(item) SameExcelObject(item.Sheet, sheet)) Then
+                    Grant(sheet.UsedRange, "reference only")
+                End If
             Next
             Dim index As New System.Text.StringBuilder()
             If selected IsNot Nothing Then index.AppendLine("Primary selection: " & selected.Address(False, False))
@@ -252,6 +298,122 @@ Partial Public Class ThisAddIn
             Return sheet.Range(Address(top, left) & ":" & Address(top + rows - 1, left + columns - 1))
         End Function
 
+        ' Summarise only a granted rectangle. A Boolean Locked value covers the
+        ' entire rectangle. Null means mixed. Resolve special edit grants on
+        ' individual cells, never from membership in a named range alone.
+        Private Shared Function MapProtection(sheet As Microsoft.Office.Interop.Excel.Worksheet,
+                top As System.Int32, left As System.Int32, rows As System.Int32, cols As System.Int32,
+                hasGrants As System.Boolean, ByRef remaining As System.Int32,
+                editable As System.Collections.Generic.List(Of System.String),
+                blocked As System.Collections.Generic.List(Of System.String)) As System.Boolean
+            If remaining <= 0 Then Return False
+            remaining -= 1
+            Dim region = Rectangle(sheet, top, left, rows, cols)
+            Dim singleCell = rows = 1 AndAlso cols = 1
+            Dim locked As System.Object = region.Locked
+            If singleCell OrElse (TypeOf locked Is System.Boolean AndAlso (Not CBool(locked) OrElse Not hasGrants)) Then
+                Dim addressText = Address(top, left)
+                If Not singleCell Then addressText &= ":" & Address(top + rows - 1, left + cols - 1)
+                Dim canEdit = (TypeOf locked Is System.Boolean AndAlso Not CBool(locked)) OrElse (singleCell AndAlso region.AllowEdit)
+                If canEdit Then
+                    editable.Add(addressText)
+                Else
+                    blocked.Add(addressText)
+                End If
+                Return True
+            End If
+
+            ' Prefer splitting across mixed columns so long input columns cost
+            ' the same number of probes regardless of the number of rows.
+            Dim splitColumns = rows = 1
+            If rows > 1 AndAlso cols > 1 Then
+                If remaining <= 0 Then Return False
+                remaining -= 1
+                Dim firstRow As System.Object = Rectangle(sheet, top, left, 1, cols).Locked
+                splitColumns = Not TypeOf firstRow Is System.Boolean
+            End If
+            Dim height = If(splitColumns, rows, rows \ 2)
+            Dim width = If(splitColumns, cols \ 2, cols)
+            If Not MapProtection(sheet, top, left, height, width, hasGrants, remaining, editable, blocked) Then Return False
+            Return MapProtection(sheet, top + If(splitColumns, 0, height), left + If(splitColumns, width, 0),
+                                 If(splitColumns, rows, rows - height), If(splitColumns, cols - width, cols),
+                                 hasGrants, remaining, editable, blocked)
+        End Function
+
+        Friend Shared Function ProtectionMap(sheet As Microsoft.Office.Interop.Excel.Worksheet,
+                top As System.Int32, left As System.Int32, rows As System.Int32, cols As System.Int32,
+                ByRef probes As System.Int32, limit As System.Int32) As System.String
+            Try
+                Dim editable As New System.Collections.Generic.List(Of System.String)()
+                Dim blocked As New System.Collections.Generic.List(Of System.String)()
+                If Not MapProtection(sheet, top, left, rows, cols, sheet.Protection.AllowEditRanges.Count > 0,
+                                     probes, editable, blocked) Then Return ""
+                If blocked.Count = 0 Then Return "all editable"
+                If editable.Count = 0 Then Return "all blocked"
+                Dim openList = System.String.Join(",", editable)
+                Dim closedList = System.String.Join(",", blocked)
+                Dim result = If(openList.Length <= closedList.Length, "editable " & openList & ", rest blocked",
+                                "blocked " & closedList & ", rest editable")
+                Return If(result.Length <= limit, result, "")
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("Excel permission map " & ex.HResult.ToString("X8"))
+                Return ""
+            End Try
+        End Function
+
+        Private Function ProtectionIndex(budget As System.Int32) As System.String
+            If budget < 128 Then Return ""
+            Try
+                If Not Target.ProtectContents Then Return ""
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("Excel protection status " & ex.HResult.ToString("X8"))
+                Return ""
+            End Try
+            Dim info As New System.Text.StringBuilder()
+            info.AppendLine("Primary sheet protected. Keep exact targets, skip no positions in data blocks. Never bypass protection.")
+            If budget >= 320 Then info.AppendLine("Unknown permissions? Use excel_read mode access with primary id and range. Use cell edits, avoid layout and VBA.")
+            Dim probes As System.Int32 = 56
+            Dim selectionProbes As System.Int32 = 16
+            For i As System.Int32 = 0 To _sources.Count - 1
+                If probes <= 0 OrElse info.Length + 64 > budget Then Exit For
+                Dim item = _sources(i)
+                If item.Sheet IsNot Target Then Continue For
+                item.Validate()
+                Dim result = ProtectionMap(Target, item.Top, item.Left, item.LastRow - item.Top + 1,
+                    item.LastColumn - item.Left + 1, probes, budget - info.Length - 40)
+                If result <> "" Then
+                    info.AppendLine("Source " & (i + 1).ToString() & " inputs: " & result)
+                ElseIf selectionProbes > 0 AndAlso _selection IsNot Nothing Then
+                    ' A fragmented sheet can still contain one simple selected input block.
+                    Try
+                        If _selection.Worksheet IsNot Target OrElse _selection.Areas.Count <> 1 Then Continue For
+                        Dim top = _selection.Row
+                        Dim left = _selection.Column
+                        Dim rows = _selection.Rows.Count
+                        Dim cols = _selection.Columns.Count
+                        If top < item.Top OrElse left < item.Left OrElse top + rows - 1 > item.LastRow OrElse
+                           left + cols - 1 > item.LastColumn Then Continue For
+                        Dim selected = ProtectionMap(Target, top, left, rows, cols, selectionProbes, budget - info.Length - 40)
+                        If selected <> "" Then info.AppendLine("Primary selection inputs: " & selected)
+                        selectionProbes = 0
+                    Catch ex As System.Runtime.InteropServices.COMException
+                        System.Diagnostics.Trace.WriteLine("Excel selection permissions " & ex.HResult.ToString("X8"))
+                    End Try
+                End If
+            Next
+            Return If(Size(Json(info.ToString())) <= budget, info.ToString(), "")
+        End Function
+
+        Private Shared Function ChatValue(raw As System.Object) As System.Object
+            If TypeOf raw Is System.Int32 AndAlso (CInt(raw) And &HFFFF0000) = &H800A0000 Then
+                Return "Excel error (CVErr " & (CInt(raw) And &HFFFF).ToString(System.Globalization.CultureInfo.InvariantCulture) & ")"
+            End If
+            If TypeOf raw Is System.Runtime.InteropServices.ErrorWrapper Then
+                Return "Excel error " & DirectCast(raw, System.Runtime.InteropServices.ErrorWrapper).ErrorCode.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            End If
+            Return raw
+        End Function
+
         Private Shared Function CellLine(cell As System.String, value As System.Object, expression As System.String) As System.String
             Dim fields = If(expression Is Nothing, New System.Object() {cell, value}, New System.Object() {cell, value, expression})
             Return Json(fields)
@@ -275,6 +437,8 @@ Partial Public Class ThisAddIn
         Private Async Function Scan(source As Source, area As Microsoft.Office.Interop.Excel.Range, mode As System.String,
             term As System.String, budget As System.Int32, cancel As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
             Dim total As System.Double = CDbl(area.CountLarge)
+            cancel.ThrowIfCancellationRequested()
+            If total > MaxScan AndAlso mode = "stats" Then Return LargeStats(area)
             If total > MaxScan Then Return "NOT READ: split into rectangles of at most 1048576 cells."
             If mode = "detail" AndAlso total > MaxDetail Then Return "NOT READ: detail permits 512 cells at a time."
             If budget < 128 Then Return "NOT READ: insufficient context."
@@ -283,7 +447,7 @@ Partial Public Class ThisAddIn
             Dim rows As System.Int32 = area.Rows.Count
             Dim columns As System.Int32 = area.Columns.Count
             Dim output As New System.Text.StringBuilder()
-            Dim count, numeric, formulaCount, matches As System.Int32
+            Dim count, numeric, formulaCount, matches, errorCount As System.Int32
             Dim sum, correction, smallest, largest As System.Double
             Dim work = System.Diagnostics.Stopwatch.StartNew()
             Dim stepRows = System.Math.Max(1, MaxBlock \ columns)
@@ -311,6 +475,9 @@ Partial Public Class ThisAddIn
                             If raw Is Nothing AndAlso formula Is Nothing Then Continue For
                             count += 1
                             If formula IsNot Nothing Then formulaCount += 1
+                            Dim converted = ChatValue(raw)
+                            If TypeOf converted Is System.String AndAlso Not TypeOf raw Is System.String Then errorCount += 1
+                            raw = converted
                             If mode = "stats" Then
                                 If TypeOf raw Is System.Double OrElse TypeOf raw Is System.Int32 OrElse TypeOf raw Is System.Decimal Then
                                     Dim number = System.Convert.ToDouble(raw, System.Globalization.CultureInfo.InvariantCulture)
@@ -338,7 +505,7 @@ Partial Public Class ThisAddIn
             Next
             If mode = "stats" Then
                 If System.Double.IsInfinity(sum) OrElse System.Double.IsNaN(sum) Then Return "NOT READ: numeric overflow."
-                Return "STATS " & Json(New With {.nonempty = count, .formulas = formulaCount, .numbers = numeric,
+                Return "STATS " & Json(New With {.nonempty = count, .formulas = formulaCount, .numbers = numeric, .errors = errorCount,
                     .sum = sum, .min = If(numeric > 0, CObj(smallest), Nothing), .max = If(numeric > 0, CObj(largest), Nothing)})
             End If
             If mode = "find" Then Return "MATCHES " & matches.ToString() & Microsoft.VisualBasic.vbLf & output.ToString()
@@ -390,6 +557,139 @@ Partial Public Class ThisAddIn
             Return IsCompact(data) OrElse (data IsNot Nothing AndAlso data.StartsWith("FULL ", System.StringComparison.Ordinal))
         End Function
 
+        Friend Const ReferenceGuide As System.String =
+            "Additional sheets are fresh read-only sources on each request. INDEX ONLY means no full review. " &
+            "Use excel_read with each relevant source id before drawing conclusions. Rows and columns in an index are examples only. " &
+            "For totals use stats over the required rectangle, even above 1048576 cells (native summary without formula counts for large ranges). " &
+            "Never infer a missing value, a complete list, or coverage of all columns from samples. Report unread scope explicitly."
+
+        Private ReadOnly _indexed As New System.Collections.Generic.HashSet(Of System.Int32)()
+        Private ReadOnly _inspected As New System.Collections.Generic.HashSet(Of System.Int32)()
+        Private _promptedForDetail As System.Boolean
+
+        ' Ask once more when a model goes straight to an answer on a large
+        ' reference. The first answer is private and cannot execute commands.
+        Friend Function RequestReferenceEvidence() As System.Boolean
+            If _promptedForDetail OrElse _retryRead OrElse _readCount >= MaxReads OrElse
+               _indexed.Count = 0 OrElse (_indexed.Overlaps(_inspected) AndAlso Not UnreadPrimaryIndex()) Then Return False
+            _promptedForDetail = True
+            Return True
+        End Function
+
+        Friend Function UnreadPrimaryIndex() As System.Boolean
+            For Each id In _indexed
+                If Not _sources(id - 1).ReferenceOnly AndAlso Not _inspected.Contains(id) Then Return True
+            Next
+            Return False
+        End Function
+
+        Friend Function ReferenceNotice() As System.String
+            If _indexed.Count = 0 Then Return ""
+            Dim names As New System.Collections.Generic.List(Of System.String)()
+            For Each id In _indexed
+                If Not _inspected.Contains(id) Then
+                    Dim item = _sources(id - 1)
+                    names.Add(item.SheetName & " [" & item.BookName & "]")
+                End If
+            Next
+            If names.Count > 0 Then Return "Overview only, no detailed range read for " & System.String.Join(", ", names) & ". Ask for specific ranges if needed."
+            Return "Large worksheets were read by requested ranges. Results may cover only part of each sheet."
+        End Function
+
+        ' Binary probes ignore formatting-only tails without using Find, changing
+        ' Excel's search settings, selecting a sheet or materialising UsedRange.
+        Private Shared Function DataEdge(item As Source, vertical As System.Boolean, leading As System.Boolean,
+            cancel As System.Threading.CancellationToken) As System.Int32
+            Dim low = If(vertical, item.Top, item.Left)
+            Dim high = If(vertical, item.LastRow, item.LastColumn)
+            Dim outer = If(leading, low, high)
+            Dim probe = outer
+            While low < high
+                cancel.ThrowIfCancellationRequested()
+                Dim startAt = If(leading, low, probe)
+                Dim span = If(leading, probe - low, high - probe) + 1
+                Dim region = If(vertical, Rectangle(item.Sheet, startAt, item.Left, span, item.LastColumn - item.Left + 1),
+                                          Rectangle(item.Sheet, item.Top, startAt, item.LastRow - item.Top + 1, span))
+                If region.Application.WorksheetFunction.CountA(region) > 0 Then
+                    If leading Then
+                        high = probe
+                    Else
+                        low = probe
+                    End If
+                ElseIf leading Then
+                    low = probe + 1
+                Else
+                    high = probe - 1
+                End If
+                probe = low + (high - low + If(leading, 0, 1)) \ 2
+            End While
+            Return low
+        End Function
+
+        Private Async Function ReferenceIndex(item As Source, space As System.Int32,
+            cancel As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
+            cancel.ThrowIfCancellationRequested()
+            Dim filled = item.Area.Application.WorksheetFunction.CountA(item.Area)
+            If filled = 0 Then Return "COMPACT (no values or formulas)"
+            Dim edges(3) As System.Int32
+            For edge As System.Int32 = 0 To 3
+                edges(edge) = DataEdge(item, edge < 2, edge Mod 2 = 0, cancel)
+                Await System.Threading.Tasks.Task.Delay(1, cancel)
+                Await ThisAddIn.EnsureUIThread()
+                item.Validate()
+                If _inputsChanged OrElse Not Current(False) Then Throw New System.InvalidOperationException("The worksheet changed during reading. Please retry.")
+            Next
+            Dim height = edges(1) - edges(0) + 1
+            Dim width = edges(3) - edges(2) + 1
+            If height < 1 OrElse width < 1 Then Throw New System.InvalidOperationException("The data bounds changed. Please retry.")
+            Dim bounds = Rectangle(item.Sheet, edges(0), edges(2), height, width)
+            If CLng(height) * width <= 16384 Then
+                Dim small = Await Scan(item, bounds, "cells", "", space - 128, cancel)
+                If IsComplete(small) AndAlso Size(Json(small)) <= space Then Return small
+            End If
+            Dim header = "INDEX ONLY " & bounds.Address(False, False) & " nonempty=" & filled.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            If Size(Json(header)) > space Then Return "INDEX ONLY"
+            Dim result As New System.Text.StringBuilder(header)
+            ' Balanced coordinates cover both ends, even when the first cells
+            ' contain very long text. Never label examples as a complete row.
+            For axis As System.Int32 = 0 To 1
+                Dim length = If(axis = 0, width, height)
+                Dim remaining = space - Size(Json(result.ToString())) - 64
+                If remaining < 96 Then Exit For
+                If axis = 0 Then remaining = remaining * 3 \ 4
+                Dim samples = System.Math.Min(length, System.Math.Min(64, remaining \ 36))
+                If samples < 1 Then Continue For
+                Dim portion = remaining \ samples
+                result.Append(If(axis = 0, " Row examples:", " Column examples:"))
+                For i As System.Int32 = 0 To samples - 1
+                    cancel.ThrowIfCancellationRequested()
+                    Dim offset = i * (length - 1) \ System.Math.Max(1, samples - 1)
+                    Dim row = edges(0) + If(axis = 0, 0, offset)
+                    Dim col = edges(2) + If(axis = 0, offset, 0)
+                    Dim addressText = Address(row, col)
+                    Dim raw As System.Object = item.Sheet.Range(addressText).Value2
+                    If raw Is Nothing Then Continue For
+                    Dim entry = " " & addressText & "=" & Json(ChatValue(raw))
+                    If Size(Json(entry)) <= portion Then result.Append(entry)
+                Next
+            Next
+            Return result.ToString()
+        End Function
+
+        Private Shared Function LargeStats(area As Microsoft.Office.Interop.Excel.Range) As System.String
+            Try
+                Dim functions = area.Application.WorksheetFunction
+                Dim numbers = functions.Count(area)
+                Return "STATS (native, formula count unavailable) " & Json(New With {
+                    .nonempty = functions.CountA(area), .numbers = numbers, .sum = functions.Sum(area),
+                    .min = If(numbers > 0, CObj(functions.Min(area)), Nothing),
+                    .max = If(numbers > 0, CObj(functions.Max(area)), Nothing)})
+            Catch ex As System.Runtime.InteropServices.COMException
+                System.Diagnostics.Trace.WriteLine("ExcelChat.Stats " & ex.HResult.ToString("X8"))
+                Return "NOT READ: Excel could not calculate this range. Check for cell errors or use smaller rectangles."
+            End Try
+        End Function
+
         Private Async Function Initial(source As Source, allowance As System.Int32,
                                        cancel As System.Threading.CancellationToken) As System.Threading.Tasks.Task(Of System.String)
             Dim count = CDbl(source.Area.CountLarge)
@@ -411,13 +711,16 @@ Partial Public Class ThisAddIn
             Return value
         End Function
 
+        Private NotInheritable Class SectionCapacityReached
+            Inherits System.InvalidOperationException
+        End Class
+
         Private Async Function AddSections(item As Source, id As System.Int32, top As System.Int32, left As System.Int32,
                                            height As System.Int32, width As System.Int32, cancel As System.Threading.CancellationToken) As System.Threading.Tasks.Task
             cancel.ThrowIfCancellationRequested()
             ValidateInputs()
             If Not Current(False) Then Throw New System.InvalidOperationException("The Excel window or worksheet changed during reading.")
-            If _sections.Count >= MaxSections Then Throw New System.InvalidOperationException(
-                "The worksheet needs more than " & MaxSections.ToString() & " analysis parts. Select a smaller region or use a larger context. No edits were applied.")
+            If _sections.Count >= MaxSections Then Throw New SectionCapacityReached()
             Dim area = Rectangle(item.Sheet, top, left, height, width)
             Dim caption = "Source " & id.ToString() & " " & area.Address(False, False)
             Dim room = _detailBudget - Size(Json(caption)) - 384
@@ -519,6 +822,12 @@ Partial Public Class ThisAddIn
             Dim free = _limit - Size(Json(_base)) - 300
             If free < 768 + _sources.Count * 128 Then Throw New System.InvalidOperationException(
                 "The question, loaded context and sheet list leave too little room for worksheet data. Reduce loaded context or the number of sheets, or select a larger model.")
+            ' Reserve permission hints before allocating history, evidence and read pages.
+            Dim grants = ProtectionIndex(System.Math.Min(768, System.Math.Min(free \ 20, free - 768 - _sources.Count * 128)))
+            If grants.Length > 0 Then
+                _base &= grants
+                free = _limit - Size(Json(_base)) - 300
+            End If
             Dim available = System.Math.Min(free \ 3, free - 768 - _sources.Count * 128)
             Dim keep As System.String = If(history, "")
             If Size(Json(keep)) > available Then
@@ -546,14 +855,52 @@ Partial Public Class ThisAddIn
                 cancel.ThrowIfCancellationRequested()
                 item.Validate()
                 Dim share = remaining \ left
-                Dim evidence = Await Initial(item, share - 48, cancel)
+                If Not Current(False) OrElse _inputsChanged Then Throw New System.InvalidOperationException("The source worksheet changed. Please retry.")
+                Dim id = _sources.Count - left + 1
+                Dim allowance = If(item.ReferenceOnly, System.Math.Min(16384, CInt(CLng(share) * 2L \ 3)), share) - 48
+                Dim evidence As System.String = Nothing
+                If Not item.ReferenceOnly OrElse CDbl(item.Area.CountLarge) <= 16384 Then
+                    evidence = Await Initial(item, allowance, cancel)
+                End If
+                If item.ReferenceOnly AndAlso (Not IsComplete(evidence) OrElse Size(Json(evidence)) > allowance) Then
+                    evidence = Await ReferenceIndex(item, System.Math.Min(4096, allowance), cancel)
+                    If Not IsComplete(evidence) Then _indexed.Add(id)
+                End If
                 item.Validate()
-                Dim entry = "Source " & (_sources.Count - left + 1).ToString() & " " & evidence & Microsoft.VisualBasic.vbLf
-                If Not IsComplete(evidence) OrElse Size(Json(entry)) > share Then
-                    Await AddSections(item, _sources.Count - left + 1, item.Top, item.Left, item.LastRow - item.Top + 1,
-                                      item.LastColumn - item.Left + 1, cancel)
+                Dim prefix = "Source " & id.ToString() & " "
+                Dim entry = prefix & evidence & Microsoft.VisualBasic.vbLf
+                Dim sectioned As System.Boolean = False
+                If Not item.ReferenceOnly AndAlso (Not IsComplete(evidence) OrElse Size(Json(entry)) > share) Then
+                    ' Preserve the existing exhaustive primary traversal whenever
+                    ' possible. If even the minimum wire size cannot fit, avoid
+                    ' preparing doomed sections. Never retain a partial traversal.
+                    Dim start = _sections.Count
+                    Dim canPartition As System.Boolean = True
+                    If CDbl(item.Area.CountLarge) > MaxScan Then
+                        canPartition = item.Area.Application.WorksheetFunction.CountA(item.Area) * 8.0 <=
+                            CDbl(MaxSections - start) * _detailBudget
+                    End If
+                    If canPartition Then
+                        Try
+                            Await AddSections(item, id, item.Top, item.Left, item.LastRow - item.Top + 1,
+                                              item.LastColumn - item.Left + 1, cancel)
+                            sectioned = True
+                        Catch ex As SectionCapacityReached
+                            _sections.RemoveRange(start, _sections.Count - start)
+                            System.Diagnostics.Trace.WriteLine("ExcelChat.Sections: switched to an explicit range index for " & id.ToString())
+                        End Try
+                    End If
+                    If Not sectioned Then
+                        evidence = Await ReferenceIndex(item, System.Math.Min(4096, allowance), cancel)
+                        If Not IsComplete(evidence) Then _indexed.Add(id)
+                        entry = prefix & evidence & Microsoft.VisualBasic.vbLf
+                    End If
+                End If
+                If sectioned Then
                     remaining -= share
                 Else
+                    If Size(Json(entry)) > share Then Throw New System.InvalidOperationException(
+                        "Not enough room for the worksheet indexes. Reduce loaded context or choose fewer worksheets.")
                     output.Append(entry)
                     remaining -= Size(Json(entry))
                 End If
@@ -572,6 +919,9 @@ Partial Public Class ThisAddIn
             Dim text = _base & "<RANGEOFCELLS>" & Microsoft.VisualBasic.vbLf & _overview & _notes.ToString() & evidence & _readError & "</RANGEOFCELLS>" &
                 Microsoft.VisualBasic.vbLf & "Remaining excel_read rounds: " & (MaxReads - _readCount).ToString() &
                 If(_retryRead, ". Incomplete read. Request a corrected range before answering.", If(_readCount >= MaxReads, ". Answer now. State any limitations.", ""))
+            If _promptedForDetail AndAlso (Not _indexed.Overlaps(_inspected) OrElse UnreadPrimaryIndex()) AndAlso _readCount < MaxReads Then
+                text &= Microsoft.VisualBasic.vbLf & "Use excel_read now for relevant INDEX ONLY sources. If unrelated, state the limits of your answer."
+            End If
             If Size(Json(text)) > _limit Then Throw New System.InvalidOperationException("Excel context exceeds the model budget. Select a smaller range.")
             Return text
         End Function
@@ -616,7 +966,7 @@ Partial Public Class ThisAddIn
             End If
             If mode = "" Then mode = "cells"
             If Not System.Int32.TryParse(Field(entry, "id"), id) OrElse id < 1 OrElse id > _sources.Count OrElse
-                Not ChatLayout.LocalRange(local) OrElse Not {"cells", "detail", "find", "stats"}.Contains(mode) OrElse
+                Not ChatLayout.LocalRange(local) OrElse Not {"cells", "detail", "find", "stats", "access"}.Contains(mode) OrElse
                 (mode = "find" AndAlso (term.Length = 0 OrElse term.Length > 256)) Then Return "NOT READ: use a granted id, local A1 rectangle and supported mode."
             Dim item = _sources(id - 1)
             item.Validate()
@@ -626,6 +976,17 @@ Partial Public Class ThisAddIn
                 Return "NOT READ: outside the granted source rectangle."
             End If
             Dim labelText = "Source " & id.ToString() & " " & local & " " & mode & If(mode = "find", " " & Json(term), "") & " "
+            If mode = "access" Then
+                cancel.ThrowIfCancellationRequested()
+                If item.Sheet IsNot Target Then Return "NOT READ: reference sheets are read-only."
+                If Not Target.ProtectContents Then Return labelText & "no worksheet protection"
+                Dim probes As System.Int32 = 192
+                Dim result = ProtectionMap(Target, area.Row, area.Column, area.Rows.Count, area.Columns.Count,
+                                           probes, allowance - Size(Json(labelText)) - 8)
+                item.Validate()
+                If result = "" Then Return "NOT READ: " & labelText & "request a smaller input range."
+                Return labelText & result
+            End If
             Dim data = Await Scan(item, area, mode, term, allowance - Size(Json(labelText)) - 96, cancel)
             item.Validate()
             If data.StartsWith("PARTIAL ", System.StringComparison.Ordinal) OrElse data.StartsWith("NOT READ:", System.StringComparison.Ordinal) OrElse
@@ -680,6 +1041,15 @@ Partial Public Class ThisAddIn
                 _readError = "NOT READ: correct and resubmit the entire previous batch." & Microsoft.VisualBasic.vbLf & page
                 If _readCount >= MaxReads Then RequireComplete()
             Else
+                ' Only complete, accepted range batches count. Help, program
+                ' inspections and failed/retried batches confer no coverage.
+                For Each entry In list.OfType(Of Newtonsoft.Json.Linq.JObject)()
+                    Dim id As System.Int32
+                    Dim mode = Field(entry, "mode").ToLowerInvariant()
+                    If (New System.String() {"", "cells", "detail", "find", "stats"}).Contains(mode) AndAlso
+                       System.Int32.TryParse(Field(entry, "id"), id) AndAlso _indexed.Contains(id) AndAlso
+                       ChatLayout.LocalRange(Field(entry, "range")) Then _inspected.Add(id)
+                Next
                 _pages.Add(page)
             End If
         End Function

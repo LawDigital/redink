@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink" (Red Ink for Excel)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatUndo.vb
+' Purpose: Verify Excel cell permissions, report skips and restore recorded edits.
+' Architecture: Chat and Auto share live range checks and per-cell undo snapshots.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -11,8 +18,15 @@ Partial Public Class ThisAddIn
         Friend ReadOnly Sheet As Microsoft.Office.Interop.Excel.Worksheet
         Friend ReadOnly Actions As New System.Collections.Generic.Stack(Of System.Action)()
 
-        Friend Sub New(target As Microsoft.Office.Interop.Excel.Worksheet)
+        Friend ReadOnly UseCellPermissions As System.Boolean
+        Friend CellContentsOnly As System.Boolean
+        Friend Glow As CellGlow
+
+        Friend Sub New(target As Microsoft.Office.Interop.Excel.Worksheet, Optional checkCells As System.Boolean = False)
             Sheet = target
+            UseCellPermissions = checkCells
+            CellContentsOnly = checkCells
+            If checkCells Then Glow = CellGlow.BeginBatch(target)
         End Sub
 
         Friend Sub Revert()
@@ -40,6 +54,59 @@ Partial Public Class ThisAddIn
 
         Private Shared Function CommentText(note As System.Object) As System.String
             Return CStr(Microsoft.VisualBasic.Interaction.CallByName(note, "Text", Microsoft.VisualBasic.CallType.Method))
+        End Function
+    End Class
+
+    ' Inspect one destination. The Locked flag alone has no effect without
+    ' sheet protection. Excel resolves actual grants for Allow Edit Ranges.
+    Private Shared Function CellWriteBlock(cell As Microsoft.Office.Interop.Excel.Range) As System.String
+        Try
+            Dim locked As System.Object = cell.Locked
+            If TypeOf locked Is System.Boolean AndAlso Not CBool(locked) Then Return ""
+            If cell.AllowEdit Then Return ""
+            Return "Worksheet protection prevents editing. Unlock or authorise the range and retry"
+        Catch ex As System.Runtime.InteropServices.COMException
+            System.Diagnostics.Trace.WriteLine("Excel cell permission " & ex.HResult.ToString("X8"))
+            Return "Excel could not verify edit access. Check the range permissions and retry"
+        End Try
+    End Function
+
+    ' Group equal reasons and adjacent row numbers in a column. Keep the
+    ' worksheet name and every affected address, without copying any values.
+    Private NotInheritable Class CellWriteIssues
+        Private ReadOnly _groups As New System.Collections.Generic.Dictionary(Of System.String,
+            System.Collections.Generic.List(Of System.Tuple(Of System.Int32, System.Int32)))()
+        Friend Count As System.Int32
+
+        Friend Sub Add(row As System.Int32, column As System.Int32, reason As System.String)
+            If Not _groups.ContainsKey(reason) Then
+                _groups.Add(reason, New System.Collections.Generic.List(Of System.Tuple(Of System.Int32, System.Int32))())
+            End If
+            _groups(reason).Add(System.Tuple.Create(column, row))
+            Count += 1
+        End Sub
+
+        Friend Function Describe(sheetName As System.String) As System.String
+            Dim parts As New System.Collections.Generic.List(Of System.String)()
+            For Each group In _groups
+                Dim ranges As New System.Collections.Generic.List(Of System.String)()
+                For Each axis In group.Value.GroupBy(Function(item) item.Item1).OrderBy(Function(item) item.Key)
+                    Dim rows = axis.Select(Function(item) item.Item2).Distinct().OrderBy(Function(n) n).ToArray()
+                    Dim i As System.Int32 = 0
+                    While i < rows.Length
+                        Dim first = rows(i)
+                        While i + 1 < rows.Length AndAlso rows(i + 1) = rows(i) + 1
+                            i += 1
+                        End While
+                        Dim address = ExcelReviewCell.A1(first, axis.Key)
+                        If first <> rows(i) Then address &= ":" & ExcelReviewCell.A1(rows(i), axis.Key)
+                        ranges.Add(address)
+                        i += 1
+                    End While
+                Next
+                parts.Add("'" & sheetName.Replace("'", "''") & "'!" & System.String.Join(", ", ranges) & " — " & group.Key & ".")
+            Next
+            Return System.String.Join(" ", parts)
         End Function
     End Class
 
@@ -73,6 +140,45 @@ Partial Public Class ThisAddIn
                 _literal = cell.Value2
             End If
         End Sub
+
+        ' Keep the display text out of the undo closures. Capture it at each
+        ' side of the write and respect hidden formulas on a protected sheet.
+        Friend Function DisplayValue(cell As Microsoft.Office.Interop.Excel.Range) As System.String
+            Try
+                If _formula Is Nothing AndAlso (_literal Is Nothing OrElse TypeOf _literal Is System.String OrElse
+                   (FormatCode = "General" AndAlso TypeOf _literal Is System.Double)) Then
+                    Return CellGlow.LiteralText(_literal)
+                End If
+                Dim shown = TryCast(cell.Text, System.String)
+                If _formula IsNot Nothing Then
+                    If cell.Worksheet.ProtectContents Then
+                        Dim hidden As System.Object = cell.FormulaHidden
+                        If Not TypeOf hidden Is System.Boolean OrElse CBool(hidden) Then
+                            Return If(System.String.IsNullOrEmpty(shown) OrElse shown = _formula, "(hidden)", shown)
+                        End If
+                    End If
+                    If System.String.IsNullOrWhiteSpace(shown) OrElse shown.Trim("#"c) = "" OrElse shown = _formula Then Return _formula
+                    Return shown & System.Environment.NewLine & _formula
+                End If
+                If Not System.String.IsNullOrWhiteSpace(shown) AndAlso shown.Trim("#"c).Length > 0 Then Return shown
+                Return CellGlow.LiteralText(_literal)
+            Catch ex As System.Exception
+                GlowTrace("DisplayValue", ex)
+                Return If(_formula Is Nothing, CellGlow.LiteralText(_literal), "(formula unavailable)")
+            End Try
+        End Function
+
+        Friend Sub WriteText(cell As Microsoft.Office.Interop.Excel.Range, text As System.String, protectedSheet As System.Boolean)
+            Try
+                WriteLiteralCell(cell, text, preserveFormat:=protectedSheet)
+            Finally
+                If Not protectedSheet Then cell.NumberFormat = FormatCode
+            End Try
+        End Sub
+
+        Friend Function Unchanged(cell As Microsoft.Office.Interop.Excel.Range) As System.Boolean
+            Return Same(New ChatCellImage(cell))
+        End Function
 
         Private Shared Function ContentType(value As System.Object) As System.TypeCode
             If TypeOf value Is System.String Then Return System.TypeCode.String
@@ -137,10 +243,23 @@ Partial Public Class ThisAddIn
                 System.Object.Equals(_wrap, other._wrap)
         End Function
 
-        Friend Sub Record(cell As Microsoft.Office.Interop.Excel.Range, batch As ChatUndoStep)
+        Friend Sub Record(cell As Microsoft.Office.Interop.Excel.Range, batch As ChatUndoStep,
+                          Optional markCell As System.Boolean = True, Optional oldText As System.String = Nothing)
             Dim written As New ChatCellImage(cell)
             If Same(written) Then Return
             batch.Actions.Push(Sub() Restore(cell, written))
+            If Not markCell OrElse batch.Glow Is Nothing Then Return
+            If SameContent(written) OrElse oldText Is Nothing Then
+                batch.Glow.AddCell(cell)
+                Return
+            End If
+            Dim newText = written.DisplayValue(cell)
+            If _formula Is Nothing AndAlso written._formula Is Nothing AndAlso
+               System.String.Equals(oldText, newText, System.StringComparison.Ordinal) Then
+                ' Equal-looking, rounded numbers still represent a content edit.
+                CellGlow.LiteralPair(_literal, written._literal, oldText, newText)
+            End If
+            batch.Glow.AddCell(cell, oldText, newText)
         End Sub
 
         Private Sub Restore(cell As Microsoft.Office.Interop.Excel.Range, written As ChatCellImage)
@@ -149,9 +268,14 @@ Partial Public Class ThisAddIn
             If Not written.Same(current) Then
                 Throw New System.InvalidOperationException(cell.Address & " changed after the chat edit. Your later edit was preserved.")
             End If
+            Dim protectedSheet = cell.Worksheet.ProtectContents
+            If protectedSheet Then
+                Dim reason = CellWriteBlock(cell)
+                If reason.Length > 0 Then Throw New System.InvalidOperationException(cell.Worksheet.Name & "!" & cell.Address(False, False) & " — " & reason & ".")
+            End If
             If Not SameContent(current) Then
                 If _formula IsNot Nothing Then
-                    cell.NumberFormat = "General"
+                    If Not protectedSheet OrElse current.FormatCode = "@" Then cell.NumberFormat = "General"
                     If _modern Then
                         Microsoft.VisualBasic.Interaction.CallByName(
                             cell, Formula2Property, Microsoft.VisualBasic.CallType.Let, _formula)
@@ -162,15 +286,16 @@ Partial Public Class ThisAddIn
                 ElseIf _literal Is Nothing Then
                     cell.ClearContents()
                 ElseIf TypeOf _literal Is System.String Then
-                    WriteLiteralCell(cell, DirectCast(_literal, System.String))
+                    WriteLiteralCell(cell, DirectCast(_literal, System.String), preserveFormat:=protectedSheet)
                 Else
                     cell.Value2 = _literal
                 End If
             End If
-            cell.NumberFormat = FormatCode
-            cell.HorizontalAlignment = _horizontal
-            cell.VerticalAlignment = _vertical
-            cell.WrapText = _wrap
+            ' Even assigning the same format can fail on a protected input cell.
+            If CStr(cell.NumberFormat) <> FormatCode Then cell.NumberFormat = FormatCode
+            If Not System.Object.Equals(cell.HorizontalAlignment, _horizontal) Then cell.HorizontalAlignment = _horizontal
+            If Not System.Object.Equals(cell.VerticalAlignment, _vertical) Then cell.VerticalAlignment = _vertical
+            If Not System.Object.Equals(cell.WrapText, _wrap) Then cell.WrapText = _wrap
             If Not Same(New ChatCellImage(cell)) Then Throw New System.InvalidOperationException("Excel could not confirm the previous state of " & cell.Address)
         End Sub
     End Class
@@ -208,6 +333,7 @@ Partial Public Class ThisAddIn
     Friend Sub StartChatVba(sheet As Microsoft.Office.Interop.Excel.Worksheet)
         If _undoingChat Then Throw New System.InvalidOperationException("Wait for Undo to finish.")
         RequireSingleChatSheet(sheet)
+        ForgetCellGlow()
         Dim removed = _chatSteps.RemoveAll(Function(item) SameExcelObject(item.Sheet, sheet))
         Dim name = sheet.Name
         removed += undoStates.RemoveAll(Function(item) If(item.ChatSheet IsNot Nothing,
@@ -219,6 +345,8 @@ Partial Public Class ThisAddIn
         If batch.Actions.Count = 0 Then Return
         undoStates.Clear()
         _chatSteps.Add(batch)
+        ' Detach the transient coordinates. Never retain a display window in the undo stack.
+        CommitCellGlow(batch)
         UpdateChatUndo()
     End Sub
 
@@ -239,13 +367,16 @@ Partial Public Class ThisAddIn
             Dim batch = _chatSteps(index)
             Dim protection As LiftlockInfo = Nothing
             Dim protectedSheet As System.Boolean = active.ProtectContents
-            If protectedSheet Then protection = TryLiftProtection(active)
+            If protectedSheet AndAlso Not batch.UseCellPermissions Then protection = TryLiftProtection(active)
             Try
-                If active.ProtectContents Then Throw New System.InvalidOperationException("The original worksheet is protected.")
+                If active.ProtectContents AndAlso Not batch.CellContentsOnly Then
+                    Throw New System.InvalidOperationException("Unprotect " & active.Name & " before undoing changes to objects or layout.")
+                End If
+                ForgetCellGlow(active)
                 batch.Revert()
                 _chatSteps.RemoveAt(index)
             Finally
-                If protectedSheet Then ReprotectWorksheet(active, protection, True)
+                If protection.WasUnprotected Then ReprotectWorksheet(active, protection, True)
             End Try
         Catch ex As System.Exception
             System.Diagnostics.Debug.WriteLine("Excel chat undo: " & ex.ToString())

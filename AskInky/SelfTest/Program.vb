@@ -831,7 +831,8 @@ Module Program
         Dim e18 As New SimEditor()
         Dim r18 = NewOpsReceiver(e18, f)
         r18.HandleSegmentsForTest("sR", StepSeg(1, many.ToString()))
-        Check("w978 limit: at most 40 steps per segment", e18.Plans = 40)
+        ' 2.1.28 (P44-P031): all or nothing, never a part of the steps
+        Check("w978 limit: more than 40 steps per segment -> no step, the spoken words", e18.Plans = 1 AndAlso e18.ToString() = "(fallback)")
         Dim e19 As New SimEditor()
         Dim r19 = NewOpsReceiver(e19, f)
         r19.HandleSegmentsForTest("sS", StepSeg(1, "[" & T("einmal") & "]"))
@@ -881,7 +882,7 @@ Module Program
         Dim er4 As New SimEditor()
         Dim rr4 = NewOpsReceiver(er4, f)
         rr4.HandleSegmentsForTest("sX4", StepSeg(1, "[" & T(String.Join(vbLf, System.Linq.Enumerable.Repeat("x", 61))) & "]"))
-        Check("w978 r2 S3-3 REPRO4: line breaks inside text count toward the 20-op limit", er4.ChordsSeen.Count <= DictationOps.MaxOps AndAlso er4.Plans <= DictationOps.MaxSteps)
+        Check("w978 r2 S3-3 REPRO4: line breaks inside text count toward the 20-op limit (beyond: the spoken words)", er4.ChordsSeen.Count = 0 AndAlso er4.ToString() = "(fallback)")
         ' S2-1: line break by field kind
         Dim er5 As New SimEditor()
         Dim rr5 = NewOpsReceiver(er5, f, lineKind:=DictationOps.LineSpace)
@@ -1511,11 +1512,37 @@ Module Program
     <System.STAThread>
     Function Main() As Integer
         If ReaderChecks.RunAsChild() Then Return 0
+        ' The receiver of --dictation-e2e starts its reader from this program file, like Ask Inky does.
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), SelectionReader.Argument) >= 0 Then
+            SelectionReaderChild.Run(AddressOf SelectionReaderChild.Answer)
+            Return 0
+        End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--uia-hidden") >= 0 Then Return HiddenDesktop.RunInside()
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--uia-server") >= 0 Then Return HiddenDesktop.RunServer()
+        If Not System.Environment.GetCommandLineArgs().Any(Function(a) a = "--front-check" OrElse a = "--dictation-e2e" OrElse a = "--confirm-shot") Then
+            StoragePaths.Root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "AskInky-selftest-" & System.Environment.ProcessId)
+            System.IO.Directory.CreateDirectory(StoragePaths.Root)
+            Dim ownFolder As String = StoragePaths.Root
+            AddHandler System.AppDomain.CurrentDomain.ProcessExit,
+                Sub()
+                    Try
+                        System.IO.Directory.Delete(ownFolder, True)
+                    Catch ex As System.Exception When TypeOf ex Is System.IO.IOException OrElse TypeOf ex Is System.UnauthorizedAccessException
+                        System.Console.WriteLine("test folder left: " & ownFolder)
+                    End Try
+                End Sub
+        End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--wait-only") >= 0 Then
+            WaitChecks.Run(AddressOf Check)                      ' no window, no key; only its own loopback listener
+            System.Console.WriteLine($"{passed} passed, {failed} failed")
+            Return If(failed = 0, 0, 1)
+        End If
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--reader-only") >= 0 Then
             ReaderChecks.Run(AddressOf Check)                    ' no window, no key, no read of the desktop
             System.Console.WriteLine($"{passed} passed, {failed} failed")
             Return If(failed = 0, 0, 1)
         End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--signed-update") >= 0 Then Return SignedUpdateChecks(System.Environment.GetCommandLineArgs())
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--front-check") >= 0 Then Return RunFrontCheck(System.Environment.GetCommandLineArgs())
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--dictation-e2e") >= 0 Then Return RunDictationE2E()
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--confirm-shot") >= 0 Then Return RunConfirmShot(System.Environment.GetCommandLineArgs())
@@ -1530,6 +1557,12 @@ Module Program
             System.Console.WriteLine($"{passed} passed, {failed} failed")
             Return If(failed = 0, 0, 1)
         End If
+        If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--autostart-only") >= 0 Then
+            AutostartChecks()                                    ' no window, no key, no registry
+            UpdateChecks()                                       ' the same
+            System.Console.WriteLine($"{passed} passed, {failed} failed")
+            Return If(failed = 0, 0, 1)
+        End If
         If System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "--w951-only") >= 0 Then
             ' W951: dictation focus/partial checks only (fake keyboard, no window shown, no real key)
             W951Checks()
@@ -1539,6 +1572,7 @@ Module Program
             DictationChecks()
             DictationRound2Checks()
             W13924Checks()
+            W1056Checks()
             System.Console.WriteLine($"{passed} passed, {failed} failed")
             Return If(failed = 0, 0, 1)
         End If
@@ -1547,12 +1581,19 @@ Module Program
         W13924Checks()
         W13924CursorCheck()
         W925Checks()
+        ' own thread: a window object leaves a message queue behind, and the checks after this one wait without serving it
+        Dim scaling As New System.Threading.Thread(Sub() ScalingChecks.Run(AddressOf Check))
+        scaling.SetApartmentState(System.Threading.ApartmentState.STA)
+        scaling.Start() : scaling.Join()
         W945Checks()
         W951Checks()
         W974Checks()
         W978Checks()
         W985Checks()
+        W1056Checks()
+        AutostartChecks()
         LanguageChecks.Run(AddressOf Check)
+        WaitChecks.Run(AddressOf Check)
         ' ---- BUG-11903: licence refusal names the reason (Microsoft licenseReason, mail/set-up reason)
         Check("licence: licenseReason SEATS_FULL", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""licenseReason"":""SEATS_FULL""}").ResourceKey = "desktop.license.seatsFull")
         Check("licence: reason NOT_CONFIGURED", HelperModern.LicenseFailure("{""code"":""LICENSE_REQUIRED"",""reason"":""NOT_CONFIGURED""}").ResourceKey = "desktop.license.notConfigured")
@@ -1768,7 +1809,7 @@ Module Program
         Dim u As New DictationTyper()
         Step1(u, "s", 1, New String("x"c, 400), False, 1)
         p = Step1(u, "s", 1, "y", False, 1)
-        Check("dictation: never more than 300 backspaces (gives up on that segment)", p.Backspaces = 0 AndAlso p.Text = "")
+        Check("dictation: an own text of 400 characters is corrected (2.1.28, before: kept from 300 on)", p.Backspaces = 400 AndAlso p.Text = "y")
         Dim e As New DictationTyper()
         Step1(e, "s", 1, "a" & ChrW(&HD83D) & ChrW(&HDE00), False, 1)
         p = Step1(e, "s", 1, "a", False, 1)

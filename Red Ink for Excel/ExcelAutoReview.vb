@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ExcelAutoReview.vb
+' Purpose: Review immutable snapshots of worksheet data, language and formulas.
+' Architecture: Send bounded evidence and optional input permissions without Office references.
+' =============================================================================
+
 ' Immutable worksheet snapshots and the isolated, unattended model boundary.
 Option Strict On
 Option Explicit On
@@ -29,7 +36,9 @@ Friend NotInheritable Class ExcelReviewCell
             Content = "Excel error " & DirectCast(value, System.Runtime.InteropServices.ErrorWrapper).ErrorCode.ToString(System.Globalization.CultureInfo.InvariantCulture)
         End If
         Dim written = TryCast(expression, System.String)
-        Formula = If(written IsNot Nothing AndAlso written.StartsWith("=", System.StringComparison.Ordinal), written, "")
+        ' Formula returns the literal itself for text entered with an apostrophe.
+        Formula = If(written IsNot Nothing AndAlso written.StartsWith("=", System.StringComparison.Ordinal) AndAlso
+            Not System.String.Equals(written, TryCast(value, System.String), System.StringComparison.Ordinal), written, "")
         RelativeFormula = If(Formula.Length > 0, If(TryCast(relative, System.String), ""), "")
         IsText = TypeOf value Is System.String AndAlso Formula.Length = 0
     End Sub
@@ -103,7 +112,8 @@ Friend NotInheritable Class ExcelFinding
     Friend Kind, Note, Quote, Replacement As System.String
     Friend Serial As System.Int32
     Friend Function Key() As System.String
-        Return System.String.Join(Microsoft.VisualBasic.vbNullChar, Cell.Id, If(Related?.Id, ""), Cell.Content, Cell.Formula, Kind, Quote, Replacement, Note)
+        Return System.String.Join(Microsoft.VisualBasic.vbNullChar, Cell.Id, If(Related?.Id, ""), Cell.Content, Cell.Formula,
+            Cell.Pattern, If(Related?.Content, ""), If(Related?.Formula, ""), If(Related?.Pattern, ""), Kind, Quote, Replacement, Note)
     End Function
     Friend Function Proposed() As System.String
         If Replacement.Length = 0 Then Return ""
@@ -240,7 +250,7 @@ Friend NotInheritable Class ExcelAutoReview
     Friend Shared Async Function RunAsync(context As Global.SharedLibrary.SharedLibrary.SharedContext.ISharedContext,
             cells As ExcelReviewCell(), language As System.Boolean, guidance As System.String, restricted As System.Boolean,
             cancellation As System.Threading.CancellationToken,
-            Optional progress As ReviewProgress = Nothing) As System.Threading.Tasks.Task(Of Result)
+            Optional progress As ReviewProgress = Nothing, Optional permissions As System.String = "") As System.Threading.Tasks.Task(Of Result)
         Dim answer As New Result With {.Progress = progress}
         Try
             cancellation.ThrowIfCancellationRequested()
@@ -260,6 +270,9 @@ Friend NotInheritable Class ExcelAutoReview
             Dim prompt = Instructions & If(language, LanguageInstructions, ContentInstructions) &
                 If(swiss, " Use Swiss spelling for German (ss instead of sharp S)." & Global.SharedLibrary.SharedLibrary.SharedMethods.SwissSalutationGuidance, "") &
                 If(language, " " & model.Context.INI_PreCorrection, " Review priorities: " & guidance)
+            If permissions.Length > 0 Then
+                prompt &= " Input permissions only describe editing. Review blocked cells too. Protection alone is never a finding."
+            End If
             Dim offset As System.Int32 = 0
             While offset < cells.Length
                 cancellation.ThrowIfCancellationRequested()
@@ -282,11 +295,14 @@ Friend NotInheritable Class ExcelAutoReview
                 End While
                 If batch.Count > 0 Then
                     Await ReviewBatch(model, batch.ToArray(), language, batch.Count < cells.Length,
-                        prompt & If(restricted, " This is a selected region. Do not infer omissions outside it.", ""), window, reserve, answer, cancellation, 0).ConfigureAwait(False)
+                        prompt & If(restricted, " This is a selected region. Do not infer omissions outside it.", ""), window, reserve, answer, cancellation, 0,
+                        If(size + System.Text.Encoding.UTF8.GetByteCount(permissions) <= budget, permissions, "")).ConfigureAwait(False)
                 End If
             End While
             If Not language AndAlso answer.Batches > 1 Then
-                Await Compare(model, answer, prompt, budget, window, reserve, cancellation).ConfigureAwait(False)
+                ' Compare inherits the same grant as the local calls.
+                Await Compare(model, answer, prompt & If(restricted, " This is a selected region. Do not infer omissions outside it.", ""),
+                    budget, window, reserve, cancellation).ConfigureAwait(False)
             End If
         Catch ex As System.OperationCanceledException When cancellation.IsCancellationRequested
             Throw
@@ -301,12 +317,12 @@ Friend NotInheritable Class ExcelAutoReview
     Private Shared Async Function ReviewBatch(model As Global.SharedLibrary.SharedLibrary.SharedMethods.IsolatedSpecialTaskModel,
              batch As ExcelReviewCell(), language As System.Boolean, limited As System.Boolean, prompt As System.String,
              window As System.Int32, reserve As System.Int32, result As Result, cancellation As System.Threading.CancellationToken,
-             depth As System.Int32) As System.Threading.Tasks.Task
+             depth As System.Int32, permissions As System.String) As System.Threading.Tasks.Task
         Dim rows As New System.Collections.Generic.List(Of System.String)()
         For Each cell In batch
             rows.Add(cell.Data())
         Next
-        Dim data = "{""partial"":" & If(limited, "true", "false") & ",""cells"":[" & System.String.Join(",", rows) & "]}"
+        Dim data = "{" & permissions & """partial"":" & If(limited, "true", "false") & ",""cells"":[" & System.String.Join(",", rows) & "]}"
         Dim collect = limited AndAlso Not language
         For attempt As System.Int32 = 0 To 1
             cancellation.ThrowIfCancellationRequested()
@@ -341,8 +357,8 @@ Friend NotInheritable Class ExcelAutoReview
         Dim right(batch.Length - half - 1) As ExcelReviewCell
         System.Array.Copy(batch, left, half)
         System.Array.Copy(batch, half, right, 0, right.Length)
-        Await ReviewBatch(model, left, language, True, prompt, window, reserve, result, cancellation, depth + 1).ConfigureAwait(False)
-        Await ReviewBatch(model, right, language, True, prompt, window, reserve, result, cancellation, depth + 1).ConfigureAwait(False)
+        Await ReviewBatch(model, left, language, True, prompt, window, reserve, result, cancellation, depth + 1, permissions).ConfigureAwait(False)
+        Await ReviewBatch(model, right, language, True, prompt, window, reserve, result, cancellation, depth + 1, permissions).ConfigureAwait(False)
     End Function
 
     ' Re-read actual anchors together instead of trusting generated summaries.
