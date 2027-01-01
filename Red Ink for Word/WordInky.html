@@ -285,6 +285,20 @@ textarea::placeholder{color:#818087}
 .excel .file:before{background:linear-gradient(#76c69b 33%,#34a572 33% 65%,#15704b 65%)}
 .excel .answer.system{white-space:pre-wrap}
 .excel #scope{flex-wrap:wrap}
+#glowReceipt{flex:none;max-height:32vh;overflow:auto;margin:6px var(--gap);padding:7px 9px;border:1px solid var(--edge);border-radius:10px;background:#fff;display:flex;align-items:center;gap:5px 7px;flex-wrap:wrap;font-size:calc(12px * var(--text-scale,.95))}
+#glowReceipt #glowSummary{flex:1 1 150px;overflow-wrap:anywhere;font-weight:550}
+#glowReceipt #glowSummary:before{content:"";display:inline-block;width:8px;height:8px;border:1px solid #d48a13;border-radius:3px;background:#ffedb3;box-shadow:0 0 4px #ffcf6080;margin-right:6px}
+#glowReceipt button{border:1px solid var(--edge);min-height:27px;white-space:normal;overflow-wrap:anywhere}
+#glowComparison{flex:1 0 100%;min-width:0;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:4px 7px;border-top:1px solid var(--edge);padding-top:5px}
+#glowComparison .glowNav{grid-column:1/-1;display:flex;align-items:center;gap:6px}
+#glowComparison button{padding:0 7px;min-width:28px;font-size:17px;line-height:1;color:var(--red)}
+#glowComparison strong{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#glowComparison .value{padding:3px 6px;border-radius:5px;min-width:0;max-height:min(5.8em,10vh);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;line-height:1.38}
+#glowBefore{background:#fdf1f1;color:#76252e}
+#glowAfter{background:#eaf7f2;color:#125843}
+#glowReceipt #replayGlow{background:var(--light);border-color:#edc8ca;color:var(--red)}
+.excel #scope #moreSheets{min-width:30px;padding:0 7px;font-size:14px;font-variant-numeric:tabular-nums}
+.excel #scope #moreSheets.active{background:#fff3f4;border-color:#d98e95;color:#a01220}
 #helpScope{display:flex;max-width:700px;margin:0 auto 9px;align-items:center}
 #helpScope .switch{font-size:calc(12px * var(--text-scale,.95));white-space:normal}
 #helpScope input:checked+span{color:var(--red);font-weight:600}
@@ -343,6 +357,20 @@ textarea::placeholder{color:#818087}
 <section id="conversation" tabindex="0">
 <div class="thread" id="thread" aria-live="polite"></div>
 </section>
+<div id="glowReceipt" hidden>
+ <span id="glowSummary" role="status" title="Changed cells in the last edit and visible cells at the last highlight"></span>
+ <button id="replayGlow" type="button" title="Return to the first change and highlight the edited cells">Show again</button>
+ <button id="nextGlow" type="button" hidden title="Scroll to the next change without changing your selection"></button>
+ <div id="glowComparison" hidden>
+  <div class="glowNav">
+   <button id="previousGlowValue" type="button" aria-label="Previous changed value" title="Previous changed value" hidden>‹</button>
+   <strong id="glowAddress" aria-live="polite"></strong>
+   <button id="nextGlowValue" type="button" aria-label="Next changed value" title="Next changed value" hidden>›</button>
+  </div>
+  <span id="glowBeforeLabel">Before</span><div class="value" id="glowBefore" role="region" tabindex="0" aria-labelledby="glowBeforeLabel" dir="auto"></div>
+  <span id="glowAfterLabel">After</span><div class="value" id="glowAfter" role="region" tabindex="0" aria-labelledby="glowAfterLabel" dir="auto"></div>
+ </div>
+</div>
 <div id="thinking" role="status" hidden></div>
 <div id="composer">
 <div id="discussionActions" class="reviewRow" hidden>
@@ -351,7 +379,7 @@ textarea::placeholder{color:#818087}
  <button id="sendDoc"></button><button id="insertDoc"></button>
 </div>
 <div id="helpScope" hidden><label class="switch"><input type="checkbox" id="config" role="switch"><span id="configTitle"></span></label></div>
-<div id="scope"><button id="selection" aria-pressed="true" title="Include the current selection"><i data-icon="select"></i>Selection</button><button id="document" aria-pressed="false" title="Include the active document"><i data-icon="file"></i>Document</button><label class="switch"><input type="checkbox" id="write" role="switch">Allow edits</label><label id="trackMailRow" class="switch" hidden title="Review proposed changes in a separate window before applying them"><input type="checkbox" id="trackMail" role="switch">Track Changes</label></div>
+<div id="scope"><button id="selection" aria-pressed="true" title="Include the current selection"><i data-icon="select"></i>Selection</button><button id="document" aria-pressed="false" title="Include the active document"><i data-icon="file"></i>Document</button><button id="moreSheets" hidden aria-haspopup="dialog" title="Choose additional worksheets">+</button><label class="switch"><input type="checkbox" id="write" role="switch">Allow edits</label><label id="trackMailRow" class="switch" hidden title="Review proposed changes in a separate window before applying them"><input type="checkbox" id="trackMail" role="switch">Track Changes</label></div>
 <div id="box"><div id="contextList" hidden></div><textarea id="input" rows="2" spellcheck="true" aria-label="Message" placeholder="Ask Inky…" title="Enter to send · Shift + Enter for a new line"></textarea>
 <div class="composebar"><button id="attach" title="Load context" class="iconbtn"><i data-icon="clip"></i></button><button id="model" title="Switch model"><span></span><i data-icon="down"></i></button>
 <button id="agentModelBtn" class="iconbtn" type="button" aria-label="Agentic Mode" aria-pressed="false" hidden disabled><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="7" y1="20" x2="17" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="10" r="1"/></svg></button>
@@ -614,6 +642,7 @@ function layout(){
  for(const id of ['reviewHead','reviewList','reviewFoot'])visible(id,review&&!options)
  if(!review||options)visible('passageDetails',false)
  const showHistory=!!(state.mailChat||state.wordHistoryDays>0||state.excelHistoryDays>0)&&!options&&!review
+ renderGlow(state,options)
  visible('mailActions',showHistory)
  visible('mailHistory',showHistory)
  visible('historyPeriod',showHistory&&(state.wordHistoryDays>0||state.mailHistoryDays>0||state.excelHistoryDays>0))
@@ -664,7 +693,7 @@ function initFlags(){
  const groups=state.sheetReview?{reviewFlags:['compare'],criteria:['typeLanguage','content'],reviewScope:['rest']}:review?{reviewFlags:mail?['autoNew','always','autoForward','answers',...paneLayout].filter(k=>flags[k]):['always',...paneLayout],criteria:['content',...Object.keys(flags).filter(k=>k.startsWith('type'))],reviewScope:mail?['rest']:['track','rest']}:
  state.mailChat?{contextFlags:['persist'],agentFlags:['log'],preferences:['memory',...paneLayout]}:
  helpMode?{preferences:['top']}:
- excel?{contextFlags:['persist'],preferences:['memory','top',...['programs','vba'].filter(k=>flags[k])]}:
+ excel?{contextFlags:['persist'],preferences:['memory','top',...['cellGlow','programs','vba'].filter(k=>flags[k])]}:
  discuss?{contextFlags:['persist'],agentFlags:['agents','advanced','log'],preferences:['memory']}:
  {contextFlags:['others','persist'],agentFlags:['log'],preferences:['format','memory','top',...paneLayout]}
  for(const [group,keys] of Object.entries(groups)){
@@ -675,6 +704,7 @@ function initFlags(){
    if(group==='reviewScope')row.append(box,caption)
    else row.append(caption,box)
    root.insertBefore(row,end)
+   if(key==='cellGlow')row.title=box.title=state.glowTip||''
    if(key==='programs'||key==='vba'){
     const status=elem('div',null,'note')
     status.id=key==='vba'?'vbaStatus':'programStatus'
@@ -953,10 +983,43 @@ $('cancelRequest').onclick=()=>{
  $('cancelRequest').disabled=true
  post('cancelRequest',{requestId:state.requestId})
 }
+function renderGlow(s,settings){
+ const info=(s.mode==='excel'||s.sheetReview)&&!settings&&s.glow
+ visible('glowReceipt',!!info)
+ const details=!!(info&&info.valueLabel),arrows=!!(details&&info.moreValues)
+ visible('glowComparison',details)
+ for(const [id,field] of [['glowAddress','valueLabel'],['glowBefore','oldValue'],['glowAfter','newValue']]){
+  const node=$(id),text=details?info[field]||'':''
+  if(node.textContent!==text){node.textContent=text;node.scrollTop=0}
+ }
+ for(const k of ['previousGlowValue','nextGlowValue']){
+  $(k).hidden=!arrows
+  $(k).disabled=!arrows||s.mode==='excel'&&!s.canSend
+ }
+ if(!info)return
+ const summary=$('glowSummary'),next=$('nextGlow')
+ if(summary.textContent!==info.summary)summary.textContent=info.summary
+ next.textContent=info.nextLabel||''
+ next.hidden=!info.nextLabel
+ $('replayGlow').disabled=next.disabled=s.mode==='excel'&&!s.canSend
+}
+for(const key of ['replayGlow','nextGlow','previousGlowValue','nextGlowValue'])$(key).onclick=()=>{
+ if(!$('glowReceipt').hidden&&!$(key).hidden&&!$(key).disabled)post(key)
+}
+function renderSheetButton(s){
+ visible('moreSheets',s.mode==='excel')
+ if(s.mode!=='excel')return
+ const b=$('moreSheets'),n=s.sheetCount||0
+ b.textContent=s.sheetWarning?'+ !':n?'+ '+n:'+'
+ b.disabled=!s.canSend||!s.sheetEnabled
+ b.classList.toggle('active',!!s.sheetWarning||!!s.sheetActive&&n>0)
+ setTitle(b,s.sheetTip||'Choose additional worksheets')
+}
 function render(s,f){
  const first=!state,opening=s.settings&&!options
  excel=s.mode==='excel';helpMode=s.mode==='help';resultMode=s.mode==='result'
  if(excel||helpMode)s={...s,...s.details}
+ renderSheetButton(s)
  if(excel){
   visible('undoExcel',true)
   // Switching Excel tabs neither sends nor cancels the current request.
@@ -1154,6 +1217,7 @@ function draft(key){
  post(key,draftData())
 }
 let excelDraftEdited=false,excelDraftSession=''
+$('moreSheets').onclick=()=>{if(excel&&!$('moreSheets').disabled)post('moreSheets')}
 $('undoExcel').onclick=()=>{if(excel&&!$('undoExcel').disabled)post('undoExcel')}
 input.oninput=()=>{if(excel)excelDraftEdited=true;version++;fit();draft('draft')}
 // Word may deliver Return as an accelerator, a DOM key or a text edit.

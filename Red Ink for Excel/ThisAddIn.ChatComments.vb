@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink for Excel"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatComments.vb
+' Purpose: Apply and verify changes to cell comments and replies.
+' Architecture: Validate the target and retain inverse actions before publishing highlights.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -262,6 +269,7 @@ Partial Public Class ThisAddIn
                         batch.Actions.Push(Sub() RestoreReply(item))
                     End If
                 End If
+                batch.Glow?.AddCell(_start.Cell)
             End Sub
 
             Friend Sub Apply(batch As ChatUndoStep)

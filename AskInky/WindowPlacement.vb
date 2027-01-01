@@ -13,7 +13,7 @@ Friend NotInheritable Class WindowPlacement
         Return System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position)
     End Function
 
-    Private Shared Function ClampToArea(desired As System.Drawing.Point,
+    Friend Shared Function ClampToArea(desired As System.Drawing.Point,
                                          size As System.Drawing.Size,
                                          area As System.Drawing.Rectangle) As System.Drawing.Point
         Dim maximumX As Integer = System.Math.Max(area.Left, area.Right - size.Width)

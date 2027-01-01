@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Part of "Red Ink" (Ask Inky). Copyright (c) LawDigital AG, Switzerland.
-     File: Package.wxs (WiX Toolset 5 source; the WiX tool is used only to build, nothing of it is shipped).
+     File: Package.wxs (source for the WiX Toolset 5, which is used only to build). 2.1.44: the MSI contains no custom action, dialog,
+     text or picture of the WiX Toolset: the windows are in Dialogs.wxs, the two own steps in SetupSteps.vb.
      P18 W367 2.0.1 (DARO UID 569): per-user MSI only - install, update and uninstall never need admin rights.
      Software distribution installs it in the USER context (Intune user assignment, GPO user policy).
      Properties: HELPERURL   optional Helper address, written to HKCU\Software\Red Ink\AskInky (no credentials; admins may set the same value as policy).
-                 AUTOSTART   1 (default) = start Ask Inky at Windows sign-in, 0 = no autostart.
+                 AUTOSTART   1 (default) = start Ask Inky at Windows sign-in, 0 = no autostart. For a first installation; an update
+                             and a repair leave it as the person has it now, also when AUTOSTART=1 is given.
                  AUTOSTARTAFTERINSTALL  1 = start Ask Inky when the installation finished (self-update). -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Ask Inky" Manufacturer="LawDigital AG" Version="$(var.ProductVersion)" Language="1031"
            UpgradeCode="8BB73DA5-96F5-4836-92A1-C209B173F481" Scope="perUser" Compressed="yes">
     <SummaryInformation Description="Ask Inky (Red Ink) desktop assistant" />
@@ -20,6 +22,18 @@
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="HELPERURL" Secure="yes" />
     <Property Id="AUTOSTARTAFTERINSTALL" Secure="yes" />
+    <!-- 2.1.44 (BUG-19507): an update does not switch "Mit Windows starten" on again. Did Ask Inky start with Windows until now?
+         Read before the old version is removed; if it did not, or if the entry belongs to a portable copy, this installation counts
+         as one with AUTOSTART=0. A repair does not switch it on again either. The value that Ask Inky writes itself, when the person
+         switches it on later, is removed at the uninstall (ForgetAskInky), but never the entry of a portable copy. -->
+    <Property Id="STARTEDWITHWINDOWS" Secure="yes">
+      <RegistrySearch Id="AskInkyRunValue" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Ask Inky" Type="raw" />
+    </Property>
+    <Property Id="INSTALLEDBEFORE" Secure="yes">
+      <RegistrySearch Id="AskInkyInstalledExe" Root="HKCU" Key="Software\Red Ink\AskInky\Install" Name="Executable" Type="raw" />
+    </Property>
+    <SetProperty Action="SetAutostartAsBefore" Id="AUTOSTART" Value="0" After="AppSearch" Sequence="both"
+                 Condition="(Installed OR WIX_UPGRADE_DETECTED) AND (NOT STARTEDWITHWINDOWS OR (INSTALLEDBEFORE AND NOT (STARTEDWITHWINDOWS ~&gt;&lt; INSTALLEDBEFORE)))" />
 
     <!-- Per-user location (%LOCALAPPDATA%\Programs\Red Ink\Ask Inky): writable without admin rights for
          install, self-update and uninstall. Per-user components use HKCU key paths (Windows Installer rule). -->
@@ -53,7 +67,8 @@
       </Component>
       <!-- P18 W367 2.0.1 (DARO UID 569): per-user Run value (no admin rights); Ask Inky keeps it in line with its
            setting "Mit Windows starten". -->
-      <Component Id="AskInkyAutostart" Guid="5D0C1E4B-0E55-4C2F-9D3B-7A2E6F1B9A03" Condition="AUTOSTART = &quot;1&quot;">
+      <!-- 2.1.44: Permanent = Windows Installer never deletes the value, whoever it belongs to by now; ForgetAskInky removes our own at the uninstall. -->
+      <Component Id="AskInkyAutostart" Guid="5D0C1E4B-0E55-4C2F-9D3B-7A2E6F1B9A03" Transitive="yes" Permanent="yes" Condition="AUTOSTART = &quot;1&quot;">
         <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Ask Inky"
                        Type="string" Value="&quot;[INSTALLFOLDER]AskInky.exe&quot; --autostart" KeyPath="yes" />
       </Component>
@@ -85,31 +100,39 @@
 
     <!-- 2.0.3 (DARO UID 574): close the running Ask Inky of THIS user (tray instance included) before files are
          replaced or removed: first a normal close request, then the process is ended. Runs in the user's context
-         (immediate, impersonated), so no admin rights; other users' Ask Inky on the same computer stay untouched. -->
-    <SetProperty Id="WixQuietExecCmdLine" Before="CloseAskInky" Sequence="execute"
-                 Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;taskkill /FI &quot;USERNAME eq %USERDOMAIN%\%USERNAME%&quot; /IM AskInky.exe &gt;nul 2&gt;&amp;1 &amp; ping -n 3 127.0.0.1 &gt;nul &amp; taskkill /F /FI &quot;USERNAME eq %USERDOMAIN%\%USERNAME%&quot; /IM AskInky.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0&quot;" />
-    <CustomAction Id="CloseAskInky" DllEntry="WixQuietExec" Execute="immediate" Return="ignore" BinaryRef="Wix4UtilCA_X64" />
+         (immediate, impersonated), so no admin rights. 2.1.44: done by our own small program without a window (SetupSteps.vb);
+         it ends only an Ask Inky that runs from the folder of this installation, not a portable copy in another folder. -->
+    <Binary Id="AskInkySteps" SourceFile="$(var.SourceDir)\AskInkySteps.exe" />
+    <CustomAction Id="CloseAskInky" BinaryRef="AskInkySteps" ExeCommand="close &quot;[INSTALLFOLDER]AskInky.exe&quot; &quot;[INSTALLEDBEFORE]&quot;"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
+
+    <!-- 2.1.28 (W1040 round 6, N2): a real uninstall leaves no saved conversation (Ask Inky writes it when CloseAskInky asks it
+         to close). Not during an upgrade: there the next version needs it. 2.1.44: the autostart entry goes too, but only when it
+         starts the Ask Inky of this installation (the program compares the path). It runs after InstallFinalize, which is reached only
+         when the removal succeeded: a removal that is cancelled or fails leaves the conversation and the entry as they are.
+         The paths are properties read at the start, so they are still known when the files and registry values are gone. -->
+    <CustomAction Id="ForgetAskInky" BinaryRef="AskInkySteps" ExeCommand="forget &quot;[INSTALLFOLDER]AskInky.exe&quot; &quot;[INSTALLEDBEFORE]&quot;"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
 
     <Feature Id="Main" Title="Ask Inky" Level="1">
       <ComponentGroupRef Id="AskInkyFiles" />
     </Feature>
 
     <!-- P18 W367 2.0.1 (DARO UID 570): visible installer (licence, progress, finish page with "Ask Inky starten",
-         ticked by default). The 2.0.0 test MSI had no dialogs and did not start Ask Inky. -->
-    <ui:WixUI Id="WixUI_Minimal" />
-    <WixVariable Id="WixUILicenseRtf" Value="$(var.SourceDir)\License.rtf" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Ask Inky jetzt starten" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
-    <Property Id="WixShellExecTarget" Value="[#AskInkyExeFile]" />
-    <CustomAction Id="LaunchAskInkyUi" DllEntry="WixShellExec" Impersonate="yes" BinaryRef="Wix4UtilCA_X64" Return="ignore" />
-    <UI>
-      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchAskInkyUi"
-               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT REMOVE" />
-    </UI>
+         ticked by default). 2.1.44: our own windows (Dialogs.wxs). -->
+    <UIRef Id="AskInkyUi" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Removed or repaired from the Windows settings: the windows must say so. -->
+    <SetProperty Action="SetTaskRemove" Id="SETUPTASK" Value="Remove" After="CostFinalize" Sequence="ui" Condition="REMOVE ~= &quot;ALL&quot;" />
+    <SetProperty Action="SetTaskRepair" Id="SETUPTASK" Value="Repair" After="SetTaskRemove" Sequence="ui" Condition="REINSTALL AND NOT REMOVE" />
+    <CustomAction Id="LaunchAskInkyUi" FileRef="AskInkyExeFile" ExeCommand="" Return="asyncNoWait" Impersonate="yes" Execute="immediate" />
 
-    <CustomAction Id="LaunchAskInky" FileRef="AskInkyExeFile" ExeCommand="" Return="asyncNoWait" Impersonate="yes" Execute="immediate" />
+    <!-- 2.1.28 (DARO UID 2546): "after-update" = no window opens. This installer belongs to the new version, so it also
+         works when an older Ask Inky (2.1.3 and later) started the update. -->
+    <CustomAction Id="LaunchAskInky" FileRef="AskInkyExeFile" ExeCommand="--after-update" Return="asyncNoWait" Impersonate="yes" Execute="immediate" />
     <InstallExecuteSequence>
       <Custom Action="CloseAskInky" Before="InstallValidate" />
+      <Custom Action="ForgetAskInky" After="InstallFinalize" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="LaunchAskInky" After="InstallFinalize" Condition="AUTOSTARTAFTERINSTALL = &quot;1&quot; AND NOT REMOVE" />
     </InstallExecuteSequence>
   </Package>

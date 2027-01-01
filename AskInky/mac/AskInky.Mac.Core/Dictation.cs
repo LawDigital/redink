@@ -1,4 +1,4 @@
-// Ask Inky for macOS 2.2.17 (W978 ops-v1 steps; W911 2.2.12) - W911 (DARO UID 2225/2226, BUG-13918): dictation receiver of the core.
+// Ask Inky for macOS 2.2.22 (W1056 registration kept, limits per segment; W978 ops-v1 steps 2.2.17; W911 2.2.12) - W911 (DARO UID 2225/2226, BUG-13918): dictation receiver of the core.
 // "askinky-core --dictation" runs while the person has "Diktat vom Telefon empfangen" switched on. It registers this
 // Mac as a receiver of the person's own dictation on the signed-in Helper (POST /v1/prompter/dictation, the device
 // sign-in of this core; the token never leaves this program) and writes ONE JSON line per event to stdout:
@@ -18,11 +18,6 @@ public static class Dictation
     const string Path = "v1/prompter/dictation";
     static readonly Regex ReceiverId = new("^r[A-Za-z0-9_-]{24}$");
     static readonly Regex Cursor = new("^(s[0-9a-f]{16}:[0-9]{1,9})?$");
-
-    public const int MaxCodePoints = 2000;
-
-    /// Unicode code points (a surrogate pair counts once), the unit of the Helper's 2000 limit (round 2, S3-5).
-    public static int CodePoints(string text) => text.EnumerateRunes().Count();
 
     /// Round 2 (S3-1): the core filters too, whatever the Helper sent. Line breaks stay (the shell decides about
     /// Return), CR/CRLF/U+2028/2029 become a line break, tab a space; C0, DEL, C1, lone surrogates and format characters
@@ -84,7 +79,7 @@ public static class Dictation
                         var (status, body, blocked) = await api.PostJsonExAsync(config, Path, reg.ToJsonString(), 10, ct).ConfigureAwait(false);
                         if (status != 200)
                         {
-                            await ProblemAsync(status, blocked, backoff, State, ct).ConfigureAwait(false);
+                            await ProblemAsync(status, blocked, body, backoff, State, ct).ConfigureAwait(false);
                             backoff = Math.Min(30, backoff * 2);
                             continue;
                         }
@@ -100,8 +95,10 @@ public static class Dictation
                     if (s2 == 410) { receiver = ""; continue; }
                     if (s2 != 200)
                     {
-                        receiver = "";
-                        await ProblemAsync(s2, blocked2, backoff, State, ct).ConfigureAwait(false);
+                        // 2.2.22 (P44-P025, contract W1052 section 1): only 410 ends a registration. After 429, a time-out or an
+                        // error of the server the same id and the same cursor go on; a new id would get only newer texts.
+                        if (!KeepsRegistration(s2)) receiver = "";
+                        await ProblemAsync(s2, blocked2, b2, backoff, State, ct).ConfigureAwait(false);
                         backoff = Math.Min(30, backoff * 2);
                         continue;
                     }
@@ -124,13 +121,7 @@ public static class Dictation
                             {
                                 if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("seg", out var segValue)
                                     || !segValue.TryGetInt32(out var seg) || seg < 1) continue;
-                                var text = Clean(HelperApi.Str(item, "text"));
-                                if (CodePoints(text) > MaxCodePoints) continue;          // S3-5: same unit as the Helper
-                                var entry = new JsonObject { ["seg"] = seg, ["text"] = text, ["final"] = HelperApi.True(item, "final") };
-                                // 2.2.17 W978 (ops-v1): steps of a final AI segment, checked here against the closed list.
-                                if (item.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array)
-                                    entry["steps"] = ParseSteps(steps, out _);
-                                segments.Add(entry);
+                                segments.Add(Segment(item, seg));
                             }
                         }
                         if (segments.Count > 0)
@@ -149,8 +140,8 @@ public static class Dictation
                 }
                 catch (Exception)
                 {
-                    // never the text, never the token: the shell only learns that the Helper is not reachable
-                    receiver = "";
+                    // never the text, never the token: the shell only learns that the Helper is not reachable. The registration
+                    // is kept (2.2.22, P44-P025); when the Helper forgot it, the next poll is answered with 410.
                     State("offline");
                     await Task.Delay(backoff * 1000, ct).ConfigureAwait(false);
                     backoff = Math.Min(30, backoff * 2);
@@ -179,7 +170,41 @@ public static class Dictation
     public static string ProblemState(int status, bool sourceBlocked) =>
         sourceBlocked ? "offline" : status switch { 404 => "helperOff", 401 or 402 or 403 => "signIn", _ => "offline" };
 
-    static async Task ProblemAsync(int status, bool sourceBlocked, int backoff, Action<string> state, CancellationToken ct)
+    /// 2.2.22 (P44-P025): is the registration kept after this answer of a poll? (parity with Windows 2.1.28)
+    public static bool KeepsRegistration(int status) => status == 429 || status == 408 || status >= 500;
+
+    /// The waiting time the Helper names in a 429 (1 to 60 s; missing or unreadable = 10 s).
+    public static int RetryAfterMs(string? body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body ?? "");
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("retryAfterMs", out var value)
+                && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var ms))
+                return (int)Math.Max(1000.0, Math.Min(60000.0, ms));
+        }
+        catch (JsonException)
+        {
+            return 10000;                                   // no JSON body (older Helper, proxy): the usual pause
+        }
+        return 10000;
+    }
+
+    /// One segment for the shell. 2.2.22 (P44-P031): the shell counts the characters (NFC happens there); when a limit of
+    /// the steps is exceeded, no step is handed over and the spoken words ("text") count as the finished segment.
+    public static JsonObject Segment(JsonElement item, int seg)
+    {
+        var entry = new JsonObject { ["seg"] = seg, ["text"] = Clean(HelperApi.Str(item, "text")), ["final"] = HelperApi.True(item, "final") };
+        if (item.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array)
+        {
+            var list = ParseSteps(steps, out _, out var beyond);
+            entry["final"] = true;
+            if (!beyond) entry["steps"] = list;
+        }
+        return entry;
+    }
+
+    static async Task ProblemAsync(int status, bool sourceBlocked, string body, int backoff, Action<string> state, CancellationToken ct)
     {
         if (sourceBlocked)
         {
@@ -191,7 +216,11 @@ public static class Dictation
         {
             case 404: state("helperOff"); await Task.Delay(60000, ct).ConfigureAwait(false); break;
             case 401 or 402 or 403: state("signIn"); await Task.Delay(60000, ct).ConfigureAwait(false); break;
-            case 429: state("offline"); await Task.Delay(10000, ct).ConfigureAwait(false); break;
+            case 429:
+                var wait = RetryAfterMs(body);
+                if (wait > 10000) state("offline");           // a short wait is no news for the person
+                await Task.Delay(wait, ct).ConfigureAwait(false);
+                break;
             default: state("offline"); await Task.Delay(Math.Min(30, backoff) * 1000, ct).ConfigureAwait(false); break;
         }
     }
@@ -216,55 +245,50 @@ public static class Dictation
         new() { ["op"] = "register", ["name"] = MachineLabel(), ["kind"] = "desktop", ["features"] = new JsonArray("ops-v1") };
 
     /// Valid steps in order: {"t":"text","v":"…"} (cleaned; a line break becomes its own newLine op) and
-    /// {"t":"op","op":"<name>","n":k}. Unknown op, count out of range, bad entry: left out. Round 2 (S3-3/S4-5): at most
-    /// MaxSteps steps after splitting, MaxOps ops INCLUDING the newLine ops made from line breaks inside text, and
-    /// MaxCodePoints characters of text per segment; what goes beyond is left out. skipped = number left out.
-    public static JsonArray ParseSteps(JsonElement steps, out int skipped)
+    /// {"t":"op","op":"<name>","n":k}. Unknown op, count out of range, bad entry: left out (skipped).
+    /// 2.2.22 (P44-P031, contract W1052 section 4): the limits hold for the whole segment and before the first step:
+    /// MaxSteps steps after splitting, MaxOps ops INCLUDING the newLine ops made from line breaks inside text. beyond = true:
+    /// no step at all. The limit of 2000 characters is checked in the shell: it counts composed characters
+    /// (precomposedStringWithCanonicalMapping); this program runs with InvariantGlobalization, where .NET does not compose.
+    public static JsonArray ParseSteps(JsonElement steps, out int skipped, out bool beyond)
     {
         var list = new JsonArray();
         skipped = 0;
+        beyond = false;
         if (steps.ValueKind != JsonValueKind.Array) return list;
-        int ops = 0, chars = 0;
+        beyond = steps.GetArrayLength() > MaxSteps;
+        if (beyond) return list;
+        var ops = 0;
         foreach (var item in steps.EnumerateArray())
         {
-            if (list.Count >= MaxSteps || item.ValueKind != JsonValueKind.Object) { skipped++; continue; }
+            if (item.ValueKind != JsonValueKind.Object) { skipped++; continue; }
             var kind = HelperApi.Str(item, "t");
             if (kind == "text")
             {
-                // NFC happens in the shell (precomposedStringWithCanonicalMapping): the core runs with
-                // InvariantGlobalization, where .NET string normalisation does not change non-ASCII text.
-                var clean = Clean(HelperApi.Str(item, "v"));
-                var cp = CodePoints(clean);
-                if (chars + cp > MaxCodePoints) { skipped++; continue; }
-                chars += cp;
-                var parts = clean.Split('\n');
+                var parts = Clean(HelperApi.Str(item, "v")).Split('\n');
                 for (var i = 0; i < parts.Length; i++)
                 {
                     if (i > 0)
                     {
-                        if (ops >= MaxOps || list.Count >= MaxSteps) { skipped++; break; }
                         ops++;
                         list.Add(new JsonObject { ["t"] = "op", ["op"] = "newLine", ["n"] = 1 });
                     }
-                    if (parts[i].Length > 0)
-                    {
-                        if (list.Count >= MaxSteps) { skipped++; break; }
-                        list.Add(new JsonObject { ["t"] = "text", ["v"] = parts[i] });
-                    }
+                    if (parts[i].Length > 0) list.Add(new JsonObject { ["t"] = "text", ["v"] = parts[i] });
                 }
             }
             else if (kind == "op")
             {
                 var name = HelperApi.Str(item, "op");
-                if (ops >= MaxOps || !OpMaxN.TryGetValue(name, out var maxN)) { skipped++; continue; }
+                ops++;
+                if (!OpMaxN.TryGetValue(name, out var maxN)) { skipped++; continue; }
                 var n = 1;
                 if (item.TryGetProperty("n", out var nValue) && (nValue.ValueKind != JsonValueKind.Number || !nValue.TryGetInt32(out n))) n = -1;
                 if (n < 1 || n > Math.Max(1, maxN)) { skipped++; continue; }
-                ops++;
                 list.Add(new JsonObject { ["t"] = "op", ["op"] = name, ["n"] = n });
             }
             else skipped++;
         }
-        return list;
+        beyond = list.Count > MaxSteps || ops > MaxOps;
+        return beyond ? new JsonArray() : list;
     }
 }

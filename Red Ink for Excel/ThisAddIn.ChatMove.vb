@@ -1,5 +1,12 @@
 ﻿' Part of "Red Ink" (Red Ink for Excel)
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+
+' =============================================================================
+' File: ThisAddIn.ChatMove.vb
+' Purpose: Move worksheet blocks and preserve merged areas, edge formats and undo.
+' Architecture: Validate the target and retain inverse actions before publishing highlights.
+' =============================================================================
+
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -280,6 +287,7 @@ Partial Public Class ThisAddIn
                                        End While
                                    End If
                                End Sub)
+            Dim compareMove As System.Action = batch.Glow?.CaptureMove(Source, _destination)
             If overlap Then Separate(sheet, _before)
             sheet.Range(Source).Cut(Destination:=sheet.Range(_destination))
             moved = True
@@ -292,6 +300,10 @@ Partial Public Class ThisAddIn
             For Each edge In Difference(sheet.Range(Source), sheet.Range(_destination))
                 If sheet.Application.WorksheetFunction.CountA(edge) > 0 Then Throw New System.InvalidOperationException("Excel did not clear the original cells.")
             Next
+            ' Resolve both addresses again. Cut can retarget previously captured Ranges.
+            batch.Glow?.AddAddress(Source)
+            batch.Glow?.AddAddress(_destination)
+            compareMove?.Invoke()
         End Sub
     End Class
 End Class

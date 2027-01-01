@@ -1,9 +1,12 @@
 ﻿' Part of "Red Ink for Outlook"
 ' Copyright (c) LawDigital Ltd., Switzerland. All rights reserved. For license to use see https://redink.ai.
+' =============================================================================
 ' File: OutlookMailChat.vb
 ' Purpose: Offer Inky Chat beside or in place of Inky Auto in inspectors and explorers.
 ' Architecture: Reuse the Word chat renderer and Outlook's orchestrator. All COM work
 ' stays on the Office thread. Keep permissions, transcript and draft local to the current item.
+' Use shared saved-file readers and typed diagnostics for context files.
+' =============================================================================
 Option Strict On
 Option Explicit On
 Option Infer On
@@ -1230,6 +1233,28 @@ Partial Friend NotInheritable Class OutlookMailChat
             System.Windows.Forms.ToolStripDropDownDirection.AboveRight)
     End Sub
 
+    Private Shared Function ReadMailContext(path As System.String) As Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult
+        Dim file As New Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult()
+        Dim failure As System.String = Nothing
+        Select Case System.IO.Path.GetExtension(path).ToLowerInvariant()
+            Case ".docx"
+                Dim complete As System.Nullable(Of System.Boolean) = Nothing
+                file.Content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadDocxSandboxed(path, False, failure, complete)
+                If complete.HasValue AndAlso Not complete.Value Then file.ContentWarning = "Red Ink could not read every header, footer or note."
+            Case ".xlsx"
+                file.Content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadXlsxSandboxed(path, True, False, failure)
+            Case ".rtf"
+                file.Content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadRtfAsText(path, False, failure)
+            Case ".txt", ".md", ".csv", ".json"
+                file.Content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadTextFile(path, False, failure)
+            Case Else
+                failure = "Choose TXT, MD, CSV, JSON, DOCX, XLSX, RTF or PDF."
+        End Select
+        file.ReadError = failure
+        If Not System.String.IsNullOrWhiteSpace(failure) Then file.Content = ""
+        Return file
+    End Function
+
     Private Async Sub LoadContextFile()
         If Not System.String.IsNullOrEmpty(_contextName) Then
             _contextName = ""
@@ -1240,12 +1265,12 @@ Partial Friend NotInheritable Class OutlookMailChat
             UpdateCommands()
             Return
         End If
+        Dim path As System.String = ""
         Try
-            Dim path As System.String
             Using scope = Global.SharedLibrary.SharedLibrary.SharedMethods.PushDialogOwner(Me)
                 Dim owner = Global.SharedLibrary.SharedLibrary.SharedMethods.ResolveSameThreadDialogOwner()
                 Using picker As New DragDropForm(DragDropMode.FileOnly)
-                    picker.SetInstructionText("Drop a context file here or browse. TXT, MD, CSV, JSON, DOCX, RTF or PDF.")
+                    picker.SetInstructionText("Drop a saved TXT, MD, CSV, JSON, DOCX, XLSX, RTF or PDF file here or browse.")
                     Dim result = If(owner Is Nothing, picker.ShowDialog(), picker.ShowDialog(owner))
                     If result <> System.Windows.Forms.DialogResult.OK Then Return
                     path = picker.SelectedFilePath
@@ -1255,31 +1280,32 @@ Partial Friend NotInheritable Class OutlookMailChat
             _loading = True
             _status.Text = "Loading context…"
             UpdateCommands()
-            Dim content As System.String
             Dim token = Globals.ThisAddIn.HostWindowLifetimeToken
-            Select Case System.IO.Path.GetExtension(path).ToLowerInvariant()
-                Case ".pdf"
-                    content = Await Global.SharedLibrary.SharedLibrary.SharedMethods.ReadPdfAsText(path, False, False, False, CancellationToken:=token)
-                Case ".docx"
-                    content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadWordDocument(path, False)
-                Case ".rtf"
-                    content = Global.SharedLibrary.SharedLibrary.SharedMethods.ReadRtfAsText(path, False)
-                Case ".txt", ".md", ".csv", ".json"
-                    content = Await System.Threading.Tasks.Task.Run(Function() Global.SharedLibrary.SharedLibrary.SharedMethods.ReadTextFile(path, False), token)
-                Case Else
-                    Throw New System.IO.InvalidDataException()
-            End Select
+            Dim resultFile As Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult
+            If System.String.Equals(System.IO.Path.GetExtension(path), ".pdf", System.StringComparison.OrdinalIgnoreCase) Then
+                Dim pdf = Await Global.SharedLibrary.SharedLibrary.SharedMethods.ReadPdfAsTextEx(path, False, False, False, CancellationToken:=token)
+                resultFile = New Global.SharedLibrary.SharedLibrary.SharedMethods.FileReadResult(pdf.Content,
+                    pdf.OcrWasSkippedDueToHeuristics OrElse (pdf.ExtractionComplete.HasValue AndAlso Not pdf.ExtractionComplete.Value))
+                If Not System.String.IsNullOrEmpty(pdf.ErrorCode) Then resultFile.ReadError = pdf.ErrorCode & " — " & pdf.ErrorMessage
+            Else
+                resultFile = Await System.Threading.Tasks.Task.Run(Function() ReadMailContext(path), token)
+            End If
             Await ThisAddIn.AutoUiThread()
             If _closing OrElse Not Showing Then Return
-            If System.String.IsNullOrWhiteSpace(content) Then Throw New System.IO.InvalidDataException()
+            Dim failure = resultFile.ContextFailure()
+            If failure IsNot Nothing Then
+                Entry("error", System.IO.Path.GetFileName(path) & " — " & failure)
+                Return
+            End If
+            If resultFile.ImportWarning() <> "" Then Entry("error", System.IO.Path.GetFileName(path) & " — " & resultFile.ImportWarning())
             _contextName = System.IO.Path.GetFileName(path)
-            _contextText = content
-            _fileText = content
+            _contextText = resultFile.Content
+            _fileText = resultFile.Content
             _historyAttached = False
             RecordChat(False)
         Catch ex As System.Exception
             System.Diagnostics.Trace.WriteLine("MailChat.File " & ex.GetType().Name)
-            If Not _closing Then Entry("error", "Could not load this context. Use a readable TXT, MD, CSV, JSON, DOCX, RTF or PDF file.")
+            If Not _closing Then Entry("error", "Could not import " & System.IO.Path.GetFileName(path) & ". " & ex.Message)
         Finally
             _loading = False
             If Not _closing Then

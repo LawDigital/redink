@@ -227,6 +227,12 @@ Partial Public Class ThisAddIn
                 AskWorksheetSelection:=askWorksheetSelection)
             Await EnsureUIThread()
 
+            If fileResult.UserCancelled Then Return ""
+            If Not System.String.IsNullOrWhiteSpace(fileResult.ReadError) Then
+                ctx.FailedFiles.Add(System.IO.Path.GetFileName(filePath) & " — " & fileResult.ReadError)
+                Return ""
+            End If
+
             ' Track PDFs that may have incomplete content
             If fileResult.PdfMayBeIncomplete Then
                 ctx.PdfsWithPossibleImages.Add(filePath)
@@ -1076,7 +1082,7 @@ Partial Public Class ThisAddIn
     End Sub
 
     Private Sub ShowChatInWindow(window As Microsoft.Office.Interop.Excel.Window,
-                                 Optional finding As System.Func(Of Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
+                                 Optional finding As System.Func(Of ThisAddIn.ChatTurn, Global.SharedLibrary.SharedLibrary.InkyAutoDiscussion) = Nothing)
         If chatForm Is Nothing OrElse chatForm.IsDisposed Then
             chatForm = New frmAIChat(_context)
             ' Set the location and size before showing the form

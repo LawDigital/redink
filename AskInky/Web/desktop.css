@@ -25,6 +25,12 @@ button { touch-action: manipulation; }
 .icon-button svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7;
     stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .icon-button:disabled { cursor: default; opacity: .38; }
+#send-button .stop-sign, #send-button.is-stop svg { display: none; }
+#send-button.is-stop .stop-sign { display: block; }
+/* 2.1.41 (BUG-19211): office-web.css switches the mouse off for all buttons while a question runs; this one has to stop it. */
+body.is-busy #send-button.is-stop:not(:disabled) { opacity: 1; pointer-events: auto; }
+/* The same for "Cancel" of a running sign-in (settings and welcome window). */
+body.is-busy #btn-signin-cancel:not(:disabled) { opacity: 1; pointer-events: auto; }
 .quick-access-btn.icon-button { font-size: inherit; background: var(--surface-subtle); border-color: var(--border-color); color: var(--text-secondary); }
 .quick-access-btn.icon-button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--border-strong); color: var(--accent-color); }
 .answer-scroll { padding: 13px 0 14px 13px; min-width: 0; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
@@ -110,6 +116,8 @@ body.is-busy .desktop-status::before { content: ""; display: inline-block; width
 .settings-debug-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow: auto; font-size: .9em; }
 .settings-footnote { padding: 0 3px 2px; color: var(--text-secondary); font-size: .8em; line-height: 1.45; }
 .settings-footnote p { margin: 0; }
+.settings-version { margin-top: 10px; }
+#app-version { color: var(--text-primary); }
 body.is-busy .settings-actions button, body.is-busy .settings-scroll button { pointer-events: none; }
 @media (max-width: 390px) {
     .desktop-shell { padding: 9px 9px 7px; gap: 8px; }
@@ -262,3 +270,17 @@ body.welcome #registration-state, body.welcome #btn-unregister-device { display:
 .confirm-question { overflow-wrap: break-word; hyphens: manual; }
 .confirm-host-part { white-space: nowrap; }
 .confirm-main .settings-actions button { min-width: 88px; }
+
+/* 2.1.34: why "Ersetzen" is missing, above the buttons. */
+.answer-card { grid-template-rows: minmax(0, 1fr) auto auto auto auto; }
+.answer-card .replace-missing { grid-column: 1; grid-row: 4; padding: 4px 11px 6px; font-size: .85em; line-height: 1.45;
+    color: var(--text-secondary); overflow-wrap: anywhere; }
+.answer-card .answer-navigation { grid-row: 5; }
+/* 2.1.34: a very low window (250 % scaling on a small screen): the answer gets the room, the repeated question makes way. */
+@media (max-height: 480px) {
+    .desktop-shell { gap: 6px; padding-top: 6px; padding-bottom: 4px; grid-template-rows: 38px minmax(68px, auto) minmax(0, 1fr) auto; }
+    .desktop-field { padding-top: 7px; }
+    .answer-card .turn-question { display: none; }
+    .conversation-option { padding-top: 2px; padding-bottom: 3px; }
+    .answer-card .answer-scroll { padding-top: 7px; padding-bottom: 7px; }
+}

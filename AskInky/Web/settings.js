@@ -160,7 +160,17 @@
     }
     // 2.1.25 W1040: says that the text in the field is the unchanged default (it is English for every language).
     let defaultPrompt = '';
-    function systemPromptState() { $('system-prompt-default').hidden = !defaultPrompt || $('system-prompt').value !== defaultPrompt; }
+    function systemPromptState() {            // one hint at a time: about the default text, else about an own instruction
+    const isDefault = Boolean(defaultPrompt) && $('system-prompt').value === defaultPrompt;
+    $('system-prompt-default').hidden = !isDefault;
+    $('system-prompt-effect').hidden = isDefault;
+  }
+    let appVersion = '', lastUpdateCheck = 0;
+    function versionLine() {
+        const time = lastUpdateCheck ? new Date(lastUpdateCheck).toLocaleString(language === 'en' ? 'en-GB' : language, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+        $('app-version').textContent = appVersion ? ui.t('desktop.version').replace('{version}', appVersion) : '';
+        $('last-update-check').textContent = !appVersion ? '' : time ? ui.t('desktop.lastUpdateCheck').replace('{time}', time) : ui.t('desktop.neverChecked');
+    }
     function preview() {
         language = $('language-select').value;
         ui.preferences({ strings: bundles[language], language, darkMode: $('dark-mode-toggle').checked, fontSize: Number($('font-size').value) });
@@ -169,7 +179,7 @@
         $('settings-llm-debug-panel').hidden = !$('settings-show-llm-debug').checked;
         $('hotkey-display').value = recording ? ui.t('desktop.recording') : shortcutText();
         $('ocr-hotkey-display').value = recordingOcr ? ui.t('desktop.recording') : ocrShortcutText();
-        connectionStatus(); registrationStatus();
+        connectionStatus(); registrationStatus(); versionLine();
         ui.post('preview', { language });
     }
     function values() {
@@ -269,6 +279,7 @@
                 $('temperature').value = Math.round(v.temperature * 100);
                 $('system-prompt').value = v.systemPrompt;
                 defaultPrompt = v.defaultSystemPrompt || ''; systemPromptState();
+                appVersion = message.version || ''; lastUpdateCheck = message.lastUpdateCheck || 0;
                 savedModel = v.model || '';
                 rebuildModels([], false);
                 if (savedModel) { $('settings-model').value = '__custom__'; $('settings-model-custom').value = savedModel; showCustomModel(); }

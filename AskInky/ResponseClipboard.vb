@@ -10,7 +10,7 @@
 Imports Markdig
 
 Friend NotInheritable Class ResponseClipboard
-    Private Shared ReadOnly Pipeline As Markdig.MarkdownPipeline = New Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build()
+    Private Shared ReadOnly Pipeline As Markdig.MarkdownPipeline = New Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().UseSoftlineBreakAsHardlineBreak().DisableHtml().Build()
 
     Public Shared Function Render(markdown As String) As String
         Return Markdig.Markdown.ToHtml(If(markdown, ""), Pipeline)

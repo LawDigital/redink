@@ -5,12 +5,24 @@
 #   build-askinky.ps1 -PackageOnly -ExePath <signed AskInky.exe> [-Sign]   MSI + zip from an existing EXE
 #   build-askinky.ps1 -Unsigned       release names, NOT signed (W382: delivered unsigned; Alles-signieren signs
 #                                     the EXE and rebuilds + signs the MSI from it). Paths: everything lives in AskInky\.
+#   build-askinky.ps1 -StepsOnly <AskInkySteps.exe>   builds only the small program of the installer, so that it can be signed;
+#   -StepsExe <signed AskInkySteps.exe>   (with -PackageOnly) puts this one into the MSI instead of a newly built one
 # Needs the .NET 10 SDK (dotnet; P18 W453, .NET 8 support ended 10.11.2026) and the WiX Toolset 5.0.2 build tool; the script installs WiX into
-# .tools\wix (NuGet) when it is missing. WiX is a build tool only; nothing of it is shipped.
-param([switch]$Sign, [switch]$Unsigned, [switch]$PackageOnly, [string]$ExePath = '', [string]$Dotnet = '', [string]$Wix = '')
+# .tools\wix (NuGet) when it is missing. WiX is a build tool only; the MSI contains no custom action, dialog or picture of it (2.1.44).
+# The installer's own small program (Setup\SetupSteps.vb) is built with the VB compiler of the .NET Framework, which is part of Windows.
+param([switch]$Sign, [switch]$Unsigned, [switch]$PackageOnly, [string]$ExePath = '', [string]$Dotnet = '', [string]$Wix = '', [string]$StepsOnly = '', [string]$StepsExe = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root 'AskInky.vbproj'
+# 2.1.44: the small program of the installer (Setup\SetupSteps.vb).
+function Build-Steps([string]$steps) {
+    $vbc = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\vbc.exe'
+    if (-not (Test-Path $vbc)) { throw "Der VB-Compiler von .NET Framework fehlt: $vbc" }
+    & $vbc /nologo /target:winexe /platform:x64 /optimize+ /debug- /optionstrict+ /optionexplicit+ "/win32icon:$(Join-Path $root 'Assets\RedInk.ico')" "/out:$steps" (Join-Path $root 'Setup\SetupSteps.vb')
+    if ($LASTEXITCODE -ne 0) { throw 'Das kleine Programm des Installers (SetupSteps.vb) liess sich nicht bauen.' }
+}
+if ($StepsOnly) { Build-Steps $StepsOnly; Write-Host "Fertig: $StepsOnly"; exit 0 }
+if ($StepsExe -and -not (Test-Path $StepsExe)) { throw "Programm des Installers nicht gefunden: $StepsExe" }
 [xml]$proj = Get-Content $project -Raw
 $version = ($proj.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
 if (-not $version) { throw 'Version fehlt in AskInky.vbproj.' }
@@ -67,7 +79,9 @@ $sb = New-Object Text.StringBuilder
 foreach ($ch in $lic.ToCharArray()) { $c = [int]$ch; if ($ch -eq '\' -or $ch -eq '{' -or $ch -eq '}') { [void]$sb.Append('\' + $ch) } elseif ($c -eq 10) { [void]$sb.Append('\par ') } elseif ($c -eq 13) { } elseif ($c -gt 127) { [void]$sb.Append('\u' + $(if ($c -gt 32767) { $c - 65536 } else { $c }) + '?') } else { [void]$sb.Append($ch) } }
 [void]$sb.Append('}')
 [IO.File]::WriteAllText((Join-Path $stage 'License.rtf'), $sb.ToString(), (New-Object Text.ASCIIEncoding))
-if ($Sign) { & (Join-Path $PSScriptRoot 'sign-askinky.ps1') -Path (Join-Path $stage 'AskInky.exe'); if ($LASTEXITCODE -ne 0) { throw 'Signieren der EXE fehlgeschlagen.' } }
+$steps = Join-Path $stage 'AskInkySteps.exe'
+if ($StepsExe) { Copy-Item $StepsExe $steps } else { Build-Steps $steps }
+if ($Sign) { & (Join-Path $PSScriptRoot 'sign-askinky.ps1') -Path (Join-Path $stage 'AskInky.exe'), $steps; if ($LASTEXITCODE -ne 0) { throw 'Signieren der Programme fehlgeschlagen.' } }
 
 if (-not $Wix) {
     $Wix = Join-Path $root '.tools\wix\wix.exe'
@@ -79,9 +93,8 @@ if (-not $Wix) {
 $msi = Join-Path $dist ("AskInky-$version-x64.msi")
 Push-Location $root
 try {
-  # WiX UI + Util extensions 5.0.2 (build tools only; the util custom action that starts Ask Inky after the install is the only WiX code inside the MSI).
-  & $Wix extension add WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2 | Out-Null
-  & $Wix build (Join-Path $root 'Setup\Package.wxs') -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -culture de-DE -arch x64 -d "ProductVersion=$version" -d "SourceDir=$stage" -o $msi
+  # 2.1.44: no WiX extension; they would bring WiX code and dialogs (MS-RL) into the MSI.
+  & $Wix build (Join-Path $root 'Setup\Package.wxs') (Join-Path $root 'Setup\Dialogs.wxs') -arch x64 -d "ProductVersion=$version" -d "SourceDir=$stage" -o $msi
 if ($LASTEXITCODE -ne 0) { throw 'MSI-Build fehlgeschlagen.' }
 } finally { Pop-Location }
 if ($Sign) { & (Join-Path $PSScriptRoot 'sign-askinky.ps1') -Path $msi; if ($LASTEXITCODE -ne 0) { throw 'Signieren des MSI fehlgeschlagen.' } }

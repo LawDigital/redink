@@ -1,5 +1,43 @@
 # Tasks
 
+## 2027-01-01 — Excel change navigation and comparison (V.010127)
+
+- Input checkpoint is the indexed Excel pane fix. The highlight only stored addresses and scrolled on Next. Keep the four-second overlay and the existing on/off setting. On start and Show again centre the first visible change in worksheet order. Never move the selection or refocus after manual scrolling. Retain indexed pane access and frozen axes.
+- ThisAddIn.ChatActions, ChatUndo and InkyAuto associate the original and confirmed value with each changed address. ThisAddIn.ChatMove compares source and target in bulk, up to 100,000 source plus destination positions per edit. ThisAddIn.CellGlow keeps the latest comparison in memory. Show just the current pair in Form1.Surface, Inky Auto and the Excel branches of WordInky.html. Clear the receipt on invalidation. Retain permission checks, exclusions, rollback and undo.
+- The filter simulation exposed a leftmost-cell error when an earlier block began in a hidden row. Compare all candidates on the first visible row. Static checks, the shared JavaScript with a simulated DOM, 6,500 filtered layouts and 2,500 overlapping or separate move scenarios passed. Build in Visual Studio 2022 and verify the actual scroll and highlighting with Excel on Windows, including filtered panes and merged cells.
+
+## 2027-01-01 — Excel pane access in cell highlights (V.010127)
+
+- Input checkpoint: the 815-file cell highlight delivery. The user's Visual Studio build reported BC32023 in Advance, Project and ViewKey. Previous source checks missed the Excel Panes interface's lack of For Each support.
+- ThisAddIn.CellGlow.vb now reads Panes.Count and Item(1) through Item(Count) on each pass. Preserve pane order, frozen-pane navigation, the managed projection list, the selection and all edit and undo behaviour. No new project or deployment dependencies.
+- Check the three original diagnostics against the updated source, simulate indexed access for single and split views and rerun the highlight and Excel regression tests. Compare the overlay with all 815 files. Visual Studio 2022 compilation and live Excel display remain Windows checks.
+
+## 2027-01-01 — Excel Chat and Inky Auto cell highlights (V.010127)
+
+- Input checkpoint: the context and worksheet delivery. Compared the complete working tree with all 814 files of the previous cumulative ZIP. The undo records originally kept inverse actions without a displayable list of changed addresses. Preserve scoped reads, edit approvals, protected inputs, Auto safety checks, native formats, user selection and existing undo semantics.
+- ThisAddIn.ChatUndo and the ChatActions, ChatLayout, ChatMove, ChatAnalysis and ChatComments partials collect ranges only for the interactive Chat and Auto transactions. ThisAddIn.InkyAuto separates confirmed corrections from undo records. Drop a failed plan's highlights even if rollback stops. Keep Freestyle and arbitrary VBA outside this feature. Avoid guessing addresses from chart edits, filters, recalculation or VBA.
+- Register ThisAddIn.CellGlow.vb in the Excel project. Draw a non-activating layer in Normal view on the original Office UI thread. Release it on expiry, cancellation, window or sheet departure, new sheet edits, undo, closing and shutdown. Only Next scrolls. Form1.Surface, Inky Auto and WordInky.html expose the receipt in the Excel views. Store only the default-on preference in user settings.
+- Local QA covers source and project contracts, the retained protected-input and worksheet tests, simulated UI states, the preview and independent cell-set comparisons with the translated rectangle logic. The first translation harness read a call instead of the procedure definition and mistook a Sub for a Function. Initial static harnesses also reused a variable, accessed a helper before setup and misidentified diagnostic or dictionary members as worksheet writes. Fixed the test tools and reran the suite. Checked the changed-file overlay against the full cumulative tree including .inky.
+- Next run Visual Studio 2022 and desktop Excel with normal and frozen panes, scrolling, zoom, display scaling, mixed permissions, multiple windows, switching and closing mid-animation, classic and WebView2 controls, and persisted opt-out. This environment has no Windows/VSTO build or Excel runtime.
+
+## 2027-01-01 — Excel Chat, Inky Auto and file context (V.010127)
+
+- Continue from the cumulative protected-cell delivery. Bind reference sheets to the original worksheet object for the lifetime of its workbook. Both Excel views share the selection dialog. Keep (addws) as a one-request addition. No configuration or history storage of grants.
+- Use the existing Excel request and excel_read loop with or without repeated commands. This source contains no independent Excel agent switch or answer-to-reread dialog. Keep watching for changes through object and formula approvals and reject stale requests before the first edit. VBA still requires its own explicit approval.
+- Preserve complete primary passes within existing limits. Use explicit indexes for large references and otherwise impossible primary traversals, retain exact rectangle grants, request missing evidence once and explain limitations. Read large numeric summaries natively. Keep error codes out of numeric totals.
+- Recheck original and related finding cells, review scope and recalculations. Report stale batch actions. Keep the protected target, formula and Undo rules.
+- Read the saved versions of shared Office files and PDFs. Importers distinguish diagnostics, incomplete coverage and empty input from usable text. Keep the last successful context on failed replacement. Count imported bodies separately from prompt markup.
+- Local QA uses source contracts, JavaScript with a simulated host, independent workbook and file fixtures, guard and index simulations, and a verified ZIP overlay. Patch-generation assertions caught a duplicated search anchor and an initial static check detected a missing inventory label. One temporary checker reused a variable and the range harness initially checked the unused branch of a conditional. Corrected both harnesses before reruns. The Chromium launcher lacks its executable here. Use the JavaScript tests for logic only.
+- Still verify Visual Studio 2022 compilation, Excel/Word/Outlook VSTO, native sharing and external locks, WebView2 layout, a cancelled close, a change during an approval, and a cross-sheet Auto finding on Windows.
+
+## 2027-01-01 — Excel input permissions (V.010127)
+
+- Start from RI_Gen2_261231_1452, including the Outlook selection checkpoint. Chat, Auto and Undo rejected protected sheets as a whole. The writer also set number formats and alignment even where Excel permits content edits only.
+- Form1 and ThisAddIn.ChatActions check individual destinations, keep the original block coordinates and formula origin, and report skipped addresses. ThisAddIn.ChatLayout identifies omitted layout edits. ThisAddIn.Processing.InsertIntoWorksheet and ThisAddIn.ChatUndo preserve protected inputs and verify literal text, live grants and undo snapshots. Chat and Auto leave protection in place. Legacy imports keep explicit Liftlock. Keep original formula approval, grouped-sheet, structural and VBA restrictions.
+- ThisAddIn.ChatContext bounds permission maps and access reads to the original primary grants. ThisAddIn.InkyAuto and ExcelAutoReview keep blocked data in scope for review, pass only snapshot data to worker calls, preserve failed hints and show concrete correction issues independently of progress. No project, dependency or .inky changes.
+- Offline QA covers permission combinations, sparse and large maps, protected literal writes, partial blocks, anchored formulas, corrections, retryable Undo, source guards and ZIP overlay. The initial temporary test translator mistook a VB assignment for a comparison. The corrected harness passed on rerun. Resolve project paths case-insensitively as on Windows. No runtime build or Office automation here.
+- Next verify in Visual Studio 2022 and desktop Excel with protected templates, authorised edit ranges, formula fills, Auto, Undo and the WebView feedback.
+
 ## 2027-01-01 — Outlook selection commands (V.010127)
 
 - Use RI_Gen2_261230_2143 as the input. Outlook previously started a hidden Word instance and ran ten formatting searches even for one unformatted sentence. The reported exceptions both occurred during input preparation. The screenshots do not identify a single failing COM member.

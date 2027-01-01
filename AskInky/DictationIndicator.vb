@@ -183,8 +183,8 @@ Friend NotInheritable Class DictationIndicator
         End Get
     End Property
 
-    Public Sub ShowNotice(textKey As String)
-        ShowNoticeText(textKey, UiStrings.GetText(textKey, language))
+    Public Sub ShowNotice(textKey As String, Optional warning As Boolean = False)
+        ShowNoticeText(textKey, UiStrings.GetText(textKey, language), warning)
     End Sub
 
     ' W985: a hint with its own text (e.g. a tray message that would otherwise pop up while the dictation runs).

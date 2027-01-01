@@ -46,8 +46,10 @@ Friend NotInheritable Class DictationPlan
 End Class
 
 Friend NotInheritable Class DictationTyper
-    Public Const MaxBackspaces As Integer = 300
     Public Const MaxCodePoints As Integer = 2000    ' same unit and limit as the Helper (code points of the text)
+    ' 2.1.28 (P44-P031): a whole own segment with its separator space can be taken back (before: 300, then the deletion was
+    ' left out and its replacement typed all the same).
+    Public Const MaxBackspaces As Integer = MaxCodePoints + 1
 
     Private session As String = ""
     Private curSeg As Integer
@@ -80,6 +82,24 @@ Friend NotInheritable Class DictationTyper
     Friend Shared Function FieldOf(focusKey As String) As String
         Dim parts As String() = If(focusKey, "").Split(":"c)
         Return If(parts.Length >= 2, parts(0) & ":" & parts(1), If(focusKey, ""))
+    End Function
+
+    ' 2.1.28 (P44-P003, BUG-18826): the control part is "handle", "handle#identity" or "handle#?" (the program was asked
+    ' and gave no identity). Unknown = no identity and no handle, or asked without result.
+    Friend Shared Function ControlUnknown(focusKey As String) As Boolean
+        Dim parts As String() = If(focusKey, "").Split(":"c)
+        If parts.Length < 2 Then Return True
+        Return parts(1).EndsWith("#?", System.StringComparison.Ordinal) OrElse parts(1) = "0" OrElse parts(1).Length = 0
+    End Function
+
+    ' The one comparison of two focus keys as fields. A field that could not be recognised counts as the same only while
+    ' the person did nothing in between (whole key equal except the identity); before, "unknown" equalled "unknown".
+    Friend Shared Function SameField(a As String, b As String) As Boolean
+        Dim pa As String() = If(a, "").Split(":"c), pb As String() = If(b, "").Split(":"c)
+        If pa.Length < 2 OrElse pb.Length < 2 Then Return If(a, "") = If(b, "")
+        If pa(0) <> pb(0) OrElse pa(1).Split("#"c)(0) <> pb(1).Split("#"c)(0) Then Return False
+        If ControlUnknown(a) OrElse ControlUnknown(b) Then Return pa.Length > 2 AndAlso pb.Length > 2 AndAlso pa(2) = pb(2)
+        Return pa(1) = pb(1)
     End Function
 
     ' S3-1 (round 2): the client filters too. Drops C0 except line break, DEL, C1, lone surrogates and format
@@ -198,7 +218,7 @@ Friend NotInheritable Class DictationTyper
                 previousTyped = previousTyped OrElse typed.Length > 0
                 ' 2.1.20 W951 round 2 (F4, BUG-16049): the new segment starts in another field than the previous one -> no
                 ' separator space in front of it (the space belonged to the old field's text).
-                If window.Length > 0 AndAlso FieldOf(window) <> FieldOf(focus) Then previousTyped = False
+                If window.Length > 0 AndAlso Not SameField(window, focus) Then previousTyped = False
                 ' 2.1.18 W925 (BUG-14486): after a dictated line break ("Enter" at the end of a segment) the next
                 ' segment starts on the new line without a leading space.
                 If typed.Length > 0 Then previousSpace = System.Char.IsWhiteSpace(typed(typed.Length - 1))
@@ -213,7 +233,7 @@ Friend NotInheritable Class DictationTyper
                 ' in the old one -> the rest of THIS segment is dropped (never typed into the new field). The next
                 ' segment starts where the cursor is then. Same field, only an input of the person -> nothing typed
                 ' before may be deleted, the rest follows (unchanged).
-                If typed.Length > 0 AndAlso FieldOf(window) <> FieldOf(focus) Then
+                If typed.Length > 0 AndAlso Not SameField(window, focus) Then
                     p.Dropped = True
                     p.Typed = typed
                     p.Keep = typed.Length
@@ -304,7 +324,7 @@ Friend NotInheritable Class DictationTyper
     Friend Function PreviousNeedsSpace(sessionTag As String, focus As String) As Boolean
         SyncLock gate
             If If(sessionTag, "") <> session Then Return False
-            If curFocus.Length > 0 AndAlso FieldOf(curFocus) <> FieldOf(If(focus, "")) Then Return False
+            If curFocus.Length > 0 AndAlso Not SameField(curFocus, focus) Then Return False
             If curTyped.Length > 0 Then Return Not System.Char.IsWhiteSpace(curTyped(curTyped.Length - 1))
             Return anyTyped AndAlso Not prevEndsSpace
         End SyncLock
@@ -453,10 +473,29 @@ Friend Module DictationKeys
             If GetGUIThreadInfo(tid, info) Then focus = info.hwndFocus
         End If
         If ConsumePersonInput() Then inputGeneration += 1
-        Return fg.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture) & ":" &
-               focus.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture) & ":" &
-               inputGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        Dim place As String = fg.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture) & ":" &
+               focus.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture)
+        Dim generation As String = inputGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        SyncLock identityGate
+            If identityFor <> place & ":" & generation Then
+                identity = ReadIdentity.Invoke()
+                identityFor = place & ":" & generation
+            End If
+            Return place & "#" & If(identity.Length = 0, "?", identity) & ":" & generation
+        End SyncLock
     End Function
+
+    ' 2.1.28 (P44-P001 / P44-P003 sibling for dictation): all fields of a web page share one window handle, so after a
+    ' click into another field of the page the rest of a sentence went there. The identity of the focused element is read
+    ' again only when the window, the control or an input of the person changed, not for every batch of our own keys.
+    Private ReadOnly identityGate As New Object()
+    Private identityFor As String = ""
+    Private identity As String = ""
+    Friend Property ReadIdentity As System.Func(Of String) =
+        Function()
+            Dim read As SelectionResult = SelectionReader.ReadTwice("F"c)
+            Return If(read Is Nothing, "", read.ElementId)
+        End Function
 
     ' 2.1.20 W951 round 2 (F1): the field (foreground window + focused control) WITHOUT the input counter and without
     ' consuming the person's input (for other key paths, e.g. the 'Ersetzen' paste-back).
@@ -667,7 +706,7 @@ Friend Module DictationKeys
     End Function
 
     ' Live: foreground window class, focused control class + style, and (only when needed) the UI Automation control
-    ' type of the focused element, read with a 400 ms limit (a hanging app must not stop the dictation).
+    ' type of the focused element, read with a short limit, twice at most (a hanging app must not stop the dictation).
     Friend Function LineBreakKind() As String
         Try
             Dim fg As System.IntPtr = GetForegroundWindow()
@@ -684,7 +723,7 @@ Friend Module DictationKeys
             If quick <> DictationOps.LineSpace OrElse System.Array.IndexOf(ConsoleClasses, fgClass) >= 0 OrElse
                System.Array.IndexOf(EditClasses, focusClass) >= 0 Then Return quick
             ' 2.1.26 W1040 (BUG-18405): UI Automation only in the separate reader process, never in Ask Inky itself.
-            Dim read As SelectionResult = System.Threading.Tasks.Task.Run(Function() SelectionReader.RequestAsync("K"c, 400)).GetAwaiter().GetResult()
+            Dim read As SelectionResult = SelectionReader.ReadTwice("K"c)
             Dim uia As String = If(read Is Nothing, "", read.Text)
             Return LineBreakKindFor(fgClass, focusClass, style, uia)
         Catch
@@ -758,7 +797,7 @@ Friend Module DictationKeys
             End While
             If focusNow IsNot Nothing Then
                 Dim nowKey As String = focusNow()
-                If DictationTyper.FieldOf(nowKey) <> DictationTyper.FieldOf(p.NextFocus) Then
+                If Not DictationTyper.SameField(nowKey, p.NextFocus) Then
                     r.Reason = "focus"                         ' another field: the rest of the segment is dropped
                     Return r
                 End If

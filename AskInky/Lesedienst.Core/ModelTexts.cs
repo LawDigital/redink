@@ -43,8 +43,8 @@ public static class ModelTexts
     /// interactive run, where the Helper adds the stored answer language to its own system text and lets a request for a
     /// language overrule it. This note must not read like such a request.</summary>
     public const string AnswerLanguageNoteAfterChoice =
-        "Language of the answer: a language named in the question, in the system instruction or in a stored preference of the person comes first. " +
-        "If none is named, answer in the language of the question, not in the language of the selected text. " + EditedTextRules;
+        "Language of the answer, in this order: 1. the language that the question asks for, for example as the target of a translation; 2. the language that the system instruction or a stored preference of the person requires for answers; 3. the language in which the question is written. " +
+        "The language of the selected text and the language in which an instruction is written do not count. " + EditedTextRules;
 
     /// <summary>The user content of a question, with the selected text in front when there is one. ownChoicePossible: true
     /// for interactive runs and for an instruction that is not the default.</summary>

@@ -74,6 +74,11 @@ public sealed class AskOptions
     public string ThreadId { get; set; } = "";
     public string? SystemPromptOverride { get; set; }
     public double? TemperatureOverride { get; set; }
+    /// <summary>2.2.33 (BUG-19211): set by AskAsync as soon as the Helper has accepted the question.</summary>
+    public string RunId { get; set; } = "";
+    public string RunThreadId { get; set; } = "";
+    /// <summary>How long failures may go on; null = the shared limit.</summary>
+    public TimeSpan? FaultLimit { get; set; }
 }
 
 public sealed class AskOutcome
@@ -110,14 +115,15 @@ public sealed class SignInOffer
 
 public sealed class HelperApi
 {
-    public const string ClientVersion = "2.2.20";
+    public const string ClientVersion = "2.2.35";
     public static readonly string ClientVersionTag = "askinky-mac-" + ClientVersion;
-    static readonly HashSet<string> Terminal = new(StringComparer.Ordinal) { "COMPLETED", "FAILED", "BLOCKED", "CANCELLED" };
 
     readonly HttpClient http;
     readonly string session = Guid.NewGuid().ToString("N");
     public TimeSpan PollFirst { get; set; } = TimeSpan.FromMilliseconds(700);
     public TimeSpan PollMax { get; set; } = TimeSpan.FromSeconds(2);
+    /// <summary>Replaced in the tests only.</summary>
+    public Func<RunWait> NewRunWait { get; set; } = () => new RunWait();
 
     public HelperApi(HttpMessageHandler? handler = null)
     {
@@ -270,12 +276,19 @@ public sealed class HelperApi
         return StatusFailure(res, body);
     }
 
+    /// <summary>BUG-19210: a question that was not accepted is still in the window; a text service has no question.</summary>
+    static async Task<HelperFailure> AskFailureAsync(HttpResponseMessage res, AskOptions options, CancellationToken ct) =>
+        (int)res.StatusCode >= 500 && options.SystemPromptOverride == null
+            ? new HelperFailure("serverErrorQuestion", (int)res.StatusCode)
+            : await FailureAsync(res, ct).ConfigureAwait(false);
+
     static HelperFailure StatusFailure(HttpStatusCode status) => (int)status switch
     {
         401 or 403 => new HelperFailure("authRequired", (int)status),
         402 => new HelperFailure("licenseRequired", 402),
         413 => new HelperFailure("historyTooLong", 413),
         429 => new HelperFailure("rateLimited", 429),
+        >= 500 => new HelperFailure("serverError", (int)status),
         _ => new HelperFailure("httpError", (int)status),
     };
 
@@ -368,7 +381,7 @@ public sealed class HelperApi
         ModelTexts.UserContent(prompt, text, ownChoicePossible);
 
     public async Task<AskOutcome> AskAsync(AskInkyConfig config, Capabilities? caps, string prompt, string? text, AskOptions options,
-        Action<int>? progress, CancellationToken ct)
+        Action<int, bool>? progress, CancellationToken ct)
     {
         if (caps == null) return new AskOutcome { Text = await AskLegacyAsync(config, prompt, text, options, ct).ConfigureAwait(false), Status = "COMPLETED" };
         var body = new Dictionary<string, object?>
@@ -394,47 +407,64 @@ public sealed class HelperApi
         if (options.Web && caps.WebSearchAvailable) body["web_grounding"] = true;
         string runId;
         var outcome = new AskOutcome();
-        using (var req = Request(config, HttpMethod.Post, "runtime/v1/interactive/runs"))
+        // 2.2.34 (BUG-19412): stopped before the Helper has told the number of the run: the run is cancelled as soon as it is known.
+        using (var res = await RunStart.SendAsync(http, () =>
         {
+            var req = Request(config, HttpMethod.Post, "runtime/v1/interactive/runs");
             DesktopHeaders(req, options.ConversationId);
             req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-            using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
-            var answer = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
+            return req;
+        }, started => CancelQuietly(config, started, options.ConversationId), ct).ConfigureAwait(false))
+        {
+            var answer = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode) throw await AskFailureAsync(res, options, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(answer);
             runId = Str(doc.RootElement, "run_id");
             outcome.ThreadId = Str(doc.RootElement, "thread_id");
         }
-        if (!Regex.IsMatch(runId, "^[0-9a-fA-F-]{36}$")) throw new HelperFailure("invalidResponse");
-        var started = DateTime.UtcNow;
-        var delay = PollFirst;
+        if (!IsRunId(runId)) throw new HelperFailure("invalidResponse");
+        options.RunId = runId;
+        options.RunThreadId = outcome.ThreadId;
+        var finished = await WaitForRunAsync(config, runId, options, progress, ct).ConfigureAwait(false)
+            ?? throw new HelperFailure(options.SystemPromptOverride == null ? "runGone" : "httpError", 404);
+        finished.ThreadId = outcome.ThreadId;
+        return finished;
+    }
+
+    public static bool IsRunId(string value) => Regex.IsMatch(value, "^[0-9a-fA-F-]{36}$");
+
+    /// <summary>Waits for a run the Helper has accepted, also for one of an earlier try (BUG-19211). null = the Helper does not
+    /// know it (any more). progress: seconds, and whether the connection is interrupted at the moment.</summary>
+    public async Task<AskOutcome?> WaitForRunAsync(AskInkyConfig config, string runId, AskOptions options, Action<int, bool>? progress, CancellationToken ct)
+    {
+        var wait = NewRunWait();
+        wait.PollFirst = PollFirst;
+        wait.PollMax = PollMax;
+        if (options.FaultLimit is { } limit) wait.FaultLimit = limit;
+        var question = options.SystemPromptOverride == null;
+        RunReply reply;
         try
         {
-            while ((DateTime.UtcNow - started).TotalMinutes < 30)
+            reply = await wait.WaitAsync(http, () =>
             {
-                await Task.Delay(delay, ct).ConfigureAwait(false);
-                delay = TimeSpan.FromMilliseconds(Math.Min(PollMax.TotalMilliseconds, delay.TotalMilliseconds + 200));
-                using var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/runs/" + runId);
+                var req = Request(config, HttpMethod.Get, "runtime/v1/interactive/runs/" + runId);
                 DesktopHeaders(req, options.ConversationId);
-                using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
-                if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
-                using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                var status = Str(doc.RootElement, "status");
-                if (Terminal.Contains(status))
-                {
-                    outcome.Status = status;
-                    outcome.Text = TerminalText(doc.RootElement, status, config.UiLanguage);
-                    return outcome;
-                }
-                progress?.Invoke((int)(DateTime.UtcNow - started).TotalSeconds);
-            }
+                return req;
+            }, async res => await FailureAsync(res, ct).ConfigureAwait(false), progress, ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException)          // only when the person stopped the waiting
         {
             CancelQuietly(config, runId, options.ConversationId);
             throw;
         }
-        throw new HelperFailure("timeout");
+        switch (reply.Outcome)
+        {
+            case RunEnd.Gone: return null;
+            case RunEnd.Interrupted: throw new HelperFailure(question ? "interruptedKept" : "networkError");
+            case RunEnd.Unfinished: throw new HelperFailure(question ? "stillRunning" : "timeout");
+        }
+        using var doc = JsonDocument.Parse(reply.Body);
+        return new AskOutcome { Status = reply.Status, Text = TerminalText(doc.RootElement, reply.Status, config.UiLanguage) };
     }
 
     void CancelQuietly(AskInkyConfig config, string runId, string conversationId)
@@ -483,7 +513,7 @@ public sealed class HelperApi
         using var req = Request(config, HttpMethod.Post, "llm/chat");
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var res = await http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw await FailureAsync(res, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw await AskFailureAsync(res, options, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
         if (!True(doc.RootElement, "success") || !doc.RootElement.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String)
             throw new HelperFailure("invalidResponse");

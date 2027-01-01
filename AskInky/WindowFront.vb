@@ -72,7 +72,9 @@ Friend Module WindowFront
         Try
             Using self As System.Diagnostics.Process = System.Diagnostics.Process.GetCurrentProcess()
                 Dim ownPath As String = System.Environment.ProcessPath
-                For Each other As System.Diagnostics.Process In System.Diagnostics.Process.GetProcessesByName(self.ProcessName)
+                ' 2.1.28 (W1040 round 3, S3-1): only the process named last keeps the right. The reader process has the same
+                ' program file but always starts after the Ask Inky it belongs to: newest first, the oldest (Ask Inky) last.
+                For Each other As System.Diagnostics.Process In NewestFirst(System.Diagnostics.Process.GetProcessesByName(self.ProcessName))
                     Using other
                         ' 2.1.17 (check-2116 S4-2): only the real Ask Inky (same program file), not any process of that name.
                         If other.Id <> self.Id AndAlso other.SessionId = self.SessionId AndAlso SameProgram(other, ownPath) AndAlso
@@ -84,6 +86,18 @@ Friend Module WindowFront
             ClientLog.Write("instance.foreground.grant.failed", ex)
         End Try
         Return granted
+    End Function
+
+    Friend Function NewestFirst(processes As System.Diagnostics.Process()) As System.Diagnostics.Process()
+        Return System.Linq.Enumerable.ToArray(System.Linq.Enumerable.OrderByDescending(processes, AddressOf StartedAt))
+    End Function
+
+    Private Function StartedAt(target As System.Diagnostics.Process) As System.DateTime
+        Try
+            Return target.StartTime
+        Catch ex As System.Exception
+            Return System.DateTime.MaxValue                       ' unreadable (other user, ended): never the last one
+        End Try
     End Function
 
     ' Same program file as this process (full path, case-insensitive). Unreadable (other user, access refused) = no.
@@ -131,7 +145,7 @@ Friend Module WindowFront
                 Native.SetForegroundWindow(handle)
                 target.Activate()
             Finally
-                If attached Then AttachThreadInput(ownThread, foreignThread, False)
+                If attached AndAlso Not AttachThreadInput(ownThread, foreignThread, False) Then ClientLog.Write("window.foreground.detach-failed")
             End Try
             If Native.GetForegroundWindow() = handle Then Return "attach"
             Dim wasTopMost As Boolean = target.TopMost

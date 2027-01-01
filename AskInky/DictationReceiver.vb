@@ -49,8 +49,19 @@ Friend NotInheritable Class DictationReceiver
         Public Seg As Integer
         Public Text As String
         Public Final As Boolean
-        Public Field As String = ""                         ' window + control when it stopped ("" = not typed yet)
+        Public Field As String = ""                         ' whole focus key when it stopped ("" = not typed yet)
         Public Deadline As Long
+        ' 2.1.28 (P44-P040): a segment with steps waits in the same queue, in the same order.
+        Public Steps As System.Collections.Generic.List(Of DictationStep)     ' Nothing = plain text
+        Public Index As Integer                             ' the step that comes next
+        Public Rest As DictationPlan                        ' what is left of a step that stopped halfway
+        Public RestAfter As DictationLedger
+        Public RestBack As Integer                          ' characters this step already took back
+        Public InRest As Boolean                            ' part of the current step is in the field
+        Public NeedsSpace As Boolean
+        Public Waited As Boolean
+        Public Done As Integer
+        Public Skipped As Integer
     End Class
     Private ReadOnly queue As New System.Collections.Generic.List(Of PendingSegment)()
 
@@ -86,7 +97,25 @@ Friend NotInheritable Class DictationReceiver
         End Get
     End Property
 
-    Private Sub DropQueue()
+    ' 2.1.28 (P44-P040): confirmed text or a step could not be typed in time -> the person is told, once per segment.
+    Public Event RestLost()
+    Private lastLostKey As String = ""
+    Friend Property RestLostCount As Integer                  ' self-test seam
+
+    Private Sub NoteRestLost(session As String, seg As Integer, why As String)
+        Dim inv As System.Globalization.CultureInfo = System.Globalization.CultureInfo.InvariantCulture
+        ClientLog.Write("dictation.seg." & seg.ToString(inv) & ".restLost." & why)
+        Dim key As String = If(session, "") & "#" & seg.ToString(inv)
+        If key = lastLostKey Then Return
+        lastLostKey = key
+        RestLostCount += 1
+        RaiseEvent RestLost()
+    End Sub
+
+    Private Sub LoseQueue(why As String)
+        For Each p As PendingSegment In queue
+            If p.Final Then NoteRestLost(p.Session, p.Seg, why)
+        Next
         queue.Clear()
     End Sub
 
@@ -152,6 +181,48 @@ Friend NotInheritable Class DictationReceiver
         End Using
     End Function
 
+    ' 2.1.28 (P44-P025, contract W1052 section 1): is the registration kept after this answer? 429, a time-out and an
+    ' error of the server say nothing about it; only 410 ends it. Pure (self-test).
+    Friend Shared Function KeepsRegistration(status As Integer) As Boolean
+        Return status = 429 OrElse status = 408 OrElse status >= 500
+    End Function
+
+    ' The waiting time the Helper names in a 429 (1 to 60 s; missing or unreadable = 10 s). Pure (self-test).
+    Friend Shared Function RetryAfterMs(body As String) As Integer
+        Try
+            Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(If(body, ""))
+                Dim value As System.Text.Json.JsonElement
+                Dim ms As Double
+                If doc.RootElement.ValueKind = System.Text.Json.JsonValueKind.Object AndAlso doc.RootElement.TryGetProperty("retryAfterMs", value) AndAlso
+                   value.ValueKind = System.Text.Json.JsonValueKind.Number AndAlso value.TryGetDouble(ms) Then
+                    Return CInt(System.Math.Max(1000.0, System.Math.Min(60000.0, ms)))
+                End If
+            End Using
+        Catch ex As System.Text.Json.JsonException
+            ClientLog.Write("dictation.receiver.retryAfter.unreadable")
+        End Try
+        Return 10000
+    End Function
+
+    ' Waits, but keeps trying to type what is still waiting here (its own time limit goes on meanwhile).
+    Private Async Function WaitKeepingAsync(milliseconds As Integer, token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        Dim until As Long = System.Environment.TickCount64 + milliseconds
+        Do
+            Dim left As Long = until - System.Environment.TickCount64
+            If left <= 0 Then Return
+            Await System.Threading.Tasks.Task.Delay(CInt(If(queue.Count > 0, System.Math.Min(left, RetryDelayMs), left)), token)
+            If queue.Count > 0 Then RetryPending(token)
+        Loop
+    End Function
+
+    ' The dictation ended or another one began: what is still waiting is typed first (at most RetryWindowMs per piece).
+    Private Async Function DrainAsync(token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
+        While queue.Count > 0
+            Await System.Threading.Tasks.Task.Delay(RetryDelayMs, token)
+            RetryPending(token)
+        End While
+    End Function
+
     Private Async Function RunAsync(token As System.Threading.CancellationToken) As System.Threading.Tasks.Task
         Dim backoff As Integer = 2
         Dim receiver As String = ""
@@ -164,15 +235,17 @@ Friend NotInheritable Class DictationReceiver
                     If receiver.Length = 0 Then
                         Dim reg = Await PostAsync(RegisterBody(), 0, token)
                         If reg.Item1 <> 200 Then
-                            DropQueue()
-                            Await WaitForProblemAsync(reg.Item1, reg.Item3, token, backoff)
+                            If Not KeepsRegistration(reg.Item1) Then LoseQueue("refused")
+                            Await WaitForProblemAsync(reg.Item1, reg.Item3, reg.Item2, token, backoff)
                             backoff = System.Math.Min(30, backoff * 2)
                             Continue While
                         End If
+                        Dim given As String
                         Using doc As System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse(reg.Item2)
-                            receiver = HelperClient.TextValue(doc.RootElement, "receiver")
+                            given = HelperClient.TextValue(doc.RootElement, "receiver")
                         End Using
-                        If Not System.Text.RegularExpressions.Regex.IsMatch(receiver, "^r[A-Za-z0-9_-]{24}$") Then Throw New HelperFailure("desktop.invalidResponse")
+                        If Not System.Text.RegularExpressions.Regex.IsMatch(given, "^r[A-Za-z0-9_-]{24}$") Then Throw New HelperFailure("desktop.invalidResponse")
+                        receiver = given
                         ' 2.1.16 (BUG-13924): the cursor is kept. The Helper hands a NEW receiver only text newer than
                         ' the moment it registered; with the old cursor of the same dictation it gets everything after
                         ' what was typed, so a short break (410, network) no longer drops the text that came meanwhile.
@@ -191,10 +264,16 @@ Friend NotInheritable Class DictationReceiver
                         Continue While
                     End If
                     If res.Item1 <> 200 Then
-                        ClientLog.Write("dictation.receiver.reregister." & res.Item1.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                        receiver = ""
-                        DropQueue()                               ' S4-4: no rest is typed after a longer break
-                        Await WaitForProblemAsync(res.Item1, res.Item3, token, backoff)
+                        ' 2.1.28 (P44-P025): 429, a time-out or an error of the server keep the registration, the cursor, the
+                        ' waiting texts and the record of what was typed. A new registration would get only newer texts.
+                        If KeepsRegistration(res.Item1) Then
+                            ClientLog.Write("dictation.receiver.wait." & res.Item1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        Else
+                            ClientLog.Write("dictation.receiver.reregister." & res.Item1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                            receiver = ""
+                            LoseQueue("refused")
+                        End If
+                        Await WaitForProblemAsync(res.Item1, res.Item3, res.Item2, token, backoff)
                         backoff = System.Math.Min(30, backoff * 2)
                         Continue While
                     End If
@@ -206,7 +285,10 @@ Friend NotInheritable Class DictationReceiver
                         If Not System.Text.RegularExpressions.Regex.IsMatch(cursor, "^(s[0-9a-f]{16}:[0-9]{1,9})?$") Then cursor = ""
                         If state = "active" Then
                             Dim session As String = HelperClient.TextValue(root, "session")
-                            If session <> lastSession Then typer.Reset() : DropQueue() : ResetLedger(session)
+                            If session <> lastSession Then
+                                Await DrainAsync(token)
+                                typer.Reset() : ResetLedger(session)
+                            End If
                             lastSession = session
                             SetState("active")
                             Dim segments As System.Text.Json.JsonElement
@@ -217,7 +299,8 @@ Friend NotInheritable Class DictationReceiver
                                 Next
                             End If
                         Else
-                            If state = "stopped" OrElse lastSession.Length > 0 Then typer.Reset() : DropQueue() : ResetLedger("")
+                            Await DrainAsync(token)
+                            If state = "stopped" OrElse lastSession.Length > 0 Then typer.Reset() : ResetLedger("")
                             lastSession = ""
                             SetState("ready")
                         End If
@@ -225,17 +308,16 @@ Friend NotInheritable Class DictationReceiver
                 Catch ex As System.OperationCanceledException When token.IsCancellationRequested
                     Exit While
                 Catch ex As System.Exception
-                    ' Never the text: only the kind of problem.
+                    ' Never the text: only the kind of problem. 2.1.28 (P44-P025): time-out and network errors keep the
+                    ' registration too; a forgotten one is answered with 410.
                     ClientLog.Write("dictation.receiver.problem " & ex.GetType().Name)
-                    receiver = ""
-                    DropQueue()
                     problem = True
                 End Try
                 If problem Then
                     problem = False
                     SetState("offline")
                     Try
-                        Await System.Threading.Tasks.Task.Delay(backoff * 1000, token)
+                        Await WaitKeepingAsync(backoff * 1000, token)
                     Catch ex As System.OperationCanceledException
                         Exit While
                     End Try
@@ -255,9 +337,22 @@ Friend NotInheritable Class DictationReceiver
             End Try
         End If
         typer.Reset()
-        DropQueue()
+        queue.Clear()
         currentState = ""
         RaiseEvent StateChanged("off")
+    End Function
+
+    ' 2.1.28 (P44-P031): the unit everywhere is the code point of the text in the form NFC; line breaks do not count.
+    Friend Shared Function Composed(text As String) As String
+        Try
+            Return If(text, "").Normalize(System.Text.NormalizationForm.FormC)
+        Catch ex As System.ArgumentException
+            Return If(text, "")                                   ' lone surrogate: Sanitize drops it later
+        End Try
+    End Function
+
+    Private Shared Function TooLong(text As String) As Boolean
+        Return DictationTyper.CodePoints(text.Replace(vbCr, "").Replace(vbLf, "")) > DictationTyper.MaxCodePoints
     End Function
 
     ' Round 2: limit in code points like the Helper (S3-5); Enter only with the person's option (S2-1); "Aus" stops
@@ -267,16 +362,14 @@ Friend NotInheritable Class DictationReceiver
         Dim segValue As System.Text.Json.JsonElement
         Dim seg As Integer
         If Not item.TryGetProperty("seg", segValue) OrElse Not segValue.TryGetInt32(seg) OrElse seg < 1 Then Return
+        Dim text As String = Composed(HelperClient.TextValue(item, "text"))
         ' 2.1.22 W978 (ops-v1): a final AI segment with "steps" -> the steps in order, "text" is only the fallback for
         ' receivers without ops-v1 (contract section 3).
         Dim stepsValue As System.Text.Json.JsonElement
         If item.TryGetProperty("steps", stepsValue) AndAlso stepsValue.ValueKind = System.Text.Json.JsonValueKind.Array Then
-            TypeSteps(session, seg, stepsValue, token)
-            Return
-        End If
-        Dim text As String = HelperClient.TextValue(item, "text")
-        If DictationTyper.CodePoints(text) > DictationTyper.MaxCodePoints Then
-            ClientLog.Write("dictation.segment.tooLong")
+            If TypeSteps(session, seg, stepsValue, token) Then Return
+            ' 2.1.28 (P44-P031): a limit is exceeded -> no step at all, the spoken words instead.
+            TypeText(session, seg, text, True, token)
             Return
         End If
         TypeText(session, seg, text, HelperClient.IsTrue(item, "final"), token)
@@ -285,23 +378,35 @@ Friend NotInheritable Class DictationReceiver
     ' One update of one segment. A newer update of a waiting segment replaces its text; any other segment that comes
     ' while one waits is queued behind it (S4-5), so the order stays right and nothing older is dropped.
     Private Sub TypeText(session As String, seg As Integer, text As String, isFinal As Boolean, token As System.Threading.CancellationToken)
+        If TooLong(text) Then
+            ClientLog.Write("dictation.segment.tooLong")
+            If isFinal Then NoteRestLost(session, seg, "tooLong")
+            Return
+        End If
         Dim found As PendingSegment = queue.Find(Function(q) q.Session = session AndAlso q.Seg = seg)
         If found IsNot Nothing Then
-            found.Text = text
-            found.Final = isFinal
-        ElseIf queue.Count > 0 Then
-            If queue.Count >= MaxQueued Then
-                queue.RemoveAt(0)
-                ClientLog.Write("dictation.retry.dropped.full")
+            If found.Steps Is Nothing Then
+                found.Text = text
+                found.Final = isFinal
             End If
-            queue.Add(New PendingSegment With {.Session = session, .Seg = seg, .Text = text, .Final = isFinal,
-                                               .Deadline = NowMs.Invoke() + RetryWindowMs})
-            ClientLog.Write("dictation.retry.queued")
+        ElseIf queue.Count > 0 Then
+            Enqueue(New PendingSegment With {.Session = session, .Seg = seg, .Text = text, .Final = isFinal})
         Else
             TypeOne(session, seg, text, isFinal, Nothing, token)
             Return
         End If
         Flush(token)
+    End Sub
+
+    Private Sub Enqueue(entry As PendingSegment)
+        If queue.Count >= MaxQueued Then
+            Dim oldest As PendingSegment = queue(0)
+            queue.RemoveAt(0)
+            If oldest.Final Then NoteRestLost(oldest.Session, oldest.Seg, "full")
+        End If
+        entry.Deadline = NowMs.Invoke() + RetryWindowMs
+        queue.Add(entry)
+        ClientLog.Write("dictation.retry.queued")
     End Sub
 
     ' Types one segment update. The log line has numbers only (segment, final, keys), never the text.
@@ -350,31 +455,40 @@ Friend NotInheritable Class DictationReceiver
                                                                             .Final = isFinal, .Deadline = NowMs.Invoke() + RetryWindowMs})
         ' Started: the rest may only go into the same field. Not started yet (nothing of it typed anywhere): it follows
         ' the cursor when it is typed (W951, like a new segment).
-        entry.Field = If(started, FieldOf(plan.NextFocus), "")
+        entry.Field = If(started, plan.NextFocus, "")
         queue.Insert(0, entry)
         Return False
     End Function
 
     ' Types what waits, oldest first: only while no pause (modifier, own window) and in the field where it stopped;
-    ' a rest older than RetryWindowMs is dropped (S4-4, logged, never typed later). True while something still waits.
+    ' a rest older than RetryWindowMs is dropped (S4-4, never typed later) and the person is told (2.1.28, P44-P040).
+    ' True while something still waits.
     Private Function Flush(token As System.Threading.CancellationToken) As Boolean
         While queue.Count > 0 AndAlso Not token.IsCancellationRequested
             Dim p As PendingSegment = queue(0)
             If NowMs.Invoke() > p.Deadline Then
                 queue.RemoveAt(0)
-                ClientLog.Write("dictation.retry.gaveUp")
+                If p.Steps IsNot Nothing Then CloseSteps(p)
+                ' An interim text is not lost: its next update brings the whole text again.
+                If p.Final Then NoteRestLost(p.Session, p.Seg, "gaveUp") Else ClientLog.Write("dictation.retry.gaveUp")
                 Continue While
             End If
             If PausedNow.Invoke() Then Return True
-            If p.Field.Length > 0 AndAlso FieldOf(FocusNow.Invoke()) <> p.Field Then
+            If p.Field.Length > 0 AndAlso Not DictationTyper.SameField(FocusNow.Invoke(), p.Field) Then
                 queue.RemoveAt(0)
                 ClientLog.Write("dictation.retry.dropped.focus")
-                typer.MarkDropped(p.Session, p.Seg)          ' W951: later updates of it are not typed either
+                If p.Steps IsNot Nothing Then
+                    ResetLedger(p.Session)
+                    CloseSteps(p)
+                Else
+                    typer.MarkDropped(p.Session, p.Seg)          ' W951: later updates of it are not typed either
+                End If
                 NoteRestDropped(p.Session, p.Seg, "retry")
                 Continue While
             End If
             queue.RemoveAt(0)
-            If Not TypeOne(p.Session, p.Seg, p.Text, p.Final, p, token) Then Return True
+            Dim complete As Boolean = If(p.Steps Is Nothing, TypeOne(p.Session, p.Seg, p.Text, p.Final, p, token), RunSteps(p, token))
+            If Not complete Then Return True
         End While
         Return queue.Count > 0
     End Function
@@ -384,6 +498,7 @@ Friend NotInheritable Class DictationReceiver
         If token.IsCancellationRequested Then Return False
         Return Flush(token)
     End Function
+
     ' ---- 2.1.22 W978 (BUG-16490, contract receiver-ops.md "ops-v1"): steps of a final AI segment.
     ' What this receiver typed in the current dictation and field (destructive ops act only on that).
     Private ledger As New DictationLedger()
@@ -398,67 +513,112 @@ Friend NotInheritable Class DictationReceiver
         ledger = New DictationLedger With {.Session = If(session, "")}
     End Sub
 
-    ' Executes the steps IN ORDER, each as its own small plan through the same SendKeys path as dictated text (pause,
-    ' field and "Aus" checks before every batch). A skipped step (unknown op, not our text, cursor moved) changes
-    ' nothing; a step that stops halfway (other field, modifier held too long, Windows refused keys) ends the segment and
-    ' the bookkeeping starts again (never a blind retry). The log has op names, counts and outcomes only, never text.
-    Private Sub TypeSteps(session As String, seg As Integer, stepsValue As System.Text.Json.JsonElement, token As System.Threading.CancellationToken)
-        Dim inv As System.Globalization.CultureInfo = System.Globalization.CultureInfo.InvariantCulture
-        Dim tag As String = "dictation.seg." & seg.ToString(inv) & ".steps"
-        If typer.IsClosed(session, seg) Then                                 ' a segment is executed once (section 5.4)
-            ClientLog.Write(tag & ".skipped")
-            Return
-        End If
-        If queue.Count > 0 Then
-            Flush(token)
-            If queue.Count > 0 Then
-                ClientLog.Write("dictation.retry.dropped.steps")             ' an older rest never comes after newer steps
-                DropQueue()
-            End If
+    ' Takes the steps of one segment. False = a limit of the contract is exceeded, no step was carried out (P44-P031).
+    ' 2.1.28 (P44-P040): while an older rest waits, the segment waits behind it (before, the older rest was thrown away).
+    Private Function TypeSteps(session As String, seg As Integer, stepsValue As System.Text.Json.JsonElement, token As System.Threading.CancellationToken) As Boolean
+        If typer.IsClosed(session, seg) OrElse queue.Exists(Function(q) q.Session = session AndAlso q.Seg = seg) Then   ' executed once (section 5.4)
+            ClientLog.Write("dictation.seg." & seg.ToString(System.Globalization.CultureInfo.InvariantCulture) & ".steps.skipped")
+            Return True
         End If
         Dim skipped As Integer
-        Dim steps As System.Collections.Generic.List(Of DictationStep) = DictationOps.ParseSteps(stepsValue, skipped)
+        Dim beyond As Boolean
+        Dim steps As System.Collections.Generic.List(Of DictationStep) = DictationOps.ParseSteps(stepsValue, skipped, beyond)
+        If beyond Then Return False
+        Dim entry As New PendingSegment With {.Session = session, .Seg = seg, .Final = True, .Steps = steps, .Skipped = skipped}
+        If queue.Count > 0 Then
+            Enqueue(entry)
+            Flush(token)
+        Else
+            RunSteps(entry, token)
+        End If
+        Return True
+    End Function
+
+    ' Executes the steps IN ORDER, each as its own small plan through the same SendKeys path as dictated text (pause,
+    ' field and "Aus" checks before every batch). A skipped step (unknown op, not our text, cursor moved) changes nothing.
+    ' 2.1.28 (P44-P040): a step that stops halfway (modifier or own window too long, Windows refused keys) waits with the
+    ' steps after it at the front of the queue, like text; it goes on exactly where it stopped. Another field drops the
+    ' rest (W951). The log has op names, counts and outcomes only, never text. False = the rest waits.
+    Private Function RunSteps(entry As PendingSegment, token As System.Threading.CancellationToken) As Boolean
+        Dim inv As System.Globalization.CultureInfo = System.Globalization.CultureInfo.InvariantCulture
+        Dim session As String = entry.Session
+        Dim tag As String = "dictation.seg." & entry.Seg.ToString(inv) & ".steps"
         Dim config As ClientConfig = getConfig()
         Dim enterSends As Boolean = config IsNot Nothing AndAlso config.DictationEnter
         Dim lineBreak As String = Nothing                                     ' read once, when the first line break comes
         Dim start As String = FocusNow.Invoke()
-        Dim field As String = FieldOf(start)
-        If ledger.Session <> session Then ResetLedger(session)
-        If ledger.FieldKey.Length > 0 AndAlso FieldOf(ledger.FieldKey) <> field Then
-            ledger.Clear()                                                  ' another field: nothing typed before is ours there
-            ledger.FieldKey = ""
+        If entry.Field.Length = 0 Then                                        ' nothing of it typed yet: it starts where the cursor is
+            If ledger.Session <> session Then ResetLedger(session)
+            If ledger.FieldKey.Length > 0 AndAlso Not DictationTyper.SameField(ledger.FieldKey, start) Then
+                ledger.Clear()                                              ' another field: nothing typed before is ours there
+                ledger.FieldKey = ""
+            End If
+            entry.NeedsSpace = typer.PreviousNeedsSpace(session, start)
         End If
-        Dim previousNeedsSpace As Boolean = typer.PreviousNeedsSpace(session, start)
-        Dim done As Integer = 0, skips As Integer = skipped
-        For Each s As DictationStep In steps
-            If token.IsCancellationRequested Then Exit For
+        While entry.Index < entry.Steps.Count
+            If token.IsCancellationRequested Then Exit While
             Dim now As String = FocusNow.Invoke()
-            If FieldOf(now) <> field Then
-                NoteRestDropped(session, seg, "steps")                       ' the rest never goes into the new field
+            If Not DictationTyper.SameField(now, start) Then
+                NoteRestDropped(session, entry.Seg, "steps")                 ' the rest never goes into the new field
                 ResetLedger(session)
-                Exit For
+                Exit While
             End If
-            Dim plan As New DictationPlan With {.Session = session, .Seg = seg, .Enter = enterSends, .NextFocus = now}
-            Dim after As DictationLedger = Nothing
+            Dim s As DictationStep = entry.Steps(entry.Index)
             Dim name As String = If(s.Kind = "text", "text", s.Op)
-            If lineBreak Is Nothing AndAlso (s.Op = "newLine" OrElse s.Op = "paragraph") Then
-                lineBreak = If(enterSends, DictationOps.ChordEnter, LineBreakNow.Invoke())
-                If Not enterSends Then ClientLog.Write(tag & ".lineBreak." & lineBreak)
-            End If
-            Dim baseReset As Boolean
-            Dim why As String = DictationOps.PlanStep(s, seg, ledger, now, If(lineBreak, DictationOps.LineSpace), previousNeedsSpace, plan, after, baseReset)
-            If baseReset Then ClientLog.Write(tag & ".ledger.reset")
-            If why.Length > 0 Then
-                ClientLog.Write(tag & "." & name & ".skipped." & why)
-                skips += 1
-                Continue For
+            Dim plan As DictationPlan = Nothing
+            Dim after As DictationLedger = Nothing
+            If entry.Rest IsNot Nothing Then
+                plan = entry.Rest : after = entry.RestAfter : entry.Rest = Nothing
+                If now <> plan.NextFocus Then
+                    plan = DictationOps.RestAfterInput(plan, entry.RestBack, s)
+                    If plan Is Nothing Then
+                        ClientLog.Write(tag & "." & name & ".rest.lost")
+                        NoteRestLost(session, entry.Seg, "steps")
+                        ResetLedger(session)
+                        entry.Index += 1 : entry.RestBack = 0
+                        Continue While
+                    End If
+                    plan.NextFocus = now
+                    after = New DictationLedger With {.Session = session}     ' where the cursor is, is not known: only this rest is ours
+                    after.AddPiece(New String(vbLf(0), plan.Chords.Count) & plan.Text, entry.Seg)
+                End If
+            Else
+                plan = New DictationPlan With {.Session = session, .Seg = entry.Seg, .Enter = enterSends, .NextFocus = now}
+                If lineBreak Is Nothing AndAlso (s.Op = "newLine" OrElse s.Op = "paragraph") Then
+                    lineBreak = If(enterSends, DictationOps.ChordEnter, LineBreakNow.Invoke())
+                    If Not enterSends Then ClientLog.Write(tag & ".lineBreak." & lineBreak)
+                End If
+                Dim baseReset As Boolean
+                Dim why As String = DictationOps.PlanStep(s, entry.Seg, ledger, now, If(lineBreak, DictationOps.LineSpace), entry.NeedsSpace, plan, after, baseReset, entry.Waited)
+                If baseReset Then ClientLog.Write(tag & ".ledger.reset")
+                If why.Length > 0 Then
+                    ClientLog.Write(tag & "." & name & ".skipped." & why)
+                    If entry.Waited AndAlso why = "notOurs" Then NoteRestLost(session, entry.Seg, "steps")
+                    entry.Skipped += 1
+                    entry.Index += 1
+                    Continue While
+                End If
             End If
             Dim result As DictationSendResult = SendKeys.Invoke(plan, Function() token.IsCancellationRequested, FocusNow)
             If Not result.Complete Then
                 ClientLog.Write(tag & "." & name & ".stopped." & result.Reason)
-                If result.Reason = "focus" Then NoteRestDropped(session, seg, "steps")
-                ResetLedger(session)                                        ' unsure where the cursor is: nothing is ours any more
-                Exit For
+                If token.IsCancellationRequested Then Exit While
+                ' Nothing of the segment typed yet: it follows the cursor, like text (W951).
+                If result.Reason = "focus" AndAlso (entry.Done > 0 OrElse entry.InRest OrElse result.BackspacesDone > 0 OrElse result.UnitsDone > 0) Then
+                    NoteRestDropped(session, entry.Seg, "steps")
+                    ResetLedger(session)
+                    Exit While
+                End If
+                If result.BackspacesDone > 0 OrElse result.UnitsDone > 0 OrElse entry.RestBack > 0 OrElse entry.InRest Then
+                    entry.RestBack += System.Math.Min(result.BackspacesDone, plan.Backspaces)
+                    entry.Rest = DictationOps.RestOf(plan, result) : entry.RestAfter = after
+                    entry.InRest = True
+                End If
+                If entry.InRest OrElse entry.Done > 0 Then entry.Field = now
+                entry.Waited = True
+                If entry.Deadline = 0 Then entry.Deadline = NowMs.Invoke() + RetryWindowMs
+                queue.Insert(0, entry)
+                Return False
             End If
             ' W978 round 2 (S1-1): the person typed or clicked while our keys went out -> where the cursor is now is not
             ' known: nothing typed so far stays deletable (the input is never "laundered" into the stored key).
@@ -470,12 +630,20 @@ Friend NotInheritable Class DictationReceiver
             ledger = after
             ledger.Session = session
             ledger.FieldKey = afterKey
-            previousNeedsSpace = False
-            done += 1
-        Next
+            entry.NeedsSpace = False
+            entry.Done += 1
+            entry.Index += 1 : entry.RestBack = 0 : entry.InRest = False
+        End While
+        CloseSteps(entry)
+        Return True
+    End Function
+
+    Private Sub CloseSteps(entry As PendingSegment)
+        Dim inv As System.Globalization.CultureInfo = System.Globalization.CultureInfo.InvariantCulture
+        If ledger.Session <> entry.Session Then ResetLedger(entry.Session)
         DictationOps.EndSegment(ledger)
-        ClientLog.Write(tag & " done=" & done.ToString(inv) & " skipped=" & skips.ToString(inv))
-        typer.CommitExternal(session, seg, If(ledger.Moved, "", ledger.Text()), FocusNow.Invoke())
+        ClientLog.Write("dictation.seg." & entry.Seg.ToString(inv) & ".steps done=" & entry.Done.ToString(inv) & " skipped=" & entry.Skipped.ToString(inv))
+        typer.CommitExternal(entry.Session, entry.Seg, If(ledger.Moved, "", ledger.Text()), FocusNow.Invoke())
     End Sub
 
     ' Self-test entry: one poll answer as the loop handles it.
@@ -497,26 +665,24 @@ Friend NotInheritable Class DictationReceiver
         End Select
     End Function
 
-    Private Async Function WaitForProblemAsync(status As Integer, sourceBlocked As Boolean, token As System.Threading.CancellationToken, backoff As Integer) As System.Threading.Tasks.Task
+    Private Async Function WaitForProblemAsync(status As Integer, sourceBlocked As Boolean, body As String, token As System.Threading.CancellationToken, backoff As Integer) As System.Threading.Tasks.Task
         If sourceBlocked Then
             SetState(ProblemState(status, True))
             ClientLog.Write("dictation.receiver.sourceBlocked")
-            Await System.Threading.Tasks.Task.Delay(60000, token)
+            Await WaitKeepingAsync(60000, token)
             Return
         End If
         Select Case status
-            Case 404
-                SetState("helperOff")          ' dictation (or the Prompter) switched off in the Helper
-                Await System.Threading.Tasks.Task.Delay(60000, token)
-            Case 401, 402, 403
-                SetState("signIn")
+            Case 401, 402, 403, 404                 ' 404 = dictation (or the Prompter) switched off in the Helper
+                SetState(ProblemState(status, False))
                 Await System.Threading.Tasks.Task.Delay(60000, token)
             Case 429
-                SetState("offline")
-                Await System.Threading.Tasks.Task.Delay(10000, token)
+                Dim wait As Integer = RetryAfterMs(body)
+                If wait > 10000 Then SetState("offline")   ' a short wait is no news for the person
+                Await WaitKeepingAsync(wait, token)
             Case Else
                 SetState("offline")
-                Await System.Threading.Tasks.Task.Delay(System.Math.Min(30, backoff) * 1000, token)
+                Await WaitKeepingAsync(System.Math.Min(30, backoff) * 1000, token)
         End Select
     End Function
 End Class

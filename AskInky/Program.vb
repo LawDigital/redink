@@ -17,6 +17,8 @@ Friend Module Program
     ' 2.0.4: a second start (Start menu, installer) asks the running Ask Inky to open itself.
     Friend Const ShowSignalName As String = "Local\RedInk.AskInky.Show"
     Friend Const AutostartArgument As String = "--autostart"
+    ' 2.1.28 (DARO UID 2546): started after an automatic update (by the installer or by UpdateWatch): no window opens.
+    Friend Const AfterUpdateArgument As String = "--after-update"
     Friend ReadOnly PendingConnectPath As String = System.IO.Path.Combine(StoragePaths.Root, "pending-connect.txt")
     ' P18 W625: redink-askinky://setup?helper=..&setup_token=.. (personal set-up link, DPAPI-protected while pending).
     Friend ReadOnly PendingSetupPath As String = System.IO.Path.Combine(StoragePaths.Root, "pending-setup.txt")
@@ -24,7 +26,13 @@ Friend Module Program
     Public Sub Main(args As String())
         ' 2.1.26 W1040 (BUG-18405): the reader process of a running Ask Inky; no window, no settings, no instance lock.
         If args IsNot Nothing AndAlso args.Length = 1 AndAlso args(0) = SelectionReader.Argument Then
+            ' 2.1.43 (W1091): places on the screen in real pixels, also on two screens with different scaling (UiaCom.ShowsMark)
+            System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2)
             SelectionReaderChild.Run(AddressOf SelectionReaderChild.Answer)
+            Return
+        End If
+        If args IsNot Nothing AndAlso args.Length = 3 AndAlso args(0) = UpdateWatch.Argument Then
+            UpdateWatch.RunProcess(args(1), args(2))
             Return
         End If
         AddHandler System.AppDomain.CurrentDomain.UnhandledException, AddressOf LogUnhandledException
@@ -37,7 +45,7 @@ Friend Module Program
         ' handled like the connect link (one question, then the sign-in window), never silently ignored.
         If setup.Length > 0 Then connect = ""
         Dim created As Boolean
-        Using instance As New System.Threading.Mutex(True, "Local\RedInk.AskInky.Instance", created)
+        Using instance As New System.Threading.Mutex(True, UpdateWatch.InstanceName, created)
             If setup.Length > 0 Then
                 Try
                     System.IO.Directory.CreateDirectory(StoragePaths.Root)
@@ -55,12 +63,14 @@ Friend Module Program
                 End Try
             End If
             Dim autostart As Boolean = args IsNot Nothing AndAlso System.Array.Exists(args, Function(a) String.Equals(a, AutostartArgument, System.StringComparison.OrdinalIgnoreCase))
+            Dim afterUpdate As Boolean = args IsNot Nothing AndAlso System.Array.Exists(args, Function(a) String.Equals(a, AfterUpdateArgument, System.StringComparison.OrdinalIgnoreCase))
+            Dim quiet As Boolean = autostart OrElse afterUpdate      ' not started by the person
             If Not created Then
                 ' One Ask Inky per Windows session; the running one picks up the address, or opens itself.
                 ' 2.1.16 (DARO UID 2237): this start came from the person (it owns the foreground right); pass it on,
                 ' otherwise Windows keeps the running Ask Inky's window behind the current application.
-                If Not autostart Then WindowFront.PassForegroundToRunningInstance()
-                If connect.Length = 0 AndAlso setup.Length = 0 AndAlso Not autostart Then
+                If Not quiet Then WindowFront.PassForegroundToRunningInstance()
+                If connect.Length = 0 AndAlso setup.Length = 0 AndAlso Not quiet Then
                     Try
                         Using signal As New System.Threading.EventWaitHandle(False, System.Threading.EventResetMode.AutoReset, ShowSignalName)
                             signal.Set()
@@ -74,8 +84,11 @@ Friend Module Program
             System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2)
             System.Windows.Forms.Application.EnableVisualStyles()
             System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(False)
-            System.Windows.Forms.Application.Run(New AssistantContext(autostart))
+            System.Windows.Forms.Application.Run(New AssistantContext(autostart, afterUpdate))
         End Using
+        ' 2.1.42 (BUG-19412): the run of a question stopped a moment ago may still have to be cancelled. Nothing to do = at once. The
+        ' instance mark is free already, so that Ask Inky can be started again in this time.
+        RedInk.AskInky.RunStart.FinishAsync(System.TimeSpan.FromSeconds(5)).Wait()
     End Sub
 
     ' redink-askinky://connect?helper=https://server  ->  normalized https address, or "".

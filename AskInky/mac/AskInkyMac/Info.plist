@@ -8,8 +8,8 @@
   <key>CFBundleName</key><string>Ask Inky</string>
   <key>CFBundleDisplayName</key><string>Ask Inky</string>
   <key>CFBundleIdentifier</key><string>ai.redink.askinky</string>
-  <key>CFBundleVersion</key><string>2.2.20</string>
-  <key>CFBundleShortVersionString</key><string>2.2.20</string>
+  <key>CFBundleVersion</key><string>2.2.35</string>
+  <key>CFBundleShortVersionString</key><string>2.2.35</string>
   <key>CFBundleExecutable</key><string>AskInky</string>
   <key>CFBundleIconFile</key><string>AskInky</string>
   <key>CFBundlePackageType</key><string>APPL</string>
